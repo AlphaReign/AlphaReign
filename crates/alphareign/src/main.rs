@@ -1,0 +1,1591 @@
+//! The AlphaReign binary: read the start-up config, open the database, start the job
+//! queue and the HTTP server, and stop cleanly on a signal.
+
+mod config;
+mod seed;
+
+use std::net::SocketAddr;
+
+use anyhow::{Context, Result};
+use ar_db::{Db, Settings};
+use ar_jobs::{JobHandler, Jobs};
+use ar_server::AppState;
+use async_trait::async_trait;
+use clap::Parser;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use config::{Cli, Config};
+
+/// Removes expired sessions and old finished jobs.
+struct Housekeeping {
+    db: Db,
+    settings: Settings,
+    jobs: Jobs,
+    data_dir: std::path::PathBuf,
+}
+
+#[async_trait]
+impl JobHandler for Housekeeping {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let sessions = ar_server::auth::prune_sessions(&self.db).map_err(|e| e.message)?;
+        let jobs = self.jobs.prune(self.settings.get_int("jobs.history_days").max(1)).map_err(|e| e.to_string())?;
+        // The notes on how indexers were asked are kept for a month.
+        let _ = self.db.write().execute("DELETE FROM indexer_query WHERE at < ?1", [ar_db::now() - 30 * 86_400]);
+        // A copy of the database once a week. A failure is said and does not stop the rest.
+        let keep = self.settings.get_int("backup.keep").clamp(0, 52) as usize;
+        let backup = match self.db.backup(&self.data_dir.join("backups"), keep, 7 * 86_400 - 3600) {
+            Ok(written) => written.map(|path| path.display().to_string()),
+            Err(error) => {
+                tracing::error!(%error, "the weekly backup of the database could not be written");
+                None
+            }
+        };
+        Ok(json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup}))
+    }
+}
+
+/// Deletes watched files whose delay has passed.
+struct Sweep(ar_lifecycle::Lifecycle);
+
+#[async_trait]
+impl JobHandler for Sweep {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let report = self.0.sweep().map_err(|e| e.to_string())?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+}
+
+/// Lets the downloads go on after a pause for a set time.
+struct ResumeDownloads(Settings);
+
+#[async_trait]
+impl JobHandler for ResumeDownloads {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        self.0.set("downloads.paused", json!(false)).map_err(|e| e.to_string())?;
+        Ok(json!({"outcome": "downloads go on"}))
+    }
+}
+
+/// Looks at the indexers' feeds for releases of what is wanted.
+struct PollFeeds {
+    indexers: ar_indexers::Indexers,
+    settings: Settings,
+}
+
+#[async_trait]
+impl JobHandler for PollFeeds {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        if !self.settings.get_bool("indexers.poll_feeds") {
+            return Ok(json!({"outcome": "off"}));
+        }
+        let report = self.indexers.poll_feeds().await.map_err(|e| e.to_string())?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+}
+
+/// Notices files that were deleted outside AlphaReign.
+struct CheckFiles(ar_lifecycle::Lifecycle);
+
+#[async_trait]
+impl JobHandler for CheckFiles {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let lifecycle = self.0.clone();
+        // Looking at every file can take a while on a slow disk, so it does not hold a worker thread.
+        let report = tokio::task::spawn_blocking(move || lifecycle.forget_vanished_files())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+}
+
+/// Searches the indexers for one wanted item and grabs the best release.
+struct SearchItem(ar_indexers::Indexers);
+
+#[async_trait]
+impl JobHandler for SearchItem {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let item_id = payload["itemId"].as_i64().ok_or("the job has no itemId")?;
+        let attempt = payload["attempt"].as_u64().unwrap_or(0) as usize;
+        let outcome = self.0.search_item(item_id, attempt).await.map_err(|e| e.to_string())?;
+        serde_json::to_value(outcome).map_err(|e| e.to_string())
+    }
+
+    fn concurrency(&self) -> usize {
+        2
+    }
+}
+
+/// Job that moves a finished download into its library.
+const JOB_IMPORT: &str = "import_download";
+
+/// Job that runs one torrent download. Torrents can take hours, so they have their own job
+/// and do not hold up the Usenet queue.
+const JOB_TORRENT: &str = "torrent_download";
+/// Job that stops torrents that have seeded enough.
+const JOB_SEEDING: &str = "torrent_seeding";
+
+/// Runs one Usenet download, then hands it to import or moves on to the next release.
+/// A torrent download is passed on to its own job.
+struct Download {
+    usenet: ar_usenet::Usenet,
+    indexers: ar_indexers::Indexers,
+    jobs: Jobs,
+    db: ar_db::Db,
+}
+
+/// True while the admin has paused all downloads.
+fn downloads_paused(db: &ar_db::Db) -> bool {
+    db.read()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row("SELECT value FROM setting WHERE key = 'downloads.paused'", [], |r| r.get::<_, String>(0))
+                .ok()
+        })
+        .is_some_and(|value| value == "true")
+}
+
+/// False when the download is not there any more: its title was removed while the job waited.
+/// Such a job has nothing to do, and that is not a failure.
+fn download_exists(db: &ar_db::Db, download_id: i64) -> Result<bool, String> {
+    db.read()
+        .map_err(|e| e.to_string())?
+        .query_row("SELECT EXISTS(SELECT 1 FROM download WHERE id = ?1)", [download_id], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+fn protocol_of(db: &ar_db::Db, download_id: i64) -> Result<String, String> {
+    use ar_db::rusqlite::OptionalExtension;
+    let protocol: Option<String> = db
+        .read()
+        .map_err(|e| e.to_string())?
+        .query_row("SELECT protocol FROM download WHERE id = ?1", [download_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(protocol.unwrap_or_else(|| "usenet".into()))
+}
+
+/// Runs one torrent download to its end.
+struct TorrentDownload {
+    torrents: ar_torrent::Torrents,
+    indexers: ar_indexers::Indexers,
+    jobs: Jobs,
+    db: ar_db::Db,
+}
+
+#[async_trait]
+impl JobHandler for TorrentDownload {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let id = payload["downloadId"].as_i64().ok_or("the job has no downloadId")?;
+        if !download_exists(&self.db, id)? {
+            return Ok(json!({"outcome": "nothing to do: the download was removed"}));
+        }
+        if downloads_paused(&self.db) {
+            // Nothing starts while downloads are paused: look again in a while.
+            self.jobs.enqueue_at(JOB_TORRENT, payload, 10, ar_db::now() + 30).map_err(|e| e.to_string())?;
+            return Ok(json!({"outcome": "waiting: downloads are paused"}));
+        }
+        // Some sites give only the page of a release; the download link is looked up now.
+        if let Err(error) = self.indexers.resolve_download(id).await {
+            let reason = format!("the download link could not be found: {error}");
+            self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
+            self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+            return Ok(json!({"outcome": "failed", "reason": reason}));
+        }
+        match self.torrents.run(id).await.map_err(|e| e.to_string())? {
+            ar_torrent::Outcome::Ready { .. } => {
+                self.jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "ready"}))
+            }
+            ar_torrent::Outcome::Failed { reason } => {
+                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "failed", "reason": reason}))
+            }
+            ar_torrent::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
+        }
+    }
+
+    fn concurrency(&self) -> usize {
+        // Torrents share the line well; a slow one must not hold up the others.
+        4
+    }
+}
+
+/// Asks AniDB about anime files it was not asked about yet.
+struct IdentifyAnime {
+    db: ar_db::Db,
+    settings: ar_db::Settings,
+    catalog: ar_catalog::Catalog,
+    lifecycle: ar_lifecycle::Lifecycle,
+    anidb: ar_anidb::AniDb,
+    data_dir: std::path::PathBuf,
+}
+
+#[async_trait]
+impl JobHandler for IdentifyAnime {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        if !self.anidb.is_configured() {
+            return Ok(json!({"outcome": "AniDB is switched off or not filled in"}));
+        }
+        // Files in anime libraries that were never asked about, or that AniDB did not know a
+        // week ago: a new release is often added to AniDB some days after it comes out.
+        // A few at a time: each question takes four seconds.
+        type Row = (i64, i64, String, Option<String>, i64, i64);
+        let pending: Vec<Row> = {
+            let conn = self.db.read().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.id, f.library_id, f.path, f.ed2k, i.title_id, i.id FROM media_file f
+                       JOIN library l ON l.id = f.library_id JOIN item i ON i.id = f.item_id
+                      WHERE l.kind = 'anime' AND f.deleted_at IS NULL
+                        AND coalesce(json_extract(l.type_settings, '$.anidb'), 1) = 1
+                        AND (f.anidb_checked_at IS NULL
+                             OR (f.anidb_fid IS NULL AND f.anidb_checked_at < ?1 AND f.added_at > ?2))
+                      ORDER BY f.anidb_checked_at IS NOT NULL, f.id LIMIT 15",
+                )
+                .map_err(|e| e.to_string())?;
+            let now = ar_db::now();
+            stmt.query_map([now - 7 * 86_400, now - 60 * 86_400], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+        };
+        let (mut known, mut unknown) = (0, 0);
+        // Series that got their AniDB anime in this run: their other names are asked for once.
+        let mut new_anime: Vec<(i64, i64)> = Vec::new();
+        for (file_id, library_id, path, saved_hash, title_id, item_id) in pending {
+            let library = self.catalog.library(library_id).map_err(|e| e.to_string())?;
+            let file = self.catalog.library_path(&library).join(&path);
+            let Ok(size) = std::fs::metadata(&file).map(|m| m.len()) else { continue };
+            let hash = match saved_hash {
+                Some(hash) => hash,
+                None => ar_anidb::ed2k::hash_file(&file).await.map_err(|e| format!("{}: {e}", file.display()))?,
+            };
+            // A refusal or a ban holds for the next file too: stop and let the next run try.
+            let info = self.anidb.file(size, &hash).await.map_err(|e| e.to_string())?;
+            {
+                // The database is not held while AlphaReign waits for AniDB.
+                let conn = self.db.write();
+                match &info {
+                    Some(info) => {
+                        known += 1;
+                        conn.execute(
+                        "UPDATE media_file SET ed2k = ?1, anidb_fid = ?2, anidb_aid = ?3, anidb_eid = ?4, anidb_group = ?5,
+                                anidb_episode = ?6, anidb_checked_at = ?7 WHERE id = ?8",
+                        ar_db::rusqlite::params![
+                            hash,
+                            info.fid,
+                            info.aid,
+                            info.eid,
+                            if info.group_short.is_empty() { &info.group_name } else { &info.group_short },
+                            info.episode_number,
+                            ar_db::now(),
+                            file_id
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                        // The first AniDB anime found for a series is noted on the series.
+                        let first_time = conn
+                            .execute(
+                                "INSERT OR IGNORE INTO external_id (title_id, source, value) VALUES (?1, 'anidb', ?2)",
+                                ar_db::rusqlite::params![title_id, info.aid.to_string()],
+                            )
+                            .map_err(|e| e.to_string())?
+                            > 0;
+                        // The names AniDB has are names releases are posted under.
+                        for name in [&info.anime_romaji, &info.anime_english] {
+                            add_alias(&conn, title_id, name)?;
+                        }
+                        if first_time {
+                            new_anime.push((title_id, info.aid));
+                        }
+                    }
+                    None => {
+                        unknown += 1;
+                        conn.execute(
+                            "UPDATE media_file SET ed2k = ?1, anidb_checked_at = ?2 WHERE id = ?3",
+                            ar_db::rusqlite::params![hash, ar_db::now(), file_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if let Some(info) = &info {
+                self.say_when_misplaced(item_id, title_id, &path, info.aid, &info.episode_number).await?;
+            }
+            if let Some(info) = info
+                && self.settings.get_bool("anidb.mylist")
+            {
+                self.anidb.mylist_add(info.fid).await.map_err(|e| e.to_string())?;
+            }
+        }
+        let mut names = 0;
+        for (title_id, aid) in new_anime {
+            for name in self.anidb.anime_names(aid).await.map_err(|e| e.to_string())? {
+                names += add_alias(&self.db.write(), title_id, &name)?;
+            }
+        }
+        let viewed = self.send_watched_marks().await?;
+        let gone = self.send_deleted_marks().await?;
+        Ok(json!({"known": known, "unknown": unknown, "names": names, "markedWatched": viewed, "markedDeleted": gone}))
+    }
+}
+
+/// Add a name a title also goes by. Returns 1 when it is new.
+fn add_alias(conn: &ar_db::rusqlite::Connection, title_id: i64, name: &str) -> Result<usize, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return Ok(0);
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO title_alias (title_id, name)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM title WHERE id = ?1 AND (name = ?2 OR original_name = ?2))",
+        ar_db::rusqlite::params![title_id, name],
+    )
+    .map_err(|e| e.to_string())
+}
+
+impl IdentifyAnime {
+    /// Tell the AniDB MyList which files an admin has watched. Only with the MyList switch on.
+    async fn send_watched_marks(&self) -> Result<usize, String> {
+        if !self.settings.get_bool("anidb.mylist") {
+            return Ok(0);
+        }
+        // The AniDB account is the admin's, so the admin's viewing is what counts.
+        let watched: Vec<(i64, i64, i64, bool)> = {
+            let conn = self.db.read().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.id, f.anidb_fid, min(w.played_at), f.deleted_at IS NULL FROM media_file f
+                       JOIN watch_state w ON w.item_id = f.item_id
+                       JOIN user u ON u.id = w.user_id AND u.role = 'admin'
+                      WHERE f.anidb_fid IS NOT NULL AND f.anidb_viewed_at IS NULL
+                      GROUP BY f.id ORDER BY f.id LIMIT 10",
+                )
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut sent = 0;
+        for (file_id, fid, played_at, on_disk) in watched {
+            self.anidb.mylist_viewed(fid, played_at, on_disk).await.map_err(|e| e.to_string())?;
+            self.db
+                .write()
+                .execute("UPDATE media_file SET anidb_viewed_at = ?1 WHERE id = ?2", [ar_db::now(), file_id])
+                .map_err(|e| e.to_string())?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+}
+
+impl IdentifyAnime {
+    /// Tell the MyList about files AlphaReign deleted, so it does not go on saying they are on disk.
+    async fn send_deleted_marks(&self) -> Result<usize, String> {
+        if !self.settings.get_bool("anidb.mylist") {
+            return Ok(0);
+        }
+        let gone: Vec<(i64, i64)> = {
+            let conn = self.db.read().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, anidb_fid FROM media_file
+                      WHERE deleted_at IS NOT NULL AND anidb_fid IS NOT NULL AND anidb_gone_at IS NULL
+                      ORDER BY id LIMIT 10",
+                )
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let mut sent = 0;
+        for (file_id, fid) in gone {
+            self.anidb.mylist_deleted(fid).await.map_err(|e| e.to_string())?;
+            self.db
+                .write()
+                .execute("UPDATE media_file SET anidb_gone_at = ?1 WHERE id = ?2", [ar_db::now(), file_id])
+                .map_err(|e| e.to_string())?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
+    /// AniDB knows each file by its content. When it says the file is another episode than the
+    /// one AlphaReign has it as, the admin is told: the release was named wrongly.
+    async fn say_when_misplaced(
+        &self,
+        item_id: i64,
+        title_id: i64,
+        path: &str,
+        aid: i64,
+        anidb_episode: &str,
+    ) -> Result<(), String> {
+        // Specials and other kinds have a letter in front ("S1", "C2"): only plain numbers are compared.
+        let Ok(number) = anidb_episode.trim().parse::<i64>() else { return Ok(()) };
+        type Numbers = (Option<i64>, Option<i64>, Option<i64>, Option<i64>, String);
+        let (season, episode, absolute, alt, name): Numbers = self
+            .db
+            .read()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT i.season_number, i.episode_number, i.absolute_number, i.alt_episode, t.name
+                   FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        // AniDB counts within one anime, which can be a season or the whole series.
+        if [episode, absolute, alt].contains(&Some(number)) || episode.is_none() {
+            return Ok(());
+        }
+        // An anime can also be the second half of a season: the anime list says where it starts.
+        // Without the list nothing is said, because it could be a false alarm.
+        let Ok(list) = ar_anidb::mapping::AnimeList::load(&self.data_dir.join("cache")).await else { return Ok(()) };
+        let Some(place) = list.place(aid) else { return Ok(()) };
+        if [episode, absolute].contains(&Some(number + place.offset)) {
+            return Ok(());
+        }
+        let file = path.rsplit('/').next().unwrap_or(path);
+        self.lifecycle
+            .record(
+                "problem",
+                Some(title_id),
+                Some(item_id),
+                None,
+                &format!(
+                    "AniDB says the file {file} is episode {number}, but AlphaReign has it as {name} S{:02}E{:02}. Look at it, and remove the file if it is the wrong episode.",
+                    season.unwrap_or(0),
+                    episode.unwrap_or(0)
+                ),
+            )
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Fetches the newest site definitions, once the admin has fetched them a first time.
+struct UpdateDefinitions(ar_indexers::Indexers);
+
+#[async_trait]
+impl JobHandler for UpdateDefinitions {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        // An install that uses no definition sites downloads nothing.
+        let have = self.0.definitions().map(|store| store.all().len()).unwrap_or(0);
+        if have == 0 {
+            return Ok(json!({"outcome": "no definitions are in use"}));
+        }
+        let count = self.0.update_definitions().await.map_err(|e| e.to_string())?;
+        Ok(json!({"count": count}))
+    }
+}
+
+/// Looks through a library folder for files AlphaReign does not know yet.
+/// Brings in the titles of a Sonarr, Radarr or Shoko: as requested, as watched or only added. Only reads from the app.
+struct ImportFromApp(ar_sources::Sources);
+
+#[async_trait]
+impl JobHandler for ImportFromApp {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let source = payload["sourceId"].as_i64().ok_or("the job has no sourceId")?;
+        let user = payload["userId"].as_i64().ok_or("the job has no userId")?;
+        let mode = payload["mode"]
+            .as_str()
+            .and_then(ar_sources::ImportMode::parse)
+            .ok_or("the job does not say how to import: requested, watched or added")?;
+        let report = self.0.import_app(source, user, mode).await.map_err(|e| e.to_string())?;
+        tracing::info!(source = %report.source, added = report.added, requested = report.requested, "import done");
+        Ok(serde_json::to_value(report).unwrap_or_default())
+    }
+}
+
+/// Adds one anime that was found at AniDB, asks for it when the person wanted that, and tells them.
+struct AddAnime {
+    sources: ar_sources::Sources,
+    lifecycle: ar_lifecycle::Lifecycle,
+    catalog: ar_catalog::Catalog,
+    db: ar_db::Db,
+}
+
+#[async_trait]
+impl JobHandler for AddAnime {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let aid = payload["aid"].as_i64().ok_or("the job has no aid")?;
+        let library = payload["libraryId"].as_i64().ok_or("the job has no libraryId")?;
+        let user = payload["userId"].as_i64().ok_or("the job has no userId")?;
+        match self.sources.add_anime(aid, library).await {
+            Ok((title_id, is_new)) => {
+                let name = self.catalog.title(title_id).map(|t| t.name).unwrap_or_default();
+                if payload["request"].as_bool().unwrap_or(false) {
+                    let is_admin: bool = self
+                        .db
+                        .read()
+                        .map_err(|e| e.to_string())?
+                        .query_row("SELECT role = 'admin' FROM user WHERE id = ?1", [user], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    self.lifecycle.request_title(user, is_admin, title_id).map_err(|e| e.to_string())?;
+                }
+                self.lifecycle
+                    .tell(user, "ready", Some(title_id), &format!("{name} was added from AniDB"))
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"titleId": title_id, "new": is_new}))
+            }
+            // The person is told why; trying again at once would ask AniDB the same.
+            Err(why) => {
+                self.lifecycle
+                    .tell(user, "problem", None, &format!("AniDB anime {aid} could not be added: {why}"))
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "not added", "reason": why}))
+            }
+        }
+    }
+}
+
+struct LibraryScan {
+    importer: ar_import::Importer,
+    db: ar_db::Db,
+    catalog: ar_catalog::Catalog,
+    anidb: ar_anidb::AniDb,
+    data_dir: std::path::PathBuf,
+}
+
+/// The most files of one look through a folder that AniDB is asked about. Each takes four
+/// seconds and the reading of the whole file; the next look goes on with the rest.
+const ANIDB_FILES_A_SCAN: usize = 25;
+
+#[async_trait]
+impl JobHandler for LibraryScan {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let library = payload["libraryId"].as_i64().ok_or("the job has no libraryId")?;
+        let mut report = self.importer.scan_library(library).await.map_err(|e| e.to_string())?;
+        // In an anime library AniDB can tell what a file is when its name does not.
+        let is_anime = self.catalog.library(library).map(|l| l.uses_anidb()).unwrap_or(false);
+        if is_anime
+            && !report.unmatched.is_empty()
+            && self.anidb.is_configured()
+            && let Err(error) = self.identify_by_content(library, &mut report).await
+        {
+            tracing::warn!(library, %error, "AniDB could not be asked about the files that were not recognised");
+        }
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+}
+
+impl LibraryScan {
+    async fn identify_by_content(&self, library_id: i64, report: &mut ar_import::ScanReport) -> Result<(), String> {
+        let library = self.catalog.library(library_id).map_err(|e| e.to_string())?;
+        let root = self.catalog.library_path(&library);
+        let list = match ar_anidb::mapping::AnimeList::load(&self.data_dir.join("cache")).await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(%error, "episodes are placed without the anime list");
+                Default::default()
+            }
+        };
+        let mut still: Vec<(String, String)> = Vec::new();
+        let unmatched = std::mem::take(&mut report.unmatched);
+        for (index, (relative, reason)) in unmatched.into_iter().enumerate() {
+            if index >= ANIDB_FILES_A_SCAN {
+                still.push((relative, reason));
+                continue;
+            }
+            let file = root.join(&relative);
+            let Ok(size) = std::fs::metadata(&file).map(|m| m.len()) else {
+                still.push((relative, reason));
+                continue;
+            };
+            let hash = ar_anidb::ed2k::hash_file(&file).await.map_err(|e| format!("{}: {e}", file.display()))?;
+            // A refusal or a ban holds for the next file too: stop asking.
+            let info = match self.anidb.file(size, &hash).await {
+                Ok(info) => info,
+                Err(error) => {
+                    still.push((relative, format!("{reason}; AniDB could not be asked: {error}")));
+                    continue;
+                }
+            };
+            let Some(info) = info else {
+                still.push((relative, format!("{reason}; AniDB does not know the file either")));
+                continue;
+            };
+            let Ok(number) = info.episode_number.parse::<i64>() else {
+                still.push((relative, format!("{reason}; AniDB says it is the special {}", info.episode_number)));
+                continue;
+            };
+            let known: Option<i64> = {
+                use ar_db::rusqlite::OptionalExtension;
+                self.db
+                    .read()
+                    .map_err(|e| e.to_string())?
+                    .query_row(
+                        "SELECT t.id FROM title t JOIN external_id e ON e.title_id = t.id
+                          WHERE t.library_id = ?1 AND e.source = 'anidb' AND e.value = ?2 LIMIT 1",
+                        ar_db::rusqlite::params![library_id, info.aid.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            };
+            let place = list.place(info.aid);
+            let (season, number_in_season) = match place {
+                Some(place) => match place.season {
+                    ar_anidb::mapping::Season::Number(season) => (Some(season), number + place.offset),
+                    ar_anidb::mapping::Season::FromFirst => (None, number + place.offset),
+                },
+                // Without the list the anime is taken as the first season of its series.
+                None => (Some(1), number),
+            };
+            let names = [info.anime_english.clone(), info.anime_romaji.clone()];
+            let placed = self
+                .importer
+                .place_identified(
+                    library_id,
+                    &relative,
+                    // A series known by this AniDB anime is the right one only when the list agrees or says nothing.
+                    known.filter(|_| place.is_none()),
+                    place.map(|p| p.tvdb_id.as_str()),
+                    &names,
+                    season,
+                    number_in_season,
+                )
+                .await;
+            match placed {
+                Ok(title_id) => {
+                    report.added += 1;
+                    let conn = self.db.write();
+                    conn.execute(
+                        "UPDATE media_file SET ed2k = ?1, anidb_fid = ?2, anidb_aid = ?3, anidb_eid = ?4, anidb_group = ?5,
+                                anidb_episode = ?6, anidb_checked_at = ?7
+                          WHERE library_id = ?8 AND path = ?9 AND deleted_at IS NULL",
+                        ar_db::rusqlite::params![
+                            hash,
+                            info.fid,
+                            info.aid,
+                            info.eid,
+                            if info.group_short.is_empty() { &info.group_name } else { &info.group_short },
+                            info.episode_number,
+                            ar_db::now(),
+                            library_id,
+                            relative
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO external_id (title_id, source, value) VALUES (?1, 'anidb', ?2)",
+                        ar_db::rusqlite::params![title_id, info.aid.to_string()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    for name in &names {
+                        add_alias(&conn, title_id, name)?;
+                    }
+                }
+                Err(why) => still.push((
+                    relative,
+                    format!("AniDB says it is {} episode {}, but {why}", info.anime_romaji, info.episode_number),
+                )),
+            }
+        }
+        report.unmatched = still;
+        Ok(())
+    }
+}
+
+/// Looks for the subtitles of one item, or of every item that came on disk lately.
+struct FindSubtitles {
+    subtitles: ar_subtitles::Subtitles,
+    settings: ar_db::Settings,
+    db: ar_db::Db,
+    jobs: Jobs,
+}
+
+#[async_trait]
+impl JobHandler for FindSubtitles {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        if !self.subtitles.is_configured() {
+            return Ok(json!({"outcome": "subtitles are switched off"}));
+        }
+        let items = match payload["itemId"].as_i64() {
+            Some(item) => vec![item],
+            // The retry: everything of the last days. An item that has its subtitles costs no request.
+            None => self
+                .subtitles
+                .recent_items(self.settings.get_int("subtitles.retry_days").max(0))
+                .map_err(|e| e.to_string())?,
+        };
+        let (mut written, mut missing) = (0, 0);
+        for item in items {
+            match self.subtitles.find_for_item(item).await {
+                Ok(found) => {
+                    // The media server only sees a new subtitle file when it looks at the folder again.
+                    if !found.written.is_empty() {
+                        let library: Option<i64> = self.db.read().ok().and_then(|conn| {
+                            conn.query_row(
+                                "SELECT t.library_id FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                                [item],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        });
+                        if let Some(library_id) = library {
+                            let _ = self.jobs.enqueue(
+                                ar_lifecycle::JOB_LIBRARY_CHANGED,
+                                json!({"libraryId": library_id}),
+                                5,
+                            );
+                        }
+                    }
+                    written += found.written.len();
+                    missing += found.missing.len();
+                }
+                // A limit or a refusal applies to the next item too: stop, and try at the next round.
+                Err(ar_subtitles::SubtitleError::Refused(reason)) => return Err(reason),
+                Err(error) => tracing::warn!(item, %error, "subtitles could not be looked up"),
+            }
+        }
+        Ok(json!({"written": written, "missing": missing}))
+    }
+}
+
+/// Sends one history entry to the notifications that want it.
+struct Notify {
+    db: ar_db::Db,
+    settings: ar_db::Settings,
+}
+
+#[async_trait]
+impl JobHandler for Notify {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let event = payload["event"].as_str().unwrap_or("event");
+        let message = payload["message"].as_str().unwrap_or("");
+        let instance = self.settings.get_text("general.instance_name");
+        // A message for one person goes to the address that person gave.
+        if let Some(user_id) = payload["userId"].as_i64() {
+            let sent =
+                ar_server::notify::deliver_to_user(&self.db, &instance, user_id, event, message).await.unwrap_or(false);
+            return Ok(json!({"sent": sent as i64}));
+        }
+        // A place that could not be reached has its error saved with it; a late message is not
+        // worth a second try, so the job itself does not fail.
+        let sent = ar_server::notify::deliver(&self.db, &instance, event, message).await.unwrap_or(0);
+        Ok(json!({"sent": sent}))
+    }
+}
+
+/// Stops torrents that have given back enough or seeded long enough.
+struct TorrentSeeding(ar_torrent::Torrents);
+
+#[async_trait]
+impl JobHandler for TorrentSeeding {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let stopped = self.0.finish_seeding().await.map_err(|e| e.to_string())?;
+        Ok(json!({"stopped": stopped}))
+    }
+}
+
+#[async_trait]
+impl JobHandler for Download {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let id = payload["downloadId"].as_i64().ok_or("the job has no downloadId")?;
+        if !download_exists(&self.db, id)? {
+            return Ok(json!({"outcome": "nothing to do: the download was removed"}));
+        }
+        if protocol_of(&self.db, id)? == "torrent" {
+            self.jobs.enqueue(JOB_TORRENT, json!({"downloadId": id}), 10).map_err(|e| e.to_string())?;
+            return Ok(json!({"outcome": "passed to the torrent downloader"}));
+        }
+        if downloads_paused(&self.db) {
+            self.jobs
+                .enqueue_at(ar_indexers::JOB_DOWNLOAD, payload, 10, ar_db::now() + 30)
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({"outcome": "waiting: downloads are paused"}));
+        }
+        // A failed release is not retried as a job: the next release is tried instead.
+        match self.usenet.run(id).await.map_err(|e| e.to_string())? {
+            ar_usenet::Outcome::Ready { .. } => {
+                self.jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "ready"}))
+            }
+            ar_usenet::Outcome::Failed { reason } => {
+                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "failed", "reason": reason}))
+            }
+            ar_usenet::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
+            ar_usenet::Outcome::Waiting { reason } => {
+                self.jobs
+                    .enqueue_at(ar_indexers::JOB_DOWNLOAD, payload, 10, ar_db::now() + 600)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "waiting", "reason": reason}))
+            }
+        }
+    }
+
+    fn concurrency(&self) -> usize {
+        // One download at a time fetches, with every connection the servers allow; the engine
+        // sees to that. Two more can be at repair and unpacking meanwhile.
+        3
+    }
+}
+
+/// Moves a finished download into its library, or gives up on the release when it holds no movie.
+struct ImportDownload {
+    jobs: Jobs,
+    importer: ar_import::Importer,
+    usenet: ar_usenet::Usenet,
+    torrents: ar_torrent::Torrents,
+    indexers: ar_indexers::Indexers,
+    db: ar_db::Db,
+}
+
+#[async_trait]
+impl JobHandler for ImportDownload {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let id = payload["downloadId"].as_i64().ok_or("the job has no downloadId")?;
+        if !download_exists(&self.db, id)? {
+            return Ok(json!({"outcome": "nothing to do: the download was removed"}));
+        }
+        let torrent = protocol_of(&self.db, id)? == "torrent";
+        let folder = if torrent {
+            self.torrents.folder_of(id).map_err(|e| e.to_string())?
+        } else {
+            self.usenet.folder_of(id).map_err(|e| e.to_string())?
+        }
+        .ok_or("the download has no folder")?;
+        match self.importer.import_download(id, &folder).await {
+            Ok(imported) => {
+                if torrent {
+                    // The library has its link or copy; the download folder goes on seeding.
+                    self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
+                }
+                self.jobs
+                    .enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": imported.item_id}), 0)
+                    .map_err(|e| e.to_string())?;
+                // A library that converts its videos does so once the file is in place.
+                self.jobs.enqueue(ar_import::convert::JOB_CONVERT, json!({}), 0).map_err(|e| e.to_string())?;
+                serde_json::to_value(imported).map_err(|e| e.to_string())
+            }
+            Err(ar_import::ImportError::Unusable(reason)) => {
+                if torrent {
+                    self.torrents.remove(id).await;
+                    self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
+                } else {
+                    self.usenet.remove_folder(id);
+                    self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
+                }
+                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "unusable", "reason": reason}))
+            }
+            // Anything else (a full disk, a locked file) may pass, so the job is tried again.
+            Err(other) => Err(other.to_string()),
+        }
+    }
+}
+
+/// Fetches running series again and makes wanted what new episodes are owed.
+struct RefreshSeries {
+    catalog: ar_catalog::Catalog,
+    lifecycle: ar_lifecycle::Lifecycle,
+    anidb: ar_anidb::AniDb,
+}
+
+#[async_trait]
+impl JobHandler for RefreshSeries {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let (mut refreshed, mut new_episodes, mut failed) = (0, 0, 0);
+        // This job runs hourly and takes the titles that are due: series, movies and artists.
+        for title_id in self.catalog.titles_due_for_refresh().map_err(|e| e.to_string())? {
+            match self.catalog.refresh_title(title_id).await {
+                Ok(added) => {
+                    refreshed += 1;
+                    new_episodes += added;
+                    self.lifecycle.top_up_all(Some(title_id)).map_err(|e| e.to_string())?;
+                    // A followed artist's new albums are asked for.
+                    self.lifecycle.request_new_albums(title_id).map_err(|e| e.to_string())?;
+                }
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(title = title_id, %error, "could not refresh a title");
+                    // It is not asked for again and again: the next try is when it is due anew.
+                    let _ = self.catalog.mark_refreshed(title_id);
+                }
+            }
+        }
+        // Series that AniDB alone knows are read from AniDB again, a few at each run.
+        if self.anidb.is_configured() {
+            for (title_id, aid) in self.catalog.anidb_series_due().map_err(|e| e.to_string())? {
+                match ar_sources::anidb_series::refresh(&self.catalog, &self.anidb, title_id, aid).await {
+                    Ok(added) => {
+                        refreshed += 1;
+                        new_episodes += added;
+                        self.lifecycle.top_up_all(Some(title_id)).map_err(|e| e.to_string())?;
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        tracing::warn!(title = title_id, %error, "could not refresh a series from AniDB");
+                        // A refusal or a ban holds for the next one too: the next run tries again.
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(json!({"refreshed": refreshed, "newItems": new_episodes, "failed": failed}))
+    }
+}
+
+/// Looks for better releases of kept files that are below their profile's cutoff.
+struct UpgradeSearch(ar_indexers::Indexers);
+
+#[async_trait]
+impl JobHandler for UpgradeSearch {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        // A few items each run keeps the load on indexers low; the least recently checked go first.
+        let (mut checked, mut grabbed) = (0, 0);
+        let mut items = self.0.upgrade_candidates(10).map_err(|e| e.to_string())?;
+        // Episodes from another release group than their season started with look for that group's release.
+        for item_id in self.0.group_upgrade_candidates(5).map_err(|e| e.to_string())? {
+            if !items.contains(&item_id) {
+                items.push(item_id);
+            }
+        }
+        for item_id in items {
+            checked += 1;
+            match self.0.search_upgrade(item_id).await {
+                Ok(Some(_)) => grabbed += 1,
+                Ok(None) => {}
+                Err(error) => tracing::warn!(item = item_id, %error, "upgrade search failed"),
+            }
+        }
+        Ok(json!({"checked": checked, "grabbed": grabbed}))
+    }
+}
+
+/// Converts videos in the libraries that ask for it, one file at a time.
+struct ConvertFiles(ar_import::Importer);
+
+#[async_trait]
+impl JobHandler for ConvertFiles {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let items = match payload["itemId"].as_i64() {
+            Some(item) => vec![item],
+            None => self.0.items_to_convert(20).map_err(|e| e.to_string())?,
+        };
+        let mut done = Vec::new();
+        for item in items {
+            match self.0.convert_item(item).await {
+                Ok(outcome) => done.push(json!({"itemId": item, "outcome": outcome})),
+                // ffmpeg is missing: the same would happen with the next file. They wait.
+                Err(error) => {
+                    done.push(json!({"itemId": item, "outcome": error.to_string()}));
+                    break;
+                }
+            }
+        }
+        Ok(json!({"files": done}))
+    }
+
+    fn concurrency(&self) -> usize {
+        // A conversion uses every processor core by itself.
+        1
+    }
+}
+
+/// Reads played marks from Plex and Jellyfin.
+struct WatchSync(ar_mediaservers::MediaServers);
+
+#[async_trait]
+impl JobHandler for WatchSync {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let report = self.0.sync_watched().await.map_err(|e| e.to_string())?;
+        serde_json::to_value(report).map_err(|e| e.to_string())
+    }
+}
+
+/// Tells the media servers to rescan a library after a file was added or removed.
+struct LibraryChanged(ar_mediaservers::MediaServers);
+
+#[async_trait]
+impl JobHandler for LibraryChanged {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let library_id = payload["libraryId"].as_i64().ok_or("the job has no libraryId")?;
+        let told = self.0.library_changed(library_id).await.map_err(|e| e.to_string())?;
+        Ok(json!({"serversTold": told}))
+    }
+
+    fn concurrency(&self) -> usize {
+        2
+    }
+}
+
+/// Stops the downloads of an item whose last request was cancelled.
+struct CancelDownload {
+    usenet: ar_usenet::Usenet,
+    torrents: ar_torrent::Torrents,
+    indexers: ar_indexers::Indexers,
+}
+
+#[async_trait]
+impl JobHandler for CancelDownload {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let item_id = payload["itemId"].as_i64().ok_or("the job has no itemId")?;
+        // Episodes that waited for one of these downloads look for their own release again.
+        self.indexers.release_waiting_for_item(item_id).map_err(|e| e.to_string())?;
+        let torrents = self.torrents.open_downloads_of_item(item_id).map_err(|e| e.to_string())?;
+        for id in &torrents {
+            self.torrents.cancel(*id).await.map_err(|e| e.to_string())?;
+        }
+        let stopped = torrents.len() + self.usenet.cancel_item(item_id).map_err(|e| e.to_string())?;
+        Ok(json!({"stopped": stopped}))
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.env_help {
+        print!("{}", env_help());
+        return Ok(());
+    }
+    let (reset_password, restore) = (cli.reset_password.clone(), cli.restore.clone());
+    let config = Config::load(cli)?;
+    config.create_layout()?;
+    if let Some(file) = restore {
+        return restore_database(&config, &file);
+    }
+    if let Some(username) = reset_password {
+        return reset_password_of(&config, &username);
+    }
+    use_proxy(&config);
+
+    // Keep the guard alive so buffered log lines are written on exit.
+    let _log_guard = init_logging(&config)?;
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?
+        .block_on(run(config))
+}
+
+/// The variables AlphaReign reads from the environment it is started in, as text to print or to keep
+/// as a page of the documentation.
+fn env_help() -> String {
+    let mut text = String::from(
+        "# Environment variables\n\n\
+         AlphaReign reads these when it starts. A variable that is set goes before what is saved in the app,\n\
+         and the app then shows that setting as fixed. Each variable of a setting can also be given\n\
+         as a file: add `_FILE` to its name and give the path of a file that holds the value. That is\n\
+         how a Docker secret is handed over. A value AlphaReign cannot use stops it from starting, with a\n\
+         message that names the variable.\n\n\
+         ## Start-up\n\n\
+         | Variable | What it is |\n|---|---|\n\
+         | `AR_DATA_DIR` | The folder for the database, logs, backups and cache. Default `data` beside the program. |\n\
+         | `AR_MEDIA_DIR` | One folder for the libraries and the downloads. Default `media` beside the program. |\n\
+         | `AR_HOST` | The address to listen on. Default `0.0.0.0`. |\n\
+         | `AR_CONFIG` | The file with start-up values. Default `alphareign.yaml` beside the program. |\n\
+         | `AR_LOG_LEVEL` | `error`, `warn`, `info`, `debug` or `trace`. Default `info`. |\n\
+         | `AR_ADMIN_USERNAME` | With the next one: the admin account, made at the first start when no account exists. |\n\
+         | `AR_ADMIN_PASSWORD` | The admin's password, at least 10 characters. `AR_ADMIN_PASSWORD_FILE` names a file that holds it. |\n",
+    );
+    let mut group = "";
+    for (name, def) in ar_db::settings::env_list() {
+        if def.group != group {
+            group = def.group;
+            text.push_str(&format!("\n## {group}\n\n| Variable | Kind | Default | What it is |\n|---|---|---|---|\n"));
+        }
+        let (kind, default) = match def.kind {
+            ar_db::SettingKind::Bool => ("true or false", (def.default)().to_string()),
+            ar_db::SettingKind::Int => ("number", (def.default)().to_string()),
+            ar_db::SettingKind::Text => ("text", (def.default)().as_str().unwrap_or_default().to_string()),
+            // A secret has no default to show.
+            ar_db::SettingKind::Secret => ("secret", String::new()),
+        };
+        let default = if default.is_empty() { String::new() } else { format!("`{default}`") };
+        // A bar inside a text would end the column of the table.
+        let help = def.help.replace('|', "\\|");
+        text.push_str(&format!(
+            "| `{name}` | {kind} | {default} | **{}.** {help} |\n",
+            def.label.trim_end_matches('.')
+        ));
+    }
+    text
+}
+
+/// Make the admin account from the environment at the first start, so that an install by
+/// Docker needs no visit to the set-up page for it. Nothing is done once an account exists.
+fn admin_from_env(db: &Db, config: &Config) -> Result<()> {
+    let Ok(username) = std::env::var("AR_ADMIN_USERNAME") else {
+        // No account in the environment: the one in alphareign.yaml, when there is one.
+        let Some((username, password)) = &config.admin else { return Ok(()) };
+        if ar_server::auth::user_count(db).map_err(|e| anyhow::anyhow!(e.message))? == 0 {
+            ar_server::auth::create_user(db, username, password, "admin").map_err(|e| {
+                anyhow::anyhow!("the admin account from alphareign.yaml could not be made: {}", e.message)
+            })?;
+            tracing::info!(user = %username.trim(), "created the admin account from alphareign.yaml");
+        }
+        return Ok(());
+    };
+    let password = match std::env::var("AR_ADMIN_PASSWORD") {
+        Ok(password) => password,
+        Err(_) => match std::env::var("AR_ADMIN_PASSWORD_FILE") {
+            Ok(path) => std::fs::read_to_string(path.trim())
+                .with_context(|| format!("cannot read the file of AR_ADMIN_PASSWORD_FILE, {}", path.trim()))?
+                .trim()
+                .to_string(),
+            Err(_) => anyhow::bail!(
+                "AR_ADMIN_USERNAME is set, so AR_ADMIN_PASSWORD or AR_ADMIN_PASSWORD_FILE must be set too."
+            ),
+        },
+    };
+    if ar_server::auth::user_count(db).map_err(|e| anyhow::anyhow!(e.message))? > 0 {
+        return Ok(());
+    }
+    ar_server::auth::create_user(db, &username, &password, "admin")
+        .map_err(|e| anyhow::anyhow!("the admin account from AR_ADMIN_USERNAME could not be made: {}", e.message))?;
+    tracing::info!(user = %username.trim(), "created the admin account from the environment");
+    Ok(())
+}
+
+/// Send web requests through the proxy from the settings, when one is set. The web library
+/// reads these variables when it makes a client, so they are set before anything else starts.
+fn use_proxy(config: &Config) {
+    let Ok(db) = Db::open(&config.database_path()) else { return };
+    let Ok(settings) = config.settings(db) else { return };
+    let proxy = settings.get_text("network.proxy_url").trim().to_string();
+    if proxy.is_empty() {
+        return;
+    }
+    if !["http://", "https://", "socks5://", "socks5h://"].iter().any(|start| proxy.starts_with(start)) {
+        eprintln!("The proxy address in the settings is not used: it must start with http://, https:// or socks5://.");
+        return;
+    }
+    // Machines of the home network are reached directly: a media server, FlareSolverr, a local indexer.
+    let direct = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local,.lan,.home";
+    // SAFETY: nothing else runs yet. This is the first thing the program does, on its only thread.
+    unsafe {
+        std::env::set_var("ALL_PROXY", &proxy);
+        std::env::set_var("HTTPS_PROXY", &proxy);
+        std::env::set_var("HTTP_PROXY", &proxy);
+        if std::env::var_os("NO_PROXY").is_none() {
+            std::env::set_var("NO_PROXY", direct);
+        }
+    }
+}
+
+/// Put a backup back in place of the database. AlphaReign must not be running.
+fn restore_database(config: &Config, backup: &std::path::Path) -> Result<()> {
+    use std::io::Read;
+    let mut start = Vec::new();
+    std::fs::File::open(backup)
+        .and_then(|file| file.take(16).read_to_end(&mut start))
+        .with_context(|| format!("cannot read {}", backup.display()))?;
+    if start != b"SQLite format 3\0" {
+        anyhow::bail!("{} is not a database of AlphaReign.", backup.display());
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config.data_dir.join("alphareign.lock"))?;
+    if lock.try_lock().is_err() {
+        anyhow::bail!("AlphaReign is running with this data folder. Stop it first, then restore.");
+    }
+    let database = config.database_path();
+    if database.exists() {
+        // After a stop that was not clean, the newest changes are still in the write-ahead log
+        // beside the database. They are written into it first, so that the kept copy has them.
+        let merged = ar_db::rusqlite::Connection::open(&database)
+            .and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)));
+        if !matches!(merged, Ok(0)) {
+            // It could not be done: the log is kept beside the copy, where SQLite finds it.
+            for extra in ["-wal", "-shm"] {
+                let from = config.data_dir.join(format!("alphareign.db{extra}"));
+                if from.exists() {
+                    let _ = std::fs::copy(&from, config.data_dir.join(format!("alphareign.db.before-restore{extra}")));
+                }
+            }
+        }
+        let kept = config.data_dir.join("alphareign.db.before-restore");
+        std::fs::copy(&database, &kept).context("cannot keep a copy of the database of now")?;
+        println!("The database of now is kept as {}.", kept.display());
+    }
+    // What was not yet written into the old database belongs to it, not to the backup.
+    for extra in ["alphareign.db-wal", "alphareign.db-shm"] {
+        let _ = std::fs::remove_file(config.data_dir.join(extra));
+    }
+    std::fs::copy(backup, &database).context("cannot put the backup in place")?;
+    println!("Restored {}. Start AlphaReign again.", backup.display());
+    Ok(())
+}
+
+/// Give a user a new password and print it. The user's sign-ins on other devices end.
+fn reset_password_of(config: &Config, username: &str) -> Result<()> {
+    let db = Db::open(&config.database_path()).context("cannot open the database")?;
+    let password: String = ar_server::auth::random_token().chars().take(16).collect();
+    let hash = ar_server::auth::hash_password(&password).map_err(|e| anyhow::anyhow!(e.message))?;
+    let conn = db.write();
+    let changed = conn.execute(
+        "UPDATE user SET password_hash = ?1 WHERE username = ?2 COLLATE NOCASE",
+        ar_db::rusqlite::params![hash, username],
+    )?;
+    if changed == 0 {
+        let names: Vec<String> = conn
+            .prepare("SELECT username FROM user ORDER BY username")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if names.is_empty() {
+            anyhow::bail!("There is no account yet. Open AlphaReign in a browser to make the first one.");
+        }
+        anyhow::bail!("There is no user named {username}. The users are: {}.", names.join(", "));
+    }
+    conn.execute(
+        "DELETE FROM session WHERE user_id = (SELECT id FROM user WHERE username = ?1 COLLATE NOCASE)",
+        [username],
+    )?;
+    println!("The new password of {username} is: {password}");
+    println!("Sign in with it and change it under My settings.");
+    Ok(())
+}
+
+fn init_logging(config: &Config) -> Result<tracing_appender::non_blocking::WorkerGuard> {
+    let file = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("alphareign")
+        .filename_suffix("log")
+        .max_log_files(14)
+        .build(config.logs_dir())
+        .context("cannot open the log folder")?;
+    let (file, guard) = tracing_appender::non_blocking(file);
+    let filter = EnvFilter::try_new(format!("{},tower_http=warn,hyper=warn", config.log_level))
+        .or_else(|_| EnvFilter::try_new("info"))
+        .context("invalid log level")?;
+    tracing_subscriber::registry()
+        .with(filter)
+        // Colours only for a person at a terminal: `docker logs` and a service's journal get plain
+        // text. So does Windows, whose console window shows the colour codes as signs.
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(!cfg!(windows) && std::io::IsTerminal::is_terminal(&std::io::stdout())),
+        )
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file))
+        .init();
+    Ok(guard)
+}
+
+/// Only one AlphaReign may use a data folder: two would each run the same jobs and downloads.
+/// The lock is held for as long as the returned file lives. A start waits a short time,
+/// so that a restart can begin while the old program is still finishing.
+async fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(data_dir).with_context(|| format!("cannot create {}", data_dir.display()))?;
+    let path = data_dir.join("alphareign.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    for waited in 0..60 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if waited == 0 {
+                    tracing::info!("another AlphaReign uses this data folder; waiting up to a minute for it to stop");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            // A file system with no locks (some network shares) must not stop AlphaReign from starting.
+            Err(std::fs::TryLockError::Error(error)) => {
+                tracing::warn!(%error, "the data folder cannot be locked; make sure only one AlphaReign uses it");
+                return Ok(file);
+            }
+        }
+    }
+    anyhow::bail!("another AlphaReign is running with the data folder {}. Stop it first.", data_dir.display())
+}
+
+async fn run(config: Config) -> Result<()> {
+    tracing::info!(data_dir = %config.data_dir.display(), "starting AlphaReign {}", ar_server::VERSION);
+
+    let _lock = lock_data_dir(&config.data_dir).await?;
+    let db = Db::open(&config.database_path()).context("cannot open the database")?;
+    let settings = config.settings(db.clone()).context("cannot load the settings")?;
+    admin_from_env(&db, &config)?;
+
+    // Each kind of job has its own limit (one Usenet download, a few torrents, two searches), so
+    // the limit for all of them together only has to keep the machine from doing everything at once.
+    // It must be well above the long-running kinds, or downloads would hold up the short jobs.
+    let jobs = Jobs::new(db.clone(), 16);
+    jobs.register(
+        "housekeeping",
+        Housekeeping {
+            db: db.clone(),
+            settings: settings.clone(),
+            jobs: jobs.clone(),
+            data_dir: config.data_dir.clone(),
+        },
+    );
+    jobs.schedule("housekeeping", 3600)?;
+
+    let (stop, shutdown) = watch::channel(false);
+    let queue = tokio::spawn({
+        let jobs = jobs.clone();
+        let shutdown = shutdown.clone();
+        async move { jobs.run(shutdown).await }
+    });
+
+    let state = AppState::new(
+        db,
+        settings,
+        jobs.clone(),
+        config.data_dir.clone(),
+        config.media_dir.clone(),
+        config.default_media_dir.clone(),
+    );
+    let seeded = config.seed.apply(&state)?;
+    if seeded > 0 {
+        tracing::info!(made = seeded, "made what alphareign.yaml asks for and was not there yet");
+    }
+    jobs.register(ar_lifecycle::JOB_SWEEP, Sweep(state.lifecycle.clone()));
+    jobs.schedule(ar_lifecycle::JOB_SWEEP, 300)?;
+    jobs.register(
+        ar_indexers::JOB_POLL_FEEDS,
+        PollFeeds { indexers: state.indexers.clone(), settings: state.settings.clone() },
+    );
+    jobs.schedule(ar_indexers::JOB_POLL_FEEDS, 900)?;
+    jobs.register(ar_server::download_routes::JOB_RESUME, ResumeDownloads(state.settings.clone()));
+    jobs.register(ar_lifecycle::JOB_CHECK_FILES, CheckFiles(state.lifecycle.clone()));
+    jobs.schedule(ar_lifecycle::JOB_CHECK_FILES, 3600)?;
+    jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone()));
+    jobs.register(
+        ar_indexers::JOB_DOWNLOAD,
+        Download {
+            usenet: state.usenet.clone(),
+            indexers: state.indexers.clone(),
+            jobs: jobs.clone(),
+            db: state.db.clone(),
+        },
+    );
+    // Each library has its folder, also after the media folder was set or moved.
+    for library in state.catalog.libraries()? {
+        let folder = state.catalog.library_path(&library);
+        std::fs::create_dir_all(&folder).with_context(|| format!("cannot create {}", folder.display()))?;
+    }
+    // Downloads the last shutdown cut off start again. One whose job is still in the table is picked up by that job.
+    for id in state.usenet.recover_interrupted()? {
+        let has_job: bool = state.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job WHERE kind = ?1 AND state IN ('queued', 'running')
+                           AND json_extract(payload, '$.downloadId') = ?2)",
+            ar_db::rusqlite::params![ar_indexers::JOB_DOWNLOAD, id],
+            |r| r.get(0),
+        )?;
+        if !has_job {
+            jobs.enqueue(ar_indexers::JOB_DOWNLOAD, json!({"downloadId": id}), 10)?;
+        }
+        tracing::warn!(download = id, "a download interrupted by the last shutdown starts again");
+    }
+    // The same for torrents. Their files stay, and the downloader fetches only what is not there yet.
+    for id in state.torrents.recover_interrupted()? {
+        let has_job: bool = state.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job WHERE kind = ?1 AND state IN ('queued', 'running')
+                           AND json_extract(payload, '$.downloadId') = ?2)",
+            ar_db::rusqlite::params![JOB_TORRENT, id],
+            |r| r.get(0),
+        )?;
+        if !has_job {
+            jobs.enqueue(JOB_TORRENT, json!({"downloadId": id}), 10)?;
+        }
+        tracing::warn!(download = id, "a torrent interrupted by the last shutdown goes on");
+    }
+    // A download that waits with no job to run it would wait for ever. It runs when its item
+    // still needs it, and is stopped when the item got its file another way.
+    let orphans: Vec<(i64, String, bool)> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.protocol, (i.state = 'downloading' OR d.is_upgrade = 1)
+               FROM download d JOIN item i ON i.id = d.item_id
+              WHERE d.state = 'queued'
+                AND NOT EXISTS (SELECT 1 FROM job j WHERE j.kind IN (?1, ?2) AND j.state IN ('queued', 'running')
+                                AND json_extract(j.payload, '$.downloadId') = d.id)",
+        )?;
+        stmt.query_map(ar_db::rusqlite::params![ar_indexers::JOB_DOWNLOAD, JOB_TORRENT], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<ar_db::rusqlite::Result<_>>()?
+    };
+    for (id, protocol, needed) in orphans {
+        if needed {
+            let kind = if protocol == "torrent" { JOB_TORRENT } else { ar_indexers::JOB_DOWNLOAD };
+            jobs.enqueue(kind, json!({"downloadId": id}), 10)?;
+            tracing::warn!(download = id, "a waiting download had no job and starts now");
+        } else {
+            state.db.write().execute(
+                "UPDATE download SET state = 'cancelled', finished_at = unixepoch(),
+                        error = 'Not needed: the item already has its file.' WHERE id = ?1",
+                [id],
+            )?;
+            tracing::warn!(download = id, "a waiting download was not needed any more and is stopped");
+        }
+    }
+    jobs.register(
+        JOB_TORRENT,
+        TorrentDownload {
+            torrents: state.torrents.clone(),
+            indexers: state.indexers.clone(),
+            jobs: jobs.clone(),
+            db: state.db.clone(),
+        },
+    );
+    jobs.register(JOB_SEEDING, TorrentSeeding(state.torrents.clone()));
+    jobs.register(
+        "anidb_identify",
+        IdentifyAnime {
+            db: state.db.clone(),
+            settings: state.settings.clone(),
+            catalog: state.catalog.clone(),
+            lifecycle: state.lifecycle.clone(),
+            anidb: state.anidb.clone(),
+            data_dir: config.data_dir.clone(),
+        },
+    );
+    jobs.schedule("anidb_identify", 600)?;
+    jobs.register("definitions_update", UpdateDefinitions(state.indexers.clone()));
+    jobs.schedule("definitions_update", 7 * 86_400)?;
+    for kind in [ar_subtitles::JOB_SUBTITLES, ar_subtitles::JOB_SUBTITLE_RETRY] {
+        jobs.register(
+            kind,
+            FindSubtitles {
+                subtitles: state.subtitles.clone(),
+                settings: state.settings.clone(),
+                db: state.db.clone(),
+                jobs: jobs.clone(),
+            },
+        );
+    }
+    jobs.schedule(ar_subtitles::JOB_SUBTITLE_RETRY, 6 * 3600)?;
+    jobs.register(
+        ar_import::JOB_LIBRARY_SCAN,
+        LibraryScan {
+            importer: ar_import::Importer::new(
+                state.db.clone(),
+                jobs.clone(),
+                state.catalog.clone(),
+                state.lifecycle.clone(),
+            ),
+            db: state.db.clone(),
+            catalog: state.catalog.clone(),
+            anidb: state.anidb.clone(),
+            data_dir: config.data_dir.clone(),
+        },
+    );
+    jobs.register(ar_server::notify::JOB_NOTIFY, Notify { db: state.db.clone(), settings: state.settings.clone() });
+    jobs.schedule(JOB_SEEDING, 900)?;
+    jobs.register(
+        ar_lifecycle::JOB_CANCEL_DOWNLOAD,
+        CancelDownload {
+            usenet: state.usenet.clone(),
+            torrents: state.torrents.clone(),
+            indexers: state.indexers.clone(),
+        },
+    );
+    jobs.register(
+        ar_import::convert::JOB_CONVERT,
+        ConvertFiles(ar_import::Importer::new(
+            state.db.clone(),
+            jobs.clone(),
+            state.catalog.clone(),
+            state.lifecycle.clone(),
+        )),
+    );
+    // Also on a schedule: for the other files of a season pack, and after a failure.
+    jobs.schedule(ar_import::convert::JOB_CONVERT, 1800)?;
+    jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone()));
+    jobs.schedule("upgrade_search", 6 * 3600)?;
+    jobs.register(
+        "refresh_series",
+        RefreshSeries {
+            catalog: state.catalog.clone(),
+            lifecycle: state.lifecycle.clone(),
+            anidb: state.anidb.clone(),
+        },
+    );
+    jobs.schedule("refresh_series", 3600)?;
+    jobs.register(ar_mediaservers::JOB_WATCH_SYNC, WatchSync(state.media_servers.clone()));
+    jobs.schedule(ar_mediaservers::JOB_WATCH_SYNC, 60)?;
+    jobs.register(ar_lifecycle::JOB_LIBRARY_CHANGED, LibraryChanged(state.media_servers.clone()));
+    let sources = ar_sources::Sources::new(
+        state.db.clone(),
+        state.catalog.clone(),
+        state.lifecycle.clone(),
+        ar_import::Importer::new(state.db.clone(), jobs.clone(), state.catalog.clone(), state.lifecycle.clone()),
+    )
+    .with_cache_dir(config.data_dir.join("cache"))
+    .with_anidb(state.anidb.clone());
+    jobs.register(
+        ar_sources::JOB_ADD_ANIME,
+        AddAnime {
+            sources: sources.clone(),
+            lifecycle: state.lifecycle.clone(),
+            catalog: state.catalog.clone(),
+            db: state.db.clone(),
+        },
+    );
+    jobs.register(ar_sources::JOB_IMPORT_APP, ImportFromApp(sources));
+    jobs.register(
+        JOB_IMPORT,
+        ImportDownload {
+            jobs: jobs.clone(),
+            importer: ar_import::Importer::new(
+                state.db.clone(),
+                jobs.clone(),
+                state.catalog.clone(),
+                state.lifecycle.clone(),
+            ),
+            usenet: state.usenet.clone(),
+            torrents: state.torrents.clone(),
+            indexers: state.indexers.clone(),
+            db: state.db.clone(),
+        },
+    );
+    let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
+    let server = tokio::spawn(ar_server::serve(state, addr, shutdown));
+
+    tokio::select! {
+        _ = stop_signal() => tracing::info!("stop signal received, shutting down"),
+        result = server => {
+            // The server only ends by itself when it could not start or it failed.
+            let _ = stop.send(true);
+            let _ = queue.await;
+            return result.context("server task failed")?.with_context(|| format!("cannot listen on {addr}"));
+        }
+    }
+
+    let _ = stop.send(true);
+    let _ = queue.await;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Resolves on Ctrl-C, and on SIGTERM where that exists.
+async fn stop_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

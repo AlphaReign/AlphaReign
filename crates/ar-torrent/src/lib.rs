@@ -1,0 +1,521 @@
+//! The torrent downloader: adds a torrent, follows it until it is whole, and keeps it
+//! seeding after its files are in the library until the seeding rules are met.
+//!
+//! The BitTorrent work itself is done by librqbit. This crate ties it to AlphaReign's `download`
+//! table, in the same shape as the Usenet engine: `run` takes a queued download to its end.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbError, Settings, now};
+use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+};
+use serde_json::{Value, json};
+use tokio::sync::{OnceCell, broadcast, watch};
+
+#[derive(Debug, thiserror::Error)]
+pub enum TorrentError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    #[error("the torrent downloader could not start: {0}")]
+    Engine(String),
+}
+
+/// How a download ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The files are in `folder`, whole, ready to import. The torrent goes on seeding from there.
+    Ready {
+        folder: PathBuf,
+    },
+    /// It cannot be completed from this release. The reason is for the admin.
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub struct Torrents {
+    db: Db,
+    settings: Settings,
+    default_root: PathBuf,
+    fixed_root: Option<PathBuf>,
+    /// Where librqbit keeps what it needs to go on after a restart.
+    state_dir: PathBuf,
+    /// Made at the first torrent, so an install that uses no torrents opens no port.
+    session: Arc<OnceCell<Arc<Session>>>,
+    cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    speeds: Arc<Mutex<HashMap<i64, u64>>>,
+    events: broadcast::Sender<Value>,
+}
+
+/// The announce addresses in the setting: one on each line; empty lines and lines that are
+/// not an address are left out.
+pub fn extra_trackers(setting: &str) -> Vec<String> {
+    let mut list: Vec<String> =
+        setting.lines().map(str::trim).filter(|line| is_tracker_address(line)).map(str::to_string).collect();
+    list.dedup();
+    list
+}
+
+/// True for an address a tracker can be reached at.
+pub fn is_tracker_address(line: &str) -> bool {
+    ["udp://", "http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| line.len() > scheme.len() && line.starts_with(scheme) && !line.contains(char::is_whitespace))
+}
+
+/// A name that is safe as one folder name on every platform.
+fn safe_name(name: &str) -> String {
+    let cleaned: String =
+        name.chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() { "download".into() } else { cleaned.chars().take(100).collect() }
+}
+
+impl Torrents {
+    pub fn new(db: Db, settings: Settings, data_dir: &Path) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            db,
+            settings,
+            default_root: data_dir.join("downloads").join("torrents"),
+            fixed_root: None,
+            state_dir: data_dir.join("torrent-state"),
+            session: Arc::default(),
+            cancels: Arc::default(),
+            speeds: Arc::default(),
+            events,
+        }
+    }
+
+    /// Where torrents are downloaded when no media folder is given at start or set in the app.
+    pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
+        self.default_root = root;
+        self
+    }
+
+    /// Keep torrent folders in `root` and not under the data folder.
+    pub fn with_downloads_root(mut self, root: PathBuf) -> Self {
+        self.fixed_root = Some(root);
+        self
+    }
+
+    /// The folder torrents are downloaded to and seeded from.
+    pub fn downloads_root(&self) -> PathBuf {
+        if let Some(fixed) = &self.fixed_root {
+            return fixed.clone();
+        }
+        let set = self.settings.get_text("storage.media_dir");
+        if set.trim().is_empty() {
+            self.default_root.clone()
+        } else {
+            PathBuf::from(set.trim()).join("downloads").join("torrents")
+        }
+    }
+
+    /// Progress and state changes, for the live update channel.
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    /// Bytes per second of a running download, when it runs.
+    pub fn speed_of(&self, id: i64) -> Option<u64> {
+        self.speeds.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
+    }
+
+    async fn session(&self) -> Result<Arc<Session>, TorrentError> {
+        let session = self
+            .session
+            .get_or_try_init(|| async {
+                let root = self.downloads_root();
+                std::fs::create_dir_all(&root)?;
+                std::fs::create_dir_all(&self.state_dir)?;
+                let port = self.settings.get_int("torrents.listen_port").clamp(1024, 65535) as u16;
+                let limit = |key: &str| {
+                    let bytes = self.settings.get_int(key).clamp(0, 4_000_000) as u32 * 1024;
+                    std::num::NonZeroU32::new(bytes)
+                };
+                let options = SessionOptions {
+                    // Without a port to be reached on, a torrent can take but hardly give back.
+                    listen: Some(ListenerOptions {
+                        listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+                        enable_upnp_port_forwarding: self.settings.get_bool("torrents.upnp"),
+                        ..Default::default()
+                    }),
+                    ratelimits: LimitsConfig {
+                        download_bps: limit("torrents.max_download_kbps"),
+                        upload_bps: limit("torrents.max_upload_kbps"),
+                    },
+                    fastresume: true,
+                    persistence: Some(SessionPersistenceConfig::Json { folder: Some(self.state_dir.clone()) }),
+                    ..Default::default()
+                };
+                tracing::info!(folder = %root.display(), "starting the torrent downloader");
+                Session::new_with_opts(root, options).await.map_err(|e| TorrentError::Engine(format!("{e:#}")))
+            })
+            .await?;
+        Ok(session.clone())
+    }
+
+    fn set_state(&self, id: i64, state: &str, error: Option<&str>) -> Result<(), TorrentError> {
+        let finished = matches!(state, "failed" | "cancelled").then(now);
+        self.db.write().execute(
+            "UPDATE download SET state = ?1, error = ?2, finished_at = coalesce(?3, finished_at) WHERE id = ?4",
+            params![state, error, finished, id],
+        )?;
+        let _ = self.events.send(json!({"id": id, "state": state}));
+        Ok(())
+    }
+
+    /// Set a download's state from outside, for example when its import found nothing usable.
+    pub fn mark(&self, id: i64, state: &str, error: Option<&str>) -> Result<(), TorrentError> {
+        self.set_state(id, state, error)
+    }
+
+    /// The folder a download's files are in, when it has one.
+    pub fn folder_of(&self, id: i64) -> Result<Option<PathBuf>, TorrentError> {
+        let folder: Option<Option<String>> =
+            self.db.read()?.query_row("SELECT folder FROM download WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(folder.flatten().map(|f| self.downloads_root().join(f)))
+    }
+
+    fn info_hash_of(&self, id: i64) -> Result<Option<String>, TorrentError> {
+        let hash: Option<Option<String>> =
+            self.db.read()?.query_row("SELECT info_hash FROM download WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(hash.flatten())
+    }
+
+    /// Take the torrent of a download out of the downloader and delete its files.
+    pub async fn remove(&self, id: i64) {
+        if let (Ok(Some(hash)), Some(session)) = (self.info_hash_of(id), self.session.get())
+            && let Ok(key) = TorrentIdOrHash::parse(&hash)
+            && let Err(error) = session.delete(key, true).await
+        {
+            tracing::debug!(download = id, %error, "the torrent was not in the downloader");
+        }
+        // Whatever the downloader left behind goes too. Only ever a folder directly under the root.
+        if let Ok(Some(folder)) = self.folder_of(id)
+            && folder.parent() == Some(self.downloads_root().as_path())
+            && folder.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    /// Stop a download. A running one notices within a second; a waiting one ends here.
+    pub async fn cancel(&self, id: i64) -> Result<(), TorrentError> {
+        let running =
+            self.cancels.lock().unwrap_or_else(|p| p.into_inner()).get(&id).map(|stop| stop.send(true).is_ok());
+        if running != Some(true) {
+            self.remove(id).await;
+            self.set_state(id, "cancelled", None)?;
+        }
+        Ok(())
+    }
+
+    /// The unfinished torrent downloads of an item.
+    pub fn open_downloads_of_item(&self, item_id: i64) -> Result<Vec<i64>, TorrentError> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM download WHERE item_id = ?1 AND protocol = 'torrent'
+               AND state NOT IN ('imported', 'failed', 'cancelled')",
+        )?;
+        Ok(stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Downloads the last shutdown cut off go back in the queue. Their files stay: the
+    /// downloader checks what is there and fetches only the rest.
+    pub fn recover_interrupted(&self) -> Result<Vec<i64>, TorrentError> {
+        let ids: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn
+                .prepare("SELECT id FROM download WHERE protocol = 'torrent' AND state = 'downloading' ORDER BY id")?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.db.write().execute("UPDATE download SET state = 'queued', error = NULL WHERE id = ?1", [id])?;
+        }
+        Ok(ids)
+    }
+
+    /// Run one queued torrent download to its end.
+    pub async fn run(&self, id: i64) -> Result<Outcome, TorrentError> {
+        let row: Option<(String, String, Option<String>)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT d.state, d.name, r.download_url FROM download d LEFT JOIN release r ON r.id = d.release_id WHERE d.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((state, name, url)) = row else { return Err(TorrentError::NotFound("The download")) };
+        if state != "queued" {
+            // Cancelled while it waited, or already handled.
+            return Ok(Outcome::Cancelled);
+        }
+        let Some(url) = url else {
+            self.set_state(id, "failed", Some("the release is gone from the database"))?;
+            return Ok(Outcome::Failed { reason: "the release is gone from the database".into() });
+        };
+        let (stop, cancel) = watch::channel(false);
+        self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id, stop);
+        let result = self.run_inner(id, &name, &url, cancel).await;
+        self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+
+        match result {
+            Ok(Outcome::Ready { folder }) => {
+                self.set_state(id, "importing", None)?;
+                Ok(Outcome::Ready { folder })
+            }
+            Ok(Outcome::Cancelled) => {
+                self.remove(id).await;
+                self.set_state(id, "cancelled", None)?;
+                Ok(Outcome::Cancelled)
+            }
+            Ok(Outcome::Failed { reason }) => {
+                self.remove(id).await;
+                self.set_state(id, "failed", Some(&reason))?;
+                Ok(Outcome::Failed { reason })
+            }
+            Err(error @ (TorrentError::Db(_) | TorrentError::Sqlite(_))) => Err(error),
+            Err(error) => {
+                let reason = error.to_string();
+                self.remove(id).await;
+                self.set_state(id, "failed", Some(&reason))?;
+                Ok(Outcome::Failed { reason })
+            }
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        id: i64,
+        name: &str,
+        url: &str,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Outcome, TorrentError> {
+        let session = self.session().await?;
+        let folder_name = format!("{id}-{}", safe_name(name));
+        let folder = self.downloads_root().join(&folder_name);
+        std::fs::create_dir_all(&folder)?;
+        self.db.write().execute(
+            "UPDATE download SET state = 'downloading', folder = ?1, started_at = coalesce(started_at, ?2) WHERE id = ?3",
+            params![folder_name, now(), id],
+        )?;
+        let _ = self.events.send(json!({"id": id, "state": "downloading"}));
+
+        // A magnet link has to find peers before anything is known about the torrent.
+        let wait_for_peers =
+            Duration::from_secs(self.settings.get_int("torrents.stall_minutes").clamp(1, 1440) as u64 * 60);
+        let options = AddTorrentOptions {
+            output_folder: Some(folder.to_string_lossy().into_owned()),
+            overwrite: true,
+            // The announce addresses the admin wants on every torrent, beside the torrent's own.
+            trackers: Some(extra_trackers(&self.settings.get_text("torrents.trackers")))
+                .filter(|list| !list.is_empty()),
+            ..Default::default()
+        };
+        // A torrent file AlphaReign fetched itself, with a private site's sign-in, is used as it is.
+        let file: Option<Vec<u8>> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT r.torrent FROM download d JOIN release r ON r.id = d.release_id WHERE d.id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let torrent = match file {
+            Some(bytes) => AddTorrent::from_bytes(bytes),
+            None => AddTorrent::from_url(url),
+        };
+        let added = tokio::select! {
+            added = tokio::time::timeout(wait_for_peers, session.add_torrent(torrent, Some(options))) => added,
+            _ = cancel.wait_for(|stop| *stop) => return Ok(Outcome::Cancelled),
+        };
+        let handle: Arc<ManagedTorrent> = match added {
+            Err(_) => {
+                return Ok(Outcome::Failed { reason: "no peer answered, so the torrent could not be started".into() });
+            }
+            Ok(Err(error)) => {
+                return Ok(Outcome::Failed { reason: format!("the torrent could not be added: {error:#}") });
+            }
+            Ok(Ok(response)) => match response.into_handle() {
+                Some(handle) => handle,
+                None => return Ok(Outcome::Failed { reason: "the torrent could not be added".into() }),
+            },
+        };
+        self.db
+            .write()
+            .execute("UPDATE download SET info_hash = ?1 WHERE id = ?2", params![handle.info_hash().as_string(), id])?;
+
+        // Room for the torrent and the reserve the admin asked for.
+        let reserve = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        let mut last_done = 0u64;
+        let mut last_progress_at = now();
+        let mut checked_space = false;
+        let mut paused = false;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = cancel.wait_for(|stop| *stop) => return Ok(Outcome::Cancelled),
+            }
+            // The pause switch stops the torrent where it is; time spent paused is not time without peers.
+            let pause = self.settings.get_bool("downloads.paused");
+            if pause != paused {
+                let changed = if pause { session.pause(&handle).await } else { session.unpause(&handle).await };
+                if let Err(error) = changed {
+                    tracing::warn!(download = id, %error, "the torrent could not be paused or started again");
+                }
+                paused = pause;
+            }
+            if paused {
+                last_progress_at = now();
+                self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, 0);
+                continue;
+            }
+            let stats = handle.stats();
+            if let Some(error) = &stats.error {
+                return Ok(Outcome::Failed { reason: format!("the torrent stopped with an error: {error}") });
+            }
+            if !checked_space && stats.total_bytes > 0 {
+                checked_space = true;
+                let needed = stats.total_bytes.saturating_sub(stats.progress_bytes).saturating_add(reserve);
+                if let Ok(free) = fs4::available_space(&folder)
+                    && free < needed
+                {
+                    return Ok(Outcome::Failed {
+                        reason: format!(
+                            "not enough disk space: {} GB are needed and {} GB are free",
+                            needed / 1_073_741_824,
+                            free / 1_073_741_824
+                        ),
+                    });
+                }
+            }
+            let done = stats.progress_bytes;
+            let speed = done.saturating_sub(last_done);
+            if done > last_done {
+                last_progress_at = now();
+            }
+            last_done = done;
+            self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, speed);
+            self.db.write().execute(
+                "UPDATE download SET done_bytes = ?1, total_bytes = max(?2, 1) WHERE id = ?3",
+                params![done.min(i64::MAX as u64) as i64, stats.total_bytes.min(i64::MAX as u64) as i64, id],
+            )?;
+            let _ = self.events.send(json!({"id": id, "doneBytes": done, "speed": speed}));
+            if stats.finished {
+                return Ok(Outcome::Ready { folder });
+            }
+            if now() - last_progress_at > wait_for_peers.as_secs() as i64 {
+                return Ok(Outcome::Failed {
+                    reason: format!(
+                        "nothing arrived for {} minutes; nobody seems to seed it",
+                        wait_for_peers.as_secs() / 60
+                    ),
+                });
+            }
+        }
+    }
+
+    /// After the import the torrent goes on seeding. Call this when the import is done.
+    pub fn start_seeding(&self, id: i64) -> Result<(), TorrentError> {
+        self.db.write().execute("UPDATE download SET seeding = 1 WHERE id = ?1 AND protocol = 'torrent'", [id])?;
+        Ok(())
+    }
+
+    /// Stop seeding the torrents that have given back enough or have seeded long enough,
+    /// and delete their download folders. Returns how many were stopped.
+    pub async fn finish_seeding(&self) -> Result<usize, TorrentError> {
+        let ratio_percent = self.settings.get_int("torrents.seed_ratio_percent").max(0) as u64;
+        let seed_seconds = self.settings.get_int("torrents.seed_hours").max(0) * 3600;
+        // An indexer can have its own rule: a private site often asks for more than the others.
+        type Row = (i64, Option<String>, i64, i64, Option<i64>, Option<i64>);
+        let seeding: Vec<Row> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.info_hash, d.total_bytes, coalesce(d.finished_at, d.started_at, d.created_at),
+                        i.seed_ratio_percent, i.seed_hours
+                 FROM download d LEFT JOIN release r ON r.id = d.release_id LEFT JOIN indexer i ON i.id = r.indexer_id
+                 WHERE d.protocol = 'torrent' AND d.seeding = 1",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if seeding.is_empty() {
+            return Ok(0);
+        }
+        // Torrents from before a restart are loaded when the downloader starts.
+        let session = self.session().await?;
+        let mut stopped = 0;
+        for (id, hash, total, since, own_ratio, own_hours) in seeding {
+            let ratio_percent = own_ratio.map_or(ratio_percent, |percent| percent.max(0) as u64);
+            let seed_seconds = own_hours.map_or(seed_seconds, |hours| hours.max(0) * 3600);
+            let handle = hash.as_deref().and_then(|h| TorrentIdOrHash::parse(h).ok()).and_then(|key| session.get(key));
+            let uploaded = handle.as_ref().map(|h| h.stats().uploaded_bytes).unwrap_or(0);
+            self.db.write().execute(
+                "UPDATE download SET uploaded_bytes = max(uploaded_bytes, ?1) WHERE id = ?2",
+                params![uploaded.min(i64::MAX as u64) as i64, id],
+            )?;
+            let given_back = total > 0 && uploaded.saturating_mul(100) >= (total as u64).saturating_mul(ratio_percent);
+            let long_enough = now() - since >= seed_seconds;
+            // A torrent the downloader no longer knows cannot seed: its folder is only taking space.
+            if handle.is_none() || given_back || long_enough {
+                self.remove(id).await;
+                self.db.write().execute("UPDATE download SET seeding = 0 WHERE id = ?1", [id])?;
+                tracing::info!(download = id, uploaded, given_back, long_enough, "stopped seeding");
+                stopped += 1;
+            }
+        }
+        Ok(stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_name;
+
+    #[test]
+    fn tracker_lines_are_read_and_bad_ones_left_out() {
+        let setting = "udp://tracker.example:1337/announce\n\n  https://t.example/announce \nnot an address\nudp://\n";
+        assert_eq!(
+            super::extra_trackers(setting),
+            ["udp://tracker.example:1337/announce", "https://t.example/announce"]
+        );
+    }
+
+    #[test]
+    fn folder_names_are_safe() {
+        assert_eq!(safe_name("Big.Buck.Bunny.1080p"), "Big.Buck.Bunny.1080p");
+        assert_eq!(safe_name("a/b\\c: d?"), "a b c d");
+        assert_eq!(safe_name("..."), "download");
+    }
+}

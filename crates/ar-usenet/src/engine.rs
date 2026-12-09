@@ -1,0 +1,724 @@
+//! Runs a Usenet download from start to finish and keeps its row in the database current.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbError, Settings, now};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+
+use crate::fetch::{FetchReport, fetch};
+use crate::nntp::{self, Server};
+use crate::nzb::{self, Nzb, NzbFile, safe_file_name};
+use crate::{UsenetError, post};
+
+const MAX_NZB_BYTES: usize = 200 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    pub id: i64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: String,
+    /// The password itself is never sent to a browser.
+    pub has_password: bool,
+    pub connections: usize,
+    pub priority: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerInput {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: String,
+    /// `None` keeps the saved password on an update.
+    pub password: Option<String>,
+    pub connections: usize,
+    pub priority: i64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Download {
+    pub id: i64,
+    pub item_id: i64,
+    pub title_id: i64,
+    pub title_name: String,
+    pub protocol: String,
+    pub name: String,
+    pub state: String,
+    pub total_bytes: i64,
+    pub done_bytes: i64,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    /// Bytes per second right now. Only set for a running download.
+    pub speed: Option<u64>,
+    /// A torrent whose files are in the library and that still gives back to other peers.
+    pub seeding: bool,
+    pub uploaded_bytes: i64,
+}
+
+/// How a download ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The files are in `folder`, repaired and unpacked, ready to import.
+    Ready {
+        folder: PathBuf,
+    },
+    /// It cannot be completed from this release. The reason is for the admin.
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+    /// Nothing is wrong with the release: the disk is too full or no server answers. The
+    /// download is queued again with what it has, and is to be tried later.
+    Waiting {
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct Usenet {
+    db: Db,
+    settings: Settings,
+    /// Where downloads live when no media folder is set.
+    default_root: PathBuf,
+    /// A downloads folder given at start. It wins over the setting.
+    fixed_root: Option<PathBuf>,
+    http: reqwest::Client,
+    cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    speeds: Arc<Mutex<HashMap<i64, u64>>>,
+    events: broadcast::Sender<Value>,
+    /// Held by the one download that is fetching articles, so it has every connection the
+    /// servers allow. Repair and unpacking need no connection and do not hold it.
+    fetch_slot: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Usenet {
+    pub fn new(db: Db, settings: Settings, data_dir: &Path) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("AlphaReign/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_default();
+        let (events, _) = broadcast::channel(256);
+        Self {
+            db,
+            settings,
+            default_root: data_dir.join("downloads").join("usenet"),
+            fixed_root: None,
+            http,
+            cancels: Arc::default(),
+            speeds: Arc::default(),
+            events,
+            fetch_slot: Arc::default(),
+        }
+    }
+
+    /// The folder downloads are made in: beside the libraries when a media folder is set,
+    /// so that an import is a move and not a copy.
+    pub fn downloads_root(&self) -> PathBuf {
+        if let Some(fixed) = &self.fixed_root {
+            return fixed.clone();
+        }
+        let set = self.settings.get_text("storage.media_dir");
+        if set.trim().is_empty() {
+            self.default_root.clone()
+        } else {
+            PathBuf::from(set.trim()).join("downloads").join("usenet")
+        }
+    }
+
+    /// Where downloads are made when no media folder is given at start or set in the app.
+    pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
+        self.default_root = root;
+        self
+    }
+
+    /// Keep download folders in `root` and not under the data folder.
+    pub fn with_downloads_root(mut self, root: PathBuf) -> Self {
+        self.fixed_root = Some(root);
+        self
+    }
+
+    /// Progress and state changes, for the live update channel.
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    // ----- servers ----------------------------------------------------------
+
+    fn load_servers(&self, only_enabled: bool) -> Result<Vec<(Server, bool)>, DbError> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, host, port, tls, username, password, connections, priority, enabled
+             FROM usenet_server ORDER BY priority, name COLLATE NOCASE",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    Server {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        host: r.get(2)?,
+                        port: r.get::<_, i64>(3)? as u16,
+                        tls: r.get(4)?,
+                        username: r.get(5)?,
+                        password: r.get(6)?,
+                        connections: r.get::<_, i64>(7)?.max(1) as usize,
+                        priority: r.get(8)?,
+                    },
+                    r.get::<_, bool>(9)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter(|(_, enabled)| *enabled || !only_enabled).collect())
+    }
+
+    pub fn servers(&self) -> Result<Vec<ServerInfo>, UsenetError> {
+        Ok(self
+            .load_servers(false)?
+            .into_iter()
+            .map(|(s, enabled)| ServerInfo {
+                id: s.id,
+                name: s.name,
+                host: s.host,
+                port: s.port,
+                tls: s.tls,
+                username: s.username,
+                has_password: !s.password.is_empty(),
+                connections: s.connections,
+                priority: s.priority,
+                enabled,
+            })
+            .collect())
+    }
+
+    fn check(input: &ServerInput) -> Result<(), UsenetError> {
+        let invalid = |m: &str| Err(UsenetError::Invalid(m.into()));
+        if input.name.trim().is_empty() || input.name.chars().count() > 64 {
+            return invalid("The server name must be 1 to 64 characters.");
+        }
+        let host = input.host.trim();
+        if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c == '/') {
+            return invalid("The host is a name such as news.example.com, without http:// or a path.");
+        }
+        if input.port == 0 {
+            return invalid("The port must be 1 to 65535.");
+        }
+        if !(1..=100).contains(&input.connections) {
+            return invalid("Connections must be 1 to 100.");
+        }
+        if !(0..=99).contains(&input.priority) {
+            return invalid("Priority must be 0 to 99.");
+        }
+        Ok(())
+    }
+
+    fn as_server(&self, id: Option<i64>, input: &ServerInput) -> Result<Server, UsenetError> {
+        let saved_password = match id {
+            Some(id) => self.load_servers(false)?.into_iter().find(|(s, _)| s.id == id).map(|(s, _)| s.password),
+            None => None,
+        };
+        Ok(Server {
+            id: id.unwrap_or(0),
+            name: input.name.trim().to_string(),
+            host: input.host.trim().to_string(),
+            port: input.port,
+            tls: input.tls,
+            username: input.username.trim().to_string(),
+            password: input.password.clone().filter(|p| !p.is_empty()).or(saved_password).unwrap_or_default(),
+            connections: input.connections,
+            priority: input.priority,
+        })
+    }
+
+    /// Check that a server accepts the connection and the sign-in, without saving it.
+    /// `id` names a saved server whose password is used when none is given.
+    pub async fn test_server(&self, id: Option<i64>, input: &ServerInput) -> Result<(), UsenetError> {
+        Self::check(input)?;
+        let server = self.as_server(id, input)?;
+        nntp::test(&server).await.map_err(|e| UsenetError::Server(e.to_string()))
+    }
+
+    pub fn save_server(&self, id: Option<i64>, input: &ServerInput) -> Result<ServerInfo, UsenetError> {
+        Self::check(input)?;
+        let server = self.as_server(id, input)?;
+        let saved_id = {
+            let conn = self.db.write();
+            let clash: i64 = conn.query_row(
+                "SELECT count(*) FROM usenet_server WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+                params![server.name, id.unwrap_or(0)],
+                |r| r.get(0),
+            )?;
+            if clash > 0 {
+                return Err(UsenetError::Invalid("A server with that name already exists.".into()));
+            }
+            match id {
+                Some(id) => {
+                    let changed = conn.execute(
+                        "UPDATE usenet_server SET name = ?1, host = ?2, port = ?3, tls = ?4, username = ?5, password = ?6,
+                                connections = ?7, priority = ?8, enabled = ?9 WHERE id = ?10",
+                        params![
+                            server.name,
+                            server.host,
+                            server.port,
+                            server.tls,
+                            server.username,
+                            server.password,
+                            server.connections as i64,
+                            server.priority,
+                            input.enabled,
+                            id
+                        ],
+                    )?;
+                    if changed == 0 {
+                        return Err(UsenetError::NotFound("The server"));
+                    }
+                    id
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO usenet_server (name, host, port, tls, username, password, connections, priority, enabled, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            server.name,
+                            server.host,
+                            server.port,
+                            server.tls,
+                            server.username,
+                            server.password,
+                            server.connections as i64,
+                            server.priority,
+                            input.enabled,
+                            now()
+                        ],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            }
+        };
+        self.servers()?.into_iter().find(|s| s.id == saved_id).ok_or(UsenetError::NotFound("The server"))
+    }
+
+    pub fn delete_server(&self, id: i64) -> Result<(), UsenetError> {
+        if self.db.write().execute("DELETE FROM usenet_server WHERE id = ?1", [id])? == 0 {
+            return Err(UsenetError::NotFound("The server"));
+        }
+        Ok(())
+    }
+
+    // ----- downloads --------------------------------------------------------
+
+    pub fn downloads(&self, limit: i64) -> Result<Vec<Download>, UsenetError> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.item_id, t.id, t.name, d.protocol, d.name, d.state, d.total_bytes, d.done_bytes, d.error,
+                    d.created_at, d.started_at, d.finished_at, d.seeding, d.uploaded_bytes
+             FROM download d JOIN item i ON i.id = d.item_id JOIN title t ON t.id = i.title_id
+             ORDER BY (d.state IN ('imported', 'failed', 'cancelled')), d.seeding DESC, d.id DESC LIMIT ?1",
+        )?;
+        let speeds = self.speeds.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let rows = stmt
+            .query_map([limit], |r| {
+                let id: i64 = r.get(0)?;
+                Ok(Download {
+                    id,
+                    item_id: r.get(1)?,
+                    title_id: r.get(2)?,
+                    title_name: r.get(3)?,
+                    protocol: r.get(4)?,
+                    name: r.get(5)?,
+                    state: r.get(6)?,
+                    total_bytes: r.get(7)?,
+                    done_bytes: r.get(8)?,
+                    error: r.get(9)?,
+                    created_at: r.get(10)?,
+                    started_at: r.get(11)?,
+                    finished_at: r.get(12)?,
+                    speed: speeds.get(&id).copied(),
+                    seeding: r.get(13)?,
+                    uploaded_bytes: r.get(14)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    fn set_state(&self, id: i64, state: &str, error: Option<&str>) -> Result<(), UsenetError> {
+        let finished = matches!(state, "failed" | "cancelled" | "imported").then(now);
+        self.db.write().execute(
+            "UPDATE download SET state = ?1, error = ?2, finished_at = coalesce(?3, finished_at) WHERE id = ?4",
+            params![state, error, finished, id],
+        )?;
+        let _ = self.events.send(json!({"id": id, "state": state}));
+        Ok(())
+    }
+
+    /// Mark a download as handed over to import, or as imported. Used by the import step.
+    pub fn mark(&self, id: i64, state: &str, error: Option<&str>) -> Result<(), UsenetError> {
+        self.set_state(id, state, error)
+    }
+
+    /// The folder a download's files are in, when it has one.
+    pub fn folder_of(&self, id: i64) -> Result<Option<PathBuf>, UsenetError> {
+        let folder: Option<Option<String>> =
+            self.db.read()?.query_row("SELECT folder FROM download WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(folder.flatten().map(|f| self.downloads_root().join(f)))
+    }
+
+    /// Stop the running or waiting downloads of an item and remove their files.
+    pub fn cancel_item(&self, item_id: i64) -> Result<usize, UsenetError> {
+        let ids: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM download WHERE item_id = ?1 AND protocol = 'usenet'
+                   AND state NOT IN ('imported', 'failed', 'cancelled')",
+            )?;
+            stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.cancel(*id)?;
+        }
+        Ok(ids.len())
+    }
+
+    pub fn cancel(&self, id: i64) -> Result<(), UsenetError> {
+        let running =
+            self.cancels.lock().unwrap_or_else(|p| p.into_inner()).get(&id).map(|stop| stop.send(true).is_ok());
+        if running != Some(true) {
+            // Not running: nothing will notice the signal, so finish it here.
+            self.remove_folder(id);
+            self.set_state(id, "cancelled", None)?;
+        }
+        Ok(())
+    }
+
+    /// Put downloads that the last shutdown interrupted back in the queue.
+    ///
+    /// Call once at start, before the job queue runs. A download that was fetching goes on with
+    /// what it has on disk; one that was being checked or unpacked starts again. Returns the ids, so the caller can queue a job for each.
+    pub fn recover_interrupted(&self) -> Result<Vec<i64>, UsenetError> {
+        let ids: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM download WHERE protocol = 'usenet'
+                   AND state IN ('downloading', 'verifying', 'repairing', 'unpacking') ORDER BY id",
+            )?;
+            stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for id in &ids {
+            // The folder stays: a download that was fetching goes on from the note in it.
+            // One that was past fetching starts again, and its folder is emptied then.
+            self.db.write().execute(
+                "UPDATE download SET state = 'queued', done_bytes = 0, started_at = NULL, error = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
+        Ok(ids)
+    }
+
+    /// Delete a download's folder. Only ever a folder directly under the downloads root.
+    pub fn remove_folder(&self, id: i64) {
+        if let Ok(Some(folder)) = self.folder_of(id)
+            && folder.parent() == Some(self.downloads_root().as_path())
+            && folder.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+
+    async fn fetch_nzb(&self, url: &str) -> Result<Nzb, UsenetError> {
+        // The address usually holds the indexer's API key, so errors leave it out.
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| UsenetError::Nzb(format!("could not be fetched: {}", e.without_url())))?;
+        if !response.status().is_success() {
+            return Err(UsenetError::Nzb(format!("the indexer answered {}", response.status())));
+        }
+        let bytes =
+            response.bytes().await.map_err(|e| UsenetError::Nzb(format!("could not be read: {}", e.without_url())))?;
+        if bytes.len() > MAX_NZB_BYTES {
+            return Err(UsenetError::Nzb("it is too large".into()));
+        }
+        nzb::parse(&String::from_utf8_lossy(&bytes))
+    }
+
+    /// Run one queued download to its end.
+    pub async fn run(&self, id: i64) -> Result<Outcome, UsenetError> {
+        let row: Option<(String, String, Option<String>)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT d.state, d.name, r.download_url FROM download d LEFT JOIN release r ON r.id = d.release_id WHERE d.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((state, name, url)) = row else { return Err(UsenetError::NotFound("The download")) };
+        if state != "queued" {
+            // Cancelled while it waited, or already handled.
+            return Ok(Outcome::Cancelled);
+        }
+        let (stop, cancel) = watch::channel(false);
+        self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id, stop);
+        let result = self.run_inner(id, &name, url.as_deref(), cancel).await;
+        self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+
+        match result {
+            Ok(folder) => {
+                self.set_state(id, "importing", None)?;
+                Ok(Outcome::Ready { folder })
+            }
+            Err(UsenetError::Cancelled) => {
+                self.remove_folder(id);
+                self.set_state(id, "cancelled", None)?;
+                Ok(Outcome::Cancelled)
+            }
+            Err(error @ (UsenetError::Db(_) | UsenetError::Sqlite(_))) => Err(error),
+            Err(error @ (UsenetError::NoSpace { .. } | UsenetError::ServersDown(_))) => {
+                // The fault is here or at the provider, so the release is kept and tried again.
+                let reason = error.to_string();
+                self.set_state(id, "queued", Some(&reason))?;
+                Ok(Outcome::Waiting { reason })
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.remove_folder(id);
+                self.set_state(id, "failed", Some(&reason))?;
+                Ok(Outcome::Failed { reason })
+            }
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        id: i64,
+        name: &str,
+        url: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<PathBuf, UsenetError> {
+        let url = url.ok_or_else(|| UsenetError::Nzb("the release is gone from the database".into()))?;
+        let servers: Vec<Server> = self.load_servers(true)?.into_iter().map(|(s, _)| s).collect();
+        if servers.is_empty() {
+            return Err(UsenetError::NoServer);
+        }
+        let nzb = self.fetch_nzb(url).await?;
+        // One download fetches at a time. Waiting for the turn can be cancelled.
+        let slot = {
+            let mut stop = cancel.clone();
+            tokio::select! {
+                slot = self.fetch_slot.clone().lock_owned() => slot,
+                _ = stop.wait_for(|stop| *stop) => return Err(UsenetError::Cancelled),
+            }
+        };
+
+        let folder_name = format!("{id}-{}", safe_file_name(name).unwrap_or_else(|| "download".into()));
+        let folder_name: String = folder_name.chars().take(120).collect();
+        let folder = self.downloads_root().join(&folder_name);
+        std::fs::create_dir_all(&folder)?;
+        let total = nzb.bytes();
+        self.db.write().execute(
+            "UPDATE download SET state = 'downloading', folder = ?1, total_bytes = ?2, done_bytes = 0, started_at = ?3 WHERE id = ?4",
+            params![folder_name, total as i64, now(), id],
+        )?;
+        let _ = self.events.send(json!({"id": id, "state": "downloading"}));
+
+        // Room for the download, the unpacked copy, and the reserve the admin asked for.
+        let reserve = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        if let Ok(free) = fs4::available_space(&folder)
+            && free < total.saturating_mul(2).saturating_add(reserve)
+        {
+            return Err(UsenetError::NoSpace { needed: total.saturating_mul(2).saturating_add(reserve), free });
+        }
+
+        // Recovery volumes are only needed when something is damaged, so they wait.
+        let (recovery, main): (Vec<NzbFile>, Vec<NzbFile>) =
+            nzb.files.into_iter().partition(|f| f.is_par2() && f.name.to_lowercase().contains(".vol"));
+
+        let progress = Arc::new(AtomicU64::new(0));
+        crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
+        let ticker = tokio::spawn(self.clone().report_progress(id, progress.clone()));
+        // A folder with no usable note of an earlier run is emptied, so nothing old gets mixed in.
+        if !crate::fetch::can_resume(&main, &folder) {
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder)?;
+        }
+        // Stop early when more is missing than the recovery files can make good, or when the
+        // first part of the archive shows a password or a fake.
+        let checks = crate::fetch::Checks {
+            allowance: Some(recovery.iter().map(NzbFile::bytes).sum()),
+            inspect_archive: true,
+            has_password: nzb.password.is_some(),
+        };
+        let fetched = crate::fetch::fetch_checked(&main, &servers, &folder, &progress, cancel.clone(), &checks).await;
+        // The articles are here: the next download can start while this one is repaired and unpacked.
+        drop(slot);
+        let report = match fetched {
+            Ok(report) => report,
+            Err(error) => {
+                ticker.abort();
+                return Err(error);
+            }
+        };
+        let outcome =
+            self.finish(id, &folder, report, &recovery, &servers, &progress, cancel, nzb.password.as_deref()).await;
+        ticker.abort();
+        self.db.write().execute(
+            "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
+            params![progress.load(Ordering::Relaxed).min(i64::MAX as u64) as i64, id],
+        )?;
+        outcome.map(|()| folder)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
+        &self,
+        id: i64,
+        folder: &Path,
+        report: FetchReport,
+        recovery: &[NzbFile],
+        servers: &[Server],
+        progress: &AtomicU64,
+        cancel: watch::Receiver<bool>,
+        password: Option<&str>,
+    ) -> Result<(), UsenetError> {
+        if report.total_articles() > 0 && report.bad_articles() == report.total_articles() {
+            // Nothing arrived at all: say what the servers said instead of "needs repair".
+            return Err(match report.server_errors.first() {
+                Some(error) => UsenetError::ServersDown(error.clone()),
+                None => UsenetError::Incomplete("none of its articles are on the server any more".into()),
+            });
+        }
+        // A broken release note or checksum list is dropped; it never fails a release.
+        for extra in report.bad_extra_files() {
+            tracing::info!(download = id, file = %extra.name, "an extra file did not arrive whole and is left out");
+            if let Some(path) = &extra.path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        // Hidden names are put right first: repair and unpacking go by the names.
+        let renamed = post::restore_names(folder);
+        if renamed > 0 {
+            tracing::info!(download = id, renamed, "files got their real names back from the par2 set");
+        }
+        let mut repaired = false;
+        if !report.bad_needed_files().is_empty() {
+            let bad = report.bad_articles();
+            let total = report.total_articles();
+            if post::main_par2(folder).is_none() {
+                return Err(UsenetError::Incomplete(format!(
+                    "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
+                )));
+            }
+            self.set_state(id, "repairing", None)?;
+            // The recovery files need the connections too: they wait for the download that has them.
+            let recovered = {
+                let _slot = self.fetch_slot.lock().await;
+                fetch(recovery, servers, folder, progress, cancel.clone()).await?
+            };
+            tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
+            post::repair(folder).await.map_err(UsenetError::Incomplete)?;
+            repaired = true;
+        }
+        if *cancel.borrow() {
+            return Err(UsenetError::Cancelled);
+        }
+        if !post::archives(folder).is_empty() {
+            self.set_state(id, "unpacking", None)?;
+            if let Err(first) = post::unpack(folder, password).await {
+                // Every article passed its own check and the archive is still bad: the post itself
+                // has a fault. Its recovery volumes can mend that, so repair once and unpack again.
+                if repaired || recovery.is_empty() || post::main_par2(folder).is_none() {
+                    return Err(UsenetError::Unpack(first));
+                }
+                tracing::warn!(download = id, error = %first, "unpacking failed; repairing with par2 and trying again");
+                self.set_state(id, "repairing", None)?;
+                {
+                    let _slot = self.fetch_slot.lock().await;
+                    fetch(recovery, servers, folder, progress, cancel.clone()).await?;
+                }
+                post::repair(folder)
+                    .await
+                    .map_err(|e| UsenetError::Unpack(format!("{first}; the repair that followed also failed: {e}")))?;
+                if *cancel.borrow() {
+                    return Err(UsenetError::Cancelled);
+                }
+                self.set_state(id, "unpacking", None)?;
+                post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
+            }
+        }
+        post::remove_par2(folder);
+        Ok(())
+    }
+
+    /// The speed limit that holds now, in KB/s: the one for the slow hours inside them, else the usual one.
+    fn speed_limit(&self) -> u64 {
+        let usual = self.settings.get_int("usenet.max_kbps").max(0) as u64;
+        let slow = self.settings.get_int("usenet.slow_kbps").max(0) as u64;
+        if slow == 0 {
+            return usual;
+        }
+        let hour = chrono::Timelike::hour(&chrono::Local::now()) as i64;
+        let (from, to) = (self.settings.get_int("usenet.slow_from_hour"), self.settings.get_int("usenet.slow_to_hour"));
+        if in_hours(hour, from, to) { slow } else { usual }
+    }
+
+    /// Write progress to the database once a second and tell the UI.
+    async fn report_progress(self, id: i64, progress: Arc<AtomicU64>) {
+        let mut last = 0u64;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            // The pause switch and the speed limit apply at once, also to a download under way.
+            crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
+            let done = progress.load(Ordering::Relaxed);
+            let speed = done.saturating_sub(last);
+            last = done;
+            self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, speed);
+            let written = self.db.write().execute(
+                "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
+                params![done.min(i64::MAX as u64) as i64, id],
+            );
+            if written.is_err() {
+                break;
+            }
+            let _ = self.events.send(json!({"id": id, "doneBytes": done, "speed": speed}));
+        }
+    }
+}
+
+/// Whether `hour` is in the hours from `from` up to and with `to`. An end before the start runs through midnight.
+fn in_hours(hour: i64, from: i64, to: i64) -> bool {
+    if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
+}
+
+#[cfg(test)]
+mod hour_tests {
+    use super::in_hours;
+
+    #[test]
+    fn slow_hours_can_run_through_the_night() {
+        assert!(in_hours(19, 18, 23) && in_hours(23, 18, 23) && !in_hours(17, 18, 23));
+        assert!(in_hours(23, 22, 6) && in_hours(3, 22, 6) && in_hours(6, 22, 6) && !in_hours(12, 22, 6));
+    }
+}

@@ -1,0 +1,552 @@
+//! Reads what a release name says: title, year, quality, codec, group.
+//!
+//! This is the first cut for movies. It follows the same order of rules as
+//! Radarr's parser (source and resolution give the quality; the title is what
+//! stands before the year), with far fewer special cases.
+
+pub mod anime;
+pub mod language;
+pub mod quality;
+
+pub use anime::{ParsedAnime, parse_anime};
+pub mod xml;
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::Serialize;
+
+/// Every quality AlphaReign knows, best first within each resolution.
+pub const QUALITIES: &[&str] = &[
+    "Remux-2160p",
+    "Bluray-2160p",
+    "WEB-2160p",
+    "HDTV-2160p",
+    "Remux-1080p",
+    "Bluray-1080p",
+    "WEB-1080p",
+    "HDTV-1080p",
+    "Bluray-720p",
+    "WEB-720p",
+    "HDTV-720p",
+    "Bluray-480p",
+    "WEB-480p",
+    "DVD",
+    "SDTV",
+    "CAM",
+    "Raw-HD",
+    "BR-DISK",
+    "Unknown",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Remux,
+    Bluray,
+    Web,
+    Hdtv,
+    Dvd,
+    Cam,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedRelease {
+    /// The title as written, with dots and underscores turned into spaces.
+    pub title: String,
+    pub year: Option<i32>,
+    pub source: Source,
+    /// Lines of vertical resolution: 2160, 1080, 720, 480.
+    pub resolution: Option<u32>,
+    /// One of [`QUALITIES`].
+    pub quality: &'static str,
+    pub video_codec: Option<&'static str>,
+    pub release_group: Option<String>,
+    pub proper: bool,
+    pub repack: bool,
+    pub hdr: bool,
+    /// Burned-in subtitles, which cannot be turned off.
+    pub hardcoded_subs: bool,
+    pub three_d: bool,
+}
+
+fn re(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("pattern is valid")
+}
+
+// A year between brackets, dots or spaces. The last one in the name is the release year,
+// so "2001 A Space Odyssey 1968" and "Blade Runner 2049 2017" both come out right.
+static YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"(?:18|19|20)\d{2}"));
+// "www.site.org - " in front of the real name.
+static WEBSITE_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^\[?\s*www\.[\w-]+\.[a-z]{2,6}\s*\]?\s*[-–]\s*"));
+// Source words that are safe to treat as the end of a title: unlike "web" or "cam", none is an everyday word.
+static STRICT_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:blu[-_. ]?ray|bd[-_. ]?rip|br[-_. ]?rip|web[-_. ]?dl|web[-_. ]?rip|hdtv|hd[-_. ]?rip|dvd[-_. ]?rip|dvdr|dvdscr|hdcam|telesync)\b",
+    )
+});
+// Language markers that sit between the title and the release details.
+static LANGUAGE_MARK: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:german|truefrench)\b"));
+// Edition and language words left at the end of a title, as in "World War Z EXTENDED".
+static TITLE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)\s+(?:extended(?:\s+(?:cut|edition))?|imax|unrated|uncut|remastered|theatrical(?:\s+cut)?|",
+        r"director'?s(?:\s+cut)?|final\s+cut|special\s+edition|german|truefrench|dl|ac3|dubbed)$"
+    ))
+});
+/// Titles that really do end in one of the words above.
+const TITLE_TAIL_EXCEPTIONS: &[&str] = &["goodgerman"];
+static RESOLUTION: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(?:(2160|1080|720|576|540|480)[pi]|(4k|uhd)|(?:\d{3,4}x(2160|1080|720|576|480)))\b"));
+static REMUX: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:bd)?remux\b"));
+static BLURAY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(?:blu[-_. ]?ray|bd(?:rip|mv|iso|25|50)?|brrip|hd[-_. ]?dvd|uhd[-_. ]?bd)\b"));
+static WEB: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:web[-_. ]?dl|webdl|web[-_. ]?rip|webrip|web[-_. ]?hd|webcap|web|amzn|nf|dsnp|hmax|atvp|itunes|hulu)\b",
+    )
+});
+static HDTV: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:hdtv|pdtv|sdtv|dsr|tvrip|hdtvrip)\b"));
+static DVD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:dvd(?:rip|r|9|5)?|ntsc|pal|xvid(?:vd)?)\b"));
+static CODEC: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)\b(?:(x265|h[-_. ]?265|hevc)|(x264|h[-_. ]?264|avc)|(av1)|(xvid|divx)|(mpeg[-_. ]?2|vc[-_. ]?1))\b")
+});
+static GROUP: LazyLock<Regex> = LazyLock::new(|| re(r"-([A-Za-z0-9]{2,})(?:\[[^\]]+\])?$"));
+static PROPER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bproper\b"));
+static REPACK: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:repack|rerip)\d?\b"));
+static HDR: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(?:hdr(?:10)?(?:\+|plus)?|dv|dovi|dolby[-_. ]?vision|hlg)\b"));
+static HARDCODED: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:hc|korsub|hardsub(?:s|bed)?|hardcoded)\b"));
+static THREE_D: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\b(?:3d|sbs|h[-_. ]?sbs|half[-_. ]?ou)\b"));
+static EXTENSION: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\.(?:mkv|mp4|avi|m4v|ts|wmv|mov|nzb|par2|rar)$"));
+/// Things that are not part of a group name even though they follow a dash.
+const NOT_A_GROUP: &[&str] = &["DL", "RIP", "HD", "DTS", "HDR", "X264", "X265", "H264", "H265", "RAY", "5"];
+
+/// Parse a movie release name. Returns `None` when no title can be read from it.
+pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
+    let name = EXTENSION.replace(name.trim(), "");
+    let name = WEBSITE_PREFIX.replace(name.as_ref(), "");
+    let name = name.as_ref();
+
+    // The title ends at the release year. Without a year it ends at the first quality word.
+    let year_match = last_year(name);
+    let year = year_match.and_then(|(start, end)| name[start..end].parse::<i32>().ok());
+    let first_marker =
+        |text: &str, patterns: &[&Regex]| patterns.iter().filter_map(|r| r.find(text)).map(|m| m.start()).min();
+    let mut title_start = 0;
+    let title_end = match year_match {
+        // "(1995) Movie Name": the year comes first and the title follows it.
+        Some((year_start, year_end)) if clean_title(&name[..year_start]).is_empty() => {
+            title_start = year_end;
+            let after = &name[year_end..];
+            year_end
+                + first_marker(after, &[&RESOLUTION, &CODEC, &STRICT_SOURCE, &LANGUAGE_MARK]).unwrap_or(after.len())
+        }
+        Some((year_start, _)) => {
+            // A resolution, codec, source or language before the year means the year sits among the
+            // release details ("Film.German.BluRay.x264.2019-GRP"), so the title ends at that word.
+            // Everyday words such as "Web" and "Cam" are not used here: they can be part of a title.
+            let before = &name[..year_start];
+            first_marker(before, &[&RESOLUTION, &CODEC, &STRICT_SOURCE]).unwrap_or(year_start)
+        }
+        None => first_marker(name, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC])?,
+    };
+    let title = trim_title_tail(&clean_title(&name[title_start..title_end]));
+    if title.is_empty() {
+        return None;
+    }
+    // Everything after the title describes the release. Looking only there keeps
+    // words in the title ("Cam", "TS", "Web of Lies") from being read as a source.
+    Some(details(title, year, name, &name[title_end..]))
+}
+
+/// Read the quality from the whole name, and the codec, group and flags from the part after the title.
+fn details(title: String, year: Option<i32>, full_name: &str, rest: &str) -> ParsedRelease {
+    let quality = quality::parse(full_name);
+    let resolution = ["2160", "1080", "720", "480"].iter().find(|r| quality.contains(*r)).and_then(|r| r.parse().ok());
+    let source = match quality.split('-').next().unwrap_or("") {
+        "Remux" => Source::Remux,
+        "Bluray" | "BR" => Source::Bluray,
+        "WEB" => Source::Web,
+        "HDTV" | "SDTV" | "Raw" => Source::Hdtv,
+        "DVD" => Source::Dvd,
+        "CAM" => Source::Cam,
+        _ => Source::Unknown,
+    };
+
+    let video_codec = CODEC.captures(rest).map(|c| {
+        if c.get(1).is_some() {
+            "h265"
+        } else if c.get(2).is_some() {
+            "h264"
+        } else if c.get(3).is_some() {
+            "av1"
+        } else if c.get(4).is_some() {
+            "xvid"
+        } else {
+            "mpeg2"
+        }
+    });
+
+    let release_group = GROUP
+        .captures(rest)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .filter(|g| !NOT_A_GROUP.contains(&g.to_uppercase().as_str()) && !g.chars().all(|c| c.is_ascii_digit()));
+
+    ParsedRelease {
+        title,
+        year,
+        source,
+        resolution,
+        quality,
+        video_codec,
+        release_group,
+        proper: PROPER.is_match(rest),
+        repack: REPACK.is_match(rest),
+        hdr: HDR.is_match(rest),
+        hardcoded_subs: HARDCODED.is_match(rest),
+        three_d: THREE_D.is_match(rest),
+    }
+}
+
+/// The quality a release name or file name states. See [`quality`] for the rules.
+pub fn parse_quality(name: &str) -> &'static str {
+    quality::parse(name)
+}
+
+/// An episode release: which episodes it holds, and the usual release details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedEpisode {
+    pub season: u32,
+    /// Episode numbers in the release. Empty for a whole season.
+    pub episodes: Vec<u32>,
+    /// A season pack: `S01` with no episode number.
+    pub full_season: bool,
+    /// Title, quality and the rest. `release.year` is a year written in the series name, such as "Doctor Who 2005".
+    pub release: ParsedRelease,
+    /// The day of a daily show, as `2026-11-27`, when the release names a day and no episode
+    /// number: "The.Daily.Show.2026.11.27.1080p". `season` is then 0 and `episodes` is empty.
+    pub air_date: Option<String>,
+}
+
+// S01E02, S01E02E03, S01E02-E03, S01E02-03-04, s1e2, S01E02v2, S06E01b. The episode list may repeat.
+static SEASON_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[\s._\[(-])S(\d{1,4})((?:[-._ ]?E\d{1,4})+)((?:-\d{1,4})*)(?:v\d|[a-d])?(?:$|[\s._\])-])")
+});
+// 1x02, 01x02, 2x04x05
+static CROSS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:^|[\s._\[(-])(\d{1,4})((?:x\d{2,3})+)(?:$|[\s._\])-])"));
+// "Season 1 Episode 5", "Season 01 Episode 05-06"
+static SEASON_WORD_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[\s._\[(-])Season[\s._]?(\d{1,4})[\s._]+Episode[\s._]?(\d{1,4})(?:-(\d{1,4}))?(?:$|[\s._\])-])")
+});
+// 2026.11.27 or 2026-11-27: the day of a daily show.
+static DAILY: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:^|[\s._\[(-])((?:19|20)\d{2})[\s._-](0[1-9]|1[0-2])[\s._-](0[1-9]|[12]\d|3[01])(?:$|[\s._\])-])")
+});
+// S01 alone, or "Season 1": a whole season.
+static SEASON_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[\s._\[(-])(?:S(\d{1,4})|Season[\s._]?(\d{1,4}))(?:$|[\s._\])-])"));
+static EPISODE_NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)E(\d{1,4})"));
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"\d{1,4}"));
+// A release group or site in brackets in front of the name: "[Group] Series - S01E02".
+static LEADING_BRACKET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\[[^\]]*\]\s*[-_. ]*"));
+
+/// Parse an episode or season release name. Returns `None` when it names no season.
+pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
+    let name = EXTENSION.replace(name.trim(), "");
+    let name = WEBSITE_PREFIX.replace(name.as_ref(), "");
+    let name = LEADING_BRACKET.replace(name.as_ref(), "");
+    let name = name.as_ref();
+    // Where a match starts, after its leading separator.
+    let start_of =
+        |whole: regex::Match| whole.start() + usize::from(whole.as_str().starts_with([' ', '.', '_', '[', '(', '-']));
+    let range =
+        |first: u32, last: u32| if last > first && last - first < 100 { (first..=last).collect() } else { vec![first] };
+
+    let mut air_date = None;
+    let (token_start, season, episodes, full_season) = if let Some(c) = SEASON_EPISODE.captures(name) {
+        let season = c.get(1)?.as_str().parse().ok()?;
+        let mut episodes: Vec<u32> =
+            EPISODE_NUMBER.captures_iter(c.get(2)?.as_str()).filter_map(|e| e.get(1)?.as_str().parse().ok()).collect();
+        // "S01E02-E04" names a range, unlike "S01E02E04".
+        if let [first, last] = episodes[..]
+            && c.get(2)?.as_str().contains('-')
+        {
+            episodes = range(first, last);
+        }
+        // "S01E02-04" names a range too, and "S01E01-02-03" a list.
+        let tail: Vec<u32> =
+            NUMBER.find_iter(c.get(3).map_or("", |m| m.as_str())).filter_map(|n| n.as_str().parse().ok()).collect();
+        if let (Some(&first), [last]) = (episodes.last(), &tail[..]) {
+            episodes.extend(range(first, *last).into_iter().skip(1));
+        } else {
+            episodes.extend(tail);
+        }
+        episodes.sort_unstable();
+        episodes.dedup();
+        (start_of(c.get(0)?), season, episodes, false)
+    } else if let Some(c) = SEASON_WORD_EPISODE.captures(name) {
+        let first: u32 = c.get(2)?.as_str().parse().ok()?;
+        let episodes = match c.get(3).and_then(|m| m.as_str().parse::<u32>().ok()) {
+            Some(last) => range(first, last),
+            None => vec![first],
+        };
+        (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
+    } else if let Some(c) = CROSS.captures(name) {
+        let episodes: Vec<u32> = NUMBER.find_iter(c.get(2)?.as_str()).filter_map(|n| n.as_str().parse().ok()).collect();
+        (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
+    } else if let Some(c) = DAILY.captures(name) {
+        // A day and no episode number: a talk show or the news.
+        air_date = Some(format!("{}-{}-{}", &c[1], &c[2], &c[3]));
+        (start_of(c.get(0)?), 0, vec![], false)
+    } else {
+        let c = SEASON_ONLY.captures(name)?;
+        let number = c.get(1).or(c.get(2))?;
+        // The season word starts where the match does, after its leading separator.
+        let whole = c.get(0)?;
+        let start = whole.start() + usize::from(whole.as_str().starts_with([' ', '.', '_', '[', '(', '-']));
+        (start, number.as_str().parse().ok()?, vec![], true)
+    };
+
+    let before = &name[..token_start];
+    let year = last_year(before).and_then(|(start, end)| before[start..end].parse::<i32>().ok());
+    // A file inside its series folder often has no title of its own; that is still an episode.
+    let title = clean_title(before);
+    // In "Show.2026.11.27" the year belongs to the day, not to the name of the show.
+    let year = if air_date.is_some() { None } else { year };
+    Some(ParsedEpisode {
+        season,
+        episodes,
+        full_season,
+        release: details(title, year, name, &name[token_start..]),
+        air_date,
+    })
+}
+
+/// Where the last stand-alone year (1900 to 2099) sits in the name. The last one is the
+/// release year, so "2001 A Space Odyssey 1968" and "Blade Runner 2049 2017" come out right.
+fn last_year(name: &str) -> Option<(usize, usize)> {
+    let is_edge = |c: Option<char>| c.is_none_or(|c| matches!(c, ' ' | '.' | '_' | '-' | '(' | ')' | '[' | ']'));
+    YEAR.find_iter(name)
+        .filter(|m| is_edge(name[..m.start()].chars().next_back()) && is_edge(name[m.end()..].chars().next()))
+        .map(|m| (m.start(), m.end()))
+        .last()
+}
+
+/// Drop edition and language words from the end of a title.
+fn trim_title_tail(title: &str) -> String {
+    let mut title = title.to_string();
+    loop {
+        if TITLE_TAIL_EXCEPTIONS.contains(&normalize_title(&title).as_str()) {
+            return title;
+        }
+        let trimmed = TITLE_TAIL.replace(&title, "").into_owned();
+        if trimmed == title || trimmed.is_empty() {
+            return title;
+        }
+        title = trimmed;
+    }
+}
+
+fn clean_title(raw: &str) -> String {
+    let spaced: String =
+        raw.chars().map(|c| if matches!(c, '.' | '_' | '(' | '[' | ')' | ']') { ' ' } else { c }).collect();
+    spaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| c == '-' || c.is_whitespace())
+        .to_string()
+}
+
+/// A title reduced to what must match: lower case letters and digits, no articles
+/// or punctuation, `&` as `and`. "The Lord of the Rings: The Two Towers" and
+/// "lord.of.the.rings.the.two.towers" compare equal.
+pub fn normalize_title(title: &str) -> String {
+    let lower = title.to_lowercase().replace('&', " and ");
+    let words: Vec<String> =
+        lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(fold_accents).collect();
+    let skip_leading = usize::from(words.len() > 1 && matches!(words[0].as_str(), "the" | "a" | "an"));
+    words[skip_leading..].concat()
+}
+
+fn fold_accents(word: &str) -> String {
+    word.chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(name: &str) -> ParsedRelease {
+        parse_movie(name).unwrap_or_else(|| panic!("could not parse {name}"))
+    }
+
+    #[test]
+    fn common_scene_and_p2p_names() {
+        let r = p("The.Matrix.1999.1080p.BluRay.x264-GROUP");
+        assert_eq!((r.title.as_str(), r.year), ("The Matrix", Some(1999)));
+        assert_eq!(
+            (r.quality, r.video_codec, r.release_group.as_deref()),
+            ("Bluray-1080p", Some("h264"), Some("GROUP"))
+        );
+
+        let r = p("Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX");
+        assert_eq!((r.title.as_str(), r.year, r.quality), ("Dune Part Two", Some(2024), "WEB-2160p"));
+        assert_eq!((r.video_codec, r.hdr, r.release_group.as_deref()), (Some("h265"), true, Some("FLUX")));
+
+        let r = p("Oppenheimer (2023) 1080p UHD BluRay REMUX HEVC TrueHD 7.1 Atmos-FraMeSToR");
+        assert_eq!((r.title.as_str(), r.quality), ("Oppenheimer", "Remux-1080p"));
+
+        let r = p("Heat 1995 2160p UHD BluRay REMUX DV HDR HEVC DTS-HD MA 5.1-GRP");
+        assert_eq!(r.quality, "Remux-2160p");
+
+        let r = p("Parasite.2019.KOREAN.720p.HDTV.x264-ABC.mkv");
+        assert_eq!((r.title.as_str(), r.quality, r.release_group.as_deref()), ("Parasite", "HDTV-720p", Some("ABC")));
+
+        let r = p("Some.Movie.2021.AMZN.WEBRip.x265-XYZ");
+        assert_eq!(r.quality, "WEB-480p");
+
+        let r = p("Alien.1979.Directors.Cut.DVDRip.XviD-OLD");
+        assert_eq!((r.quality, r.video_codec), ("DVD", Some("xvid")));
+    }
+
+    #[test]
+    fn years_inside_titles() {
+        let r = p("Blade.Runner.2049.2017.1080p.BluRay.x264-SPARKS");
+        assert_eq!((r.title.as_str(), r.year), ("Blade Runner 2049", Some(2017)));
+        let r = p("2001.A.Space.Odyssey.1968.2160p.UHD.BluRay.x265-TERMiNAL");
+        assert_eq!((r.title.as_str(), r.year, r.quality), ("2001 A Space Odyssey", Some(1968), "Bluray-2160p"));
+        let r = p("1917.2019.1080p.WEB-DL.H264-GRP");
+        assert_eq!((r.title.as_str(), r.year), ("1917", Some(2019)));
+    }
+
+    #[test]
+    fn words_in_the_title_are_not_read_as_a_source() {
+        let r = p("Cam.2018.1080p.NF.WEB-DL.x264-NTG");
+        assert_eq!((r.title.as_str(), r.quality), ("Cam", "WEB-1080p"));
+        let r = p("The.Web.of.Lies.2020.720p.BluRay.x264-AAA");
+        assert_eq!((r.title.as_str(), r.quality), ("The Web of Lies", "Bluray-720p"));
+    }
+
+    #[test]
+    fn cam_screeners_and_flags() {
+        assert_eq!(p("New.Film.2026.HDCAM.x264-BAD").quality, "CAM");
+        assert_eq!(p("New.Film.2026.1080p.TELESYNC.x264-BAD").quality, "CAM");
+        assert_eq!(p("New.Film.2026.DVDScr.XviD-BAD").quality, "CAM");
+        let r = p("New.Film.2026.PROPER.1080p.WEB.h264-GOOD");
+        assert!(r.proper && !r.repack);
+        let r = p("New.Film.2026.REPACK.720p.WEB.h264-GOOD");
+        assert!(r.repack);
+        assert!(p("New.Film.2026.1080p.HC.WEBRip.x264-SUBS").hardcoded_subs);
+        assert!(p("New.Film.2026.3D.HSBS.1080p.BluRay.x264-DEEP").three_d);
+    }
+
+    #[test]
+    fn names_without_a_year_or_a_group() {
+        let r = p("Some.Old.Film.720p.BluRay.x264");
+        assert_eq!((r.title.as_str(), r.year, r.release_group), ("Some Old Film", None, None));
+        let r = p("Movie.2020.1080p.WEB-DL");
+        assert_eq!((r.quality, r.release_group), ("WEB-1080p", None));
+        assert!(parse_movie("just some words").is_none());
+        assert!(parse_movie("1080p.BluRay.x264-GRP").is_none());
+    }
+
+    #[test]
+    fn episode_names() {
+        let e = parse_episode("Breaking.Bad.S01E02.1080p.BluRay.x264-GRP").unwrap();
+        assert_eq!(
+            (e.release.title.as_str(), e.season, e.episodes.as_slice(), e.full_season),
+            ("Breaking Bad", 1, &[2][..], false)
+        );
+        assert_eq!((e.release.quality, e.release.release_group.as_deref()), ("Bluray-1080p", Some("GRP")));
+
+        let e = parse_episode("the.office.us.s05e14e15.720p.web-dl.h264-abc").unwrap();
+        assert_eq!((e.release.title.as_str(), e.season, e.episodes.as_slice()), ("the office us", 5, &[14, 15][..]));
+        assert_eq!(parse_episode("Show.S02E01-E03.720p.HDTV.x264-G").unwrap().episodes, [1, 2, 3]);
+        assert_eq!(parse_episode("Show.S02E01-03.720p.HDTV.x264-G").unwrap().episodes, [1, 2, 3]);
+        assert_eq!(
+            parse_episode("Show S2 E4 720p HDTV").unwrap().episodes,
+            [4],
+            "a space between season and episode is read too"
+        );
+
+        let e = parse_episode("Doctor.Who.2005.S13E01.1080p.WEB.H264-GRP").unwrap();
+        assert_eq!((e.release.title.as_str(), e.release.year, e.season), ("Doctor Who 2005", Some(2005), 13));
+
+        let e = parse_episode("Show Name - 3x07 - Episode Title [720p WEB-DL]").unwrap();
+        assert_eq!(
+            (e.release.title.as_str(), e.season, e.episodes.as_slice(), e.release.quality),
+            ("Show Name", 3, &[7][..], "WEB-720p")
+        );
+
+        let e = parse_episode("Severance.S02.2160p.ATVP.WEB-DL.DV.H.265-FLUX").unwrap();
+        assert_eq!((e.release.title.as_str(), e.season, e.full_season, e.episodes.len()), ("Severance", 2, true, 0));
+        assert_eq!(e.release.quality, "WEB-2160p");
+        let e = parse_episode("Some Show Season 4 1080p BluRay x265-PACK").unwrap();
+        assert_eq!((e.release.title.as_str(), e.season, e.full_season), ("Some Show", 4, true));
+
+        assert!(parse_episode("The.Matrix.1999.1080p.BluRay.x264-GROUP").is_none());
+        // A file inside its series folder has no title; it is still read as an episode.
+        let e = parse_episode("S01E01.1080p.WEB-G").unwrap();
+        assert_eq!((e.release.title.as_str(), e.season, e.episodes.as_slice()), ("", 1, &[1][..]));
+        assert_eq!(parse_episode("[Group] Show Name - S01E27 - Title").unwrap().release.title, "Show Name");
+        assert_eq!(parse_episode("Show Season 01 Episode 05-06 720p").unwrap().episodes, [5, 6]);
+        assert_eq!(parse_episode("Show - S01E01-02-03").unwrap().episodes, [1, 2, 3]);
+        assert_eq!(parse_episode("2x04x05.720p.BluRay-G").unwrap().episodes, [4, 5]);
+        assert_eq!(parse_episode("Show.S06E01b.Part.2.1080p.WEB-DL-G").unwrap().episodes, [1]);
+    }
+
+    #[test]
+    fn every_quality_name_is_known() {
+        for name in [
+            "A.2020.2160p.BluRay.REMUX-G",
+            "A.2020.2160p.BluRay-G",
+            "A.2020.2160p.WEB-G",
+            "A.2020.2160p.HDTV-G",
+            "A.2020.1080p.REMUX-G",
+            "A.2020.1080p.BluRay-G",
+            "A.2020.1080p.WEB-G",
+            "A.2020.1080p.HDTV-G",
+            "A.2020.720p.BluRay-G",
+            "A.2020.720p.WEB-G",
+            "A.2020.720p.HDTV-G",
+            "A.2020.480p.BluRay-G",
+            "A.2020.480p.WEB-G",
+            "A.2020.DVDRip-G",
+            "A.2020.HDTV-G",
+            "A.2020.CAM-G",
+            "A.2020.x264-G",
+        ] {
+            assert!(QUALITIES.contains(&p(name).quality), "{name}");
+        }
+    }
+
+    #[test]
+    fn titles_compare_without_punctuation_articles_or_accents() {
+        assert_eq!(
+            normalize_title("The Lord of the Rings: The Two Towers"),
+            normalize_title("lord.of.the.rings.the.two.towers")
+        );
+        assert_eq!(normalize_title("Amélie"), "amelie");
+        assert_eq!(normalize_title("Fast & Furious"), normalize_title("Fast and Furious"));
+        assert_eq!(normalize_title("The"), "the");
+        assert_ne!(normalize_title("Alien"), normalize_title("Aliens"));
+    }
+}

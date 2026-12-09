@@ -1,0 +1,619 @@
+//! Plex and Jellyfin: which libraries they show, who watched what, and telling them to rescan.
+
+pub mod client;
+pub mod plex_tv;
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, Mutex};
+
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbError, now};
+use ar_lifecycle::{Lifecycle, LifecycleError};
+use serde::Serialize;
+
+pub use client::{Client, Kind, ServerInfo, ServerLibrary, ServerUser};
+
+/// Job that reads played marks from every media server.
+pub const JOB_WATCH_SYNC: &str = "watch_sync";
+
+#[derive(Debug, thiserror::Error)]
+pub enum MediaServerError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    #[error("the media server could not be reached: {0}")]
+    Unreachable(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the media server sent an answer AlphaReign cannot read: {0}")]
+    BadAnswer(String),
+}
+
+pub type MediaServerResult<T> = Result<T, MediaServerError>;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryLink {
+    pub library_id: i64,
+    pub server_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedAccount {
+    pub user_id: i64,
+    pub server_user_id: String,
+    pub server_username: Option<String>,
+    /// The account's own token for the server. A Plex user who is not the owner has one;
+    /// with it the server answers for that person.
+    #[serde(skip)]
+    pub token: Option<String>,
+}
+
+/// A person who proved who they are on a media server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    pub media_server_id: i64,
+    pub server_user_id: String,
+    pub username: String,
+    /// The person's own token for the server, when the server gives one.
+    pub token: Option<String>,
+    /// True for the owner of a Plex server.
+    pub owner: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaServer {
+    pub id: i64,
+    pub kind: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub last_error: Option<String>,
+    pub links: Vec<LibraryLink>,
+    pub accounts: Vec<LinkedAccount>,
+    #[serde(skip)]
+    token: String,
+}
+
+impl MediaServer {
+    fn client(&self) -> MediaServerResult<Client> {
+        let kind =
+            Kind::parse(&self.kind).ok_or(MediaServerError::Invalid("The kind must be plex or jellyfin.".into()))?;
+        Ok(Client::new(kind, &self.url, &self.token))
+    }
+}
+
+/// How a media server names an item: id source, id, and season and episode for an episode.
+type ItemKey = (String, String, Option<(i64, i64)>);
+
+/// What one watch sync did.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub servers: usize,
+    pub newly_watched: usize,
+    pub no_longer_watched: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct MediaServers {
+    db: Db,
+    lifecycle: Lifecycle,
+    /// Plex sign-ins in progress: PIN id to (account token, time approved). Kept in memory only.
+    plex_signins: Arc<Mutex<HashMap<i64, (String, i64)>>>,
+}
+
+/// How long an approved Plex sign-in can still be used to add a server.
+const PLEX_SIGNIN_SECONDS: i64 = 15 * 60;
+
+impl MediaServers {
+    pub fn new(db: Db, lifecycle: Lifecycle) -> Self {
+        Self { db, lifecycle, plex_signins: Arc::default() }
+    }
+
+    pub fn list(&self) -> MediaServerResult<Vec<MediaServer>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, url, token, enabled, last_error FROM media_server ORDER BY name COLLATE NOCASE",
+        )?;
+        let mut servers: Vec<MediaServer> = stmt
+            .query_map([], |r| {
+                Ok(MediaServer {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    url: r.get(3)?,
+                    token: r.get(4)?,
+                    enabled: r.get(5)?,
+                    last_error: r.get(6)?,
+                    links: vec![],
+                    accounts: vec![],
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut links = conn.prepare("SELECT library_id, server_key FROM library_link WHERE media_server_id = ?1")?;
+        let mut accounts = conn.prepare(
+            "SELECT user_id, server_user_id, server_username, token FROM linked_account WHERE media_server_id = ?1",
+        )?;
+        for server in &mut servers {
+            server.links = links
+                .query_map([server.id], |r| Ok(LibraryLink { library_id: r.get(0)?, server_key: r.get(1)? }))?
+                .collect::<rusqlite::Result<_>>()?;
+            server.accounts = accounts
+                .query_map([server.id], |r| {
+                    Ok(LinkedAccount {
+                        user_id: r.get(0)?,
+                        server_user_id: r.get(1)?,
+                        server_username: r.get(2)?,
+                        token: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(servers)
+    }
+
+    pub fn get(&self, id: i64) -> MediaServerResult<MediaServer> {
+        self.list()?.into_iter().find(|s| s.id == id).ok_or(MediaServerError::NotFound("The media server"))
+    }
+
+    fn check(kind: &str, name: &str, url: &str) -> MediaServerResult<Kind> {
+        let kind = Kind::parse(kind).ok_or(MediaServerError::Invalid("The kind must be plex or jellyfin.".into()))?;
+        if name.trim().is_empty() || name.chars().count() > 64 {
+            return Err(MediaServerError::Invalid("The server name must be 1 to 64 characters.".into()));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(MediaServerError::Invalid("The address must start with http:// or https://.".into()));
+        }
+        Ok(kind)
+    }
+
+    /// Ask a server for its name, libraries and users without saving anything.
+    pub async fn probe(&self, kind: &str, url: &str, token: &str) -> MediaServerResult<ServerInfo> {
+        let kind = Self::check(kind, "probe", url)?;
+        Client::new(kind, url, token).info().await
+    }
+
+    /// The identifier that names this install to Plex. Made once, then kept.
+    fn plex_client_id(&self) -> MediaServerResult<String> {
+        const KEY: &str = "internal.plex_client_id";
+        let conn = self.db.write();
+        let saved: Option<String> =
+            conn.query_row("SELECT value FROM setting WHERE key = ?1", [KEY], |r| r.get(0)).optional()?;
+        if let Some(id) = saved.and_then(|raw| serde_json::from_str::<String>(&raw).ok()) {
+            return Ok(id);
+        }
+        let random = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let id = format!("alphareign-{:016x}{:016x}", random(), random());
+        conn.execute(
+            "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![KEY, serde_json::Value::String(id.clone()).to_string(), now()],
+        )?;
+        Ok(id)
+    }
+
+    fn plex_tv(&self) -> MediaServerResult<plex_tv::PlexTv> {
+        Ok(plex_tv::PlexTv::new(&self.plex_client_id()?))
+    }
+
+    /// Start a sign-in with a Plex account. The person opens the page in the answer.
+    pub async fn plex_start(&self) -> MediaServerResult<plex_tv::Pin> {
+        self.plex_tv()?.create_pin().await
+    }
+
+    fn plex_account_token(&self, pin_id: i64) -> Option<String> {
+        let mut signins = self.plex_signins.lock().unwrap_or_else(|p| p.into_inner());
+        signins.retain(|_, (_, at)| now() - *at < PLEX_SIGNIN_SECONDS);
+        signins.get(&pin_id).map(|(token, _)| token.clone())
+    }
+
+    /// The account's servers once the person has approved the sign-in, `None` before that.
+    pub async fn plex_servers(&self, pin_id: i64) -> MediaServerResult<Option<Vec<plex_tv::PlexServer>>> {
+        let plex = self.plex_tv()?;
+        let token = match self.plex_account_token(pin_id) {
+            Some(token) => token,
+            None => {
+                let Some(token) = plex.check_pin(pin_id).await? else { return Ok(None) };
+                let mut signins = self.plex_signins.lock().unwrap_or_else(|p| p.into_inner());
+                signins.insert(pin_id, (token.clone(), now()));
+                token
+            }
+        };
+        Ok(Some(plex.servers(&token).await?))
+    }
+
+    /// Save one of the account's servers, at the first of its addresses that answers.
+    pub async fn plex_add(&self, pin_id: i64, server_id: &str, name: &str) -> MediaServerResult<MediaServer> {
+        let servers = self
+            .plex_servers(pin_id)
+            .await?
+            .ok_or_else(|| MediaServerError::Refused("the Plex sign-in is not approved yet".into()))?;
+        let server =
+            servers.into_iter().find(|s| s.id == server_id).ok_or(MediaServerError::NotFound("Plex server"))?;
+        if !server.owned {
+            return Err(MediaServerError::Invalid(
+                "Sign in with the account that owns this Plex server. Shared servers come in a later phase.".into(),
+            ));
+        }
+        let name = if name.trim().is_empty() { server.name.as_str() } else { name };
+        let uri = plex_tv::working_connection(&server).await?;
+        let saved = self.create("plex", name, &uri, &server.access_token)?;
+        self.plex_signins.lock().unwrap_or_else(|p| p.into_inner()).remove(&pin_id);
+        Ok(saved)
+    }
+
+    /// Check a Jellyfin user name and password against a saved Jellyfin server.
+    pub async fn jellyfin_sign_in(&self, id: i64, username: &str, password: &str) -> MediaServerResult<ServerIdentity> {
+        let server = self.get(id)?;
+        if server.kind != "jellyfin" || !server.enabled {
+            return Err(MediaServerError::NotFound("The Jellyfin server"));
+        }
+        let (server_user_id, username) = server.client()?.jellyfin_authenticate(username, password).await?;
+        Ok(ServerIdentity { media_server_id: id, server_user_id, username, token: None, owner: false })
+    }
+
+    /// Once a Plex sign-in is approved: who signed in, for each saved Plex server they may use.
+    /// `None` while the person has not approved it yet. An empty list means the account has
+    /// no access to any Plex server AlphaReign knows.
+    pub async fn plex_identities(&self, pin_id: i64) -> MediaServerResult<Option<Vec<ServerIdentity>>> {
+        let plex = self.plex_tv()?;
+        let Some(account_token) = plex.check_pin(pin_id).await? else { return Ok(None) };
+        let (account_id, username) = plex.account(&account_token).await?;
+        let theirs = plex.servers(&account_token).await?;
+        let mut identities = Vec::new();
+        for server in self.list()?.into_iter().filter(|s| s.kind == "plex" && s.enabled) {
+            // A Plex server is known at plex.tv by its machine identifier.
+            let Ok(machine) = server.client()?.plex_machine_id().await else { continue };
+            if let Some(resource) = theirs.iter().find(|r| r.id == machine) {
+                identities.push(ServerIdentity {
+                    media_server_id: server.id,
+                    server_user_id: account_id.clone(),
+                    username: username.clone(),
+                    token: Some(resource.access_token.clone()),
+                    owner: resource.owned,
+                });
+            }
+        }
+        Ok(Some(identities))
+    }
+
+    /// The AlphaReign user an identity belongs to, if it is linked.
+    pub fn user_of(&self, identity: &ServerIdentity) -> MediaServerResult<Option<i64>> {
+        Ok(self
+            .db
+            .read()?
+            .query_row(
+                "SELECT user_id FROM linked_account WHERE media_server_id = ?1 AND server_user_id = ?2",
+                params![identity.media_server_id, identity.server_user_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The AlphaReign user who is linked as the owner of a Plex server: the link the admin made
+    /// in Settings, which has no token of its own.
+    pub fn owner_user(&self, media_server_id: i64) -> MediaServerResult<Option<i64>> {
+        Ok(self
+            .db
+            .read()?
+            .query_row(
+                "SELECT user_id FROM linked_account WHERE media_server_id = ?1 AND token IS NULL ORDER BY user_id LIMIT 1",
+                [media_server_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Tie an identity to an AlphaReign user, with its token. An older link of that user to the server is replaced.
+    pub fn link_identity(&self, user_id: i64, identity: &ServerIdentity) -> MediaServerResult<()> {
+        let conn = self.db.write();
+        conn.execute(
+            "DELETE FROM linked_account WHERE media_server_id = ?1 AND (user_id = ?2 OR server_user_id = ?3)",
+            params![identity.media_server_id, user_id, identity.server_user_id],
+        )?;
+        conn.execute(
+            "INSERT INTO linked_account (user_id, media_server_id, server_user_id, server_username, token)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![user_id, identity.media_server_id, identity.server_user_id, identity.username, identity.token],
+        )?;
+        Ok(())
+    }
+
+    /// The same, for a saved server.
+    pub async fn options(&self, id: i64) -> MediaServerResult<ServerInfo> {
+        self.get(id)?.client()?.info().await
+    }
+
+    pub fn create(&self, kind: &str, name: &str, url: &str, token: &str) -> MediaServerResult<MediaServer> {
+        Self::check(kind, name, url)?;
+        if token.trim().is_empty() {
+            return Err(MediaServerError::Invalid("The server needs a token or API key.".into()));
+        }
+        let inserted = {
+            let conn = self.db.write();
+            // Names are unique whatever the case.
+            let clash: i64 = conn.query_row(
+                "SELECT count(*) FROM media_server WHERE kind = ?1 AND name = ?2 COLLATE NOCASE",
+                params![kind, name.trim()],
+                |r| r.get(0),
+            )?;
+            let n = if clash > 0 {
+                0
+            } else {
+                conn.execute(
+                    "INSERT INTO media_server (kind, name, url, token, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(kind, name) DO NOTHING",
+                    params![kind, name.trim(), url.trim().trim_end_matches('/'), token.trim(), now()],
+                )?
+            };
+            (n > 0).then(|| conn.last_insert_rowid())
+        };
+        match inserted {
+            Some(id) => self.get(id),
+            None => Err(MediaServerError::Invalid(format!(
+                "A {} server with that name already exists.",
+                if kind == "plex" { "Plex" } else { "Jellyfin" }
+            ))),
+        }
+    }
+
+    /// Change a server. An empty token keeps the saved one.
+    pub fn update(
+        &self,
+        id: i64,
+        name: &str,
+        url: &str,
+        token: Option<&str>,
+        enabled: bool,
+    ) -> MediaServerResult<MediaServer> {
+        let current = self.get(id)?;
+        Self::check(&current.kind, name, url)?;
+        let token = token.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&current.token);
+        self.db.write().execute(
+            "UPDATE media_server SET name = ?1, url = ?2, token = ?3, enabled = ?4, last_error = NULL WHERE id = ?5",
+            params![name.trim(), url.trim().trim_end_matches('/'), token, enabled, id],
+        )?;
+        self.get(id)
+    }
+
+    pub fn delete(&self, id: i64) -> MediaServerResult<()> {
+        self.get(id)?;
+        self.db.write().execute("DELETE FROM media_server WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Say which section of the server shows an AlphaReign library. `None` removes the link.
+    pub fn link_library(&self, id: i64, library_id: i64, server_key: Option<&str>) -> MediaServerResult<()> {
+        self.get(id)?;
+        let conn = self.db.write();
+        match server_key.map(str::trim).filter(|k| !k.is_empty()) {
+            Some(key) => conn.execute(
+                "INSERT INTO library_link (media_server_id, library_id, server_key) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(media_server_id, library_id) DO UPDATE SET server_key = excluded.server_key",
+                params![id, library_id, key],
+            )?,
+            None => conn.execute(
+                "DELETE FROM library_link WHERE media_server_id = ?1 AND library_id = ?2",
+                params![id, library_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Say which account on the server is an AlphaReign user. `None` removes the link.
+    pub fn link_account(&self, id: i64, user_id: i64, account: Option<(&str, &str)>) -> MediaServerResult<()> {
+        self.get(id)?;
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM linked_account WHERE media_server_id = ?1 AND user_id = ?2", params![id, user_id])?;
+        if let Some((server_user_id, server_username)) = account {
+            let taken: Option<i64> = tx
+                .query_row(
+                    "SELECT user_id FROM linked_account WHERE media_server_id = ?1 AND server_user_id = ?2",
+                    params![id, server_user_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if taken.is_some() {
+                return Err(MediaServerError::Invalid(
+                    "That account is already linked to another AlphaReign user.".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO linked_account (user_id, media_server_id, server_user_id, server_username) VALUES (?1, ?2, ?3, ?4)",
+                params![user_id, id, server_user_id, server_username],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn set_error(&self, id: i64, error: Option<&str>) {
+        let _ = self.db.write().execute("UPDATE media_server SET last_error = ?1 WHERE id = ?2", params![error, id]);
+    }
+
+    /// Links that open a title in each media server that shows its library and has it:
+    /// (server name, `plex` or `jellyfin`, the link).
+    pub async fn play_links(&self, title_id: i64) -> MediaServerResult<Vec<(String, String, String)>> {
+        let (library_id, series): (Option<i64>, bool) = self.db.read()?.query_row(
+            "SELECT library_id, kind = 'series' FROM title WHERE id = ?1",
+            [title_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Some(library_id) = library_id else { return Ok(vec![]) };
+        let ids: Vec<(String, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT source, value FROM external_id
+                  WHERE title_id = ?1 AND source IN ('tmdb_movie', 'tmdb_tv', 'imdb', 'tvdb')",
+            )?;
+            stmt.query_map([title_id], |r| {
+                let source: String = r.get(0)?;
+                Ok((if source.starts_with("tmdb") { "tmdb".to_string() } else { source }, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let mut links = Vec::new();
+        for server in self.list()?.into_iter().filter(|s| s.enabled) {
+            let Some(link) = server.links.iter().find(|l| l.library_id == library_id) else { continue };
+            // A server that does not answer only means there is no link to it now.
+            match server.client()?.play_link(&link.server_key, series, &ids).await {
+                Ok(Some(url)) => links.push((server.name.clone(), server.kind.clone(), url)),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(server = %server.name, %error, "no play link from this server"),
+            }
+        }
+        Ok(links)
+    }
+
+    /// Tell every server that shows this library to look at it again.
+    pub async fn library_changed(&self, library_id: i64) -> MediaServerResult<usize> {
+        let mut told = 0;
+        for server in self.list()?.into_iter().filter(|s| s.enabled) {
+            let Some(link) = server.links.iter().find(|l| l.library_id == library_id) else { continue };
+            match server.client()?.scan(&link.server_key).await {
+                Ok(()) => {
+                    told += 1;
+                    self.set_error(server.id, None);
+                }
+                Err(error) => {
+                    tracing::warn!(server = %server.name, %error, "could not start a library scan");
+                    self.set_error(server.id, Some(&error.to_string()));
+                }
+            }
+        }
+        Ok(told)
+    }
+
+    /// The catalogue items of a library that have a file now, by what media servers know them by:
+    /// an id source, the id, and for an episode its season and number.
+    fn items_on_disk(&self, library_id: i64) -> MediaServerResult<HashMap<ItemKey, i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT e.source, e.value, i.season_number, i.episode_number, i.id
+             FROM item i JOIN title t ON t.id = i.title_id JOIN external_id e ON e.title_id = t.id
+             WHERE t.library_id = ?1 AND i.kind IN ('movie', 'episode') AND i.state IN ('on_disk', 'watched')
+               AND e.source IN ('tmdb_movie', 'tmdb_tv', 'imdb', 'tvdb')",
+        )?;
+        let rows = stmt
+            .query_map([library_id], |r| {
+                let source: String = r.get(0)?;
+                // Both TMDB id kinds are "tmdb" to a media server.
+                let source = if source.starts_with("tmdb") { "tmdb".to_string() } else { source };
+                let episode = match (r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?) {
+                    (Some(season), Some(number)) => Some((season, number)),
+                    _ => None,
+                };
+                Ok(((source, r.get::<_, String>(1)?, episode), r.get::<_, i64>(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Read played marks from every server and pass changes to the lifecycle rules.
+    pub async fn sync_watched(&self) -> MediaServerResult<SyncReport> {
+        let mut report = SyncReport::default();
+        for server in self.list()?.into_iter().filter(|s| s.enabled) {
+            if server.links.is_empty() || server.accounts.is_empty() {
+                continue;
+            }
+            report.servers += 1;
+            match self.sync_server(&server, &mut report).await {
+                Ok(()) => self.set_error(server.id, None),
+                Err(
+                    error @ (MediaServerError::Db(_) | MediaServerError::Sqlite(_) | MediaServerError::Lifecycle(_)),
+                ) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.set_error(server.id, Some(&error.to_string()));
+                    report.errors.push(format!("{}: {error}", server.name));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    async fn sync_server(&self, server: &MediaServer, report: &mut SyncReport) -> MediaServerResult<()> {
+        let client = server.client()?;
+        for link in &server.links {
+            let items = self.items_on_disk(link.library_id)?;
+            if items.is_empty() {
+                continue;
+            }
+            let item_ids: HashSet<i64> = items.values().copied().collect();
+            let series_library: bool = self.db.read()?.query_row(
+                "SELECT kind IN ('series', 'anime') FROM library WHERE id = ?1",
+                [link.library_id],
+                |r| r.get(0),
+            )?;
+            for account in &server.accounts {
+                // A person with their own token is asked for as themself; a failure there
+                // (a share that was taken back) must not stop the others.
+                let own = account.token.as_deref().map(|token| client.with_token(token));
+                let asked = own.as_ref().unwrap_or(&client);
+                let answer = if series_library {
+                    asked.played_episodes(&link.server_key, &account.server_user_id).await
+                } else {
+                    asked.played_movies(&link.server_key, &account.server_user_id).await
+                };
+                let played = match answer {
+                    Ok(played) => played,
+                    Err(error) if own.is_some() => {
+                        report.errors.push(format!(
+                            "{} ({}): {error}",
+                            server.name,
+                            account.server_username.as_deref().unwrap_or("a user")
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut played_items: HashMap<i64, i64> = HashMap::new();
+                for entry in played {
+                    let ids = [("tmdb", entry.tmdb), ("tvdb", entry.tvdb), ("imdb", entry.imdb)];
+                    let item = ids
+                        .into_iter()
+                        .find_map(|(source, id)| items.get(&(source.to_string(), id?, entry.episode)).copied());
+                    if let Some(item) = item {
+                        played_items.insert(item, entry.played_at.unwrap_or_else(now));
+                    }
+                }
+                // What AlphaReign already recorded for this user from this server, among these items.
+                let known: HashSet<i64> = {
+                    let conn = self.db.read()?;
+                    let mut stmt =
+                        conn.prepare("SELECT item_id FROM watch_state WHERE user_id = ?1 AND media_server_id = ?2")?;
+                    stmt.query_map(params![account.user_id, server.id], |r| r.get(0))?
+                        .collect::<rusqlite::Result<HashSet<i64>>>()?
+                        .intersection(&item_ids)
+                        .copied()
+                        .collect()
+                };
+                for (&item, &played_at) in &played_items {
+                    if !known.contains(&item) {
+                        self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
+                        report.newly_watched += 1;
+                    }
+                }
+                for item in known.difference(&played_items.keys().copied().collect()) {
+                    self.lifecycle.record_unwatched(account.user_id, *item)?;
+                    report.no_longer_watched += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}

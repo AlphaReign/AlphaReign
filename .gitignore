@@ -1,0 +1,11 @@
+target/
+node_modules/
+dist/
+.DS_Store
+*.tsbuildinfo
+.env.local
+.demo-data/
+/data/
+/media/
+/alphareign.yaml
+/secrets/

@@ -1,0 +1,31 @@
+// Made by scripts/make-color-schemes.py. Do not change by hand.
+export const COLOR_SCHEMES = [
+  { name: 'red', label: 'Red', swatch: 'oklch(63.7% 0.237 25.331)' },
+  { name: 'orange', label: 'Orange', swatch: 'oklch(70.5% 0.213 47.604)' },
+  { name: 'amber', label: 'Amber', swatch: 'oklch(76.9% 0.188 70.08)' },
+  { name: 'yellow', label: 'Yellow', swatch: 'oklch(79.5% 0.184 86.047)' },
+  { name: 'lime', label: 'Lime', swatch: 'oklch(76.8% 0.233 130.85)' },
+  { name: 'green', label: 'Green', swatch: 'oklch(72.3% 0.219 149.579)' },
+  { name: 'emerald', label: 'Emerald', swatch: 'oklch(69.6% 0.17 162.48)' },
+  { name: 'teal', label: 'Teal', swatch: 'oklch(70.4% 0.14 182.503)' },
+  { name: 'cyan', label: 'Cyan', swatch: 'oklch(71.5% 0.143 215.221)' },
+  { name: 'sky', label: 'Sky', swatch: 'oklch(68.5% 0.169 237.323)' },
+  { name: 'blue', label: 'Blue', swatch: 'oklch(62.3% 0.214 259.815)' },
+  { name: 'indigo', label: 'Indigo', swatch: 'oklch(58.5% 0.233 277.117)' },
+  { name: 'violet', label: 'Violet', swatch: 'oklch(60.6% 0.25 292.717)' },
+  { name: 'purple', label: 'Purple', swatch: 'oklch(62.7% 0.265 303.9)' },
+  { name: 'fuchsia', label: 'Fuchsia', swatch: 'oklch(66.7% 0.295 322.15)' },
+  { name: 'pink', label: 'Pink', swatch: 'oklch(65.6% 0.241 354.308)' },
+  { name: 'rose', label: 'Rose', swatch: 'oklch(64.5% 0.246 16.439)' },
+  { name: 'slate', label: 'Slate', swatch: 'oklch(55.4% 0.046 257.417)' },
+  { name: 'gray', label: 'Gray', swatch: 'oklch(55.1% 0.027 264.364)' },
+  { name: 'zinc', label: 'Zinc', swatch: 'oklch(55.2% 0.016 285.938)' },
+  { name: 'neutral', label: 'Neutral', swatch: 'oklch(55.6% 0 none)' },
+  { name: 'stone', label: 'Stone', swatch: 'oklch(55.3% 0.013 58.071)' },
+  { name: 'taupe', label: 'Taupe', swatch: 'oklch(54.7% 0.021 43.1)' },
+  { name: 'mauve', label: 'Mauve', swatch: 'oklch(54.2% 0.034 322.5)' },
+  { name: 'mist', label: 'Mist', swatch: 'oklch(56% 0.021 213.5)' },
+  { name: 'olive', label: 'Olive', swatch: 'oklch(58% 0.031 107.3)' },
+] as const
+
+export type ColorScheme = (typeof COLOR_SCHEMES)[number]['name']

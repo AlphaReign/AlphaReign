@@ -1,0 +1,46 @@
+//! AlphaReign's Usenet engine: NZB files, NNTP connections, yEnc decoding and file assembly.
+
+pub mod engine;
+pub mod fake;
+pub mod fetch;
+pub mod nntp;
+pub mod nzb;
+pub mod post;
+pub mod rarpeek;
+pub mod yenc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum UsenetError {
+    #[error("the NZB file is not usable: {0}")]
+    BadNzb(String),
+    #[error("the article is damaged: {0}")]
+    BadArticle(String),
+    #[error("no Usenet server is set up")]
+    NoServer,
+    #[error("the download was cancelled")]
+    Cancelled,
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Db(#[from] ar_db::DbError),
+    #[error("database error: {0}")]
+    Sqlite(#[from] ar_db::rusqlite::Error),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    #[error("the server could not be used: {0}")]
+    Server(String),
+    #[error("the NZB file {0}")]
+    Nzb(String),
+    #[error("not enough disk space: {} GB are needed and {} GB are free", needed / 1_073_741_824, free / 1_073_741_824)]
+    NoSpace { needed: u64, free: u64 },
+    #[error("no Usenet server could be reached ({0})")]
+    ServersDown(String),
+    #[error("the release is incomplete: {0}")]
+    Incomplete(String),
+    #[error("{0}")]
+    Unpack(String),
+}
+
+pub use engine::{Download, Outcome, ServerInfo, ServerInput, Usenet};

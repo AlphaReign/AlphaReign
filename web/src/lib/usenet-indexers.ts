@@ -1,0 +1,21 @@
+/** The Usenet indexers most people use, with the address of each. The same list Prowlarr offers. */
+export const USENET_INDEXERS: { name: string; url: string; noKey?: boolean }[] = [
+  { name: 'abNZB', url: 'https://abnzb.com' },
+  { name: 'altHUB', url: 'https://api.althub.co.za' },
+  { name: 'AnimeTosho', url: 'https://feed.animetosho.org', noKey: true },
+  { name: 'DOGnzb', url: 'https://api.dognzb.cr' },
+  { name: 'DrunkenSlug', url: 'https://drunkenslug.com' },
+  { name: 'GingaDADDY', url: 'https://www.gingadaddy.com' },
+  { name: 'Miatrix', url: 'https://www.miatrix.com' },
+  { name: 'Newz69', url: 'https://newz69.keagaming.com' },
+  { name: 'NinjaCentral', url: 'https://ninjacentral.co.za' },
+  { name: 'Nzb.life', url: 'https://api.nzb.life' },
+  { name: 'NZBCat', url: 'https://nzb.cat' },
+  { name: 'NZBFinder', url: 'https://nzbfinder.ws' },
+  { name: 'NZBgeek', url: 'https://api.nzbgeek.info' },
+  { name: 'NzbNoob', url: 'https://www.nzbnoob.com' },
+  { name: 'NZBNDX', url: 'https://www.nzbndx.com' },
+  { name: 'NzbPlanet', url: 'https://api.nzbplanet.net' },
+  { name: 'NZBStars', url: 'https://nzbstars.com' },
+  { name: 'Tabula Rasa', url: 'https://www.tabula-rasa.pw/api/v1/api' },
+]

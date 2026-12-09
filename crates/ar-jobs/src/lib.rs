@@ -1,0 +1,479 @@
+//! Background work for AlphaReign: a persistent job queue and a scheduler.
+//!
+//! Jobs are rows in the `job` table, so queued work survives a restart.
+//! Each job kind has one handler and a concurrency limit. A failed job is
+//! retried with a growing delay until its attempts run out.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbResult, now};
+use async_trait::async_trait;
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
+
+/// Code that runs one kind of job.
+#[async_trait]
+pub trait JobHandler: Send + Sync + 'static {
+    /// Do the work. An `Err` counts as a failed attempt and is shown to the admin.
+    async fn run(&self, payload: Value) -> Result<Value, String>;
+
+    /// How many jobs of this kind may run at once.
+    fn concurrency(&self) -> usize {
+        1
+    }
+}
+
+/// The priority of a job that runs on a schedule. Higher than any job started another way.
+pub const SCHEDULED_PRIORITY: i64 = 100;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobEvent {
+    pub id: i64,
+    pub kind: String,
+    pub state: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRow {
+    pub id: i64,
+    pub kind: String,
+    pub state: String,
+    pub priority: i64,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub run_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRow {
+    pub kind: String,
+    pub interval_secs: i64,
+    pub last_run_at: Option<i64>,
+    pub next_run_at: i64,
+}
+
+struct Claimed {
+    id: i64,
+    kind: String,
+    payload: String,
+    attempts: i64,
+    max_attempts: i64,
+}
+
+#[derive(Clone)]
+pub struct Jobs {
+    db: Db,
+    handlers: Arc<RwLock<HashMap<String, Arc<dyn JobHandler>>>>,
+    running: Arc<RwLock<HashMap<String, usize>>>,
+    wake: Arc<Notify>,
+    events: broadcast::Sender<JobEvent>,
+    workers: Arc<Semaphore>,
+}
+
+impl Jobs {
+    /// `max_workers` is the limit across all job kinds.
+    pub fn new(db: Db, max_workers: usize) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self {
+            db,
+            handlers: Arc::default(),
+            running: Arc::default(),
+            wake: Arc::new(Notify::new()),
+            events,
+            workers: Arc::new(Semaphore::new(max_workers.max(1))),
+        }
+    }
+
+    pub fn register(&self, kind: &str, handler: impl JobHandler) {
+        self.handlers.write().unwrap_or_else(|p| p.into_inner()).insert(kind.to_string(), Arc::new(handler));
+    }
+
+    /// Job state changes, for the live update channel.
+    pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
+        self.events.subscribe()
+    }
+
+    /// Add a job to run as soon as a worker is free. Higher priority runs first.
+    pub fn enqueue(&self, kind: &str, payload: Value, priority: i64) -> DbResult<i64> {
+        self.enqueue_at(kind, payload, priority, now())
+    }
+
+    pub fn enqueue_at(&self, kind: &str, payload: Value, priority: i64, run_at: i64) -> DbResult<i64> {
+        let id = {
+            let conn = self.db.write();
+            conn.execute(
+                "INSERT INTO job (kind, payload, state, priority, run_at, created_at)
+                 VALUES (?1, ?2, 'queued', ?3, ?4, ?5)",
+                params![kind, payload.to_string(), priority, run_at, now()],
+            )?;
+            conn.last_insert_rowid()
+        };
+        self.emit(id, kind, "queued");
+        self.wake.notify_one();
+        Ok(id)
+    }
+
+    /// Run `kind` every `interval_secs`. Calling it again changes the interval.
+    pub fn schedule(&self, kind: &str, interval_secs: i64) -> DbResult<()> {
+        self.db.write().execute(
+            "INSERT INTO schedule (kind, interval_secs, next_run_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(kind) DO UPDATE SET interval_secs = excluded.interval_secs",
+            params![kind, interval_secs.max(1), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list(&self, limit: i64) -> DbResult<Vec<JobRow>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, state, priority, attempts, max_attempts, run_at, started_at,
+                    finished_at, error, created_at
+             FROM job ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit], |r| {
+                Ok(JobRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    state: r.get(2)?,
+                    priority: r.get(3)?,
+                    attempts: r.get(4)?,
+                    max_attempts: r.get(5)?,
+                    run_at: r.get(6)?,
+                    started_at: r.get(7)?,
+                    finished_at: r.get(8)?,
+                    error: r.get(9)?,
+                    created_at: r.get(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn schedules(&self) -> DbResult<Vec<ScheduleRow>> {
+        let conn = self.db.read()?;
+        let mut stmt =
+            conn.prepare("SELECT kind, interval_secs, last_run_at, next_run_at FROM schedule ORDER BY kind")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ScheduleRow {
+                    kind: r.get(0)?,
+                    interval_secs: r.get(1)?,
+                    last_run_at: r.get(2)?,
+                    next_run_at: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Remove finished and failed jobs older than `days`.
+    pub fn prune(&self, days: i64) -> DbResult<usize> {
+        let cutoff = now() - days * 86_400;
+        Ok(self
+            .db
+            .write()
+            .execute("DELETE FROM job WHERE state IN ('done', 'failed', 'cancelled') AND finished_at < ?1", [cutoff])?)
+    }
+
+    /// Run the queue until `shutdown` turns true, then wait for running jobs to end.
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        // Jobs that were running when the process last stopped go back in the queue.
+        match self.db.write().execute("UPDATE job SET state = 'queued', started_at = NULL WHERE state = 'running'", [])
+        {
+            Ok(n) if n > 0 => tracing::warn!(count = n, "requeued jobs interrupted by the last shutdown"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "could not requeue interrupted jobs"),
+        }
+
+        let total_workers = self.workers.available_permits() as u32;
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            if let Err(e) = self.promote_schedules() {
+                tracing::error!(error = %e, "scheduler failed");
+            }
+            self.start_ready_jobs();
+
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+
+        // Wait for every worker permit: all running jobs have ended.
+        let _ = tokio::time::timeout(Duration::from_secs(30), self.workers.acquire_many(total_workers)).await;
+    }
+
+    fn emit(&self, id: i64, kind: &str, state: &'static str) {
+        let _ = self.events.send(JobEvent { id, kind: kind.to_string(), state });
+    }
+
+    /// Queue a job for every schedule that is due, unless one is already waiting or running.
+    fn promote_schedules(&self) -> DbResult<()> {
+        let t = now();
+        let due: Vec<(String, i64)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT kind, interval_secs FROM schedule WHERE next_run_at <= ?1")?;
+            stmt.query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (kind, interval) in due {
+            let active: i64 = self.db.read()?.query_row(
+                "SELECT count(*) FROM job WHERE kind = ?1 AND state IN ('queued', 'running')",
+                [&kind],
+                |r| r.get(0),
+            )?;
+            self.db.write().execute(
+                "UPDATE schedule SET last_run_at = ?1, next_run_at = ?2 WHERE kind = ?3",
+                params![t, t + interval, kind],
+            )?;
+            if active == 0 {
+                // Housekeeping on a schedule is short and must not wait behind a long line of other
+                // work: it runs before everything that was queued by hand or by a request.
+                self.enqueue(&kind, Value::Object(Default::default()), SCHEDULED_PRIORITY)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_ready_jobs(&self) {
+        loop {
+            let Ok(permit) = self.workers.clone().try_acquire_owned() else { return };
+            let claimed = match self.claim() {
+                Ok(Some(job)) => job,
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not claim a job");
+                    return;
+                }
+            };
+            let this = self.clone();
+            tokio::spawn(async move {
+                this.execute(claimed).await;
+                drop(permit);
+                this.wake.notify_one();
+            });
+        }
+    }
+
+    /// Take the best ready job whose kind has a handler and a free slot, and mark it running.
+    fn claim(&self) -> DbResult<Option<Claimed>> {
+        let blocked: Vec<String> = {
+            let handlers = self.handlers.read().unwrap_or_else(|p| p.into_inner());
+            let running = self.running.read().unwrap_or_else(|p| p.into_inner());
+            running
+                .iter()
+                .filter(|(kind, count)| handlers.get(*kind).map(|h| **count >= h.concurrency().max(1)).unwrap_or(true))
+                .map(|(kind, _)| kind.clone())
+                .collect()
+        };
+        let known: Vec<String> = self
+            .handlers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .filter(|k| !blocked.contains(k))
+            .cloned()
+            .collect();
+        if known.is_empty() {
+            return Ok(None);
+        }
+
+        let conn = self.db.write();
+        let placeholders = vec!["?"; known.len()].join(", ");
+        let sql = format!(
+            "SELECT id, kind, payload, attempts, max_attempts FROM job
+             WHERE state = 'queued' AND run_at <= ? AND kind IN ({placeholders})
+             ORDER BY priority DESC, run_at, id LIMIT 1"
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![now().into()];
+        args.extend(known.into_iter().map(Into::into));
+        let job = conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| {
+                Ok(Claimed {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    payload: r.get(2)?,
+                    attempts: r.get(3)?,
+                    max_attempts: r.get(4)?,
+                })
+            })
+            .optional()?;
+        let Some(job) = job else { return Ok(None) };
+        conn.execute(
+            "UPDATE job SET state = 'running', started_at = ?1, attempts = attempts + 1 WHERE id = ?2",
+            params![now(), job.id],
+        )?;
+        drop(conn);
+        *self.running.write().unwrap_or_else(|p| p.into_inner()).entry(job.kind.clone()).or_insert(0) += 1;
+        Ok(Some(job))
+    }
+
+    async fn execute(&self, job: Claimed) {
+        self.emit(job.id, &job.kind, "running");
+        let handler = self.handlers.read().unwrap_or_else(|p| p.into_inner()).get(&job.kind).cloned();
+        let payload = serde_json::from_str(&job.payload).unwrap_or(Value::Null);
+
+        let outcome = match handler {
+            Some(handler) => {
+                // A panic in a handler must not take the queue down with it.
+                match tokio::spawn(async move { handler.run(payload).await }).await {
+                    Ok(result) => result,
+                    Err(e) => Err(format!("job crashed: {e}")),
+                }
+            }
+            None => Err("no handler is registered for this job kind".to_string()),
+        };
+
+        if let Some(count) = self.running.write().unwrap_or_else(|p| p.into_inner()).get_mut(&job.kind) {
+            *count = count.saturating_sub(1);
+        }
+
+        let attempt = job.attempts + 1;
+        let written = match outcome {
+            Ok(result) => {
+                self.emit(job.id, &job.kind, "done");
+                self.db.write().execute(
+                    "UPDATE job SET state = 'done', finished_at = ?1, result = ?2, error = NULL WHERE id = ?3",
+                    params![now(), result.to_string(), job.id],
+                )
+            }
+            Err(error) if attempt < job.max_attempts => {
+                let delay = 30 * (1_i64 << (attempt - 1).min(10));
+                tracing::warn!(job = job.id, kind = %job.kind, attempt, %error, "job failed, will retry in {delay}s");
+                self.emit(job.id, &job.kind, "queued");
+                self.db.write().execute(
+                    "UPDATE job SET state = 'queued', run_at = ?1, error = ?2 WHERE id = ?3",
+                    params![now() + delay, error, job.id],
+                )
+            }
+            Err(error) => {
+                tracing::error!(job = job.id, kind = %job.kind, %error, "job failed for the last time");
+                self.emit(job.id, &job.kind, "failed");
+                self.db.write().execute(
+                    "UPDATE job SET state = 'failed', finished_at = ?1, error = ?2 WHERE id = ?3",
+                    params![now(), error, job.id],
+                )
+            }
+        };
+        if let Err(e) = written {
+            tracing::error!(job = job.id, error = %e, "could not record the job result");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Count(Arc<AtomicUsize>);
+    #[async_trait]
+    impl JobHandler for Count {
+        async fn run(&self, _payload: Value) -> Result<Value, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    struct AlwaysFails;
+    #[async_trait]
+    impl JobHandler for AlwaysFails {
+        async fn run(&self, _payload: Value) -> Result<Value, String> {
+            Err("boom".into())
+        }
+    }
+
+    async fn wait_for(jobs: &Jobs, id: i64, state: &str) -> JobRow {
+        for _ in 0..200 {
+            if let Some(row) = jobs.list(50).unwrap().into_iter().find(|j| j.id == id && j.state == state) {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("job {id} never reached state {state}");
+    }
+
+    #[tokio::test]
+    async fn runs_a_queued_job() {
+        let jobs = Jobs::new(Db::open_temp().unwrap(), 2);
+        let counter = Arc::new(AtomicUsize::new(0));
+        jobs.register("count", Count(counter.clone()));
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+
+        let id = jobs.enqueue("count", json!({}), 0).unwrap();
+        wait_for(&jobs, id, "done").await;
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+        stop.send(true).unwrap();
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_is_queued_again_with_a_delay() {
+        let jobs = Jobs::new(Db::open_temp().unwrap(), 2);
+        jobs.register("fail", AlwaysFails);
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+
+        let id = jobs.enqueue("fail", json!({}), 0).unwrap();
+        for _ in 0..200 {
+            let row = jobs.list(10).unwrap().into_iter().find(|j| j.id == id).unwrap();
+            if row.attempts == 1 && row.state == "queued" {
+                assert!(row.run_at > now());
+                assert_eq!(row.error.as_deref(), Some("boom"));
+                stop.send(true).unwrap();
+                runner.await.unwrap();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the failed job was never requeued");
+    }
+
+    #[tokio::test]
+    async fn a_schedule_queues_its_job() {
+        let jobs = Jobs::new(Db::open_temp().unwrap(), 2);
+        let counter = Arc::new(AtomicUsize::new(0));
+        jobs.register("tick", Count(counter.clone()));
+        jobs.schedule("tick", 3600).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+
+        for _ in 0..200 {
+            if counter.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let schedule = &jobs.schedules().unwrap()[0];
+        assert!(schedule.next_run_at > now() + 3000);
+
+        stop.send(true).unwrap();
+        runner.await.unwrap();
+    }
+}

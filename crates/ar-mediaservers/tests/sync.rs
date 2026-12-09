@@ -1,0 +1,339 @@
+//! Watch sync and library scans against fake Plex and Jellyfin servers.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ar_catalog::Catalog;
+use ar_db::rusqlite::params;
+use ar_db::{Db, Settings, now};
+use ar_jobs::Jobs;
+use ar_lifecycle::{ItemState, Lifecycle};
+use ar_mediaservers::{MediaServerError, MediaServers};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+#[derive(Clone, Default)]
+struct Fake {
+    /// TMDB ids the user has played.
+    played: Arc<Mutex<Vec<&'static str>>>,
+    scans: Arc<AtomicUsize>,
+}
+
+fn authorised(headers: &HeaderMap, header: &str) -> Result<(), StatusCode> {
+    let value = headers.get(header).and_then(|v| v.to_str().ok());
+    let ok = match header {
+        "authorization" => value.is_some_and(|v| v.starts_with("MediaBrowser ") && v.contains("Token=\"good-token\"")),
+        _ => value == Some("good-token"),
+    };
+    if ok { Ok(()) } else { Err(StatusCode::UNAUTHORIZED) }
+}
+
+async fn start(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn plex(fake: Fake) -> String {
+    let app = Router::new()
+        .route(
+            "/",
+            get(|h: HeaderMap| async move {
+                authorised(&h, "x-plex-token")?;
+                Ok::<_, StatusCode>(Json(json!({"MediaContainer": {"friendlyName": "Den", "version": "1.40"}})))
+            }),
+        )
+        .route(
+            "/library/sections",
+            get(|h: HeaderMap| async move {
+                authorised(&h, "x-plex-token")?;
+                Ok::<_, StatusCode>(Json(json!({"MediaContainer": {"Directory": [
+                {"key": "3", "title": "Films", "type": "movie"}, {"key": "4", "title": "TV", "type": "show"}]}})))
+            }),
+        )
+        .route(
+            "/library/sections/{key}/all",
+            get(|State(fake): State<Fake>, h: HeaderMap, Path(key): Path<String>, Query(q): Query<HashMap<String, String>>| async move {
+                authorised(&h, "x-plex-token")?;
+                if key == "4" {
+                    // The series library: shows when asked for type 2, played episodes for type 4.
+                    return Ok(Json(match q.get("type").map(String::as_str) {
+                        Some("2") => json!({"MediaContainer": {"Metadata": [
+                            {"ratingKey": "77", "title": "Dark", "Guid": [{"id": "tvdb://334824"}]},
+                            {"ratingKey": "78", "title": "Other", "Guid": [{"id": "tvdb://1"}]}]}}),
+                        _ => json!({"MediaContainer": {"Metadata": [
+                            {"grandparentRatingKey": "77", "parentIndex": 1, "index": 1, "viewCount": 2, "lastViewedAt": 1_700_000_000},
+                            {"grandparentRatingKey": "77", "parentIndex": 1, "index": 3, "viewCount": 0},
+                            {"grandparentRatingKey": "78", "parentIndex": 1, "index": 2, "viewCount": 1}]}}),
+                    }));
+                }
+                assert_eq!(key, "3");
+                let played = fake.played.lock().unwrap().clone();
+                let metadata: Vec<Value> = played
+                    .iter()
+                    .map(|id| {
+                        json!({
+                "title": "x", "viewCount": 1, "lastViewedAt": 1_700_000_000,
+                "Guid": [{"id": "imdb://tt0000000"}, {"id": format!("tmdb://{id}")}]})
+                    })
+                    .collect();
+                Ok::<_, StatusCode>(Json(json!({"MediaContainer": {"Metadata": metadata}})))
+            }),
+        )
+        .route(
+            "/library/sections/{key}/refresh",
+            get(|State(fake): State<Fake>| async move {
+                fake.scans.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .with_state(fake);
+    start(app).await
+}
+
+async fn jellyfin(fake: Fake) -> String {
+    let app = Router::new()
+        .route(
+            "/System/Info",
+            get(|h: HeaderMap| async move {
+                authorised(&h, "authorization")?;
+                Ok::<_, StatusCode>(Json(json!({"ServerName": "Attic", "Version": "10.10"})))
+            }),
+        )
+        .route(
+            "/Library/VirtualFolders",
+            get(|| async { Json(json!([{"Name": "Movies", "ItemId": "lib-m", "CollectionType": "movies"}])) }),
+        )
+        .route(
+            "/Users",
+            get(|| async { Json(json!([{"Id": "u-ana", "Name": "ana"}, {"Id": "u-ben", "Name": "ben"}])) }),
+        )
+        .route(
+            "/Users/{user}/Items",
+            get(|State(fake): State<Fake>, Path(user): Path<String>| async move {
+                // Only ana has played anything.
+                let played = if user == "u-ana" { fake.played.lock().unwrap().clone() } else { vec![] };
+                let items: Vec<Value> = played
+                    .iter()
+                    .map(|id| {
+                        json!({
+                "Name": "x", "ProviderIds": {"Tmdb": id},
+                "UserData": {"Played": true, "LastPlayedDate": "2026-01-21T10:00:00.0000000Z"}})
+                    })
+                    .collect();
+                Json(json!({"Items": items}))
+            }),
+        )
+        .route(
+            "/Library/Refresh",
+            post(|State(fake): State<Fake>| async move {
+                fake.scans.fetch_add(1, Ordering::SeqCst);
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .with_state(fake);
+    start(app).await
+}
+
+struct World {
+    db: Db,
+    lifecycle: Lifecycle,
+    servers: MediaServers,
+    library: i64,
+    ana: i64,
+    /// Item ids of the movies with TMDB ids 100 and 200.
+    items: (i64, i64),
+}
+
+impl World {
+    fn servers_db(&self) -> Db {
+        self.db.clone()
+    }
+}
+
+fn world() -> World {
+    let db = Db::open_temp().unwrap();
+    let data_dir = db.path().parent().unwrap().to_path_buf();
+    let settings = Settings::load(db.clone()).unwrap();
+    settings.set("jit.enabled", json!(true)).unwrap();
+    let jobs = Jobs::new(db.clone(), 1);
+    let catalog = Catalog::new(db.clone(), settings.clone(), &data_dir);
+    let lifecycle = Lifecycle::new(db.clone(), settings, jobs, catalog.clone());
+    let library = catalog.create_library("Now", "movie", "jit", 1).unwrap().id;
+    let mut items = vec![];
+    {
+        let conn = db.write();
+        conn.execute("INSERT INTO user (username, role, created_at) VALUES ('ana', 'user', 1)", []).unwrap();
+        for (name, tmdb) in [("A", "100"), ("B", "200")] {
+            conn.execute(
+                "INSERT INTO title (kind, library_id, name, sort_name, added_at) VALUES ('movie', ?1, ?2, ?2, ?3)",
+                params![library, name, now()],
+            )
+            .unwrap();
+            let title = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_id (title_id, source, value) VALUES (?1, 'tmdb_movie', ?2)",
+                params![title, tmdb],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item (title_id, kind, state_changed_at) VALUES (?1, 'movie', ?2)",
+                params![title, now()],
+            )
+            .unwrap();
+            items.push(conn.last_insert_rowid());
+        }
+    }
+    // Both movies were requested by ana and are on disk.
+    for (title, item) in [(1, items[0]), (2, items[1])] {
+        lifecycle.request_title(1, false, title).unwrap();
+        lifecycle.transition(item, ItemState::Downloading, None).unwrap();
+        lifecycle.transition(item, ItemState::OnDisk, None).unwrap();
+    }
+    World {
+        servers: MediaServers::new(db.clone(), lifecycle.clone()),
+        db,
+        lifecycle,
+        library,
+        ana: 1,
+        items: (items[0], items[1]),
+    }
+}
+
+#[tokio::test]
+async fn plex_played_marks_reach_the_lifecycle_and_scans_are_sent() {
+    let fake = Fake::default();
+    let url = plex(fake.clone()).await;
+    let w = world();
+
+    let info = w.servers.probe("plex", &url, "good-token").await.unwrap();
+    assert_eq!((info.name.as_str(), info.libraries.len(), info.users[0].id.as_str()), ("Den", 2, "owner"));
+    assert_eq!(info.libraries[0].kind, "movie");
+    assert!(matches!(w.servers.probe("plex", &url, "bad").await, Err(MediaServerError::Refused(_))));
+
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    // Nothing is linked yet, so a sync has nothing to ask.
+    assert_eq!(w.servers.sync_watched().await.unwrap().servers, 0);
+    w.servers.link_library(server.id, w.library, Some("3")).unwrap();
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 0);
+    fake.played.lock().unwrap().push("100");
+    let report = w.servers.sync_watched().await.unwrap();
+    assert_eq!((report.servers, report.newly_watched, report.errors.len()), (1, 1, 0));
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
+    assert_eq!(w.lifecycle.item_state(w.items.1).unwrap(), ItemState::OnDisk);
+    // The same mark is not counted twice.
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 0);
+
+    // Marking it unplayed in Plex takes the item back out of the delete queue.
+    fake.played.lock().unwrap().clear();
+    assert_eq!(w.servers.sync_watched().await.unwrap().no_longer_watched, 1);
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::OnDisk);
+
+    assert_eq!(w.servers.library_changed(w.library).await.unwrap(), 1);
+    assert_eq!(fake.scans.load(Ordering::SeqCst), 1);
+    assert_eq!(w.servers.library_changed(999).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn jellyfin_users_are_kept_apart() {
+    let fake = Fake::default();
+    let url = jellyfin(fake.clone()).await;
+    let w = world();
+    let info = w.servers.probe("jellyfin", &url, "good-token").await.unwrap();
+    assert_eq!((info.name.as_str(), info.users.len(), info.libraries[0].key.as_str()), ("Attic", 2, "lib-m"));
+
+    let server = w.servers.create("jellyfin", "Attic", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, w.library, Some("lib-m")).unwrap();
+    // AlphaReign's ana is linked to Jellyfin's ben, who has played nothing.
+    w.servers.link_account(server.id, w.ana, Some(("u-ben", "ben"))).unwrap();
+    fake.played.lock().unwrap().push("200");
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 0);
+    assert_eq!(w.lifecycle.item_state(w.items.1).unwrap(), ItemState::OnDisk);
+
+    // Linked to the right account, the mark arrives.
+    w.servers.link_account(server.id, w.ana, Some(("u-ana", "ana"))).unwrap();
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 1);
+    assert_eq!(w.lifecycle.item_state(w.items.1).unwrap(), ItemState::Watched);
+
+    assert_eq!(w.servers.library_changed(w.library).await.unwrap(), 1);
+    assert_eq!(fake.scans.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_is_down_is_reported_and_does_not_stop_the_others() {
+    let fake = Fake::default();
+    let good = plex(fake.clone()).await;
+    let w = world();
+    let down = w.servers.create("jellyfin", "Down", "http://127.0.0.1:9", "t").unwrap();
+    w.servers.link_library(down.id, w.library, Some("x")).unwrap();
+    w.servers.link_account(down.id, w.ana, Some(("u", "u"))).unwrap();
+    let up = w.servers.create("plex", "Up", &good, "good-token").unwrap();
+    w.servers.link_library(up.id, w.library, Some("3")).unwrap();
+    // One account on a server belongs to one AlphaReign user, but the same user can be on several servers.
+    w.servers.link_account(up.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+    fake.played.lock().unwrap().push("100");
+
+    let report = w.servers.sync_watched().await.unwrap();
+    assert_eq!((report.servers, report.newly_watched), (2, 1));
+    assert!(report.errors[0].starts_with("Down:"), "{:?}", report.errors);
+    assert!(w.servers.get(down.id).unwrap().last_error.is_some());
+    assert!(w.servers.get(up.id).unwrap().last_error.is_none());
+
+    assert!(matches!(w.servers.create("plex", "up", &good, "t"), Err(MediaServerError::Invalid(_))));
+    assert!(matches!(w.servers.create("emby", "E", &good, "t"), Err(MediaServerError::Invalid(_))));
+    // A Jellyfin server may have the name of a Plex server.
+    let twin = w.servers.create("jellyfin", "Up", &good, "t").unwrap();
+    w.servers.delete(twin.id).unwrap();
+    w.servers.delete(down.id).unwrap();
+    assert_eq!(w.servers.list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn watched_episodes_are_matched_by_series_id_season_and_number() {
+    let fake = Fake::default();
+    let url = plex(fake.clone()).await;
+    let w = world();
+    // A series library with "Dark": episodes 1 and 2 of season 1 are on disk.
+    let db = w.servers_db();
+    let (shows, e1, e2) = {
+        let conn = db.write();
+        conn.execute("INSERT INTO library (name, kind, folder, retention, quality_profile_id, created_at) VALUES ('Shows', 'series', 'Shows', 'jit', 1, 1)", []).unwrap();
+        let library = conn.last_insert_rowid();
+        conn.execute("INSERT INTO title (kind, library_id, name, sort_name, status, added_at) VALUES ('series', ?1, 'Dark', 'dark', 'Ended', 1)", [library]).unwrap();
+        let title = conn.last_insert_rowid();
+        conn.execute("INSERT INTO external_id (title_id, source, value) VALUES (?1, 'tvdb', '334824')", [title])
+            .unwrap();
+        let mut ids = vec![];
+        for number in [1, 2] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, air_date, state_changed_at) VALUES (?1, 'episode', 1, ?2, '2017-12-01', 1)",
+                params![title, number],
+            ).unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+        (library, ids[0], ids[1])
+    };
+    w.lifecycle.request_title(w.ana, false, 3).unwrap();
+    for item in [e1, e2] {
+        w.lifecycle.transition(item, ItemState::Downloading, None).unwrap();
+        w.lifecycle.transition(item, ItemState::OnDisk, None).unwrap();
+    }
+
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, shows, Some("4")).unwrap();
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+
+    // Plex says S01E01 of Dark was played; an episode of another show and an unplayed one are ignored.
+    let report = w.servers.sync_watched().await.unwrap();
+    assert_eq!((report.newly_watched, report.errors.len()), (1, 0), "{report:?}");
+    assert_eq!(w.lifecycle.item_state(e1).unwrap(), ItemState::Watched);
+    assert_eq!(w.lifecycle.item_state(e2).unwrap(), ItemState::OnDisk);
+}

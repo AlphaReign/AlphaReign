@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://alphareign.com/docs/
+    about: How to install AlphaReign, set it up and use it.
+  - name: Troubleshooting
+    url: https://alphareign.com/docs/troubleshooting/
+    about: What each warning on Home means, and what to check when something does not arrive.

@@ -1,0 +1,52 @@
+# Release names from Radarr's ParserFixture.cs (GPL-3.0).
+# title<TAB>name<TAB>expected title   or   year<TAB>name<TAB>expected title (may be empty)<TAB>expected year
+title	We Are the Movie!.2013.720p.H264.mkv	We Are the Movie!
+title	(500).Days.Of.Movie.(2009).DTS.1080p.BluRay.x264.NLsubs	(500) Days Of Movie
+title	To.Live.and.Movie.in.L.A.1985.1080p.BluRay	To Live and Movie in L.A.
+title	A.I.Artificial.Movie.(2001)	A.I. Artificial Movie
+title	A.Movie.Name.(1998)	A Movie Name
+title	www.Torrenting.com - Movie.2008.720p.X264-DIMENSION	Movie
+title	www.5MovieRulz.tc - Movie (2000) Malayalam HQ HDRip - x264 - AAC - 700MB.mkv	Movie
+title	Movie: The Movie World 2013	Movie: The Movie World
+title	Movie.The.Final.Chapter.2016	Movie The Final Chapter
+title	Der.Movie.James.German.Bluray.FuckYou.Pso.Why.cant.you.follow.scene.rules.1998	Der Movie James
+title	Movie.German.DL.AC3.Dubbed..BluRay.x264-PsO	Movie
+title	Valana la Movie TRUEFRENCH BluRay 720p 2016 kjhlj	Valana la Movie
+title	Mission Movie: Rogue Movie (2015)�[XviD - Ita Ac3 - SoftSub Ita]azione, spionaggio, thriller *Prima Visione* Team mulnic Tom Cruise	Mission Movie: Rogue Movie
+title	Movie.Movie.2000.FRENCH..BluRay.-AiRLiNE	Movie Movie
+title	My Movie 1999 German Bluray	My Movie
+title	Leaving Movie by Movie (1897) [DVD].mp4	Leaving Movie by Movie
+title	Movie.2018.1080p.AMZN.WEB-DL.DD5.1.H.264-NTG	Movie
+title	Movie.Title.Imax.2018.1080p.AMZN.WEB-DL.DD5.1.H.264-NTG	Movie Title
+title	World.Movie.Z.EXTENDED.2013.German.DL.1080p.BluRay.AVC-XANOR	World Movie Z
+title	World.Movie.Z.2.EXTENDED.2013.German.DL.1080p.BluRay.AVC-XANOR	World Movie Z 2
+title	G.I.Movie.Movie.2013.THEATRiCAL.COMPLETE.BLURAY-GLiMMER	G.I. Movie Movie
+title	www.Torrenting.org - Movie.2008.720p.X264-DIMENSION	Movie
+title	The.French.Movie.2013.720p.BluRay.x264 - ROUGH[PublicHD]	The French Movie
+title	The.Good.German.2006.720p.BluRay.x264-RlsGrp	The Good German
+year	Movie.Aufbruch.nach.Pandora.Extended.2009.German.DTS.720p.BluRay.x264-SoW	Movie Aufbruch nach Pandora	2009
+year	Drop.Movie.1994.German.AC3D.DL.720p.BluRay.x264-KLASSiGERHD	Drop Movie	1994
+year	Kick.Movie.2.2013.German.DTS.DL.720p.BluRay.x264-Pate	Kick Movie 2	2013
+year	Movie.Hills.2019.German.DL.AC3.Dubbed.1080p.BluRay.x264-muhHD	Movie Hills	2019
+year	96.Hours.Movie.3.EXTENDED.2014.German.DL.1080p.BluRay.x264-ENCOUNTERS	96 Hours Movie 3	2014
+year	Movie.War.Q.EXTENDED.CUT.2013.German.DL.1080p.BluRay.x264-HQX	Movie War Q	2013
+year	Sin.Movie.2005.RECUT.EXTENDED.German.DL.1080p.BluRay.x264-DETAiLS	Sin Movie	2005
+year	2.Movie.in.L.A.1996.GERMAN.DL.720p.WEB.H264-SOV	2 Movie in L.A.	1996
+year	8.2019.GERMAN.720p.BluRay.x264-UNiVERSUM	8	2019
+year	Life.Movie.2014.German.DL.PAL.DVDR-ETM	Life Movie	2014
+year	Joe.Movie.2.EXTENDED.EDITION.2015.German.DL.PAL.DVDR-ETM	Joe Movie 2	2015
+year	Movie.EXTENDED.2011.HDRip.AC3.German.XviD-POE	Movie	2011
+year	Movie.Klasse.von.1999.1990.German.720p.HDTV.x264-NORETAiL	Movie Klasse von 1999	1990
+year	Movie.Squad.2016.EXTENDED.German.DL.AC3.BDRip.x264-hqc	Movie Squad	2016
+year	Movie.and.Movie.2010.Extended.Cut.German.DTS.DL.720p.BluRay.x264-HDS	Movie and Movie	2010
+year	Der.Movie.James.German.Bluray.FuckYou.Pso.Why.cant.you.follow.scene.rules.1998	Der Movie James	1998
+year	Die.fantastische.Reise.des.Dr.Dolittle.2020.German.DL.LD.1080p.WEBRip.x264-PRD	Die fantastische Reise des Dr. Dolittle	2020
+year	Der.Film.deines.Lebens.German.2011.PAL.DVDR-ETM	Der Film deines Lebens	2011
+year	Kick.Ass.2.2013.German.DTS.DL.720p.BluRay.x264-Pate_	Kick Ass 2	2013
+year	The.Good.German.2006.GERMAN.720p.HDTV.x264-RLsGrp	The Good German	2006
+title	(1995) Movie Name	Movie Name
+year	1776.1979.EXTENDED.720p.BluRay.X264-AMIABLE		1979
+year	Movie Name FRENCH BluRay 720p 2016 kjhlj		2016
+year	Der.Movie.German.Bluray.FuckYou.Pso.Why.cant.you.follow.scene.rules.1998		1998
+year	Movie Name (1897) [DVD].mp4		1897
+year	World Movie Z Movie [2023]		2023

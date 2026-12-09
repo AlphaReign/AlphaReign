@@ -1,0 +1,106 @@
+name: Feedback
+description: Something went wrong, something is missing, or something could be better.
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. Short answers are fine. The more we know about what you ran and what you did, the sooner we can do something with it.
+
+        Before you send: take API keys, passwords and addresses you want to keep to yourself out of anything you paste.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of feedback is this?
+      options:
+        - Something does not work
+        - Something is missing
+        - Something is confusing or could be better
+        - A question
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, or what would you like?
+      description: In your own words. For a problem, say what you saw, with the exact message if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: doing
+    attributes:
+      label: What were you doing?
+      description: The steps that led to it, so that we can do the same. Which page, which button, which title.
+      placeholder: |
+        1. Opened Discover and searched for …
+        2. Pressed Request
+        3. …
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect instead?
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "On Home, the System cards show it: the version and the build, such as 0.1.0 build b87bb4b. Or run `alphareign --version`."
+      placeholder: 0.1.0 build b87bb4b
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How do you run AlphaReign?
+      options:
+        - Docker, the image from ghcr.io
+        - Docker, an image I built
+        - The program from a release
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: The operating system and the processor type of the machine it runs on. A NAS model counts too.
+      placeholder: Debian 13 on x86-64, macOS on Apple silicon, Synology DS923+ …
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part is it about?
+      description: Choose all that fit.
+      multiple: true
+      options:
+        - Installing, updating, start-up
+        - The first-run guide
+        - Discover and requests
+        - Library and title pages
+        - Indexers and search
+        - Choice of release, quality
+        - Usenet downloads
+        - Torrent downloads
+        - Import, file names
+        - Just-in-time, deleting after watching
+        - Plex
+        - Jellyfin
+        - Import from Sonarr, Radarr or Shoko
+        - Anime, AniDB
+        - Music
+        - Subtitles
+        - Users and sign-in
+        - Notifications
+        - Settings
+        - The API
+        - The website and the documentation
+        - Something else
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: "For a problem, the lines from around the time it happened help most. The logs are in `logs/` in the data folder, one file a day; with Docker, `docker logs alphareign` shows the same. Start AlphaReign with `--log-level debug` (or `AR_LOG_LEVEL=debug`) for more."
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: A screenshot, the release name it was about, what you tried already.

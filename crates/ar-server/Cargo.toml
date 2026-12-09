@@ -1,0 +1,38 @@
+[package]
+name = "ar-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2 = "0.6.0"
+ar-anidb = { version = "0.1.0", path = "../ar-anidb" }
+ar-cardigann = { version = "0.1.0", path = "../ar-cardigann" }
+ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
+ar-db = { version = "0.1.0", path = "../ar-db" }
+ar-indexers = { version = "0.1.0", path = "../ar-indexers" }
+ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
+ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
+ar-mediaservers = { version = "0.1.0", path = "../ar-mediaservers" }
+ar-sources = { version = "0.1.0", path = "../ar-sources" }
+ar-subtitles = { version = "0.1.0", path = "../ar-subtitles" }
+ar-torrent = { version = "0.1.0", path = "../ar-torrent" }
+ar-usenet = { version = "0.1.0", path = "../ar-usenet" }
+axum = "0.8.9"
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+fs4 = "1.1.0"
+futures-util = "0.3.34"
+hex = "0.4.3"
+mime_guess = "2.0.5"
+rand = "0.10.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rust-embed = "8.14.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "net"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tower-http = { version = "0.7.1", features = ["trace", "compression-gzip"] }
+tracing = "0.1.44"

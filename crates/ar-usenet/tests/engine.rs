@@ -1,0 +1,241 @@
+//! A whole download run: NZB from an indexer address, articles from a fake news server.
+
+use std::net::SocketAddr;
+
+use ar_db::rusqlite::params;
+use ar_db::{Db, Settings, now};
+use ar_usenet::fake::{FakeServer, nzb_document};
+use ar_usenet::{Outcome, ServerInput, Usenet, UsenetError};
+use axum::Router;
+use axum::routing::get;
+use serde_json::json;
+
+fn data(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
+}
+
+struct World {
+    db: Db,
+    usenet: Usenet,
+    data_dir: std::path::PathBuf,
+}
+
+/// Serve `nzb` over HTTP, register the news server at `news`, and queue one download. Returns its id.
+async fn world(nzb: String, news: SocketAddr) -> (World, i64) {
+    let app = Router::new().route(
+        "/get.nzb",
+        get(move || {
+            let nzb = nzb.clone();
+            async move { nzb }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let url = format!("http://{}/get.nzb?apikey=secret-key", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let db = Db::open_temp().unwrap();
+    let data_dir = db.path().parent().unwrap().to_path_buf();
+    let settings = Settings::load(db.clone()).unwrap();
+    settings.set("storage.min_free_gb", json!(0)).unwrap();
+    let usenet = Usenet::new(db.clone(), settings, &data_dir);
+    let saved = usenet
+        .save_server(
+            None,
+            &ServerInput {
+                name: "Fake".into(),
+                host: news.ip().to_string(),
+                port: news.port(),
+                tls: false,
+                username: String::new(),
+                password: Some("pw".into()),
+                connections: 3,
+                priority: 0,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    assert!(saved.has_password);
+
+    let download = {
+        let conn = db.write();
+        conn.execute("INSERT INTO quality_profile (name, qualities, created_at) VALUES ('t', '[]', 1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO title (kind, name, sort_name, added_at) VALUES ('movie', 'Heat', 'heat', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (1, 'movie', 'downloading', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at) VALUES (1, 'usenet', 'Heat.1995.1080p.BluRay.x264-GRP', 'g', ?1, ?2)",
+            params![url, now()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO download (item_id, release_id, protocol, name, state, created_at) VALUES (1, 1, 'usenet', 'Heat.1995.1080p.BluRay.x264-GRP', 'queued', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    (World { db, usenet, data_dir }, download)
+}
+
+impl World {
+    fn state(&self, id: i64) -> (String, Option<String>) {
+        self.db
+            .read()
+            .unwrap()
+            .query_row("SELECT state, error FROM download WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_complete_post_ends_ready_to_import() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.1995.1080p.BluRay.x264-GRP.mkv", &data(300_000, 1), 25_000);
+    let index = fake.post("heat.par2", &data(500, 2), 25_000);
+    let volume = fake.post("heat.vol00+10.par2", &data(40_000, 3), 25_000);
+    let (fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry, &index.nzb_entry, &volume.nzb_entry], None), news).await;
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+    assert!(folder.starts_with(w.data_dir.join("downloads/usenet")));
+    assert_eq!(std::fs::read(folder.join(&movie.name)).unwrap(), movie.data);
+    assert!(!folder.join("heat.par2").exists(), "par2 files are removed when they are not needed");
+    assert!(!folder.join("heat.vol00+10.par2").exists(), "recovery volumes are not even downloaded");
+    assert_eq!(fake.bodies_served.load(std::sync::atomic::Ordering::SeqCst), 12 + 1);
+
+    assert_eq!(w.state(id).0, "importing");
+    let listed = &w.usenet.downloads(10).unwrap()[0];
+    assert_eq!((listed.title_name.as_str(), listed.state.as_str()), ("Heat", "importing"));
+    assert!(listed.total_bytes > 300_000 && listed.done_bytes >= 300_000);
+
+    // Running it again does nothing: it is no longer queued.
+    assert_eq!(w.usenet.run(id).await.unwrap(), Outcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_with_lost_articles_and_no_par2_fails_with_a_reason_and_leaves_nothing_behind() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.mkv", &data(200_000, 1), 20_000);
+    fake.articles.remove(&movie.message_ids[3]);
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert!(reason.contains("1 of 10 articles are missing or damaged"), "{reason}");
+    assert!(!reason.contains("secret-key"));
+    let (state, error) = w.state(id);
+    assert_eq!(state, "failed");
+    assert_eq!(error.as_deref(), Some(reason.as_str()));
+    let left: Vec<_> = std::fs::read_dir(w.data_dir.join("downloads/usenet")).unwrap().collect();
+    assert!(left.is_empty(), "the failed download's folder is removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_on_the_server_and_a_bad_nzb_are_reported_plainly() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.mkv", &data(50_000, 1), 10_000);
+    fake.articles.clear();
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
+    let Outcome::Failed { reason } = w.usenet.run(id).await.unwrap() else { panic!() };
+    assert!(reason.contains("none of its articles are on the server"), "{reason}");
+
+    let (_fake, news) = FakeServer::default().start().await;
+    let (w, id) = world("<html>Sign in</html>".into(), news).await;
+    let Outcome::Failed { reason } = w.usenet.run(id).await.unwrap() else { panic!() };
+    assert!(reason.contains("NZB"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_a_waiting_download_and_server_rules() {
+    let (_fake, news) = FakeServer::default().start().await;
+    let (w, id) = world(nzb_document(&[], None), news).await;
+    assert_eq!(w.usenet.cancel_item(1).unwrap(), 1);
+    assert_eq!(w.state(id).0, "cancelled");
+    assert_eq!(w.usenet.run(id).await.unwrap(), Outcome::Cancelled);
+
+    let bad = |change: fn(&mut ServerInput)| {
+        let mut input = ServerInput {
+            name: "Other".into(),
+            host: "news.example.com".into(),
+            port: 563,
+            tls: true,
+            username: "u".into(),
+            password: None,
+            connections: 8,
+            priority: 0,
+            enabled: true,
+        };
+        change(&mut input);
+        w.usenet.save_server(None, &input)
+    };
+    assert!(matches!(bad(|i| i.host = "https://news.example.com/".into()), Err(UsenetError::Invalid(_))));
+    assert!(matches!(bad(|i| i.connections = 0), Err(UsenetError::Invalid(_))));
+    assert!(
+        matches!(bad(|i| i.name = "fake".into()), Err(UsenetError::Invalid(_))),
+        "names are unique whatever the case"
+    );
+    let other = bad(|_| {}).unwrap();
+    assert!(!other.has_password);
+
+    // Updating without a password keeps the saved one.
+    let first = w.usenet.servers().unwrap().into_iter().find(|s| s.name == "Fake").unwrap();
+    let kept = w
+        .usenet
+        .save_server(
+            Some(first.id),
+            &ServerInput {
+                name: "Fake".into(),
+                host: first.host.clone(),
+                port: first.port,
+                tls: false,
+                username: String::new(),
+                password: None,
+                connections: 5,
+                priority: 1,
+                enabled: false,
+            },
+        )
+        .unwrap();
+    assert!(kept.has_password && !kept.enabled && kept.connections == 5);
+    w.usenet.delete_server(other.id).unwrap();
+    assert!(matches!(w.usenet.delete_server(other.id), Err(UsenetError::NotFound(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_be_reached_leaves_the_download_waiting() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.mkv", &data(50_000, 1), 10_000);
+    // Nothing listens at this address: the fault is the server's, not the release's.
+    let closed = {
+        let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        listener.local_addr().unwrap()
+    };
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), closed).await;
+    let Outcome::Waiting { reason } = w.usenet.run(id).await.unwrap() else { panic!("expected a wait") };
+    assert!(reason.contains("no Usenet server could be reached"), "{reason}");
+    let state: String =
+        w.db.read().unwrap().query_row("SELECT state FROM download WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    assert_eq!(state, "queued");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_post_that_cannot_be_repaired_stops_at_the_first_lost_article() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.mkv", &data(2_000_000, 1), 100_000);
+    fake.articles.remove(&movie.message_ids[0]);
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert!(reason.contains("nothing to repair it with"), "{reason}");
+}

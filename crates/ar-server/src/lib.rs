@@ -1,0 +1,222 @@
+//! AlphaReign's HTTP server: the JSON API under `/api/v1`, a live update stream, and
+//! the bundled front end.
+
+mod anidb_routes;
+pub mod auth;
+mod catalog_routes;
+pub mod download_routes;
+pub mod error;
+mod import_routes;
+mod indexer_routes;
+pub mod login_guard;
+mod media_server_routes;
+mod notice_routes;
+pub mod notify;
+mod request_routes;
+mod routes;
+mod user_routes;
+mod web;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ar_catalog::Catalog;
+use ar_db::{Db, Settings};
+use ar_indexers::Indexers;
+use ar_jobs::Jobs;
+use ar_lifecycle::Lifecycle;
+use ar_mediaservers::MediaServers;
+use ar_torrent::Torrents;
+use ar_usenet::Usenet;
+use axum::Router;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+use tower_http::compression::CompressionLayer;
+use tower_http::trace::TraceLayer;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const COMMIT: &str = env!("AR_COMMIT");
+
+/// Shared state for every request handler.
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub settings: Settings,
+    pub jobs: Jobs,
+    pub catalog: Catalog,
+    pub lifecycle: Lifecycle,
+    pub indexers: Indexers,
+    pub usenet: Usenet,
+    pub torrents: Torrents,
+    pub subtitles: ar_subtitles::Subtitles,
+    pub anidb: ar_anidb::AniDb,
+    /// The names of every anime at AniDB, to search by name.
+    pub anidb_titles: ar_anidb::titles::TitleIndex,
+    pub media_servers: MediaServers,
+    /// Saved Sonarr, Radarr and Shoko connections to import from.
+    pub import_sources: ar_sources::Connections,
+    pub data_dir: Arc<PathBuf>,
+    pub started: Instant,
+    /// Wrong sign-ins, counted to slow down guessing.
+    pub login_guard: login_guard::LoginGuard,
+    /// Messages pushed to every connected browser.
+    pub events: broadcast::Sender<Value>,
+}
+
+impl AppState {
+    /// `media_dir`, when given at start, holds the library folders and the downloads. Without
+    /// it they are in the folder set in the app, else in `default_media_dir`.
+    pub fn new(
+        db: Db,
+        settings: Settings,
+        jobs: Jobs,
+        data_dir: PathBuf,
+        media_dir: Option<PathBuf>,
+        default_media_dir: PathBuf,
+    ) -> Self {
+        let (events, _) = broadcast::channel(512);
+        let downloads = default_media_dir.join("downloads");
+        let mut catalog =
+            Catalog::new(db.clone(), settings.clone(), &data_dir).with_default_libraries_root(default_media_dir);
+        if let Some(media) = &media_dir {
+            catalog = catalog.with_libraries_root(media.clone());
+        }
+        let lifecycle = Lifecycle::new(db.clone(), settings.clone(), jobs.clone(), catalog.clone());
+        let indexers = Indexers::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone())
+            .with_definitions(ar_cardigann::Store::new(&data_dir.join("definitions")));
+        let anidb = ar_anidb::AniDb::new(settings.clone());
+        let subtitles = ar_subtitles::Subtitles::new(db.clone(), settings.clone(), catalog.clone());
+        let mut torrents = Torrents::new(db.clone(), settings.clone(), &data_dir)
+            .with_default_downloads_root(downloads.join("torrents"));
+        if let Some(media) = &media_dir {
+            torrents = torrents.with_downloads_root(media.join("downloads").join("torrents"));
+        }
+        let mut usenet =
+            Usenet::new(db.clone(), settings.clone(), &data_dir).with_default_downloads_root(downloads.join("usenet"));
+        if let Some(media) = &media_dir {
+            usenet = usenet.with_downloads_root(media.join("downloads").join("usenet"));
+        }
+        let media_servers = MediaServers::new(db.clone(), lifecycle.clone());
+        let import_sources = ar_sources::Connections::new(db.clone());
+        Self {
+            db,
+            settings,
+            jobs,
+            catalog,
+            lifecycle,
+            indexers,
+            usenet,
+            torrents,
+            subtitles,
+            anidb,
+            anidb_titles: ar_anidb::titles::TitleIndex::new(&data_dir.join("cache")),
+            media_servers,
+            import_sources,
+            data_dir: Arc::new(data_dir),
+            started: Instant::now(),
+            login_guard: Default::default(),
+            events,
+        }
+    }
+
+    /// `usenet` or `torrent`: which downloader a download belongs to.
+    pub fn protocol_of(&self, download_id: i64) -> Result<String, ar_db::DbError> {
+        use ar_db::rusqlite::OptionalExtension;
+        let protocol: Option<String> = self
+            .db
+            .read()?
+            .query_row("SELECT protocol FROM download WHERE id = ?1", [download_id], |r| r.get(0))
+            .optional()
+            .map_err(ar_db::DbError::from)?;
+        Ok(protocol.unwrap_or_else(|| "usenet".into()))
+    }
+
+    /// Where libraries and downloads live now.
+    pub fn media_dir(&self) -> PathBuf {
+        self.catalog.libraries_root()
+    }
+
+    /// Send a message to every connected browser. `kind` names what changed.
+    pub fn publish(&self, kind: &str, data: Value) {
+        let _ = self.events.send(json!({"type": kind, "data": data}));
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .nest("/api/v1", routes::api(state.clone()))
+        .fallback(web::serve)
+        .layer(CompressionLayer::new())
+        // A request that fails is told to the person who made it. In the log it is a warning:
+        // a server that does not answer a connection test is not a fault of AlphaReign.
+        .layer(
+            TraceLayer::new_for_http()
+                .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN)),
+        )
+        .with_state(state)
+}
+
+/// Forward job state changes to the browser event stream.
+fn forward_job_events(state: &AppState) {
+    let mut jobs = state.jobs.subscribe();
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            match jobs.recv().await {
+                Ok(event) => state.publish("job", serde_json::to_value(event).unwrap_or(Value::Null)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Forward download progress and state changes to the browser event stream.
+fn forward_download_events(state: &AppState) {
+    forward_events(state, state.usenet.subscribe());
+    forward_events(state, state.torrents.subscribe());
+}
+
+fn forward_events(state: &AppState, mut downloads: broadcast::Receiver<Value>) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            match downloads.recv().await {
+                Ok(event) => {
+                    // A state change also changes what the title pages show.
+                    if event.get("state").is_some() {
+                        state.publish("titles", json!({}));
+                    }
+                    state.publish("downloads", event);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Listen on `addr` until `shutdown` turns true.
+pub async fn serve(state: AppState, addr: SocketAddr, mut shutdown: watch::Receiver<bool>) -> std::io::Result<()> {
+    forward_job_events(&state);
+    forward_download_events(&state);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?;
+    tracing::info!("AlphaReign {VERSION} ({COMMIT}) listening on http://{local}");
+    // 0.0.0.0 is every address of this machine, and not one a browser can open.
+    if local.ip().is_unspecified() || local.ip().is_loopback() {
+        tracing::info!("open http://localhost:{} in a browser on this computer", local.port());
+    }
+    // The address of each caller is passed on, for the count of wrong sign-ins.
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(async move {
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+}

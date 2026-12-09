@@ -1,0 +1,201 @@
+//! Downloading posts from fake news servers.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ar_usenet::fake::{FakeServer, nzb_document};
+use ar_usenet::fetch::fetch;
+use ar_usenet::nntp::{self, NntpError, Server};
+use ar_usenet::{UsenetError, nzb};
+use tokio::sync::watch;
+
+fn data(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(97).wrapping_add(seed).wrapping_add((i / 251) as u8)).collect()
+}
+
+fn server(addr: std::net::SocketAddr, priority: i64) -> Server {
+    Server {
+        id: priority + 1,
+        name: format!("fake{priority}"),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        tls: false,
+        username: String::new(),
+        password: String::new(),
+        connections: 4,
+        priority,
+    }
+}
+
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "alphareign-fetch-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_of_several_files_arrives_intact() {
+    let mut fake = FakeServer::default();
+    let a = fake.post("movie.part1.rar", &data(250_000, 1), 30_000);
+    let b = fake.post("movie.part2.rar", &data(101_234, 2), 30_000);
+    let c = fake.post("tiny.nfo", &data(10, 3), 30_000);
+    let (fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&a.nzb_entry, &b.nzb_entry, &c.nzb_entry], None)).unwrap();
+
+    let dir = folder("intact");
+    let progress = AtomicU64::new(0);
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch(&nzb.files, &[server(addr, 0)], &dir, &progress, cancel).await.unwrap();
+
+    assert!(report.is_complete(), "{report:?}");
+    for posted in [&a, &b, &c] {
+        assert_eq!(std::fs::read(dir.join(&posted.name)).unwrap(), posted.data, "{}", posted.name);
+    }
+    assert_eq!(report.total_articles(), 9 + 4 + 1);
+    assert_eq!(fake.bodies_served.load(Ordering::SeqCst), 14);
+    assert!(fake.connections_opened.load(Ordering::SeqCst) <= 4, "no more connections than the server allows");
+    assert!(progress.load(Ordering::SeqCst) >= 351_244);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_server_fills_in_what_the_first_one_lacks() {
+    let mut primary = FakeServer::default();
+    let mut backup = FakeServer::default();
+    let posted = primary.post("film.mkv", &data(200_000, 9), 20_000);
+    backup.post("film.mkv", &data(200_000, 9), 20_000);
+    // The primary server lost articles 3 and 7.
+    primary.articles.remove(&posted.message_ids[2]);
+    primary.articles.remove(&posted.message_ids[6]);
+    let (primary, primary_addr) = primary.start().await;
+    let (backup, backup_addr) = backup.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+
+    let dir = folder("backup");
+    let (_stop, cancel) = watch::channel(false);
+    let report =
+        fetch(&nzb.files, &[server(backup_addr, 1), server(primary_addr, 0)], &dir, &AtomicU64::new(0), cancel)
+            .await
+            .unwrap();
+
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), posted.data);
+    assert_eq!(primary.bodies_served.load(Ordering::SeqCst), 8);
+    assert_eq!(backup.bodies_served.load(Ordering::SeqCst), 2, "the backup is asked only for what is missing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_articles_are_counted_when_no_server_has_them() {
+    let mut fake = FakeServer::default();
+    let posted = fake.post("film.mkv", &data(100_000, 4), 10_000);
+    fake.articles.remove(&posted.message_ids[4]);
+    let (_fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+
+    let dir = folder("missing");
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch(&nzb.files, &[server(addr, 0)], &dir, &AtomicU64::new(0), cancel).await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!((report.files[0].missing, report.files[0].damaged, report.bad_articles()), (1, 0, 1));
+    // The rest of the file is in place around the hole.
+    let on_disk = std::fs::read(dir.join("film.mkv")).unwrap();
+    assert_eq!(on_disk.len(), 100_000);
+    assert_eq!(on_disk[..40_000], posted.data[..40_000]);
+    assert_eq!(on_disk[50_000..], posted.data[50_000..]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_in_is_checked() {
+    let mut fake = FakeServer { login: Some(("ana".into(), "pw".into())), ..Default::default() };
+    let posted = fake.post("a.bin", &data(5_000, 5), 5_000);
+    let (_fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+
+    let mut wrong = server(addr, 0);
+    wrong.username = "ana".into();
+    wrong.password = "nope".into();
+    assert!(matches!(nntp::test(&wrong).await, Err(NntpError::BadLogin)));
+
+    // With a wrong password nothing arrives and the report says why.
+    let dir = folder("login");
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch(&nzb.files, &[wrong.clone()], &dir, &AtomicU64::new(0), cancel).await.unwrap();
+    assert_eq!(report.files[0].missing, 1);
+    assert!(report.server_errors[0].contains("user name or password"), "{:?}", report.server_errors);
+
+    let mut right = wrong;
+    right.password = "pw".into();
+    nntp::test(&right).await.unwrap();
+    let dir = folder("login-ok");
+    let (_stop, cancel) = watch::channel(false);
+    assert!(fetch(&nzb.files, &[right], &dir, &AtomicU64::new(0), cancel).await.unwrap().is_complete());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_server_and_cancel() {
+    let mut fake = FakeServer::default();
+    let posted = fake.post("a.bin", &data(50_000, 6), 1_000);
+    let (_fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+    let dir = folder("cancel");
+
+    let (_stop, cancel) = watch::channel(false);
+    assert!(matches!(fetch(&nzb.files, &[], &dir, &AtomicU64::new(0), cancel).await, Err(UsenetError::NoServer)));
+
+    let (stop, cancel) = watch::channel(false);
+    stop.send(true).unwrap();
+    assert!(matches!(
+        fetch(&nzb.files, &[server(addr, 0)], &dir, &AtomicU64::new(0), cancel).await,
+        Err(UsenetError::Cancelled)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_off_download_goes_on_and_fetches_only_what_it_lacks() {
+    use ar_usenet::fetch::{can_resume, fetch_resumable};
+
+    let mut fake = FakeServer::default();
+    let posted = fake.post("movie.mkv", &data(100_000, 7), 10_000);
+    let other = fake.post("movie.nfo", &data(500, 8), 10_000);
+    let (fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry, &other.nzb_entry], None)).unwrap();
+    let dir = folder("resume");
+    assert!(!can_resume(&nzb.files, &dir));
+
+    // What a run that was cut off left behind: the file at its full size with the first six
+    // of its ten parts in place, and the note that says so.
+    let mut half = vec![0u8; 100_000];
+    half[..60_000].copy_from_slice(&posted.data[..60_000]);
+    std::fs::write(dir.join("movie.mkv"), &half).unwrap();
+    let note = serde_json::json!({
+        "signature": format!("2:11:{}", posted.message_ids[0]),
+        "files": [{"file": "movie.mkv", "name": "movie.mkv"}, null],
+        "done": [[0, 0], [0, 1], [0, 2], [0, 3], [0, 4], [0, 5]],
+    });
+    std::fs::write(dir.join(".alphareign-progress.json"), note.to_string()).unwrap();
+    assert!(can_resume(&nzb.files, &dir));
+
+    let progress = AtomicU64::new(0);
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch_resumable(&nzb.files, &[server(addr, 0)], &dir, &progress, cancel).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(std::fs::read(dir.join("movie.mkv")).unwrap(), posted.data);
+    assert_eq!(std::fs::read(dir.join("movie.nfo")).unwrap(), other.data);
+    // Four parts of the movie and the one of the note file were fetched; the six on disk were not.
+    assert_eq!(fake.bodies_served.load(Ordering::SeqCst), 5);
+    // Progress counts the whole post, also what was there already.
+    assert!(progress.load(Ordering::SeqCst) >= 100_000);
+    // A finished download leaves no note behind.
+    assert!(!dir.join(".alphareign-progress.json").exists());
+
+    // A note of another post is not used.
+    let dir = folder("resume-other");
+    std::fs::write(
+        dir.join(".alphareign-progress.json"),
+        serde_json::json!({"signature": "9:9:x", "files": [], "done": []}).to_string(),
+    )
+    .unwrap();
+    assert!(!can_resume(&nzb.files, &dir));
+}

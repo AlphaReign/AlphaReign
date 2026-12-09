@@ -1,0 +1,666 @@
+//! Importing a finished download into a library.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use ar_catalog::Catalog;
+use ar_db::rusqlite::params;
+use ar_db::{Db, Settings, now};
+use ar_import::{ImportError, Importer};
+use ar_jobs::Jobs;
+use ar_lifecycle::{ItemState, Lifecycle};
+
+struct World {
+    db: Db,
+    jobs: Jobs,
+    catalog: Catalog,
+    lifecycle: Lifecycle,
+    importer: Importer,
+    data_dir: PathBuf,
+    download: i64,
+    folder: PathBuf,
+}
+
+/// A sparse file: the size counts, the content does not.
+fn file(path: &Path, bytes: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    File::create(path).unwrap().set_len(bytes).unwrap();
+}
+
+const MB: u64 = 1024 * 1024;
+
+thread_local! {
+    /// The address of a stand-in for MusicBrainz, for the test that needs one.
+    static MUSICBRAINZ: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A stand-in for MusicBrainz that says every album has one edition of `tracks` tracks.
+fn musicbrainz_with(tracks: usize) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = format!(r#"{{"releases":[{{"media":[{{"track-count":{tracks}}}]}}]}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+fn world(title: &str, release: &str) -> World {
+    let db = Db::open_temp().unwrap();
+    let data_dir = db.path().parent().unwrap().to_path_buf();
+    let settings = Settings::load(db.clone()).unwrap();
+    let jobs = Jobs::new(db.clone(), 1);
+    // MusicBrainz is asked how many tracks an album has. Tests never go out on the internet:
+    // nothing listens at this address unless a test puts a stand-in there.
+    let music = MUSICBRAINZ.with(|address| address.borrow().clone()).unwrap_or_else(|| "http://127.0.0.1:1".into());
+    let catalog = Catalog::new(db.clone(), settings.clone(), &data_dir)
+        .with_musicbrainz(ar_catalog::musicbrainz::MusicBrainz::with_base(&music, std::time::Duration::ZERO));
+    let lifecycle = Lifecycle::new(db.clone(), settings, jobs.clone(), catalog.clone());
+    let importer = Importer::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone());
+    let library = catalog.create_library("Movies", "movie", "keep", 1).unwrap().id;
+    let download = {
+        let conn = db.write();
+        conn.execute("INSERT INTO user (username, role, created_at) VALUES ('ana', 'user', 1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('movie', ?1, ?2, ?2, 1995, ?3)",
+            params![library, title, now()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO item (title_id, kind, state_changed_at) VALUES (1, 'movie', ?1)", [now()]).unwrap();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, folder, created_at) VALUES (1, 'usenet', ?1, 'importing', '1-x', ?2)",
+            params![release, now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    lifecycle.request_title(1, false, 1).unwrap();
+    lifecycle.transition(1, ItemState::Downloading, None).unwrap();
+    let folder = data_dir.join("downloads/usenet/1-x");
+    std::fs::create_dir_all(&folder).unwrap();
+    World { db, jobs, catalog, lifecycle, importer, data_dir, download, folder }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_movie_is_named_moved_and_recorded() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("abc123/heat.1080p-grp.mkv"), 900 * MB);
+    file(&w.folder.join("abc123/sample/heat-sample.mkv"), 20 * MB);
+    file(&w.folder.join("abc123/heat.nfo"), 1024);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Heat (1995)/Heat (1995) Bluray-1080p.mkv");
+    assert_eq!((imported.size_bytes, imported.quality.as_deref()), (900 * MB, Some("Bluray-1080p")));
+
+    let on_disk = w.data_dir.join("libraries/Movies").join(&imported.path);
+    assert_eq!(std::fs::metadata(&on_disk).unwrap().len(), 900 * MB);
+    assert!(!w.folder.exists(), "the download folder, sample and all, is removed");
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
+
+    let title = w.catalog.title(1).unwrap();
+    assert_eq!(title.files.len(), 1);
+    assert_eq!(title.files[0].release_name.as_deref(), Some("Heat.1995.1080p.BluRay.x264-GRP"));
+    let state: String =
+        w.db.read().unwrap().query_row("SELECT state FROM download WHERE id = ?1", [w.download], |r| r.get(0)).unwrap();
+    assert_eq!(state, "imported");
+    assert!(w.jobs.list(20).unwrap().iter().any(|j| j.kind == "library_changed"));
+    assert_eq!(w.lifecycle.history(1).unwrap()[0].kind, "imported");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_with_only_a_sample_or_no_video_is_unusable() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("heat-sample.mkv"), 30 * MB);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(matches!(&error, ImportError::Unusable(m) if m.contains("sample")), "{error}");
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::Downloading, "the caller decides what happens next");
+
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("setup.exe"), 900 * MB);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(matches!(&error, ImportError::Unusable(m) if m.contains("no video")), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_with_awkward_characters_and_an_unreadable_release_name() {
+    let w = world("Mission: Impossible", "some obfuscated name");
+    file(&w.folder.join("a1b2c3.mp4"), 700 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Mission- Impossible (1995)/Mission- Impossible (1995).mp4");
+    assert_eq!(imported.quality, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_item_is_not_imported() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("heat.mkv"), 900 * MB);
+    w.lifecycle.cancel_request(1, false, 1).unwrap();
+    assert!(w.importer.import_download(w.download, &w.folder).await.is_err());
+    assert!(!w.folder.exists());
+    assert!(std::fs::read_dir(w.data_dir.join("libraries/Movies")).unwrap().next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_chosen_by_hand_is_imported_whatever_the_item_stands_at() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("heat.mkv"), 900 * MB);
+    // A search gave up on the item in between; the person's choice still counts.
+    w.db.write().execute("UPDATE item SET state = 'unavailable' WHERE id = 1", []).unwrap();
+    w.db.write().execute("UPDATE download SET by_hand = 1 WHERE id = ?1", [w.download]).unwrap();
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_goes_into_its_season_folder() {
+    let w = world("Heat", "Dark.S01E02.1080p.WEB.H264-GRP");
+    let series_library = w.catalog.create_library("Shows", "series", "keep", 1).unwrap().id;
+    // Turn the fixture's item into episode 2 of season 1 of a series.
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Dark', year = 2017, library_id = ?1 WHERE id = 1",
+            [series_library],
+        )
+        .unwrap();
+        conn.execute("UPDATE item SET kind = 'episode', season_number = 1, episode_number = 2, name = 'Lies: Part 2?' WHERE id = 1", []).unwrap();
+    }
+    // An episode can be far smaller than a movie.
+    file(&w.folder.join("dark.s01e02.mkv"), 40 * MB);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E02 - Lies- Part 2 WEB-1080p.mkv");
+    assert!(w.data_dir.join("libraries/Shows").join(&imported.path).is_file());
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_without_season_folders_keeps_episodes_in_the_series_folder() {
+    let w = world("Heat", "Dark.S01E02.1080p.WEB.H264-GRP");
+    let library = w.catalog.create_library("Flat", "anime", "keep", 1).unwrap().id;
+    w.catalog.set_season_folders(library, false).unwrap();
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Dark', year = 2017, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = 1, episode_number = 2, name = 'Lies' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    file(&w.folder.join("dark.s01e02.mkv"), 40 * MB);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Dark (2017) - S01E02 - Lies WEB-1080p.mkv");
+    assert!(w.data_dir.join("libraries/Flat").join(&imported.path).is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_replaces_the_file_that_was_on_disk() {
+    let w = world("Heat", "Heat.1995.720p.WEB-DL.x264-OLD");
+    file(&w.folder.join("heat.mkv"), 300 * MB);
+    let first = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(first.path, "Heat (1995)/Heat (1995) WEB-720p.mkv");
+    let library = w.data_dir.join("libraries/Movies");
+
+    // A better release arrives as an upgrade while the item is on disk.
+    let upgrade = {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, folder, created_at, is_upgrade)
+             VALUES (1, 'usenet', 'Heat.1995.1080p.BluRay.x264-NEW', 'importing', '2-y', ?1, 1)",
+            [now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let folder = w.data_dir.join("downloads/usenet/2-y");
+    file(&folder.join("heat.1080p.mkv"), 900 * MB);
+    let second = w.importer.import_download(upgrade, &folder).await.unwrap();
+
+    assert_eq!(second.path, "Heat (1995)/Heat (1995) Bluray-1080p.mkv");
+    assert!(library.join(&second.path).is_file());
+    assert!(!library.join(&first.path).exists(), "the old file is removed");
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
+    let title = w.catalog.title(1).unwrap();
+    let live: Vec<_> = title.files.iter().filter(|f| f.deleted_at.is_none()).collect();
+    assert_eq!((live.len(), live[0].quality.as_deref()), (1, Some("Bluray-1080p")));
+    assert_eq!(w.lifecycle.history(1).unwrap()[0].message, "Upgraded to Heat (1995) Bluray-1080p.mkv");
+
+    // A normal download for an item that is already on disk is still refused.
+    let stray = {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, folder, created_at) VALUES (1, 'usenet', 'Heat.1995.720p.HDTV-X', 'importing', '3-z', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let folder = w.data_dir.join("downloads/usenet/3-z");
+    file(&folder.join("heat.mkv"), 300 * MB);
+    assert!(w.importer.import_download(stray, &folder).await.is_err());
+}
+
+/// Turn the fixture into season 1 of a series with episodes 1 to 5; the download is for episode 1.
+/// Episode 4 is on disk already and episode 5 was watched and deleted.
+fn make_series(w: &World) -> i64 {
+    let library = w.catalog.create_library("Shows", "series", "keep", 1).unwrap().id;
+    let conn = w.db.write();
+    conn.execute(
+        "UPDATE title SET kind = 'series', name = 'Dark', year = 2017, library_id = ?1 WHERE id = 1",
+        [library],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE item SET kind = 'episode', season_number = 1, episode_number = 1, name = 'Secrets' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    for (number, state) in [(2, "wanted"), (3, "not_on_disk"), (4, "on_disk"), (5, "deleted")] {
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at)
+             VALUES (1, 'episode', 1, ?1, ?2, ?3)",
+            params![number, state, now()],
+        )
+        .unwrap();
+    }
+    library
+}
+
+fn state_of(w: &World, episode: i64) -> String {
+    w.db.read()
+        .unwrap()
+        .query_row("SELECT state FROM item WHERE title_id = 1 AND episode_number = ?1", [episode], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_season_pack_puts_each_episode_that_has_no_file_on_disk() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    for number in 1..=5 {
+        file(&w.folder.join(format!("Dark.S01.1080p.WEB.H264-GRP/dark.s01e0{number}.1080p.web.h264-grp.mkv")), 40 * MB);
+    }
+    // A file of another season and a sample do not belong.
+    file(&w.folder.join("dark.s02e01.mkv"), 40 * MB);
+    file(&w.folder.join("sample-dark.s01e01.mkv"), 40 * MB);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E01 - Secrets WEB-1080p.mkv");
+    let season = w.data_dir.join("libraries/Shows/Dark (2017)/Season 01");
+    let mut files: Vec<String> =
+        std::fs::read_dir(&season).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "Dark (2017) - S01E01 - Secrets WEB-1080p.mkv",
+            "Dark (2017) - S01E02 WEB-1080p.mkv",
+            "Dark (2017) - S01E03 WEB-1080p.mkv"
+        ]
+    );
+    // Episodes 1 to 3 are on disk; 4 kept its own file and 5 stays deleted.
+    assert_eq!([1, 2, 3, 4, 5].map(|n| state_of(&w, n)), ["on_disk", "on_disk", "on_disk", "on_disk", "deleted"]);
+    assert!(!w.folder.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_without_the_episode_it_was_taken_for_is_unusable() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    file(&w.folder.join("dark.s01e02.mkv"), 40 * MB);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(matches!(&error, ImportError::Unusable(why) if why.contains("episode 1")), "{error}");
+    assert_eq!(state_of(&w, 2), "wanted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_two_episodes_is_recorded_for_both() {
+    let w = world("Heat", "Dark.S01E01E02.1080p.WEB.H264-GRP");
+    make_series(&w);
+    file(&w.folder.join("dark.s01e01e02.1080p.web.mkv"), 80 * MB);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E01-E02 WEB-1080p.mkv");
+    assert_eq!([1, 2].map(|n| state_of(&w, n)), ["on_disk", "on_disk"]);
+    let rows: i64 = w
+        .db
+        .read()
+        .unwrap()
+        .query_row("SELECT count(*) FROM media_file WHERE path = ?1 AND deleted_at IS NULL", [&imported.path], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subtitles_in_the_download_go_beside_the_movie_and_leave_with_it() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("heat.1080p-grp.mkv"), 900 * MB);
+    file(&w.folder.join("heat.1080p-grp.en.srt"), 2048);
+    file(&w.folder.join("heat.1080p-grp.srt"), 2048);
+    file(&w.folder.join("Subs/2_French.srt"), 2048);
+    file(&w.folder.join("heat.nfo"), 1024);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let folder = w.data_dir.join("libraries/Movies/Heat (1995)");
+    let mut files: Vec<String> =
+        std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "Heat (1995) Bluray-1080p.2french.srt",
+            "Heat (1995) Bluray-1080p.en.srt",
+            "Heat (1995) Bluray-1080p.mkv",
+            "Heat (1995) Bluray-1080p.srt"
+        ]
+    );
+    // The catalogue knows which subtitle files belong to the video.
+    let video = w.data_dir.join("libraries/Movies").join(&imported.path);
+    assert_eq!(ar_catalog::subtitle_siblings(&video).len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_album_goes_into_the_artist_folder_with_its_tracks_and_cover() {
+    let w = world("Heat", "Daft.Punk-Discovery-CD-FLAC-2001-GRP");
+    let music = w.catalog.create_library("Music", "music", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'artist', name = 'Daft Punk', year = 1993, library_id = ?1 WHERE id = 1",
+            [music],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE item SET kind = 'album', name = 'Discovery', air_date = '2001-03-12', external_id = 'rg-1' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    for track in ["01-daft_punk-one_more_time.flac", "02-daft_punk-aerodynamic.flac"] {
+        file(&w.folder.join("Daft.Punk-Discovery-CD-FLAC-2001-GRP").join(track), 30 * MB);
+    }
+    file(&w.folder.join("Daft.Punk-Discovery-CD-FLAC-2001-GRP/cover.jpg"), 1024);
+    file(&w.folder.join("Daft.Punk-Discovery-CD-FLAC-2001-GRP/00-daft_punk-discovery.nfo"), 1024);
+
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Daft Punk/Discovery (2001)");
+    assert_eq!((imported.size_bytes, imported.quality.as_deref()), (60 * MB, Some("FLAC")));
+    let album = w.data_dir.join("libraries/Music/Daft Punk/Discovery (2001)");
+    let mut files: Vec<String> =
+        std::fs::read_dir(&album).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(files, ["01-daft_punk-one_more_time.flac", "02-daft_punk-aerodynamic.flac", "cover.jpg"]);
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
+    // Each track is a file of the album.
+    assert_eq!(w.catalog.title(1).unwrap().files.len(), 2);
+    assert!(!w.folder.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_album_with_tracks_missing_is_refused() {
+    // The album has 14 tracks at MusicBrainz; the download brings two.
+    MUSICBRAINZ.with(|address| *address.borrow_mut() = Some(musicbrainz_with(14)));
+    let w = world("Heat", "Daft.Punk-Discovery-CD-FLAC-2001-GRP");
+    MUSICBRAINZ.with(|address| *address.borrow_mut() = None);
+    let music = w.catalog.create_library("Music", "music", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute("UPDATE title SET kind = 'artist', name = 'Daft Punk', library_id = ?1 WHERE id = 1", [music])
+            .unwrap();
+        conn.execute("UPDATE item SET kind = 'album', name = 'Discovery', air_date = '2001-03-12', external_id = 'rg-1' WHERE id = 1", [])
+            .unwrap();
+    }
+    let release = w.folder.join("Daft.Punk-Discovery-CD-FLAC-2001-GRP");
+    for track in ["01-one_more_time.flac", "02-aerodynamic.flac"] {
+        file(&release.join(track), 30 * MB);
+    }
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(error.to_string().contains("2 sound files and the album has at least 14 tracks"), "{error}");
+
+    // One long file with a cue sheet is a whole album and is taken.
+    std::fs::remove_file(release.join("02-aerodynamic.flac")).unwrap();
+    file(&release.join("01-one_more_time.cue"), 1024);
+    assert!(w.importer.import_download(w.download, &w.folder).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_album_of_two_discs_keeps_every_track() {
+    let w = world("Heat", "Daft.Punk-Alive-2CD-FLAC-2007-GRP");
+    let music = w.catalog.create_library("Music", "music", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute("UPDATE title SET kind = 'artist', name = 'Daft Punk', library_id = ?1 WHERE id = 1", [music])
+            .unwrap();
+        conn.execute("UPDATE item SET kind = 'album', name = 'Alive', air_date = '2007-11-19' WHERE id = 1", [])
+            .unwrap();
+    }
+    let release = w.folder.join("Daft.Punk-Alive-2CD-FLAC-2007-GRP");
+    for disc in ["CD1", "CD2"] {
+        for track in ["01.flac", "02.flac"] {
+            file(&release.join(disc).join(track), 30 * MB);
+        }
+    }
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.size_bytes, 120 * MB);
+    let album = w.data_dir.join("libraries/Music/Daft Punk/Alive (2007)");
+    for kept in ["CD1/01.flac", "CD1/02.flac", "CD2/01.flac", "CD2/02.flac"] {
+        assert!(album.join(kept).is_file(), "{kept} is missing");
+    }
+    assert_eq!(w.catalog.title(1).unwrap().files.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anime_batch_is_split_by_the_number_from_the_first_episode() {
+    let w = world("Heat", "[Group] Frieren - 01-04 [BD 1080p]");
+    let library = w.catalog.create_library("Anime", "anime", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Frieren', year = 2023, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        // Season 1 has two episodes and season 2 goes on: its first episode is the third of the series.
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = 1, episode_number = 1, absolute_number = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for (season, episode, absolute) in [(1, 2, 2), (2, 1, 3), (2, 2, 4)] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, absolute_number, state, state_changed_at)
+                 VALUES (1, 'episode', ?1, ?2, ?3, 'not_on_disk', ?4)",
+                params![season, episode, absolute, now()],
+            )
+            .unwrap();
+        }
+    }
+    for number in 1..=4 {
+        file(&w.folder.join(format!("[Group] Frieren - 0{number} [BD 1080p][ABCD000{number}].mkv")), 40 * MB);
+    }
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert!(imported.path.starts_with("Frieren (2023)/Season 01/Frieren (2023) - S01E01"), "{}", imported.path);
+    let files = |season: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(w.data_dir.join("libraries/Anime/Frieren (2023)").join(season))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    // The third and fourth files of the batch are the first two episodes of season 2.
+    assert_eq!(files("Season 01").len(), 2);
+    assert!(files("Season 02")[0].contains("S02E01") && files("Season 02")[1].contains("S02E02"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_identified_by_its_content_is_put_on_its_episode() {
+    let w = world("Heat", "x");
+    let library = make_series(&w);
+    w.db.write().execute("INSERT INTO external_id (title_id, source, value) VALUES (1, 'tvdb', '777')", []).unwrap();
+    let root = w.data_dir.join("libraries/Shows");
+    file(&root.join("odd/[grp] 0123ABCD.mkv"), 40 * MB);
+    file(&root.join("odd/another.mkv"), 40 * MB);
+
+    // The series is found by its TVDB id, the episode by season and number.
+    let title = w
+        .importer
+        .place_identified(library, "odd/[grp] 0123ABCD.mkv", None, Some("777"), &[], Some(1), 3)
+        .await
+        .unwrap();
+    assert_eq!(title, 1);
+    assert_eq!(state_of(&w, 3), "on_disk");
+    // Counted from the first episode, number 2 is the second episode of the series.
+    w.importer.place_identified(library, "odd/another.mkv", Some(1), None, &[], None, 2).await.unwrap();
+    assert_eq!(state_of(&w, 2), "on_disk");
+    // An episode the series does not have is refused with words a person can act on.
+    let miss = w.importer.place_identified(library, "odd/another.mkv", Some(1), None, &[], Some(1), 40).await;
+    assert!(miss.unwrap_err().contains("no season 1 episode 40"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_through_a_music_library_finds_albums_that_are_there() {
+    let w = world("Heat", "x");
+    let music = w.catalog.create_library("Music", "music", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, added_at) VALUES ('artist', ?1, 'Daft Punk', 'daft punk', ?2)",
+            params![music, now()],
+        )
+        .unwrap();
+        let artist = conn.last_insert_rowid();
+        for (name, id) in [("Discovery", "rg-1"), ("Homework", "rg-2")] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, name, air_date, state_changed_at, external_id)
+                 VALUES (?1, 'album', ?2, '2001-03-12', ?3, ?4)",
+                params![artist, name, now(), id],
+            )
+            .unwrap();
+        }
+    }
+    let root = w.data_dir.join("libraries/Music");
+    file(&root.join("Daft Punk/Discovery (2001) [FLAC]/01 - One More Time.flac"), MB);
+    file(&root.join("Daft Punk/Discovery (2001) [FLAC]/02 - Aerodynamic.flac"), MB);
+    file(&root.join("Daft Punk/Discovery (2001) [FLAC]/cover.jpg"), MB);
+    file(&root.join("Daft Punk/Unknown Album/01 - Song.mp3"), MB);
+    file(&root.join("loose.mp3"), MB);
+
+    let report = w.importer.scan_library(music).await.unwrap();
+    assert_eq!((report.files, report.added, report.known), (4, 2, 0));
+    let state = |name: &str| -> String {
+        w.db.read().unwrap().query_row("SELECT state FROM item WHERE name = ?1", [name], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(state("Discovery"), "on_disk");
+    assert_eq!(state("Homework"), "not_on_disk");
+    let why: Vec<&str> = report.unmatched.iter().map(|(_, reason)| reason.as_str()).collect();
+    assert!(why.iter().any(|reason| reason.contains("no album “Unknown Album”")), "{why:?}");
+    assert!(why.iter().any(|reason| reason.contains("not in an artist folder")), "{why:?}");
+    // A second look knows the files.
+    let again = w.importer.scan_library(music).await.unwrap();
+    assert_eq!((again.added, again.known), (0, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_video_is_converted_as_its_library_asks() {
+    // The test needs the real ffmpeg; without it there is nothing to check.
+    let have = |tool: &str| std::process::Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success());
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg is not installed; the conversion test is skipped");
+        return;
+    }
+    let w = world("Heat", "x");
+    let library: i64 = w.db.read().unwrap().query_row("SELECT id FROM library LIMIT 1", [], |r| r.get(0)).unwrap();
+    let name: String =
+        w.db.read().unwrap().query_row("SELECT folder FROM library WHERE id = ?1", [library], |r| r.get(0)).unwrap();
+    let root = w.data_dir.join("libraries").join(&name);
+    std::fs::create_dir_all(root.join("Heat (1995)")).unwrap();
+    // Two seconds of a test picture with a tone: H.264 at 1280x720 with MP3 sound, in an MKV file.
+    let made = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=1280x720:rate=10",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "libmp3lame",
+            "-shortest",
+        ])
+        .arg(root.join("Heat (1995)/Heat (1995).mkv"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    // Files that are there when conversion is turned on stay as they are.
+    let add = |path: &str| {
+        w.db.write()
+            .execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (1, ?1, ?2, 1, ?3)",
+                params![library, path, now()],
+            )
+            .unwrap();
+    };
+    add("Heat (1995)/Heat (1995).mkv");
+    let convert = ar_catalog::Conversion {
+        video: "h265".into(),
+        max_height: 480,
+        audio: "aac".into(),
+        container: "mp4".into(),
+        quality: "small".into(),
+    };
+    w.catalog.set_conversion(library, Some(&convert)).unwrap();
+    assert!(w.importer.items_to_convert(10).unwrap().is_empty());
+
+    // A file that comes in afterwards is converted.
+    w.db.write().execute("UPDATE media_file SET converted_at = NULL", []).unwrap();
+    assert_eq!(w.importer.items_to_convert(10).unwrap(), vec![1]);
+    let outcome = w.importer.convert_item(1).await.unwrap();
+    assert!(outcome.starts_with("converted"), "{outcome}");
+    let (path, info): (String, String) =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT path, media_info FROM media_file WHERE item_id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+    assert_eq!(path, "Heat (1995)/Heat (1995).mp4");
+    assert!(root.join(&path).is_file());
+    assert!(!root.join("Heat (1995)/Heat (1995).mkv").exists());
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(
+        (info["videoCodec"].as_str(), info["height"].as_i64(), info["audioCodec"].as_str()),
+        (Some("hevc"), Some(480), Some("aac"))
+    );
+    // A second look finds nothing to do.
+    assert!(w.importer.items_to_convert(10).unwrap().is_empty());
+}

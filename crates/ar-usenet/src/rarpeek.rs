@@ -1,0 +1,275 @@
+//! A look inside the first part of a RAR archive while the rest still downloads: does it
+//! need a password, and what files does it hold? Only the headers are read.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// What the headers of an archive say.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Peek {
+    /// The names, or some file, cannot be read without a password.
+    pub encrypted: bool,
+    /// The files in this part of the archive.
+    pub names: Vec<String>,
+}
+
+const RAR4: &[u8] = b"Rar!\x1a\x07\x00";
+const RAR5: &[u8] = b"Rar!\x1a\x07\x01\x00";
+/// No more headers than this are read: the first part is enough to judge an archive.
+const MOST_HEADERS: usize = 500;
+
+/// Read the headers of a RAR file. `None` when it is not a RAR file or cannot be read.
+pub fn peek(path: &Path) -> Option<Peek> {
+    let mut file = File::open(path).ok()?;
+    let mut start = [0u8; 8];
+    file.read_exact(&mut start).ok()?;
+    if start == *RAR5 {
+        Some(peek_rar5(&mut file))
+    } else if start[..7] == *RAR4 {
+        file.seek(SeekFrom::Start(7)).ok()?;
+        Some(peek_rar4(&mut file))
+    } else {
+        None
+    }
+}
+
+fn peek_rar4(file: &mut File) -> Peek {
+    let mut peek = Peek::default();
+    for _ in 0..MOST_HEADERS {
+        let Ok(at) = file.stream_position() else { break };
+        let mut head = [0u8; 7];
+        if file.read_exact(&mut head).is_err() {
+            break;
+        }
+        let kind = head[2];
+        let flags = u16::from_le_bytes([head[3], head[4]]);
+        let size = u16::from_le_bytes([head[5], head[6]]) as u64;
+        if size < 7 {
+            break;
+        }
+        let mut rest = vec![0u8; (size - 7) as usize];
+        if file.read_exact(&mut rest).is_err() {
+            break;
+        }
+        let mut data = 0u64;
+        match kind {
+            // The archive header. With this flag every header after it is encrypted.
+            0x73 if flags & 0x0080 != 0 => {
+                peek.encrypted = true;
+                break;
+            }
+            0x74 if rest.len() >= 25 => {
+                data = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as u64;
+                let name_size = u16::from_le_bytes([rest[19], rest[20]]) as usize;
+                let mut name_at = 25;
+                if flags & 0x0100 != 0 && rest.len() >= 33 {
+                    data |= (u32::from_le_bytes([rest[25], rest[26], rest[27], rest[28]]) as u64) << 32;
+                    name_at = 33;
+                }
+                if flags & 0x0004 != 0 {
+                    peek.encrypted = true;
+                }
+                if let Some(raw) = rest.get(name_at..name_at + name_size) {
+                    // A name in two forms has the plain one first, up to a zero byte.
+                    let plain = raw.split(|b| *b == 0).next().unwrap_or(raw);
+                    peek.names.push(String::from_utf8_lossy(plain).replace('\\', "/"));
+                }
+            }
+            // The end of the archive.
+            0x7b => break,
+            _ if flags & 0x8000 != 0 && rest.len() >= 4 => {
+                data = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as u64;
+            }
+            _ => {}
+        }
+        if file.seek(SeekFrom::Start(at + size + data)).is_err() {
+            break;
+        }
+    }
+    peek
+}
+
+/// A number of the RAR5 format: seven bits a byte, the lowest first, the top bit says "more".
+fn vint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= ((byte & 0x7f) as u64).checked_shl(shift).unwrap_or(0);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn peek_rar5(file: &mut File) -> Peek {
+    let mut peek = Peek::default();
+    for _ in 0..MOST_HEADERS {
+        // The checksum, then the size of the header as a number of up to three bytes.
+        let mut start = [0u8; 7];
+        let Ok(at) = file.stream_position() else { break };
+        let Ok(got) = file.read(&mut start) else { break };
+        if got < 6 {
+            break;
+        }
+        let mut cursor = 4;
+        let Some(size) = vint(&start[..got], &mut cursor) else { break };
+        if size == 0 || size > 2 * 1024 * 1024 {
+            break;
+        }
+        let body_at = at + cursor as u64;
+        let mut body = vec![0u8; size as usize];
+        if file.seek(SeekFrom::Start(body_at)).is_err() || file.read_exact(&mut body).is_err() {
+            break;
+        }
+        let mut p = 0;
+        let (Some(kind), Some(flags)) = (vint(&body, &mut p), vint(&body, &mut p)) else { break };
+        let extra = if flags & 1 != 0 { vint(&body, &mut p).unwrap_or(0) } else { 0 };
+        let data = if flags & 2 != 0 { vint(&body, &mut p).unwrap_or(0) } else { 0 };
+        match kind {
+            // Every header after this one is encrypted.
+            4 => {
+                peek.encrypted = true;
+                break;
+            }
+            2 => {
+                let file_flags = vint(&body, &mut p).unwrap_or(0);
+                let _unpacked = vint(&body, &mut p);
+                let _attributes = vint(&body, &mut p);
+                if file_flags & 2 != 0 {
+                    p += 4;
+                }
+                if file_flags & 4 != 0 {
+                    p += 4;
+                }
+                let _compression = vint(&body, &mut p);
+                let _host = vint(&body, &mut p);
+                if let Some(length) = vint(&body, &mut p)
+                    && let Some(raw) = body.get(p..p + length as usize)
+                {
+                    peek.names.push(String::from_utf8_lossy(raw).into_owned());
+                }
+                // The extra area is the end of the header: records of a size, a type and data.
+                let mut e = body.len().saturating_sub(extra as usize);
+                while e < body.len() {
+                    let Some(record) = vint(&body, &mut e) else { break };
+                    let next = e + record as usize;
+                    if vint(&body, &mut e) == Some(1) {
+                        peek.encrypted = true;
+                    }
+                    e = next;
+                }
+            }
+            5 => break,
+            _ => {}
+        }
+        if file.seek(SeekFrom::Start(body_at + size + data)).is_err() {
+            break;
+        }
+    }
+    peek
+}
+
+/// Programs and scripts: what a fake release holds in place of a video.
+const UNWANTED: &[&str] = &["exe", "scr", "lnk", "bat", "cmd", "com", "pif", "vbs", "msi", "ps1", "jar"];
+
+/// Why a download whose first archive part looks like this is not worth finishing, if so.
+pub fn problem(peek: &Peek, has_password: bool) -> Option<String> {
+    if peek.encrypted && !has_password {
+        return Some("the archive needs a password and the release does not give one".into());
+    }
+    let ending = |name: &str| name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let unwanted = peek.names.iter().find(|name| UNWANTED.contains(&ending(name).as_str()))?;
+    // A program beside a video can be a harmless extra; a program alone is a fake.
+    let only_unwanted = peek.names.iter().all(|name| UNWANTED.contains(&ending(name).as_str()));
+    only_unwanted.then(|| format!("the archive holds a program ({unwanted}) and no video: it is a fake"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("alphareign-rarpeek-{}-{name}", std::process::id()));
+        File::create(&path).unwrap().write_all(bytes).unwrap();
+        path
+    }
+
+    /// A RAR4 file header for `name`, with `flags` and `packed` bytes of data after it.
+    fn rar4_file(name: &str, flags: u16, packed: u32) -> Vec<u8> {
+        let size = 7 + 25 + name.len();
+        let mut h = vec![0, 0, 0x74];
+        h.extend(flags.to_le_bytes());
+        h.extend((size as u16).to_le_bytes());
+        h.extend(packed.to_le_bytes());
+        h.extend([0u8; 15]);
+        h.extend((name.len() as u16).to_le_bytes());
+        h.extend([0u8; 4]);
+        h.extend(name.as_bytes());
+        h.extend(vec![0xAA; packed as usize]);
+        h
+    }
+
+    #[test]
+    fn an_old_archive_gives_its_names_and_says_when_a_file_needs_a_password() {
+        let mut bytes = RAR4.to_vec();
+        bytes.extend([0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(rar4_file("Heat.1995.mkv", 0x8000, 40));
+        bytes.extend(rar4_file("setup.exe", 0x8004, 10));
+        let path = write("old.rar", &bytes);
+        let peek = peek(&path).unwrap();
+        assert_eq!(peek.names, ["Heat.1995.mkv", "setup.exe"]);
+        assert!(peek.encrypted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_old_archive_with_hidden_names_is_seen_as_needing_a_password() {
+        let mut bytes = RAR4.to_vec();
+        bytes.extend([0, 0, 0x73, 0x80, 0, 13, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend([0x5a; 64]);
+        let path = write("hidden.rar", &bytes);
+        assert_eq!(peek(&path).unwrap(), Peek { encrypted: true, names: vec![] });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_new_archive_gives_its_names_and_its_encryption() {
+        // Main header: type 1, no flags, archive flags 0.
+        let mut bytes = RAR5.to_vec();
+        bytes.extend([0, 0, 0, 0, 3, 1, 0, 0]);
+        // File header: type 2, flags 3 (extra area and data), extra 3, data 5, then the file
+        // fields, the name, and one extra record of type 1 (encryption).
+        let name = b"Show.S01E01.mkv";
+        let mut body = vec![2, 3, 3, 5, 0, 100, 0, 0, 0, name.len() as u8];
+        body.extend(name);
+        body.extend([2, 1, 0]);
+        bytes.extend([0, 0, 0, 0, body.len() as u8]);
+        bytes.extend(&body);
+        bytes.extend([0xBB; 5]);
+        // A second file with nothing extra.
+        let mut body = vec![2, 0, 0, 0, 0, 0, 0, 3];
+        body.extend(b"a.b");
+        bytes.extend([0, 0, 0, 0, body.len() as u8]);
+        bytes.extend(&body);
+        let path = write("new.rar", &bytes);
+        let peek = peek(&path).unwrap();
+        assert_eq!(peek.names, ["Show.S01E01.mkv", "a.b"]);
+        assert!(peek.encrypted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_password_or_a_lone_program_is_a_problem_and_a_video_is_not() {
+        let peek = |encrypted, names: &[&str]| Peek { encrypted, names: names.iter().map(|n| n.to_string()).collect() };
+        assert!(problem(&peek(true, &["Heat.mkv"]), false).unwrap().contains("password"));
+        assert_eq!(problem(&peek(true, &["Heat.mkv"]), true), None);
+        assert!(problem(&peek(false, &["Heat.1995.1080p.exe"]), false).unwrap().contains("fake"));
+        assert_eq!(problem(&peek(false, &["Heat.mkv", "codec.exe"]), false), None);
+        assert_eq!(problem(&peek(false, &["Heat.mkv"]), false), None);
+        assert_eq!(problem(&peek(false, &[]), false), None);
+    }
+}

@@ -1,0 +1,1421 @@
+//! Moves a finished download into its library and records the file.
+
+pub mod convert;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use ar_catalog::{Catalog, CatalogError};
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbError, now};
+use ar_jobs::Jobs;
+use ar_lifecycle::{ItemState, JOB_LIBRARY_CHANGED, Lifecycle, LifecycleError};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "ogg", "opus", "wav", "ape", "wv", "alac", "aac", "wma"];
+const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg"];
+/// A real movie file is larger than this; smaller video files are samples and extras.
+const MIN_MOVIE_BYTES: u64 = 50 * 1024 * 1024;
+/// The same for an episode, which can be short and small.
+const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    /// The download holds nothing usable. Another release should be tried.
+    #[error("{0}")]
+    Unusable(String),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type ImportResult<T> = Result<T, ImportError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Imported {
+    pub item_id: i64,
+    pub title_id: i64,
+    pub library_id: i64,
+    /// Path of the file, relative to the library folder.
+    pub path: String,
+    pub size_bytes: u64,
+    pub quality: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct Importer {
+    db: Db,
+    jobs: Jobs,
+    catalog: Catalog,
+    lifecycle: Lifecycle,
+}
+
+impl Importer {
+    pub fn new(db: Db, jobs: Jobs, catalog: Catalog, lifecycle: Lifecycle) -> Self {
+        Self { db, jobs, catalog, lifecycle }
+    }
+
+    /// Import the files of download `download_id` from `folder`.
+    ///
+    /// On success the item is on disk, the download is marked imported and its folder is gone.
+    /// A season pack or a release of several episodes puts every episode it holds on disk.
+    pub async fn import_download(&self, download_id: i64, folder: &Path) -> ImportResult<Imported> {
+        let (item_id, release_name, is_upgrade, protocol, by_hand): (i64, String, bool, String, bool) = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT item_id, name, is_upgrade, protocol, by_hand FROM download WHERE id = ?1",
+                [download_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?
+            .ok_or(ImportError::NotFound("The download"))?;
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+        let title = self.catalog.title(title_id)?;
+        let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
+
+        // A first download finds the item downloading; an upgrade finds it on disk.
+        let expected = if is_upgrade { ItemState::OnDisk } else { ItemState::Downloading };
+        let state = self.lifecycle.item_state(item_id)?;
+        // A release a person chose by hand is kept wherever the item stands by now: another
+        // download may have come first, or a search may have given up in between. With a file
+        // there already, it replaces that file.
+        let chosen = by_hand && !matches!(state, ItemState::Watched);
+        let is_upgrade = is_upgrade || (chosen && state == ItemState::OnDisk);
+        if state != expected && !chosen {
+            // The request was cancelled while the download finished.
+            let _ = std::fs::remove_dir_all(folder);
+            return Err(ImportError::Unusable("The item is no longer wanted.".into()));
+        }
+
+        // An album is a folder of sound files, not one video.
+        let album: Option<(Option<String>, Option<String>)> = self
+            .db
+            .read()?
+            .query_row("SELECT name, air_date FROM item WHERE id = ?1 AND kind = 'album'", [item_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((album_name, released)) = album {
+            return self
+                .import_album(
+                    download_id,
+                    folder,
+                    item_id,
+                    &title,
+                    &library,
+                    &release_name,
+                    album_name,
+                    released,
+                    protocol == "torrent",
+                )
+                .await;
+        }
+
+        let episode: Option<(i64, i64)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT season_number, episode_number FROM item WHERE id = ?1 AND kind = 'episode'",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let parsed_episode = episode.and_then(|_| ar_parser::parse_episode(&release_name));
+        let parsed = match (&episode, &parsed_episode) {
+            (Some(_), parsed) => parsed.as_ref().map(|e| e.release.clone()),
+            (None, _) => ar_parser::parse_movie(&release_name),
+        };
+        let place = Place {
+            title_name: movie_name(&title.name, title.year),
+            library_id: library.id,
+            library_root: self.catalog.library_path(&library),
+            release_name: release_name.clone(),
+            quality: parsed.as_ref().map(|p| p.quality.to_string()).filter(|q| q != "Unknown"),
+            release_group: parsed.as_ref().and_then(|p| p.release_group.clone()),
+            // A torrent goes on seeding from its download folder, so its files are not moved away.
+            keep_source: protocol == "torrent",
+            only_video: video_files(folder, MIN_EPISODE_BYTES).len() == 1,
+            season_folders: library.season_folders,
+        };
+
+        // What goes where: each video file with the items it holds.
+        let anime = library.kind == "anime";
+        let is_pack = match &parsed_episode {
+            Some(p) => p.full_season || p.episodes.len() > 1,
+            // An anime batch: "[Group] Title - 01-12".
+            None => anime && ar_parser::parse_anime(&release_name).is_some_and(|p| p.episodes.len() > 1),
+        };
+        let plan: Vec<(PathBuf, Vec<i64>)> = match (episode, is_pack) {
+            (Some((season, number)), true) => {
+                let plan = self.plan_pack(folder, title_id, item_id, download_id, season, anime)?;
+                if !plan.iter().any(|(_, items)| items.contains(&item_id)) {
+                    return Err(ImportError::Unusable(format!(
+                        "The release holds no file for season {season} episode {number}."
+                    )));
+                }
+                plan
+            }
+            (Some(_), false) => vec![(find_video_file(folder, MIN_EPISODE_BYTES)?, vec![item_id])],
+            (None, _) => vec![(find_video_file(folder, MIN_MOVIE_BYTES)?, vec![item_id])],
+        };
+
+        let mut own: Option<Imported> = None;
+        let mut names = Vec::new();
+        for (source, item_ids) in &plan {
+            let (relative, size_bytes, file_name) = self.place_file(&place, source, item_ids).await?;
+            for placed in item_ids {
+                // The download's own item is moved on below, with the download itself.
+                if *placed != item_id {
+                    self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [placed])?;
+                    self.lifecycle.transition(*placed, ItemState::OnDisk, None)?;
+                }
+            }
+            if item_ids.contains(&item_id) {
+                own = Some(Imported {
+                    item_id,
+                    title_id,
+                    library_id: library.id,
+                    path: relative,
+                    size_bytes,
+                    quality: place.quality.clone(),
+                });
+            }
+            names.push(file_name);
+        }
+        let own = own.ok_or_else(|| ImportError::Unusable("The download has no file for the item.".into()))?;
+
+        self.db.write().execute(
+            "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
+            params![now(), download_id],
+        )?;
+        self.lifecycle.transition(item_id, ItemState::OnDisk, None)?;
+        let what = if is_upgrade { "Upgraded to" } else { "Imported" };
+        let message = match names.as_slice() {
+            [one] => format!("{what} {one}"),
+            many => format!("{what} {} episodes from {release_name}", many.len()),
+        };
+        self.lifecycle.record("imported", Some(title_id), Some(item_id), None, &message)?;
+        self.jobs
+            .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title_id}), 15)
+            .map_err(ImportError::Db)?;
+        // Whatever is left (samples, .nfo, proof images) goes with the download folder.
+        if !place.keep_source {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        Ok(own)
+    }
+
+    /// Put the sound files of an album download in `Artist/Album (Year)/`, under their own names.
+    #[allow(clippy::too_many_arguments)]
+    async fn import_album(
+        &self,
+        download_id: i64,
+        folder: &Path,
+        item_id: i64,
+        title: &ar_catalog::TitleDetail,
+        library: &ar_catalog::Library,
+        release_name: &str,
+        album_name: Option<String>,
+        released: Option<String>,
+        keep_source: bool,
+    ) -> ImportResult<Imported> {
+        let mut files = Vec::new();
+        walk(folder, 0, &mut files);
+        let has_ending = |path: &Path, endings: &[&str]| {
+            path.extension().is_some_and(|e| endings.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        };
+        let mut tracks: Vec<PathBuf> = files.iter().filter(|p| has_ending(p, AUDIO_EXTENSIONS)).cloned().collect();
+        tracks.sort();
+        if tracks.is_empty() {
+            return Err(ImportError::Unusable("The download has no sound files.".into()));
+        }
+        // An album with tracks missing is not worth keeping: another release may be whole. One
+        // long file with a cue sheet is a whole album too, so it is not counted.
+        let has_cue = files.iter().any(|p| has_ending(p, &["cue"]));
+        // A music library can have its own answer; without one, the setting for all counts.
+        let check_complete = library
+            .type_settings
+            .check_complete
+            .unwrap_or_else(|| self.catalog.settings().get_bool("music.check_complete"));
+        if check_complete && !has_cue {
+            let release_group: Option<String> = self
+                .db
+                .read()?
+                .query_row("SELECT external_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            // MusicBrainz not answering only means the check is left out.
+            if let Some(release_group) = release_group
+                && let Ok(counts) = self.catalog.album_track_counts(&release_group).await
+                && let Some(fewest) = counts.iter().min()
+                && tracks.len() < *fewest
+            {
+                return Err(ImportError::Unusable(format!(
+                    "The download has {} sound files and the album has at least {fewest} tracks.",
+                    tracks.len()
+                )));
+            }
+        }
+        // The cover and the booklet pictures go with the album.
+        let extras: Vec<PathBuf> = files
+            .iter()
+            .filter(|p| has_ending(p, &["jpg", "jpeg", "png"]))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 30 * 1024 * 1024))
+            .cloned()
+            .collect();
+
+        let year = released.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok());
+        let artist_folder = movie_name(&title.name, None);
+        let album_folder = movie_name(album_name.as_deref().unwrap_or("Album"), year);
+        let base = format!("{artist_folder}/{album_folder}");
+        let library_root = self.catalog.library_path(library);
+        let target_folder = library_root.join(&artist_folder).join(&album_folder);
+        std::fs::create_dir_all(&target_folder)?;
+
+        let quality =
+            Some(match tracks.iter().filter(|t| has_ending(t, &["flac", "alac", "wav", "ape", "wv"])).count() {
+                0 => "MP3".to_string(),
+                _ => "FLAC".to_string(),
+            });
+        let write_tags =
+            library.type_settings.write_tags.unwrap_or_else(|| self.catalog.settings().get_bool("music.write_tags"));
+        let mut placed: Vec<(String, u64)> = Vec::new();
+        // An album of several discs has its tracks in a folder per disc, and the discs use the
+        // same file names. Each disc keeps its folder, so no track replaces another.
+        let disc_folders: std::collections::BTreeSet<&Path> = tracks.iter().filter_map(|t| t.parent()).collect();
+        let by_disc = disc_folders.len() > 1;
+        let mut taken = std::collections::HashSet::new();
+        for source in tracks.iter().chain(extras.iter()) {
+            // The file keeps its own name: the track number and title are in it.
+            let Some(mut name) = source.file_name().map(|n| movie_name(&n.to_string_lossy(), None)) else { continue };
+            let is_track = has_ending(source, AUDIO_EXTENSIONS);
+            if by_disc
+                && is_track
+                && let Some(disc) = source.parent().filter(|p| *p != folder).and_then(|p| p.file_name())
+            {
+                name = format!("{}/{name}", movie_name(&disc.to_string_lossy(), None));
+            }
+            if !taken.insert(name.to_lowercase()) {
+                // Two files would land on one name: the first stays. A track is never lost this way,
+                // because tracks of the same name are in different disc folders.
+                if is_track {
+                    tracing::warn!(file = %source.display(), "a track with a name already used was left out");
+                }
+                continue;
+            }
+            let target = target_folder.join(&name);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let size = std::fs::metadata(source)?.len();
+            if keep_source {
+                link_or_copy(source, &target)?
+            } else {
+                move_file(source, &target)?
+            }
+            if is_track {
+                // A torrent's files are shared with the download that goes on seeding: they must not change.
+                if write_tags && !keep_source {
+                    let album = album_name.as_deref().unwrap_or("Album");
+                    if let Err(error) = write_album_tags(&target, &title.name, album, year) {
+                        tracing::warn!(file = %target.display(), %error, "the tags of a track could not be written");
+                    }
+                }
+                let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(size);
+                placed.push((format!("{base}/{name}"), size));
+            }
+        }
+        let total: u64 = placed.iter().map(|(_, size)| size).sum();
+        {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
+                params![now(), item_id],
+            )?;
+            for (relative, size) in &placed {
+                tx.execute(
+                    "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![item_id, library.id, relative, *size as i64, quality, release_name, now()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
+                params![now(), download_id],
+            )?;
+            tx.commit()?;
+        }
+        self.lifecycle.transition(item_id, ItemState::OnDisk, None)?;
+        self.lifecycle.record(
+            "imported",
+            Some(title.id),
+            Some(item_id),
+            None,
+            &format!("Imported {} tracks of {} by {}", placed.len(), album_folder, title.name),
+        )?;
+        self.jobs
+            .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title.id}), 15)
+            .map_err(ImportError::Db)?;
+        if !keep_source {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        Ok(Imported { item_id, title_id: title.id, library_id: library.id, path: base, size_bytes: total, quality })
+    }
+
+    /// The episode files of a pack, each with the items it is for.
+    ///
+    /// A file is taken for the download's own item, for an episode that waits for this pack,
+    /// and for an episode that has no file and no download of its own. An episode that is on
+    /// disk, was watched and deleted, or has its own download is left alone.
+    fn plan_pack(
+        &self,
+        folder: &Path,
+        title_id: i64,
+        own_item: i64,
+        download_id: i64,
+        pack_season: i64,
+        anime: bool,
+    ) -> ImportResult<Vec<(PathBuf, Vec<i64>)>> {
+        // (id, season, episode, state, pack download, number from the first episode)
+        type Row = (i64, i64, i64, String, Option<i64>, Option<i64>);
+        let items: Vec<Row> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, season_number, episode_number, state, pack_download_id, absolute_number FROM item
+                 WHERE title_id = ?1 AND kind = 'episode'",
+            )?;
+            stmt.query_map([title_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut plan = Vec::new();
+        for video in video_files(folder, MIN_EPISODE_BYTES) {
+            let Some(name) = video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            // A file in a pack names its episode: by season and number, or the anime way.
+            let Some(named) = episodes_named(&name, anime) else { continue };
+            let holds = |season: i64, episode: i64, absolute: Option<i64>| match &named {
+                Named::InSeason(s, numbers) => *s == season && numbers.contains(&episode),
+                Named::FromFirst(numbers) => absolute.is_some_and(|n| numbers.contains(&n)),
+            };
+            // A pack of one season brings no other season; an anime batch may run over several.
+            if let Named::InSeason(season, _) = &named
+                && *season != pack_season
+            {
+                continue;
+            }
+            let wanted: Vec<i64> = items
+                .iter()
+                .filter(|(_, s, e, _, _, absolute)| holds(*s, *e, *absolute))
+                .filter(|(id, _, _, state, pack, _)| {
+                    *id == own_item
+                        || matches!(state.as_str(), "not_on_disk" | "wanted" | "unavailable")
+                        || (state == "downloading" && *pack == Some(download_id))
+                })
+                .map(|(id, ..)| *id)
+                .collect();
+            if !wanted.is_empty() {
+                plan.push((video, wanted));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Move one video file into the library and record it for each item it holds.
+    /// Returns its path relative to the library, its size and its file name.
+    async fn place_file(&self, place: &Place, source: &Path, item_ids: &[i64]) -> ImportResult<(String, u64, String)> {
+        let size_bytes = std::fs::metadata(source)?.len();
+        let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mkv".into());
+        let quality_part = place.quality.as_deref().map(|q| format!(" {q}")).unwrap_or_default();
+
+        let mut episodes: Vec<(i64, i64, Option<String>)> = Vec::new();
+        for item_id in item_ids {
+            let row: Option<(i64, i64, Option<String>)> = self
+                .db
+                .read()?
+                .query_row(
+                    "SELECT season_number, episode_number, name FROM item WHERE id = ?1 AND kind = 'episode'",
+                    [item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            episodes.extend(row);
+        }
+        episodes.sort();
+
+        // "Heat (1995)/Heat (1995) Bluray-1080p.mkv", or
+        // "Dark (2017)/Season 01/Dark (2017) - S01E02 - Lies Bluray-1080p.mkv", or for a file
+        // with two episodes "Dark (2017) - S01E02-E03 Bluray-1080p.mkv".
+        let series_or_movie = &place.title_name;
+        // Without season folders every episode is in the series folder; its name still has the season.
+        let season_folder = |season: &i64| {
+            if place.season_folders { format!("{series_or_movie}/Season {season:02}") } else { series_or_movie.clone() }
+        };
+        let (base, file_name) = match episodes.as_slice() {
+            [] => (series_or_movie.clone(), format!("{series_or_movie}{quality_part}.{extension}")),
+            [(season, number, name)] => {
+                let episode_name = name.as_deref().map(|n| movie_name(n, None)).filter(|n| n != "Untitled");
+                let name_part = episode_name.map(|n| format!(" - {n}")).unwrap_or_default();
+                (
+                    season_folder(season),
+                    format!("{series_or_movie} - S{season:02}E{number:02}{name_part}{quality_part}.{extension}"),
+                )
+            }
+            [(season, first, _), .., (_, last, _)] => (
+                season_folder(season),
+                format!("{series_or_movie} - S{season:02}E{first:02}-E{last:02}{quality_part}.{extension}"),
+            ),
+        };
+        let relative = format!("{base}/{file_name}");
+        let target = place.library_root.join(&base).join(&file_name);
+        std::fs::create_dir_all(place.library_root.join(&base))?;
+
+        let media_info = probe(source).await;
+        // Files this one replaces. They are removed once the new file is in place.
+        let mut replaced: Vec<String> = Vec::new();
+        for item_id in item_ids {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
+            replaced.extend(stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?);
+        }
+        // Subtitles the download brought go beside the video, under its new name.
+        let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
+        if place.keep_source {
+            link_or_copy(source, &target)?;
+        } else {
+            move_file(source, &target)?;
+        }
+        let target_stem = target.with_extension("");
+        for (subtitle, ending) in subtitles {
+            let beside = PathBuf::from(format!("{}{ending}", target_stem.display()));
+            let placed =
+                if place.keep_source { link_or_copy(&subtitle, &beside) } else { move_file(&subtitle, &beside) };
+            if let Err(error) = placed {
+                tracing::warn!(file = %subtitle.display(), %error, "a subtitle file could not be put in the library");
+            }
+        }
+        for old in replaced.iter().filter(|old| **old != relative) {
+            // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
+            if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
+                let old_file = place.library_root.join(old);
+                for subtitle in ar_catalog::subtitle_siblings(&old_file) {
+                    let _ = std::fs::remove_file(subtitle);
+                }
+                let _ = std::fs::remove_file(old_file);
+            }
+        }
+
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        for item_id in item_ids {
+            // A file imported earlier for this item is replaced by this one.
+            tx.execute(
+                "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
+                params![now(), item_id],
+            )?;
+            tx.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, media_info, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    item_id,
+                    place.library_id,
+                    relative,
+                    size_bytes as i64,
+                    place.quality,
+                    place.release_name,
+                    place.release_group,
+                    media_info.as_ref().map(|v| v.to_string()),
+                    now()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok((relative, size_bytes, file_name))
+    }
+}
+
+/// Write the artist, the album and the year in a sound file's tags. The track's own title,
+/// number and artist stay; the artist is filled in only where the file names none.
+fn write_album_tags(path: &Path, artist: &str, album: &str, year: Option<i64>) -> Result<(), String> {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
+
+    let mut file = lofty::read_from_path(path).map_err(|e| e.to_string())?;
+    let kind = file.primary_tag_type();
+    if file.primary_tag().is_none() {
+        file.insert_tag(Tag::new(kind));
+    }
+    let Some(tag) = file.primary_tag_mut() else { return Ok(()) };
+    tag.insert_text(ItemKey::AlbumArtist, artist.to_string());
+    tag.set_album(album.to_string());
+    if tag.artist().is_none() {
+        tag.set_artist(artist.to_string());
+    }
+    if let Some(year) = year
+        && tag.get_string(ItemKey::RecordingDate).is_none()
+    {
+        tag.insert_text(ItemKey::RecordingDate, year.to_string());
+    }
+    tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())?;
+    let _ = file.properties();
+    Ok(())
+}
+
+/// What every file of one download has in common.
+struct Place {
+    /// "Heat (1995)": the folder of the title and the start of each file name.
+    title_name: String,
+    library_id: i64,
+    library_root: PathBuf,
+    release_name: String,
+    quality: Option<String>,
+    release_group: Option<String>,
+    /// Leave the download's files in place and put a link or a copy in the library.
+    keep_source: bool,
+    /// The download holds one video, so every subtitle file in it belongs to that video.
+    only_video: bool,
+    /// Episodes go in "Season 01" folders.
+    season_folders: bool,
+}
+
+/// "Heat (1995)", safe as a file or folder name on every platform.
+pub fn movie_name(title: &str, year: Option<i64>) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| match c {
+            ':' => '-',
+            '/' | '\\' => ' ',
+            '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    let cleaned = if cleaned.is_empty() { "Untitled".to_string() } else { cleaned };
+    match year {
+        Some(y) => format!("{cleaned} ({y})"),
+        None => cleaned,
+    }
+}
+
+fn walk(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Symbolic links are not followed: a download must not reach outside its folder.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() && depth < 4 {
+            walk(&path, depth + 1, out);
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Every video file in a download folder that is large enough and not a sample, in name order.
+pub fn video_files(folder: &Path, min_bytes: u64) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk(folder, 0, &mut files);
+    let mut videos: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|path| {
+            path.extension().is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        })
+        .filter(|path| !path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("sample")))
+        .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.len() >= min_bytes))
+        .collect();
+    videos.sort();
+    videos
+}
+
+/// The movie or episode in a download folder: the largest video file that is not a sample.
+pub fn find_video_file(folder: &Path, min_bytes: u64) -> ImportResult<PathBuf> {
+    let mut files = Vec::new();
+    walk(folder, 0, &mut files);
+    let mut videos: Vec<(u64, PathBuf)> = files
+        .into_iter()
+        .filter(|path| {
+            path.extension().is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+        })
+        .filter_map(|path| std::fs::metadata(&path).ok().map(|m| (m.len(), path)))
+        .collect();
+    videos.sort_by_key(|video| std::cmp::Reverse(video.0));
+    let Some((size, largest)) = videos.into_iter().next() else {
+        return Err(ImportError::Unusable("The download has no video file.".into()));
+    };
+    let name = largest.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if size < min_bytes || name.contains("sample") {
+        return Err(ImportError::Unusable(format!(
+            "The largest video in the download is {} MB, which is a sample and not the real file.",
+            size / 1_048_576
+        )));
+    }
+    Ok(largest)
+}
+
+/// Put a file in the library and leave the original where it is. On the same filesystem this
+/// is a hard link: one file on disk under two names, with no second copy. Else it is a copy.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    if std::fs::hard_link(from, to).is_ok() {
+        readable_by_all(to);
+        return Ok(());
+    }
+    let partial = to.with_extension("part");
+    std::fs::copy(from, &partial)?;
+    std::fs::rename(&partial, to)?;
+    readable_by_all(to);
+    Ok(())
+}
+
+/// Let every user read a file that came into a library, and its owner change it. A file keeps
+/// the mode its archive gave it, which is often for the owner and group alone, and a media
+/// server that runs as another user could then not play it. Failing to change it is no error.
+fn readable_by_all(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            let wanted = mode | 0o644;
+            if wanted != mode {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(wanted));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    match std::fs::rename(from, to) {
+        Ok(()) => {}
+        Err(_) => {
+            let partial = to.with_extension("part");
+            std::fs::copy(from, &partial)?;
+            std::fs::rename(&partial, to)?;
+            std::fs::remove_file(from)?;
+        }
+    }
+    readable_by_all(to);
+    Ok(())
+}
+
+/// Media details from ffprobe, when it is installed. Import never fails for lack of it.
+pub(crate) async fn probe(file: &Path) -> Option<Value> {
+    let output = tokio::process::Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let full: Value = serde_json::from_slice(&output.stdout).ok()?;
+    // Keep the facts worth showing, not the whole report.
+    let streams = full["streams"].as_array()?;
+    let pick = |kind: &str| streams.iter().find(|s| s["codec_type"] == kind);
+    let video = pick("video");
+    Some(json!({
+        "container": full["format"]["format_name"],
+        "durationSeconds": full["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()),
+        "videoCodec": video.map(|v| v["codec_name"].clone()),
+        "width": video.map(|v| v["width"].clone()),
+        "height": video.map(|v| v["height"].clone()),
+        "audioCodec": pick("audio").map(|a| a["codec_name"].clone()),
+        "audioChannels": pick("audio").map(|a| a["channels"].clone()),
+        "audioLanguages": streams.iter().filter(|s| s["codec_type"] == "audio").filter_map(|s| s["tags"]["language"].as_str()).collect::<Vec<_>>(),
+        "subtitleLanguages": streams.iter().filter(|s| s["codec_type"] == "subtitle").filter_map(|s| s["tags"]["language"].as_str()).collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_comes_into_a_library_can_be_read_by_every_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ar-import-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (name, moved) in [("moved", true), ("linked", false)] {
+            let from = dir.join(format!("{name}.src"));
+            let to = dir.join(format!("{name}.mkv"));
+            std::fs::write(&from, b"x").unwrap();
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
+            if moved {
+                move_file(&from, &to).unwrap()
+            } else {
+                link_or_copy(&from, &to).unwrap()
+            }
+            assert_eq!(mode(&to), 0o644, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_tags_are_written_and_the_track_keeps_its_own() {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::{Accessor, ItemKey};
+        // The smallest sound file: a WAV header and one second of silence.
+        let folder = std::env::temp_dir().join(format!("alphareign-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("01 - Song.wav");
+        let samples = vec![0u8; 8000];
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // one channel
+        wav.extend(8000u32.to_le_bytes()); // samples a second
+        wav.extend(8000u32.to_le_bytes()); // bytes a second
+        wav.extend(1u16.to_le_bytes()); // bytes a sample
+        wav.extend(8u16.to_le_bytes()); // bits a sample
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(&samples);
+        std::fs::write(&path, wav).unwrap();
+
+        write_album_tags(&path, "The Artist", "The Album", Some(1999)).unwrap();
+        let file = lofty::read_from_path(&path).unwrap();
+        let tag = file.primary_tag().unwrap();
+        assert_eq!(tag.album().as_deref(), Some("The Album"));
+        assert_eq!(tag.get_string(ItemKey::AlbumArtist), Some("The Artist"));
+        assert_eq!(tag.artist().as_deref(), Some("The Artist"));
+        // A second write, for another artist, keeps the artist the track has.
+        write_album_tags(&path, "Various", "The Album", None).unwrap();
+        let file = lofty::read_from_path(&path).unwrap();
+        assert_eq!(file.primary_tag().unwrap().artist().as_deref(), Some("The Artist"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn names_are_safe_on_every_platform() {
+        assert_eq!(movie_name("Heat", Some(1995)), "Heat (1995)");
+        assert_eq!(movie_name("Mission: Impossible", Some(1996)), "Mission- Impossible (1996)");
+        assert_eq!(movie_name("Face/Off", Some(1997)), "Face Off (1997)");
+        assert_eq!(movie_name("What If...?", None), "What If");
+        assert_eq!(movie_name("../../etc", Some(2000)), "etc (2000)");
+        assert_eq!(movie_name("???", None), "Untitled");
+    }
+}
+
+// ----- files that were there before AlphaReign ------------------------------------------------
+
+/// Job that looks through a library folder for files AlphaReign does not know yet.
+pub const JOB_LIBRARY_SCAN: &str = "library_scan";
+
+/// What a look through a library folder found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    pub library_id: i64,
+    /// Video files in the folder.
+    pub files: usize,
+    /// Files AlphaReign knew already.
+    pub known: usize,
+    /// Files that were put in the catalogue now.
+    pub added: usize,
+    /// Files AlphaReign could not match to a title, with the reason. At most 200 are listed.
+    pub unmatched: Vec<(String, String)>,
+}
+
+/// "Heat (1995)" or "Heat.1995.1080p.BluRay.x264-GRP" to a name and a year.
+pub fn name_and_year(text: &str) -> (String, Option<i64>) {
+    if let Some(parsed) = ar_parser::parse_movie(text)
+        && parsed.year.is_some()
+    {
+        return (parsed.title, parsed.year.map(i64::from));
+    }
+    // "Name (1995)" with nothing after the year that looks like a release name.
+    let cleaned = text.replace(['.', '_'], " ");
+    let trimmed = cleaned.trim();
+    if let Some(open) = trimmed.rfind('(')
+        && let Some(year) = trimmed.get(open + 1..open + 5).and_then(|y| y.parse::<i64>().ok())
+        && (1880..=2100).contains(&year)
+    {
+        return (trimmed[..open].trim().to_string(), Some(year));
+    }
+    (trimmed.to_string(), None)
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    ar_parser::normalize_title(a) == ar_parser::normalize_title(b)
+}
+
+impl Importer {
+    /// Look through a library's folder and put every video file AlphaReign does not know in the
+    /// catalogue, where it is. Files are not moved or renamed.
+    pub async fn scan_library(&self, library_id: i64) -> ImportResult<ScanReport> {
+        let library = self.catalog.library(library_id)?;
+        let root = self.catalog.library_path(&library);
+        let series = library.kind == "series" || library.kind == "anime";
+        let mut report = ScanReport { library_id, ..Default::default() };
+        if library.kind == "music" {
+            self.scan_music(&library, &root, &mut report).await?;
+            return self.finish_scan(&library, report);
+        }
+
+        let known: std::collections::HashSet<String> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT path FROM media_file WHERE library_id = ?1 AND deleted_at IS NULL")?;
+            stmt.query_map([library_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        // One search at TMDB for each folder name, not for each file.
+        let mut titles: std::collections::HashMap<String, Result<i64, String>> = std::collections::HashMap::new();
+
+        for file in video_files(&root, if series { MIN_EPISODE_BYTES } else { MIN_MOVIE_BYTES }) {
+            report.files += 1;
+            let Ok(inside) = file.strip_prefix(&root) else { continue };
+            let relative = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            if known.contains(&relative) {
+                report.known += 1;
+                continue;
+            }
+            let file_name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // The first folder under the library names the title: "Heat (1995)" or "Dark (2017)".
+            let top_folder = inside
+                .components()
+                .next()
+                .filter(|_| inside.components().count() > 1)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
+            let outcome = if series {
+                self.scan_episode(&library, &relative, &file, &file_name, top_folder.as_deref(), &mut titles).await
+            } else {
+                self.scan_movie(&library, &relative, &file, &file_name, top_folder.as_deref(), &mut titles).await
+            };
+            match outcome {
+                Ok(()) => report.added += 1,
+                Err(ScanMiss::Skip(reason)) => {
+                    if report.unmatched.len() < 200 {
+                        report.unmatched.push((relative, reason));
+                    }
+                }
+                Err(ScanMiss::Stop(error)) => return Err(error),
+            }
+        }
+        self.finish_scan(&library, report)
+    }
+
+    fn finish_scan(&self, library: &ar_catalog::Library, report: ScanReport) -> ImportResult<ScanReport> {
+        if report.added > 0 {
+            self.lifecycle.record(
+                "imported",
+                None,
+                None,
+                None,
+                &format!("Found {} files that were already in {}", report.added, library.name),
+            )?;
+            self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id}), 5).map_err(ImportError::Db)?;
+        }
+        Ok(report)
+    }
+
+    /// Look through a music library. An album is a folder of sound files two levels down:
+    /// `Artist/Album (Year)/01 - Track.flac`. The artist is found at MusicBrainz by the name of
+    /// the first folder, the album among the artist's albums by the name of the second.
+    async fn scan_music(
+        &self,
+        library: &ar_catalog::Library,
+        root: &Path,
+        report: &mut ScanReport,
+    ) -> ImportResult<()> {
+        let known: std::collections::HashSet<String> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT path FROM media_file WHERE library_id = ?1 AND deleted_at IS NULL")?;
+            stmt.query_map([library.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut files = Vec::new();
+        walk(root, 0, &mut files);
+        files.sort();
+        // Album folder (relative) to its sound files (relative path and size).
+        let mut albums: std::collections::BTreeMap<String, Vec<(String, u64)>> = std::collections::BTreeMap::new();
+        for file in files {
+            let is_sound = file
+                .extension()
+                .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()));
+            let Ok(inside) = file.strip_prefix(root) else { continue };
+            if !is_sound {
+                continue;
+            }
+            report.files += 1;
+            let parts: Vec<String> =
+                inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+            let relative = parts.join("/");
+            if known.contains(&relative) {
+                report.known += 1;
+                continue;
+            }
+            let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            let folder = parts[..parts.len() - 1].join("/");
+            albums.entry(folder).or_default().push((relative, size));
+        }
+        // One search at MusicBrainz for each artist folder.
+        let mut artists: std::collections::HashMap<String, Result<i64, String>> = std::collections::HashMap::new();
+        for (folder, tracks) in albums {
+            let miss = |reason: String, report: &mut ScanReport| {
+                if report.unmatched.len() < 200 {
+                    report.unmatched.push((folder.clone(), reason));
+                }
+            };
+            let parts: Vec<&str> = folder.split('/').collect();
+            let [artist_folder, album_folder, ..] = parts.as_slice() else {
+                miss("it is not in an artist folder and an album folder".into(), report);
+                continue;
+            };
+            let title_id = match artists.get(*artist_folder) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = self.artist_for(library.id, artist_folder).await;
+                    artists.insert(artist_folder.to_string(), found.clone());
+                    found
+                }
+            };
+            let title_id = match title_id {
+                Ok(id) => id,
+                Err(reason) => {
+                    miss(reason, report);
+                    continue;
+                }
+            };
+            let title = self.catalog.title(title_id)?;
+            let (album_name, _) = name_and_year(album_folder);
+            // "Album [FLAC]" and "Album (Deluxe Edition)" are the album with words added.
+            let plain = album_name.split(['[', '(']).next().unwrap_or(&album_name).trim().to_string();
+            let item = title.items.iter().filter(|i| i.kind == "album").find(|i| {
+                i.name.as_deref().is_some_and(|name| same_name(name, &album_name) || same_name(name, &plain))
+            });
+            let Some(item) = item else {
+                miss(format!("MusicBrainz lists no album “{album_name}” for {}", title.name), report);
+                continue;
+            };
+            let has_files: i64 = self.db.read()?.query_row(
+                "SELECT count(*) FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL",
+                [item.id],
+                |r| r.get(0),
+            )?;
+            if has_files > 0 {
+                miss("AlphaReign already has files for this album in another folder".into(), report);
+                continue;
+            }
+            let state = self.lifecycle.item_state(item.id)?;
+            if !state.can_become(ItemState::OnDisk) {
+                miss(format!("the album is {} in AlphaReign", state.as_str().replace('_', " ")), report);
+                continue;
+            }
+            let lossless = tracks.iter().any(|(path, _)| {
+                ["flac", "alac", "wav", "ape", "wv"]
+                    .iter()
+                    .any(|ending| path.to_lowercase().ends_with(&format!(".{ending}")))
+            });
+            {
+                let mut conn = self.db.write();
+                let tx = conn.transaction()?;
+                for (relative, size) in &tracks {
+                    tx.execute(
+                        "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![item.id, library.id, relative, *size as i64, if lossless { "FLAC" } else { "MP3" }, album_folder, now()],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            self.lifecycle.transition(item.id, ItemState::OnDisk, None)?;
+            report.added += tracks.len();
+        }
+        Ok(())
+    }
+
+    /// The artist in this library for a folder name, added from MusicBrainz when new.
+    async fn artist_for(&self, library_id: i64, name: &str) -> Result<i64, String> {
+        let known: Vec<(i64, String)> = {
+            let conn = self.db.read().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT id, name FROM title WHERE library_id = ?1 AND kind = 'artist'")
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([library_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|e| e.to_string())?
+        };
+        if let Some((id, _)) = known.iter().find(|(_, known)| same_name(known, name)) {
+            return Ok(*id);
+        }
+        let found = self
+            .catalog
+            .musicbrainz()
+            .search_artists(name)
+            .await
+            .map_err(|e| format!("MusicBrainz could not be asked: {e}"))?;
+        // The search is by likeness; only an artist of this very name is taken.
+        let artist = found
+            .iter()
+            .find(|artist| same_name(&artist.name, name))
+            .ok_or_else(|| format!("MusicBrainz has no artist “{name}”"))?;
+        self.catalog
+            .add_artist(&artist.id, library_id)
+            .await
+            .map(|title| title.id)
+            .map_err(|e| format!("the artist could not be added: {e}"))
+    }
+
+    /// Put a file in the catalogue that was identified by its content and not by its name.
+    ///
+    /// `title_id` is the series when AlphaReign knows it already. Else the series with the TVDB id
+    /// `tvdb_id` in this library is taken, else TMDB is searched by each of `names`.
+    /// `season` is the season the episode is in, or `None` when `number` counts from the first
+    /// episode of the series. Returns the series it was put in.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_identified(
+        &self,
+        library_id: i64,
+        relative: &str,
+        title_id: Option<i64>,
+        tvdb_id: Option<&str>,
+        names: &[String],
+        season: Option<i64>,
+        number: i64,
+    ) -> Result<i64, String> {
+        let library = self.catalog.library(library_id).map_err(|e| e.to_string())?;
+        let file = self.catalog.library_path(&library).join(relative);
+        let by_tvdb = |tvdb: &str| -> Result<Option<i64>, String> {
+            self.db
+                .read()
+                .map_err(|e| e.to_string())?
+                .query_row(
+                    "SELECT t.id FROM title t JOIN external_id e ON e.title_id = t.id
+                      WHERE t.library_id = ?1 AND e.source = 'tvdb' AND e.value = ?2 LIMIT 1",
+                    params![library_id, tvdb],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())
+        };
+        let mut title_id = match (title_id, tvdb_id) {
+            (Some(id), _) => Some(id),
+            (None, Some(tvdb)) => by_tvdb(tvdb)?,
+            (None, None) => None,
+        };
+        if title_id.is_none() {
+            let mut titles = std::collections::HashMap::new();
+            let mut why = "AniDB gave no name to search TMDB with".to_string();
+            for name in names.iter().filter(|n| !n.trim().is_empty()) {
+                match self.title_for(library_id, true, name, &mut titles).await {
+                    Ok(id) => {
+                        title_id = Some(id);
+                        break;
+                    }
+                    Err(ScanMiss::Skip(reason)) => why = reason,
+                    Err(ScanMiss::Stop(error)) => return Err(error.to_string()),
+                }
+            }
+            if title_id.is_none() {
+                return Err(why);
+            }
+        }
+        let title_id = title_id.expect("set above");
+        let title = self.catalog.title(title_id).map_err(|e| e.to_string())?;
+        let in_order: Vec<&ar_catalog::Item> =
+            title.items.iter().filter(|i| i.kind == "episode" && i.season_number.unwrap_or(0) > 0).collect();
+        let item = match season {
+            Some(season) => {
+                title.items.iter().find(|i| i.season_number == Some(season) && i.episode_number == Some(number))
+            }
+            None => usize::try_from(number - 1).ok().and_then(|at| in_order.get(at).copied()),
+        };
+        let Some(item) = item else {
+            return Err(match season {
+                Some(season) => format!("{} has no season {season} episode {number} at TMDB", title.name),
+                None => format!("{} has no episode {number} at TMDB", title.name),
+            });
+        };
+        let file_name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match self.record_found(library_id, item.id, relative, &file, &file_name) {
+            Ok(()) => Ok(title_id),
+            Err(ScanMiss::Skip(reason)) => Err(reason),
+            Err(ScanMiss::Stop(error)) => Err(error.to_string()),
+        }
+    }
+
+    /// A title of this library with that name, when there is exactly one. A year in the name
+    /// must fit the title's year.
+    fn title_in_library(
+        &self,
+        library_id: i64,
+        series: bool,
+        name: &str,
+        year: Option<i64>,
+    ) -> Result<Option<i64>, String> {
+        type Row = (i64, String, Option<String>, Option<i64>);
+        let rows: Vec<Row> = {
+            let conn = self.db.read().map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT id, name, original_name, year FROM title WHERE library_id = ?1 AND kind = ?2")
+                .map_err(|e| e.to_string())?;
+            stmt.query_map(params![library_id, if series { "series" } else { "movie" }], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())?
+        };
+        let mut fitting = rows.iter().filter(|(_, title, original, title_year)| {
+            (same_name(title, name) || original.as_deref().is_some_and(|o| same_name(o, name)))
+                && match (year, title_year) {
+                    (Some(want), Some(got)) => (want - got).abs() <= 1,
+                    _ => true,
+                }
+        });
+        match (fitting.next(), fitting.next()) {
+            (Some(only), None) => Ok(Some(only.0)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The catalogue title for a name, added from TMDB when it is new. Remembered by `key`.
+    async fn title_for(
+        &self,
+        library_id: i64,
+        series: bool,
+        key: &str,
+        titles: &mut std::collections::HashMap<String, Result<i64, String>>,
+    ) -> Result<i64, ScanMiss> {
+        if let Some(found) = titles.get(key) {
+            return found.clone().map_err(ScanMiss::Skip);
+        }
+        let (name, year) = name_and_year(key);
+        let tmdb = self.catalog.tmdb();
+        let found: Result<i64, String> = async {
+            if name.is_empty() {
+                return Err("its name could not be read".to_string());
+            }
+            // A title of that name that is in this library already is the one: TMDB is not asked.
+            if let Some(id) = self.title_in_library(library_id, series, &name, year)? {
+                return Ok(id);
+            }
+            // (TMDB id, name, original name, year) of each search result.
+            let results: Vec<(i64, String, Option<String>, Option<i64>)> = if series {
+                tmdb.search_shows(&name)
+                    .await
+                    .map_err(|e| format!("TMDB could not be asked: {e}"))?
+                    .into_iter()
+                    .map(|s| (s.id, s.name.clone(), s.original_name.clone(), s.year()))
+                    .collect()
+            } else {
+                tmdb.search_movies(&name)
+                    .await
+                    .map_err(|e| format!("TMDB could not be asked: {e}"))?
+                    .into_iter()
+                    .map(|m| (m.id, m.title.clone(), m.original_title.clone(), m.year()))
+                    .collect()
+            };
+            let year_fits = |candidate: Option<i64>| match (year, candidate) {
+                (Some(want), Some(got)) => (want - got).abs() <= 1,
+                // With no year in the name, the name alone must decide.
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            let chosen = results
+                .iter()
+                .find(|(_, title, original, y)| {
+                    year_fits(*y)
+                        && (same_name(title, &name) || original.as_deref().is_some_and(|o| same_name(o, &name)))
+                })
+                // A name written a little differently is taken when the year is given and fits.
+                .or_else(|| results.iter().find(|(_, _, _, y)| year.is_some() && year_fits(*y)))
+                .ok_or_else(|| {
+                    format!("TMDB has no title “{name}”{}", year.map(|y| format!(" of {y}")).unwrap_or_default())
+                })?;
+            let title = if series {
+                self.catalog.add_series(chosen.0, library_id).await
+            } else {
+                self.catalog.add_movie(chosen.0, library_id).await
+            }
+            .map_err(|e| format!("the title could not be added: {e}"))?;
+            Ok(title.id)
+        }
+        .await;
+        titles.insert(key.to_string(), found.clone());
+        found.map_err(ScanMiss::Skip)
+    }
+
+    /// Record a file that is already in its place for an item, and mark the item on disk.
+    fn record_found(
+        &self,
+        library_id: i64,
+        item_id: i64,
+        relative: &str,
+        file: &Path,
+        release: &str,
+    ) -> Result<(), ScanMiss> {
+        let stop = |e: ImportError| ScanMiss::Stop(e);
+        let state = self.lifecycle.item_state(item_id).map_err(|e| stop(e.into()))?;
+        let has_file: i64 = self
+            .db
+            .read()
+            .map_err(|e| stop(e.into()))?
+            .query_row("SELECT count(*) FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL", [item_id], |r| {
+                r.get(0)
+            })
+            .map_err(|e| stop(e.into()))?;
+        if has_file > 0 {
+            return Err(ScanMiss::Skip("AlphaReign already has another file for this title or episode".into()));
+        }
+        if !state.can_become(ItemState::OnDisk) {
+            return Err(ScanMiss::Skip(format!("the title is {} in AlphaReign", state.as_str().replace('_', " "))));
+        }
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        let parsed = ar_parser::parse_movie(release);
+        let quality = parsed.as_ref().map(|p| p.quality.to_string()).filter(|q| q != "Unknown");
+        self.db
+            .write()
+            .execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![item_id, library_id, relative, size as i64, quality, release, parsed.and_then(|p| p.release_group), now()],
+            )
+            .map_err(|e| stop(e.into()))?;
+        self.lifecycle.transition(item_id, ItemState::OnDisk, None).map_err(|e| stop(e.into()))?;
+        Ok(())
+    }
+
+    async fn scan_movie(
+        &self,
+        library: &ar_catalog::Library,
+        relative: &str,
+        file: &Path,
+        file_name: &str,
+        top_folder: Option<&str>,
+        titles: &mut std::collections::HashMap<String, Result<i64, String>>,
+    ) -> Result<(), ScanMiss> {
+        // A folder for each movie names it best; a loose file is named by itself.
+        let key = top_folder.unwrap_or(file_name);
+        let title_id = self.title_for(library.id, false, key, titles).await?;
+        let title = self.catalog.title(title_id).map_err(|e| ScanMiss::Stop(e.into()))?;
+        let Some(item) = title.items.first() else {
+            return Err(ScanMiss::Skip("the title has no item".into()));
+        };
+        self.record_found(library.id, item.id, relative, file, file_name)
+    }
+
+    async fn scan_episode(
+        &self,
+        library: &ar_catalog::Library,
+        relative: &str,
+        file: &Path,
+        file_name: &str,
+        top_folder: Option<&str>,
+        titles: &mut std::collections::HashMap<String, Result<i64, String>>,
+    ) -> Result<(), ScanMiss> {
+        let anime = library.kind == "anime";
+        let Some(named) = episodes_named(file_name, anime) else {
+            return Err(ScanMiss::Skip("the file name names no season and episode".into()));
+        };
+        // The series folder names the series; a loose file is named by the start of its own name.
+        let key = match top_folder {
+            Some(folder) => folder.to_string(),
+            None => match ar_parser::parse_episode(file_name) {
+                Some(parsed) => match parsed.release.year {
+                    Some(year) => format!("{} ({year})", parsed.release.title),
+                    None => parsed.release.title.clone(),
+                },
+                None => ar_parser::parse_anime(file_name).map(|p| p.title).unwrap_or_default(),
+            },
+        };
+        let title_id = self.title_for(library.id, true, &key, titles).await?;
+        let title = self.catalog.title(title_id).map_err(|e| ScanMiss::Stop(e.into()))?;
+        let mut placed = 0;
+        let mut last_miss = None;
+        // An episode counted from the first one is found by its place among the episodes in order.
+        let in_order: Vec<&ar_catalog::Item> =
+            title.items.iter().filter(|i| i.kind == "episode" && i.season_number.unwrap_or(0) > 0).collect();
+        let (season_text, numbers) = match &named {
+            Named::InSeason(season, numbers) => (format!("season {season} "), numbers.clone()),
+            Named::FromFirst(numbers) => (String::new(), numbers.clone()),
+        };
+        for number in &numbers {
+            let item = match &named {
+                Named::InSeason(season, _) => {
+                    title.items.iter().find(|i| i.season_number == Some(*season) && i.episode_number == Some(*number))
+                }
+                Named::FromFirst(_) => usize::try_from(*number - 1).ok().and_then(|at| in_order.get(at).copied()),
+            };
+            let Some(item) = item else {
+                last_miss =
+                    Some(ScanMiss::Skip(format!("{} has no {season_text}episode {number} at TMDB", title.name)));
+                continue;
+            };
+            match self.record_found(library.id, item.id, relative, file, file_name) {
+                Ok(()) => placed += 1,
+                Err(ScanMiss::Stop(error)) => return Err(ScanMiss::Stop(error)),
+                Err(miss) => last_miss = Some(miss),
+            }
+        }
+        match (placed, last_miss) {
+            (0, Some(miss)) => Err(miss),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The episodes a file name tells of.
+enum Named {
+    /// A season and the numbers in it: S01E02.
+    InSeason(i64, Vec<i64>),
+    /// Numbers counted from the first episode of the series, the anime way: "- 30".
+    FromFirst(Vec<i64>),
+}
+
+/// Read which episodes a file holds. The anime way of naming is only tried when `anime` says
+/// the library is one, since a plain number in a name can be many other things.
+fn episodes_named(name: &str, anime: bool) -> Option<Named> {
+    if let Some(parsed) = ar_parser::parse_episode(name).filter(|p| !p.full_season && !p.episodes.is_empty()) {
+        return Some(Named::InSeason(
+            i64::from(parsed.season),
+            parsed.episodes.iter().map(|e| i64::from(*e)).collect(),
+        ));
+    }
+    if !anime {
+        return None;
+    }
+    let parsed = ar_parser::parse_anime(name)?;
+    let numbers: Vec<i64> = parsed.episodes.iter().map(|e| i64::from(*e)).collect();
+    Some(match parsed.season {
+        Some(season) => Named::InSeason(i64::from(season), numbers),
+        None => Named::FromFirst(numbers),
+    })
+}
+
+/// Why a file was not taken: a reason to list it, or an error that ends the scan.
+enum ScanMiss {
+    Skip(String),
+    Stop(ImportError),
+}

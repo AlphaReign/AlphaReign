@@ -1,0 +1,605 @@
+//! The `/api/v1` endpoints of phase 1.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use axum_extra::extract::CookieJar;
+use futures_util::Stream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::auth::{self, Admin, SESSION_COOKIE, User};
+use crate::error::{ApiError, ApiResult};
+use crate::{AppState, COMMIT, VERSION};
+
+pub fn api(_state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/setup", get(setup_status).post(setup))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/auth/preferences", get(preferences).put(set_preferences))
+        .route("/system/status", get(system_status))
+        .route("/system/health", get(system_health))
+        .route("/system/backups", get(list_backups).post(make_backup))
+        .route("/system/backups/{name}", get(download_backup))
+        .route("/system/folders", get(list_folders))
+        .route("/tmdb/test", post(test_tmdb))
+        .route("/subtitles/test", post(test_subtitles))
+        .route("/anidb/test", post(test_anidb))
+        .route("/settings", get(list_settings))
+        .route("/settings/api-key", post(regenerate_api_key))
+        .route("/settings/{key}", put(update_setting))
+        .route("/jobs", get(list_jobs))
+        .route("/events", get(events))
+        .merge(crate::catalog_routes::routes())
+        .merge(crate::request_routes::routes())
+        .merge(crate::indexer_routes::routes())
+        .merge(crate::download_routes::routes())
+        .merge(crate::media_server_routes::routes())
+        .merge(crate::import_routes::routes())
+        .merge(crate::anidb_routes::routes())
+        .merge(crate::user_routes::routes())
+        .merge(crate::notify::routes())
+        .merge(crate::notice_routes::routes())
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn setup_status(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({
+        "needsSetup": auth::user_count(&state.db)? == 0,
+        "instanceName": state.settings.get_text("general.instance_name"),
+        "version": VERSION,
+    })))
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers.get("user-agent").and_then(|v| v.to_str().ok())
+}
+
+/// Create the first admin account. Only works while there are no users.
+async fn setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(body): Json<Credentials>,
+) -> ApiResult<(CookieJar, Json<Value>)> {
+    if auth::user_count(&state.db)? > 0 {
+        return Err(ApiError::conflict("AlphaReign is already set up."));
+    }
+    let user = auth::create_user(&state.db, &body.username, &body.password, "admin")?;
+    tracing::info!(user = %user.username, "created the admin account");
+    let cookie = auth::start_session(&state, &user, user_agent(&headers))?;
+    Ok((jar.add(cookie), Json(json!({"user": user}))))
+}
+
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    crate::login_guard::ClientIp(ip): crate::login_guard::ClientIp,
+    jar: CookieJar,
+    Json(body): Json<Credentials>,
+) -> ApiResult<(CookieJar, Json<Value>)> {
+    state.login_guard.check(ip, &body.username)?;
+    let Some(user) = auth::check_login(&state.db, &body.username, &body.password)? else {
+        // Slow down guessing.
+        state.login_guard.wrong(ip, &body.username);
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        tracing::warn!(user = %body.username.trim(), "failed sign-in");
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "bad_credentials",
+            "The user name or password is wrong.",
+        ));
+    };
+    state.login_guard.right(ip, &body.username);
+    let cookie = auth::start_session(&state, &user, user_agent(&headers))?;
+    Ok((jar.add(cookie), Json(json!({"user": user}))))
+}
+
+async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<(CookieJar, Json<Value>)> {
+    if let Some(cookie) = jar.get(SESSION_COOKIE) {
+        auth::end_session(&state.db, cookie.value())?;
+    }
+    Ok((jar.add(auth::expired_cookie()), Json(json!({"ok": true}))))
+}
+
+async fn me(user: User) -> Json<Value> {
+    Json(json!({"user": user}))
+}
+
+/// What the signed-in person chose for themself: light or dark, and the colour scheme.
+async fn preferences(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let raw: String =
+        state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
+    let saved: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    Ok(Json(json!({"preferences": saved})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreferencesBody {
+    theme: Option<String>,
+    color_scheme: Option<String>,
+}
+
+async fn set_preferences(
+    State(state): State<AppState>,
+    user: User,
+    Json(body): Json<PreferencesBody>,
+) -> ApiResult<Json<Value>> {
+    if let Some(theme) = &body.theme
+        && !matches!(theme.as_str(), "light" | "dark" | "system")
+    {
+        return Err(ApiError::bad_request("The theme is light, dark or system."));
+    }
+    if let Some(scheme) = &body.color_scheme
+        && (scheme.is_empty() || scheme.len() > 24 || !scheme.chars().all(|c| c.is_ascii_lowercase()))
+    {
+        return Err(ApiError::bad_request("The colour scheme is the name of a colour in small letters."));
+    }
+    let raw: String =
+        state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
+    let mut saved: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    if !saved.is_object() {
+        saved = json!({});
+    }
+    if let Some(theme) = body.theme {
+        saved["theme"] = json!(theme);
+    }
+    if let Some(scheme) = body.color_scheme {
+        saved["colorScheme"] = json!(scheme);
+    }
+    state.db.write().execute(
+        "UPDATE user SET preferences = ?1 WHERE id = ?2",
+        ar_db::rusqlite::params![saved.to_string(), user.id],
+    )?;
+    Ok(Json(json!({"preferences": saved})))
+}
+
+async fn system_status(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    // Where things are on the computer is for an admin to know.
+    let admin = user.role == "admin";
+    let media_dir = state.media_dir();
+    let free = fs4::available_space(&media_dir).ok();
+    let total = fs4::total_space(&media_dir).ok();
+    Ok(Json(json!({
+        "version": VERSION,
+        "commit": COMMIT,
+        "uptimeSeconds": state.started.elapsed().as_secs(),
+        "dataDir": admin.then(|| state.data_dir.display().to_string()),
+        "mediaDir": admin.then(|| media_dir.display().to_string()),
+        "mediaDirFixed": state.catalog.media_folder_is_fixed(),
+        "databaseBytes": state.db.size_bytes(),
+        "schemaVersion": state.db.schema_version()?,
+        "diskFreeBytes": free,
+        "diskTotalBytes": total,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    })))
+}
+
+/// The copies of the database in the backups folder, newest first.
+fn backups(state: &AppState) -> Vec<Value> {
+    let mut copies: Vec<(String, u64, i64)> = std::fs::read_dir(state.data_dir.join("backups"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().ok()?;
+            let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+            (name.starts_with("alphareign-") && name.ends_with(".db")).then_some((name, meta.len(), written))
+        })
+        .collect();
+    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    copies.into_iter().map(|(name, size, at)| json!({"name": name, "sizeBytes": size, "at": at})).collect()
+}
+
+async fn list_backups(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"backups": backups(&state), "folder": state.data_dir.join("backups").display().to_string()})))
+}
+
+/// Write a copy of the database now, beside the weekly ones.
+async fn make_backup(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<Json<Value>> {
+    let keep = (state.settings.get_int("backup.keep").clamp(0, 52) as usize).max(1) + 1;
+    let db = state.db.clone();
+    let folder = state.data_dir.join("backups");
+    // Copying a large database takes a while: it is done off the threads that answer requests.
+    let written = tokio::task::spawn_blocking(move || db.backup(&folder, keep, 0))
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))??;
+    match &written {
+        Some(file) => tracing::info!(by = %admin.username, file = %file.display(), "database backup written by hand"),
+        None => tracing::info!(by = %admin.username, "no database backup was written: none are kept"),
+    }
+    Ok(Json(json!({"backups": backups(&state)})))
+}
+
+/// Send one backup to the browser, to keep somewhere else.
+async fn download_backup(
+    State(state): State<AppState>,
+    _admin: Admin,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    // Only a name this folder makes itself is served.
+    let plain = name.starts_with("alphareign-")
+        && name.ends_with(".db")
+        && name.len() < 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !plain {
+        return Err(ApiError::bad_request("That is not a backup."));
+    }
+    let bytes = tokio::fs::read(state.data_dir.join("backups").join(&name))
+        .await
+        .map_err(|_| ApiError::bad_request("That backup is not there any more."))?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// What is wrong or missing in this install, each with what to do about it. Empty when all is well.
+async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    let mut problems: Vec<Value> = Vec::new();
+    let mut add = |level: &str, message: String, fix: &str, tab: &str| {
+        problems.push(json!({"level": level, "message": message, "fix": fix, "settingsTab": tab}));
+    };
+    let count = |sql: &str| -> ApiResult<i64> { Ok(state.db.read()?.query_row(sql, [], |r| r.get(0))?) };
+    let tool = |names: &[&str]| ar_usenet::post::find_tool(names).is_some();
+
+    if state.settings.get_text("metadata.tmdb_api_key").trim().is_empty() {
+        add(
+            "error",
+            "No TMDB key is set, so movies and series cannot be searched for.".into(),
+            "Add your key under Metadata.",
+            "general",
+        );
+    }
+    let libraries = state.catalog.libraries()?;
+    if libraries.is_empty() {
+        add("error", "There is no library yet, so nothing can be requested.".into(), "Add a library.", "libraries");
+    }
+    let indexers = count("SELECT count(*) FROM indexer WHERE enabled = 1")?;
+    if indexers == 0 {
+        add(
+            "error",
+            "No indexer is in use, so AlphaReign cannot find releases.".into(),
+            "Add an indexer or a torrent site.",
+            "connections",
+        );
+    }
+    let failing: Vec<String> = {
+        let conn = state.db.read()?;
+        let mut stmt =
+            conn.prepare("SELECT name FROM indexer WHERE enabled = 1 AND disabled_until > unixepoch() ORDER BY name")?;
+        stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    if !failing.is_empty() {
+        add(
+            "warning",
+            format!("These indexers answer with errors and are paused for now: {}.", failing.join(", ")),
+            "See the error at each indexer.",
+            "connections",
+        );
+    }
+    let usenet_servers = count("SELECT count(*) FROM usenet_server WHERE enabled = 1")?;
+    let usenet_indexers = count("SELECT count(*) FROM indexer WHERE enabled = 1 AND kind = 'newznab'")?;
+    if usenet_indexers > 0 && usenet_servers == 0 {
+        add(
+            "error",
+            "There are Usenet indexers but no Usenet server, so their releases cannot be downloaded.".into(),
+            "Add a Usenet server.",
+            "connections",
+        );
+    }
+    if usenet_servers > 0 && !tool(&["unrar", "7zz", "7z", "7za", "bsdtar"]) {
+        add(
+            "error",
+            "No program to unpack archives is installed (7-Zip or unrar). Most Usenet downloads need one.".into(),
+            if cfg!(windows) {
+                "Install 7-Zip from 7-zip.org. AlphaReign finds it in Program Files."
+            } else {
+                "Install 7-Zip (7zz) on this computer."
+            },
+            "",
+        );
+    }
+    if !tool(&["ffprobe"]) {
+        add(
+            "warning",
+            "ffprobe is not installed, so AlphaReign cannot read what is in a video file.".into(),
+            "Install ffmpeg on this computer.",
+            "",
+        );
+    }
+    if libraries.iter().any(|library| library.convert.is_some()) && !tool(&["ffmpeg"]) {
+        add(
+            "error",
+            "A library converts its videos, but ffmpeg is not installed.".into(),
+            "Install ffmpeg on this computer.",
+            "",
+        );
+    }
+    // The media folder must exist and take new files.
+    let media_dir = state.media_dir();
+    let probe = media_dir.join(".alphareign-write-test");
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(error) => add(
+            "error",
+            format!("AlphaReign cannot write in the media folder {}: {error}.", media_dir.display()),
+            "Check the folder and its permissions.",
+            "storage",
+        ),
+    }
+    let reserve = state.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+    if let Ok(free) = fs4::available_space(&media_dir)
+        && free < reserve
+    {
+        add(
+            "warning",
+            format!(
+                "Only {} GB are free in the media folder, less than the {} GB that must stay free. Downloads wait.",
+                free / 1_073_741_824,
+                reserve / 1_073_741_824
+            ),
+            "Free some space or lower the reserve.",
+            "storage",
+        );
+    }
+    let servers: Vec<(String, String)> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, last_error FROM media_server WHERE enabled = 1 AND last_error IS NOT NULL ORDER BY name",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    for (name, error) in servers {
+        add(
+            "warning",
+            format!("The media server {name} could not be reached: {error}"),
+            "Check its address and that it is running.",
+            "connections",
+        );
+    }
+    if count("SELECT count(*) FROM media_server WHERE enabled = 1")? == 0 && state.settings.get_bool("jit.enabled") {
+        add(
+            "warning",
+            "Just-in-time is on but no media server is connected, so AlphaReign cannot know what was watched.".into(),
+            "Connect Plex or Jellyfin, or mark things watched by hand.",
+            "connections",
+        );
+    }
+    if state.settings.get_bool("downloads.paused") {
+        add("warning", "All downloads are paused.".into(), "Press Resume downloads on the Activity page.", "");
+    }
+    Ok(Json(json!({"problems": problems})))
+}
+
+async fn list_settings(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
+    Json(json!({"settings": state.settings.list()}))
+}
+
+#[derive(Deserialize)]
+struct SettingBody {
+    value: Value,
+}
+
+#[derive(Deserialize)]
+struct FolderQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// The folders inside a folder on the machine AlphaReign runs on, for choosing the media folder.
+/// A browser cannot look at that machine's disk, so AlphaReign lists it. Names only, admins only.
+async fn list_folders(_admin: Admin, Query(query): Query<FolderQuery>) -> ApiResult<Json<Value>> {
+    let home = || {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .filter(|home| home.is_dir())
+            .unwrap_or_else(|| std::path::PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
+    };
+    let asked = std::path::PathBuf::from(query.path.trim());
+    // Nothing typed, or not a full path: start from the home folder. A folder that is not there
+    // yet (AlphaReign makes it when it is chosen) shows the nearest folder above it that is.
+    let mut start = if asked.is_absolute() { asked.clone() } else { home() };
+    while !start.is_dir() {
+        match start.parent() {
+            Some(parent) => start = parent.to_path_buf(),
+            None => {
+                start = home();
+                break;
+            }
+        }
+    }
+    let entries = std::fs::read_dir(&start)
+        .map_err(|e| ApiError::bad_request(format!("{} cannot be opened: {e}.", start.display())))?;
+    let mut folders: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // Hidden folders are never where media goes.
+        .filter(|name| !name.starts_with('.') && !name.starts_with('$'))
+        .collect();
+    folders.sort_by_key(|name| name.to_lowercase());
+    folders.truncate(500);
+    Ok(Json(json!({
+        "path": start.display().to_string(),
+        // False when the folder that was asked for is not there (yet) and one above it is shown.
+        "exists": asked.as_os_str().is_empty() || asked == start,
+        "parent": start.parent().map(|p| p.display().to_string()),
+        "folders": folders.iter().map(|name| json!({"name": name, "path": start.join(name).display().to_string()})).collect::<Vec<_>>(),
+        "freeBytes": fs4::available_space(&start).ok(),
+    })))
+}
+
+/// Sign in to AniDB with what is saved in the settings.
+async fn test_anidb(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    match state.anidb.test().await {
+        Ok(message) => Ok(Json(json!({"ok": true, "message": message}))),
+        Err(error) => {
+            let mut message = error.to_string();
+            if let Some(first) = message.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            Err(ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", format!("{message}.")))
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct TmdbTest {
+    /// A key that is not saved yet. Empty checks the saved one.
+    key: String,
+}
+
+/// Check a TMDB key: the one sent, or the one saved in the settings.
+async fn test_tmdb(State(state): State<AppState>, _admin: Admin, Json(body): Json<TmdbTest>) -> ApiResult<Json<Value>> {
+    match state.catalog.tmdb().test(Some(&body.key)).await {
+        Ok(()) => Ok(Json(json!({"ok": true, "message": "TMDB answered and accepted the key."}))),
+        Err(ar_catalog::CatalogError::NotConfigured(reason)) => {
+            let mut message = reason;
+            if let Some(first) = message.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            Err(ApiError::bad_request(format!("{message}.")))
+        }
+        Err(error) => Err(ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", format!("{error}."))),
+    }
+}
+
+/// Check the OpenSubtitles key and sign-in that are saved in the settings.
+async fn test_subtitles(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    match state.subtitles.test().await {
+        Ok(message) => Ok(Json(json!({"ok": true, "message": message}))),
+        Err(error) => {
+            let mut message = error.to_string();
+            if let Some(first) = message.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            Err(ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", format!("{message}.")))
+        }
+    }
+}
+
+/// The tracker list as it is saved: one address on each line, each one checked.
+fn checked_trackers(value: &Value) -> ApiResult<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    for line in value.as_str().unwrap_or("").lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if !ar_torrent::is_tracker_address(line) {
+            return Err(ApiError::bad_request(format!(
+                "“{line}” is not a tracker address. It starts with udp://, http://, https://, ws:// or wss://."
+            )));
+        }
+        if !kept.contains(&line) {
+            kept.push(line);
+        }
+    }
+    Ok(kept.join("\n"))
+}
+
+/// Check a media folder a person chose and make it ready: it must be a full path that AlphaReign can
+/// write to. The folders of the libraries and of the downloads are made in it. Empty means
+/// "back to the data folder".
+fn prepare_media_folder(state: &AppState, value: &Value) -> ApiResult<String> {
+    if state.catalog.media_folder_is_fixed() {
+        return Err(ApiError::bad_request(
+            "The media folder was given when AlphaReign was started (--media-dir or AR_MEDIA_DIR) and cannot be changed here.",
+        ));
+    }
+    let text = value.as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Ok(text);
+    }
+    let folder = std::path::PathBuf::from(&text);
+    if !folder.is_absolute() {
+        return Err(ApiError::bad_request("Give the full path of the folder, such as /srv/media or D:\\Media."));
+    }
+    let mut wanted = vec![folder.join("downloads").join("usenet"), folder.join("downloads").join("torrents")];
+    for library in state.catalog.libraries()? {
+        wanted.push(folder.join(&library.folder));
+    }
+    for path in wanted {
+        std::fs::create_dir_all(&path)
+            .map_err(|e| ApiError::bad_request(format!("AlphaReign cannot create {}: {e}.", path.display())))?;
+    }
+    // Being able to make a folder is not yet being able to write a file in it.
+    let probe = folder.join(".alphareign-write-test");
+    std::fs::write(&probe, b"alphareign")
+        .map_err(|e| ApiError::bad_request(format!("AlphaReign cannot write in {text}: {e}.")))?;
+    let _ = std::fs::remove_file(probe);
+    Ok(text)
+}
+
+async fn update_setting(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(key): Path<String>,
+    Json(body): Json<SettingBody>,
+) -> ApiResult<Json<Value>> {
+    if key == "general.api_key" {
+        return Err(ApiError::bad_request("Use the regenerate action to change the API key."));
+    }
+    let value = match key.as_str() {
+        "storage.media_dir" => json!(prepare_media_folder(&state, &body.value)?),
+        "torrents.trackers" => json!(checked_trackers(&body.value)?),
+        _ => body.value,
+    };
+    state.settings.set(&key, value)?;
+    tracing::info!(setting = %key, by = %admin.username, "setting changed");
+    state.publish("settings", json!({"key": key}));
+    Ok(Json(json!({"settings": state.settings.list()})))
+}
+
+/// Make a new API key and show it once.
+async fn regenerate_api_key(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<Json<Value>> {
+    let key = auth::random_token();
+    state.settings.set("general.api_key", json!(key))?;
+    tracing::info!(by = %admin.username, "API key regenerated");
+    Ok(Json(json!({"apiKey": key})))
+}
+
+async fn list_jobs(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({
+        "jobs": state.jobs.list(100)?,
+        "schedules": state.jobs.schedules()?,
+    })))
+}
+
+/// Server-sent events: one message per change, for signed-in users.
+async fn events(State(state): State<AppState>, _user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let stream = BroadcastStream::new(state.events.subscribe()).filter_map(|message| match message {
+        Ok(value) => Some(Ok(Event::default().data(value.to_string()))),
+        // A slow browser missed some messages; tell it to reload its data.
+        Err(_) => Some(Ok(Event::default().data(json!({"type": "resync"}).to_string()))),
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+}

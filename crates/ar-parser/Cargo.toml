@@ -1,0 +1,10 @@
+[package]
+name = "ar-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fancy-regex = "0.20.2"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }

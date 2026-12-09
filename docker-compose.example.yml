@@ -1,0 +1,44 @@
+# An example for Docker Compose. Copy it to docker-compose.yml and change what is marked.
+# Every setting of AlphaReign can be given as a variable: https://alphareign.com/docs/environment/ lists them all, and
+# `docker run --rm alphareign --env-help` prints the list of the version you run.
+services:
+  alphareign:
+    image: alphareign
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8282:8282"
+      # Only for torrents.
+      - "6881:6881"
+      - "6881:6881/udp"
+    # The user that owns the two folders below on the host. Find yours with `id -u` and `id -g`.
+    user: "1000:1000"
+    volumes:
+      # Everything AlphaReign keeps is in these two folders on the host, so the container can be
+      # removed and the image updated without losing anything.
+      # The database, settings, backups, logs and cache. Make the folder before the first start.
+      - ./data:/data
+      # Libraries and downloads. Point Plex and Jellyfin at the library folders in it, or give
+      # the folder they read already.
+      - ./media:/media
+    environment:
+      AR_GENERAL_INSTANCE_NAME: "AlphaReign"
+      # The admin account is made at the first start. Leave both out to make it on the set-up page.
+      AR_ADMIN_USERNAME: admin
+      AR_ADMIN_PASSWORD_FILE: /run/secrets/alphareign_admin_password
+      # A key is free from themoviedb.org.
+      AR_METADATA_TMDB_API_KEY_FILE: /run/secrets/tmdb_api_key
+      AR_METADATA_REGION: "US"
+      # Just-in-time: keep the next episodes on disk and remove each one after it is watched.
+      AR_JIT_ENABLED: "true"
+      AR_JIT_KEEP_AHEAD: "3"
+    secrets:
+      - alphareign_admin_password
+      - tmdb_api_key
+
+# Each secret is a file with only the value in it. Keep them out of the repository.
+secrets:
+  alphareign_admin_password:
+    file: ./secrets/alphareign_admin_password
+  tmdb_api_key:
+    file: ./secrets/tmdb_api_key

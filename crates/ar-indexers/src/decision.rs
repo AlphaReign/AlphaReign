@@ -1,0 +1,549 @@
+//! Decides whether a release may be grabbed for a movie, and how good it is.
+
+use ar_parser::{ParsedRelease, normalize_title, parse_anime, parse_episode, parse_movie};
+
+/// Smaller than this is a sample, a fake or a broken post.
+const MIN_MOVIE_BYTES: i64 = 50 * 1024 * 1024;
+
+pub struct Wanted<'a> {
+    /// Names the movie goes by: its title and its original title.
+    pub names: &'a [&'a str],
+    pub year: Option<i64>,
+    /// Allowed qualities, best first.
+    pub qualities: &'a [String],
+    /// How long the movie runs, when known. Used to tell an oversized release.
+    pub runtime_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    pub parsed: Option<ParsedRelease>,
+    /// Higher is better. Only meaningful when `rejected` is `None`.
+    pub score: i64,
+    /// Why the release may not be grabbed, in words an admin can read.
+    pub rejected: Option<String>,
+}
+
+/// What an oversized release loses. Less than a proper gains, so quality and custom formats
+/// still decide first; among otherwise equal releases the one of a normal size wins.
+const OVERSIZE_PENALTY: i64 = 50;
+
+/// Megabytes for each minute of running time above which a release is far larger than its
+/// quality needs. A remux is a full copy of the disc and is judged against a higher limit.
+fn generous_mb_per_minute(quality: &str) -> i64 {
+    let remux = quality.to_ascii_lowercase().contains("remux");
+    let base = if quality.contains("2160") {
+        300
+    } else if quality.contains("1080") {
+        90
+    } else if quality.contains("720") {
+        50
+    } else {
+        30
+    };
+    if remux { base * 3 } else { base }
+}
+
+/// True when the release is much larger than its quality and running time call for.
+pub fn is_oversized(quality: &str, size_bytes: i64, runtime_minutes: Option<i64>) -> bool {
+    match runtime_minutes {
+        Some(minutes) if minutes > 0 && size_bytes > 0 => {
+            size_bytes / 1_048_576 > generous_mb_per_minute(quality) * minutes
+        }
+        _ => false,
+    }
+}
+
+pub fn evaluate(release_title: &str, size_bytes: i64, wanted: &Wanted) -> Verdict {
+    let Some(parsed) = parse_movie(release_title) else {
+        return Verdict { parsed: None, score: 0, rejected: Some("The release name could not be read".into()) };
+    };
+    let reject =
+        |reason: String, parsed: ParsedRelease| Verdict { parsed: Some(parsed), score: 0, rejected: Some(reason) };
+
+    let got = normalize_title(&parsed.title);
+    if !wanted.names.iter().any(|name| normalize_title(name) == got) {
+        return reject(format!("The name “{}” is a different title", parsed.title), parsed);
+    }
+    // Release years differ by one between countries and sources often enough to allow it.
+    if let (Some(want), Some(got)) = (wanted.year, parsed.year)
+        && (want - i64::from(got)).abs() > 1
+    {
+        return reject(format!("The year {got} does not match {want}"), parsed);
+    }
+    if parsed.hardcoded_subs {
+        return reject("It has burned-in subtitles".into(), parsed);
+    }
+    if parsed.three_d {
+        return reject("It is a 3D release".into(), parsed);
+    }
+    let Some(rank) = wanted.qualities.iter().position(|q| q == parsed.quality) else {
+        return reject(format!("{} is not in the quality profile", parsed.quality), parsed);
+    };
+    if size_bytes > 0 && size_bytes < MIN_MOVIE_BYTES {
+        return reject(format!("At {} MB it is too small to be the movie", size_bytes / 1_048_576), parsed);
+    }
+
+    // Quality decides first; a proper or repack wins among equals.
+    let mut score = (wanted.qualities.len() - rank) as i64 * 1000;
+    if parsed.proper || parsed.repack {
+        score += 100;
+    }
+    if is_oversized(parsed.quality, size_bytes, wanted.runtime_minutes) {
+        score -= OVERSIZE_PENALTY;
+    }
+    Verdict { parsed: Some(parsed), score, rejected: None }
+}
+
+/// Puts every season pack and multi-episode release below every single episode.
+pub const PACK_PENALTY: i64 = 100_000;
+
+/// Smaller than this is a sample or a fake, not an episode.
+const MIN_EPISODE_BYTES: i64 = 15 * 1024 * 1024;
+
+pub struct WantedEpisode<'a> {
+    /// Names the series goes by.
+    pub names: &'a [&'a str],
+    /// The year the series started. Releases often write it after the name.
+    pub year: Option<i64>,
+    pub qualities: &'a [String],
+    pub season: i64,
+    pub episode: i64,
+    /// How long the episode runs, when known.
+    pub runtime_minutes: Option<i64>,
+    /// The episode's number counted from the first episode of the series. Given for a title in
+    /// an anime library, where releases are named `[Group] Title - 12` with no season.
+    pub absolute: Option<i64>,
+    /// The season and number the episode has in another common ordering of the series. A
+    /// release of one episode that is numbered that way is the episode too.
+    pub alt: Option<(i64, i64)>,
+    /// The day the episode aired, as `2026-11-27`. A daily show's releases are named by the day.
+    pub air_date: Option<&'a str>,
+}
+
+/// Whether a release's name, reduced to what must match, is one of the names of the series.
+/// "Doctor Who 2005" is "Doctor Who" when 2005 is its year, and a release that writes two
+/// names of the series one after the other, as in "Tempal: Item no Chikara (Overgeared)",
+/// is the series too.
+fn same_series(got: &str, names: &[&str], year: Option<i64>) -> bool {
+    let plain: Vec<String> = names.iter().map(|name| normalize_title(name)).filter(|name| !name.is_empty()).collect();
+    plain.iter().any(|name| got == name || year.is_some_and(|year| *got == format!("{name}{year}")))
+        || plain
+            .iter()
+            .any(|first| got.strip_prefix(first.as_str()).is_some_and(|rest| plain.iter().any(|second| rest == second)))
+}
+
+pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpisode) -> Verdict {
+    let Some(parsed) = parse_episode(release_title) else {
+        if wanted.absolute.is_some() {
+            return evaluate_anime_episode(release_title, size_bytes, wanted);
+        }
+        return Verdict {
+            parsed: None,
+            score: 0,
+            rejected: Some("The release name names no season or episode".into()),
+        };
+    };
+    // "Title S2 - 07" reads as all of season 2 to the series reader. In an anime library the
+    // anime reader knows it as episode 7 of season 2.
+    if wanted.absolute.is_some() && parsed.full_season && parse_anime(release_title).is_some_and(|p| p.season.is_some())
+    {
+        return evaluate_anime_episode(release_title, size_bytes, wanted);
+    }
+    let release = parsed.release.clone();
+    let reject = |reason: String| Verdict { parsed: Some(release.clone()), score: 0, rejected: Some(reason) };
+
+    // "Doctor Who 2005" and "Doctor Who" are the same series when 2005 is its year.
+    let got = normalize_title(&release.title);
+    let matches_name = same_series(&got, wanted.names, wanted.year);
+    if !matches_name {
+        return reject(format!("The name “{}” is a different series", release.title));
+    }
+    // A release named by its day is the episode that aired on that day.
+    let by_day = match (&parsed.air_date, wanted.air_date) {
+        (Some(day), Some(aired)) if day == aired => true,
+        (Some(day), Some(aired)) => return reject(format!("It is the episode of {day}, not of {aired}")),
+        (Some(day), None) => return reject(format!("It is named by its day ({day}) and the episode has no day")),
+        (None, _) => false,
+    };
+    // One episode numbered in the other ordering of the series is this episode as well.
+    let by_other_numbering = by_day
+        || wanted.alt.is_some_and(|(season, episode)| {
+            i64::from(parsed.season) == season
+                && !parsed.full_season
+                && parsed.episodes.len() == 1
+                && i64::from(parsed.episodes[0]) == episode
+        });
+    if !by_other_numbering {
+        if i64::from(parsed.season) != wanted.season {
+            return reject(format!("It is season {}, not season {}", parsed.season, wanted.season));
+        }
+        // A whole season holds the episode. So does a release of several episodes that names it.
+        if !parsed.full_season && !parsed.episodes.iter().any(|e| i64::from(*e) == wanted.episode) {
+            return reject(format!("It is not episode {}", wanted.episode));
+        }
+    }
+    let pack = parsed.full_season || parsed.episodes.len() > 1;
+    if release.hardcoded_subs {
+        return reject("It has burned-in subtitles".into());
+    }
+    let Some(rank) = wanted.qualities.iter().position(|q| q == release.quality) else {
+        return reject(format!("{} is not in the quality profile", release.quality));
+    };
+    if size_bytes > 0 && size_bytes < MIN_EPISODE_BYTES {
+        return reject(format!("At {} MB it is too small to be the episode", size_bytes / 1_048_576));
+    }
+    let mut score = (wanted.qualities.len() - rank) as i64 * 1000;
+    if release.proper || release.repack {
+        score += 100;
+    }
+    if pack {
+        // A pack brings episodes nobody asked for yet. It is taken only when no release of the
+        // single episode is allowed, whatever the qualities are.
+        score -= PACK_PENALTY;
+    } else if is_oversized(release.quality, size_bytes, wanted.runtime_minutes) {
+        score -= OVERSIZE_PENALTY;
+    }
+    Verdict { parsed: Some(release), score, rejected: None }
+}
+
+/// Judge a release that is named the anime way: by its episode number counted from the first
+/// episode, or by a season word and the number in that season.
+fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpisode) -> Verdict {
+    let reject = |reason: String| Verdict { parsed: None, score: 0, rejected: Some(reason) };
+    let Some(parsed) = parse_anime(release_title) else {
+        return reject("The release name names no episode".into());
+    };
+    let got = normalize_title(&parsed.title);
+    let matches_name = same_series(&got, wanted.names, wanted.year);
+    if !matches_name {
+        return reject(format!("The name “{}” is a different series", parsed.title));
+    }
+    let number = match parsed.season {
+        // "Title S2 - 05": the number counts inside that season.
+        Some(season) => match wanted.alt {
+            // The season the release names may be the one of the other ordering of the series.
+            Some((alt_season, alt_episode)) if i64::from(season) == alt_season && parsed.episodes.len() == 1 => {
+                alt_episode
+            }
+            _ => {
+                if i64::from(season) != wanted.season {
+                    return reject(format!("It is season {season}, not season {}", wanted.season));
+                }
+                wanted.episode
+            }
+        },
+        // "Title - 30": the number counts from the first episode of the series.
+        None => wanted.absolute.unwrap_or(wanted.episode),
+    };
+    if !parsed.episodes.iter().any(|e| i64::from(*e) == number) {
+        return reject(format!("It is not episode {number}"));
+    }
+    let Some(rank) = wanted.qualities.iter().position(|q| q == parsed.quality) else {
+        return reject(format!("{} is not in the quality profile", parsed.quality));
+    };
+    if size_bytes > 0 && size_bytes < MIN_EPISODE_BYTES {
+        return reject(format!("At {} MB it is too small to be the episode", size_bytes / 1_048_576));
+    }
+    let mut score = (wanted.qualities.len() - rank) as i64 * 1000;
+    // A v2 mends a fault of the first release, as a proper does.
+    if parsed.version > 1 {
+        score += 100;
+    }
+    if parsed.episodes.len() > 1 {
+        score -= PACK_PENALTY;
+    } else if is_oversized(parsed.quality, size_bytes, wanted.runtime_minutes) {
+        score -= OVERSIZE_PENALTY;
+    }
+    Verdict { parsed: None, score, rejected: None }
+}
+
+/// Smaller than this is a single song or a fake, not an album.
+const MIN_ALBUM_BYTES: i64 = 5 * 1024 * 1024;
+
+pub struct WantedAlbum<'a> {
+    pub artist: &'a str,
+    pub album: &'a str,
+    /// The year the album came out. A release that names another year is another edition or album.
+    pub year: Option<i64>,
+}
+
+/// The sound quality a release name tells of.
+pub fn music_quality(release_title: &str) -> &'static str {
+    let name = release_title.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if has(&["flac", "alac", "lossless", "24bit", "24-bit", "wav"]) {
+        "FLAC"
+    } else if has(&["320", "v0"]) {
+        "MP3-320"
+    } else if has(&["mp3", "aac", "m4a", "ogg", "opus"]) {
+        "MP3"
+    } else {
+        "Unknown"
+    }
+}
+
+/// Judge a release for an album: it must name the artist and the album. Lossless is best.
+pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum) -> Verdict {
+    let reject = |reason: String| Verdict { parsed: None, score: 0, rejected: Some(reason) };
+    let name = normalize_title(release_title);
+    let (artist, album) = (normalize_title(wanted.artist), normalize_title(wanted.album));
+    if artist.is_empty() || album.is_empty() {
+        return reject("The artist or the album has no name to look for".into());
+    }
+    if !name.contains(&artist) {
+        return reject(format!("It does not name the artist {}", wanted.artist));
+    }
+    // The album's name is looked for after the artist's, so "Queen - Queen II" is not taken for "Queen".
+    let after_artist = name.find(&artist).map(|at| &name[at + artist.len()..]).unwrap_or(&name);
+    if !after_artist.contains(&album) {
+        return reject(format!("It does not name the album {}", wanted.album));
+    }
+    // What follows the album's name must not carry it on to another album: "II", "2", "Live".
+    let rest = after_artist.find(&album).map(|at| &after_artist[at + album.len()..]).unwrap_or("");
+    if rest.starts_with("ii") || rest.starts_with("live") || rest.starts_with("vol") || rest.starts_with("part") {
+        return reject("It looks like another album whose name starts the same".into());
+    }
+    let lower = release_title.to_lowercase();
+    if ["discography", "collection", "anthology", "greatest hits", "best of"].iter().any(|w| lower.contains(w))
+        && !normalize_title(wanted.album).contains("greatesthits")
+        && !normalize_title(wanted.album).contains("bestof")
+    {
+        return reject("It is a collection, not this album".into());
+    }
+    if size_bytes > 0 && size_bytes < MIN_ALBUM_BYTES {
+        return reject(format!("At {} MB it is too small to be the album", size_bytes / 1_048_576));
+    }
+    let score = match music_quality(release_title) {
+        "FLAC" => 3000,
+        "MP3-320" => 2000,
+        "MP3" => 1000,
+        _ => 1500,
+    };
+    Verdict { parsed: None, score, rejected: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wanted(qualities: &[String]) -> Wanted<'_> {
+        Wanted { names: &["The Matrix", "Matrix"], year: Some(1999), qualities, runtime_minutes: Some(136) }
+    }
+
+    fn profile() -> Vec<String> {
+        ["Bluray-1080p", "WEB-1080p", "Bluray-720p"].map(String::from).to_vec()
+    }
+
+    const GB: i64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn better_quality_scores_higher_and_propers_win_ties() {
+        let q = profile();
+        let bluray = evaluate("The.Matrix.1999.1080p.BluRay.x264-A", 10 * GB, &wanted(&q));
+        let web = evaluate("The.Matrix.1999.1080p.WEB-DL.x264-B", 6 * GB, &wanted(&q));
+        let proper = evaluate("The.Matrix.1999.PROPER.1080p.WEB-DL.x264-C", 6 * GB, &wanted(&q));
+        assert!(bluray.rejected.is_none() && web.rejected.is_none());
+        assert!(bluray.score > proper.score && proper.score > web.score);
+    }
+
+    #[test]
+    fn an_oversized_release_loses_to_one_of_a_normal_size() {
+        let q = profile();
+        let score = |size: i64| evaluate("The.Matrix.1999.1080p.BluRay.x264-GRP", size, &wanted(&q)).score;
+        // 136 minutes at 90 MB a minute is about 12 GB.
+        assert!(score(9 * GB) > score(19 * GB));
+        assert_eq!(score(9 * GB), score(11 * GB));
+        // A lower quality never wins by being small.
+        let lower = evaluate("The.Matrix.1999.720p.BluRay.x264-GRP", 4 * GB, &wanted(&q)).score;
+        assert!(score(19 * GB) > lower);
+        // With no running time known, size is not judged.
+        let unknown = Wanted { runtime_minutes: None, ..wanted(&q) };
+        let big = evaluate("The.Matrix.1999.1080p.BluRay.x264-GRP", 40 * GB, &unknown).score;
+        assert_eq!(big, score(9 * GB));
+        assert!(!is_oversized("Remux-1080p", 30 * GB, Some(136)));
+    }
+
+    #[test]
+    fn an_album_release_must_name_the_artist_and_the_album() {
+        let wanted = WantedAlbum { artist: "Daft Punk", album: "Discovery", year: Some(2001) };
+        let ok = |name: &str| evaluate_album(name, 300 * 1024 * 1024, &wanted);
+        assert_eq!(ok("Daft.Punk-Discovery-CD-FLAC-2001-GRP").rejected, None);
+        assert!(ok("Daft.Punk-Discovery-CD-FLAC-2001-GRP").score > ok("Daft Punk - Discovery (2001) [MP3 320]").score);
+        assert!(ok("Daft Punk - Discovery (2001) [MP3 320]").score > ok("Daft_Punk-Discovery-MP3-2001").score);
+        assert!(ok("Daft.Punk-Homework-FLAC-1997").rejected.unwrap().contains("album"));
+        assert!(ok("Justice-Discovery-FLAC").rejected.unwrap().contains("artist"));
+        assert!(ok("Daft Punk - Discography 1997-2013 FLAC").rejected.is_some());
+        assert!(evaluate_album("Daft.Punk-Discovery-FLAC", 1024, &wanted).rejected.unwrap().contains("too small"));
+        let queen = WantedAlbum { artist: "Queen", album: "Queen", year: Some(1973) };
+        assert_eq!(evaluate_album("Queen - Queen (1973) FLAC", 300 * 1024 * 1024, &queen).rejected, None);
+        assert!(evaluate_album("Queen - Queen II (1974) FLAC", 300 * 1024 * 1024, &queen).rejected.is_some());
+    }
+
+    #[test]
+    fn an_anime_release_is_matched_by_its_number_from_the_first_episode() {
+        // A name with only "1080p" in it is read as a TV recording of that size.
+        let q: Vec<String> = ["Bluray-1080p", "WEB-1080p", "HDTV-1080p"].map(String::from).to_vec();
+        // Season 2 episode 5 is the 30th episode of the series.
+        let wanted = WantedEpisode {
+            names: &["Mushoku Tensei"],
+            year: Some(2021),
+            qualities: &q,
+            season: 2,
+            episode: 5,
+            runtime_minutes: Some(24),
+            absolute: Some(30),
+            alt: None,
+            air_date: None,
+        };
+        let verdict = |name: &str| evaluate_episode(name, GB, &wanted);
+        assert_eq!(verdict("[SubsPlease] Mushoku Tensei - 30 (1080p) [ABCD1234].mkv").rejected, None);
+        assert_eq!(verdict("[Group] Mushoku Tensei S2 - 05 [1080p]").rejected, None);
+        assert!(verdict("[Group] Mushoku Tensei - 05 [1080p]").rejected.unwrap().contains("not episode 30"));
+        assert!(verdict("[Group] Mushoku Tensei S1 - 05 [1080p]").rejected.unwrap().contains("season 1"));
+        assert!(verdict("[Group] Other Show - 30 [1080p]").rejected.unwrap().contains("different series"));
+        // A corrected release wins; a batch that holds the episode is allowed but comes last.
+        assert!(verdict("[G] Mushoku Tensei - 30v2 [1080p]").score > verdict("[G] Mushoku Tensei - 30 [1080p]").score);
+        let batch = verdict("[G] Mushoku Tensei - 25-36 [1080p]");
+        assert!(batch.rejected.is_none() && batch.score < 0);
+        // The usual way of naming still works in an anime library.
+        assert_eq!(verdict("Mushoku.Tensei.S02E05.1080p.WEB.H264-G").rejected, None);
+        // Outside an anime library such a name is not read at all.
+        let plain = WantedEpisode { absolute: None, ..wanted };
+        assert!(evaluate_episode("[G] Mushoku Tensei - 30 [1080p]", GB, &plain).rejected.is_some());
+    }
+
+    #[test]
+    fn rejections_say_why() {
+        let q = profile();
+        let why = |name: &str, size: i64| evaluate(name, size, &wanted(&q)).rejected.unwrap_or_default();
+        assert!(why("The.Matrix.Reloaded.2003.1080p.BluRay.x264-A", 10 * GB).contains("different title"));
+        assert!(why("The.Matrix.2021.1080p.BluRay.x264-A", 10 * GB).contains("year"));
+        assert!(why("The.Matrix.1999.2160p.BluRay.x265-A", 40 * GB).contains("not in the quality profile"));
+        assert!(why("The.Matrix.1999.HDCAM.x264-A", GB).contains("CAM"));
+        assert!(why("The.Matrix.1999.1080p.BluRay.x264-A", 20 * 1024 * 1024).contains("too small"));
+        assert!(why("The.Matrix.1999.1080p.HC.WEBRip.x264-A", 4 * GB).contains("burned-in"));
+        assert!(why("garbage", GB).contains("could not be read"));
+    }
+
+    #[test]
+    fn a_year_one_off_and_an_unknown_size_are_accepted() {
+        let q = profile();
+        assert!(evaluate("The.Matrix.2000.1080p.BluRay.x264-A", 0, &wanted(&q)).rejected.is_none());
+        assert!(evaluate("Matrix.1999.720p.BluRay.x264-A", 4 * GB, &wanted(&q)).rejected.is_none());
+    }
+
+    #[test]
+    fn episodes_must_be_the_right_one_and_a_single_one() {
+        let q = profile();
+        let wanted = WantedEpisode {
+            names: &["Doctor Who"],
+            year: Some(2005),
+            qualities: &q,
+            season: 13,
+            episode: 2,
+            runtime_minutes: Some(50),
+            absolute: None,
+            alt: None,
+            air_date: None,
+        };
+        let ok = |name: &str| evaluate_episode(name, GB, &wanted).rejected;
+        assert_eq!(ok("Doctor.Who.S13E02.1080p.WEB.H264-G"), None);
+        assert_eq!(ok("Doctor.Who.2005.S13E02.1080p.BluRay.x264-G"), None);
+        assert!(ok("Doctor.Who.1963.S13E02.1080p.WEB.H264-G").unwrap().contains("different series"));
+        assert!(ok("Doctor.Who.Confidential.S13E02.1080p.WEB.H264-G").unwrap().contains("different series"));
+        assert!(ok("Doctor.Who.S12E02.1080p.WEB.H264-G").unwrap().contains("season 12"));
+        assert!(ok("Doctor.Who.S13E03.1080p.WEB.H264-G").unwrap().contains("not episode 2"));
+        // Packs are allowed, but any single episode beats them, even of a lower quality.
+        let score = |name: &str| evaluate_episode(name, GB, &wanted).score;
+        assert_eq!(ok("Doctor.Who.S13E02E03.1080p.WEB.H264-G"), None);
+        assert_eq!(ok("Doctor.Who.S13.1080p.WEB.H264-G"), None);
+        assert!(ok("Doctor.Who.S13E03E04.1080p.WEB.H264-G").unwrap().contains("not episode 2"));
+        let lowest_single = score(&format!("Doctor.Who.S13E02.{}", "720p.BluRay.x264-G"));
+        assert!(lowest_single > score("Doctor.Who.S13.1080p.BluRay.x264-G"));
+        assert!(lowest_single > score("Doctor.Who.S13E02E03.1080p.BluRay.x264-G"));
+        assert!(ok("Doctor.Who.S13E02.2160p.WEB.H265-G").unwrap().contains("quality profile"));
+        assert!(ok("Doctor.Who.2021.1080p.WEB.H264-G").unwrap().contains("no season"));
+        assert!(
+            evaluate_episode("Doctor.Who.S13E02.1080p.WEB.H264-G", 5 * 1024 * 1024, &wanted)
+                .rejected
+                .unwrap()
+                .contains("too small")
+        );
+    }
+
+    #[test]
+    fn a_release_that_writes_two_names_of_the_series_is_the_series() {
+        let qualities = vec!["HDTV-1080p".to_string(), "WEB-1080p".to_string()];
+        let names = ["Overgeared", "Tempal: Item no Chikara", "TEMPAL ~Item no Chikara~"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: Some(2026),
+            qualities: &qualities,
+            season: 1,
+            episode: 1,
+            runtime_minutes: None,
+            absolute: Some(1),
+            alt: None,
+            air_date: None,
+        };
+        let judge = |name: &str| evaluate_episode(name, 470 * 1024 * 1024, &wanted).rejected;
+        assert_eq!(
+            judge(
+                "[Judas] Tempal: Item no Chikara (Overgeared) - S01E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Weekly)"
+            ),
+            None
+        );
+        assert_eq!(judge("[ToonsHub] Overgeared S01E01 1080p CR WEB-DL DUAL AAC2.0 H.264"), None);
+        // Another show that only starts with the same name is not it.
+        assert!(judge("[Group] Overgeared Kingdom - S01E01 [1080p]").unwrap().contains("different series"));
+    }
+
+    #[test]
+    fn a_daily_show_release_is_judged_by_its_day() {
+        let qualities = vec!["WEB-1080p".to_string()];
+        let names = ["The Daily Show"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: Some(1996),
+            qualities: &qualities,
+            season: 31,
+            episode: 140,
+            runtime_minutes: None,
+            absolute: None,
+            alt: None,
+            air_date: Some("2026-11-27"),
+        };
+        let judge = |name: &str| evaluate_episode(name, 900 * 1024 * 1024, &wanted).rejected;
+        assert_eq!(judge("The.Daily.Show.2026.11.27.Some.Guest.1080p.WEB.h264-GRP"), None);
+        assert_eq!(judge("The.Daily.Show.S31E140.1080p.WEB.h264-GRP"), None);
+        assert!(judge("The.Daily.Show.2026.11.26.Other.Guest.1080p.WEB.h264-GRP").unwrap().contains("2026-11-26"));
+        assert!(judge("The.Nightly.Show.2026.11.27.1080p.WEB.h264-GRP").unwrap().contains("different series"));
+    }
+
+    #[test]
+    fn a_release_numbered_in_the_other_ordering_is_the_episode() {
+        let qualities = vec!["WEB-1080p".to_string(), "HDTV-1080p".to_string()];
+        let names = ["The Apothecary Diaries", "Kusuriya no Hitorigoto"];
+        // Episode 31 of one long season is episode 7 of season 2 in the other ordering.
+        let wanted = WantedEpisode {
+            names: &names,
+            year: None,
+            qualities: &qualities,
+            season: 1,
+            episode: 31,
+            runtime_minutes: None,
+            absolute: Some(31),
+            alt: Some((2, 7)),
+            air_date: None,
+        };
+        let ok = |name: &str| evaluate_episode(name, 500 * 1024 * 1024, &wanted).rejected;
+        assert_eq!(ok("The.Apothecary.Diaries.S02E07.1080p.WEB-DL.x264-GRP"), None);
+        assert_eq!(ok("[Group] Kusuriya no Hitorigoto S2 - 07 [1080p WEB]"), None);
+        assert_eq!(ok("[Group] Kusuriya no Hitorigoto - 31 [1080p WEB]"), None);
+        assert_eq!(ok("The.Apothecary.Diaries.S01E31.1080p.WEB-DL.x264-GRP"), None);
+        // Another episode of that season, and a pack of it, are not taken this way.
+        assert!(ok("The.Apothecary.Diaries.S02E08.1080p.WEB-DL.x264-GRP").is_some());
+        assert!(ok("The.Apothecary.Diaries.S02.1080p.WEB-DL.x264-GRP").is_some());
+    }
+}

@@ -1,0 +1,10 @@
+target/
+.git/
+web/node_modules/
+web/dist/
+.demo-data/
+media/
+alphareign.yaml
+.env.local
+data/
+secrets/

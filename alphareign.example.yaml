@@ -1,0 +1,64 @@
+# Start-up values for AlphaReign. Copy this file to alphareign.yaml in the folder the program is
+# in and keep what you need. Every line may be left out. A command-line flag or an AR_*
+# environment variable goes before what is here.
+
+# Where the database, backups, logs and cache are kept. Default: data, beside the program.
+# data_dir: /srv/alphareign/data
+
+# One folder for the libraries and the downloads. Default: media, beside the program.
+# media_dir: /srv/media
+
+# The address and the port the page is on.
+# host: 0.0.0.0
+# port: 8282
+
+# error, warn, info, debug or trace.
+# log_level: info
+
+# The admin account, made at the first start when no account exists. At least 10 characters.
+# admin_username: admin
+# admin_password: change-this-password
+
+# Any setting of the app, by its key. `alphareign --env-help` lists them: AR_JIT_KEEP_AHEAD is
+# jit.keep_ahead here. A setting given here is shown as fixed in the app.
+# settings:
+#   metadata.tmdb_api_key: your-key
+#   jit.enabled: true
+#   jit.keep_ahead: 3
+
+# What follows is made at the start when nothing of that name is there yet. What is there is
+# never changed by this file, so a change you make in the app stays. A secret can be written
+# here, or be in a file of its own: api_key_file, password_file, token_file.
+
+# libraries:
+#   - name: Movies
+#     kind: movie            # movie, series, anime or music
+#     retention: keep        # keep, or jit to delete after watching (needs jit.enabled)
+#     quality: Any           # Any, 4K, 1080p or 720p
+#   - name: Kids Movies
+#     kind: movie
+#     folder: Kids/Movies    # inside the media folder; left out, it is the name
+#   - name: Series
+#     kind: series
+#     default: true          # new titles of this kind go here
+
+# indexers:
+#   - name: My indexer
+#     kind: newznab          # newznab, torznab or nyaa
+#     url: https://indexer.example.com
+#     api_key: your-key
+
+# usenet_servers:
+#   - name: My news server
+#     host: news.example.com
+#     port: 563              # left out: 563 with tls, 119 without
+#     tls: true
+#     username: me
+#     password_file: /run/secrets/news_password
+#     connections: 16
+
+# media_servers:
+#   - name: Den
+#     kind: jellyfin         # jellyfin, with an API key; or plex, with a token
+#     url: http://jellyfin.lan:8096
+#     token: your-api-key

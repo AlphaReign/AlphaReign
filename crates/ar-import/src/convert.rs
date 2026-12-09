@@ -1,0 +1,279 @@
+//! Converts a video in a library with ffmpeg, as its library asks: another video format, a
+//! smaller picture, another sound format, another file type.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use ar_catalog::Conversion;
+use ar_db::now;
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::{ImportError, ImportResult, Importer, JOB_LIBRARY_CHANGED};
+
+/// Job that converts the files of one item: `{"itemId": 1}`.
+pub const JOB_CONVERT: &str = "convert_item";
+
+/// What has to change in a file. All false means the file is as the library wants it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Needed {
+    pub video: bool,
+    pub audio: bool,
+    pub container: bool,
+}
+
+impl Needed {
+    pub fn anything(self) -> bool {
+        self.video || self.audio || self.container
+    }
+}
+
+/// Compare what ffprobe says about a file with what the library wants.
+pub fn needed(convert: &Conversion, info: &Value, extension: &str) -> Needed {
+    let codec = info["videoCodec"].as_str().unwrap_or_default();
+    let wanted_codec = match convert.video.as_str() {
+        "h264" => "h264",
+        "h265" => "hevc",
+        _ => "",
+    };
+    let too_large = convert.max_height > 0 && info["height"].as_i64().is_some_and(|h| h > convert.max_height);
+    let sound = info["audioCodec"].as_str().unwrap_or_default();
+    Needed {
+        video: !wanted_codec.is_empty() && (codec != wanted_codec || too_large),
+        audio: convert.audio != "keep" && !sound.is_empty() && sound != convert.audio,
+        container: !extension.eq_ignore_ascii_case(&convert.container),
+    }
+}
+
+/// The ffmpeg arguments between the input and the output file.
+pub fn ffmpeg_arguments(convert: &Conversion, needed: Needed, with_subtitles: bool) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |parts: &[&str]| args.extend(parts.iter().map(|p| p.to_string()));
+    // The first video stream, every sound stream, and the subtitles when the file type can hold them.
+    push(&["-map", "0:v:0", "-map", "0:a?"]);
+    if with_subtitles {
+        push(&["-map", "0:s?"]);
+    }
+    if needed.video {
+        // A lower number is a better picture and a larger file.
+        let (encoder, quality) = match (convert.video.as_str(), convert.quality.as_str()) {
+            ("h265", "high") => ("libx265", "20"),
+            ("h265", "small") => ("libx265", "28"),
+            ("h265", _) => ("libx265", "24"),
+            (_, "high") => ("libx264", "18"),
+            (_, "small") => ("libx264", "26"),
+            _ => ("libx264", "22"),
+        };
+        push(&["-c:v", encoder, "-preset", "medium", "-crf", quality, "-pix_fmt", "yuv420p"]);
+        if convert.max_height > 0 {
+            // Never larger than it was; the width follows and stays even.
+            let scale = format!("scale=-2:'min({},ih)'", convert.max_height);
+            push(&["-vf", &scale]);
+        }
+        if encoder == "libx265" && convert.container == "mp4" {
+            // Without this mark Apple players do not open H.265 in an MP4 file.
+            push(&["-tag:v", "hvc1"]);
+        }
+    } else {
+        push(&["-c:v", "copy"]);
+    }
+    if needed.audio {
+        match convert.audio.as_str() {
+            "ac3" => push(&["-c:a", "ac3", "-b:a", "640k"]),
+            _ => push(&["-c:a", "aac", "-ac", "2", "-b:a", "192k"]),
+        }
+    } else {
+        push(&["-c:a", "copy"]);
+    }
+    if with_subtitles {
+        // MP4 holds text subtitles in its own form only.
+        push(&["-c:s", if convert.container == "mp4" { "mov_text" } else { "copy" }]);
+    }
+    if convert.container == "mp4" {
+        push(&["-movflags", "+faststart"]);
+    }
+    args
+}
+
+async fn run_ffmpeg(source: &Path, arguments: &[String], target: &Path) -> Result<(), String> {
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+        .arg(source)
+        .args(arguments)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "ffmpeg is not installed on this computer".to_string()
+            } else {
+                format!("ffmpeg could not be started: {e}")
+            }
+        })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no reason given");
+    Err(format!("ffmpeg stopped: {}", last.trim()))
+}
+
+impl Importer {
+    /// The items with a file that waits to be converted, oldest first.
+    pub fn items_to_convert(&self, limit: i64) -> ImportResult<Vec<i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.item_id FROM media_file f JOIN library l ON l.id = f.library_id
+              WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
+              ORDER BY f.id LIMIT ?1",
+        )?;
+        Ok(stmt.query_map([limit], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Convert the video files of an item, when its library asks for it. Returns what was done,
+    /// in words for the job list.
+    pub async fn convert_item(&self, item_id: i64) -> ImportResult<String> {
+        // (file id, library id, path)
+        let files: Vec<(i64, i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, library_id, path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL ORDER BY id",
+            )?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut done: Vec<String> = Vec::new();
+        for (file_id, library_id, relative) in files {
+            let library = self.catalog.library(library_id)?;
+            let Some(convert) = library.convert.clone() else { return Ok("the library does not convert".into()) };
+            let root = self.catalog.library_path(&library);
+            done.push(self.convert_file(file_id, &library, &root, &relative, &convert).await?);
+        }
+        Ok(if done.is_empty() { "the item has no file".into() } else { done.join("; ") })
+    }
+
+    async fn convert_file(
+        &self,
+        file_id: i64,
+        library: &ar_catalog::Library,
+        root: &Path,
+        relative: &str,
+        convert: &Conversion,
+    ) -> ImportResult<String> {
+        let source = root.join(relative);
+        let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let Some(info) = crate::probe(&source).await else {
+            return Ok("the file could not be read with ffprobe, so it was left as it is".into());
+        };
+        let needed = needed(convert, &info, &extension);
+        let mark = |media_info: Option<&Value>, path: &str, size: Option<u64>| -> ImportResult<()> {
+            // A file that holds two episodes has a row for each: all of them follow the file.
+            self.db.write().execute(
+                "UPDATE media_file SET converted_at = ?1, path = ?2,
+                        size_bytes = coalesce(?3, size_bytes), media_info = coalesce(?4, media_info)
+                  WHERE library_id = ?5 AND path = ?6 AND deleted_at IS NULL",
+                params![now(), path, size.map(|s| s as i64), media_info.map(Value::to_string), library.id, relative],
+            )?;
+            Ok(())
+        };
+        if !needed.anything() {
+            mark(None, relative, None)?;
+            return Ok("it is already as the library wants it".into());
+        }
+
+        let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
+        let folder = source.parent().unwrap_or(root).to_path_buf();
+        let working: PathBuf = folder.join(format!("{stem}.converting.{}", convert.container));
+        let target: PathBuf = folder.join(format!("{stem}.{}", convert.container));
+        tracing::info!(file = %source.display(), ?needed, "converting");
+        // Subtitles as pictures cannot go in an MP4 file: a second try leaves the subtitles out.
+        let mut result = run_ffmpeg(&source, &ffmpeg_arguments(convert, needed, true), &working).await;
+        if result.is_err() && convert.container == "mp4" {
+            result = run_ffmpeg(&source, &ffmpeg_arguments(convert, needed, false), &working).await;
+        }
+        if let Err(reason) = result {
+            let _ = std::fs::remove_file(&working);
+            if reason.contains("not installed") || reason.contains("could not be started") {
+                // Nothing is wrong with the file: it waits until ffmpeg is there.
+                return Err(ImportError::Unusable(reason));
+            }
+            // ffmpeg refuses this file. It stays as it is and is not tried again and again.
+            tracing::warn!(file = %source.display(), %reason, "a file could not be converted");
+            mark(None, relative, None)?;
+            return Ok(format!("it could not be converted and stays as it is ({reason})"));
+        }
+        // The file may have been watched and removed while ffmpeg worked.
+        let still_there: Option<i64> = self
+            .db
+            .read()?
+            .query_row("SELECT id FROM media_file WHERE id = ?1 AND deleted_at IS NULL", [file_id], |r| r.get(0))
+            .optional()?;
+        if still_there.is_none() || !source.exists() {
+            let _ = std::fs::remove_file(&working);
+            return Ok("the file was removed while it was converted".into());
+        }
+        let new_size = std::fs::metadata(&working)?.len();
+        let old_size = std::fs::metadata(&source)?.len();
+        std::fs::rename(&working, &target)?;
+        if target != source {
+            std::fs::remove_file(&source)?;
+        }
+        let new_relative = match relative.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{stem}.{}", convert.container),
+            None => format!("{stem}.{}", convert.container),
+        };
+        let new_info = crate::probe(&target).await;
+        mark(new_info.as_ref(), &new_relative, Some(new_size))?;
+        self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id}), 5).map_err(ImportError::Db)?;
+        Ok(format!("converted, {} MB to {} MB", old_size / 1_048_576, new_size / 1_048_576))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conversion(video: &str, max_height: i64, audio: &str, container: &str) -> Conversion {
+        Conversion {
+            video: video.into(),
+            max_height,
+            audio: audio.into(),
+            container: container.into(),
+            quality: "medium".into(),
+        }
+    }
+
+    #[test]
+    fn only_what_differs_is_converted() {
+        let info = json!({"videoCodec": "hevc", "height": 1080, "audioCodec": "eac3"});
+        // The same format and size, the same file type: nothing to do.
+        assert!(!needed(&conversion("h265", 1080, "keep", "mkv"), &info, "mkv").anything());
+        // Another video format.
+        let n = needed(&conversion("h264", 0, "keep", "mkv"), &info, "MKV");
+        assert_eq!(n, Needed { video: true, audio: false, container: false });
+        // The right format, but too large a picture.
+        assert!(needed(&conversion("h265", 720, "keep", "mkv"), &info, "mkv").video);
+        // Only the sound and the file type.
+        let n = needed(&conversion("keep", 0, "aac", "mp4"), &info, "mkv");
+        assert_eq!(n, Needed { video: false, audio: true, container: true });
+    }
+
+    #[test]
+    fn the_ffmpeg_arguments_copy_what_stays() {
+        let convert = conversion("h265", 720, "aac", "mp4");
+        let all = ffmpeg_arguments(&convert, Needed { video: true, audio: true, container: true }, true).join(" ");
+        assert!(all.contains("-c:v libx265") && all.contains("-crf 24"), "{all}");
+        assert!(all.contains("scale=-2:'min(720,ih)'") && all.contains("-tag:v hvc1"), "{all}");
+        assert!(all.contains("-c:a aac -ac 2") && all.contains("-c:s mov_text") && all.contains("+faststart"), "{all}");
+        let copy = ffmpeg_arguments(
+            &conversion("keep", 0, "keep", "mkv"),
+            Needed { container: true, ..Default::default() },
+            true,
+        )
+        .join(" ");
+        assert_eq!(copy, "-map 0:v:0 -map 0:a? -map 0:s? -c:v copy -c:a copy -c:s copy");
+    }
+}

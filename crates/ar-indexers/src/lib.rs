@@ -1,0 +1,2127 @@
+//! Indexers and the search step: ask every indexer, judge each release, grab the best.
+
+pub mod decision;
+pub mod formats;
+pub mod newznab;
+pub mod nyaa;
+pub mod preferences;
+
+use ar_catalog::{Catalog, CatalogError};
+use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::{Db, DbError, now};
+use ar_jobs::Jobs;
+use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError};
+use serde::Serialize;
+use serde_json::json;
+
+/// Job that fetches a grabbed release. Handled by the download engines.
+pub const JOB_DOWNLOAD: &str = "download";
+/// Job that looks at the newest releases of every indexer for all wanted items.
+pub const JOB_POLL_FEEDS: &str = "poll_feeds";
+/// Newznab movie categories: the whole 2000 range.
+/// What a torrent release loses against a Usenet release of the same quality.
+const TORRENT_PENALTY: i64 = 200;
+/// What a freeleech torrent gains on another torrent of the same quality: less than a proper does.
+const FREELEECH_BONUS: i64 = 30;
+const MOVIE_CATEGORIES: &str = "2000,2010,2020,2030,2040,2045,2050,2060,2070,2080";
+/// Newznab TV categories: the whole 5000 range.
+const MUSIC_CATEGORIES: &str = "3000,3010,3020,3030,3040";
+const ANIME_CATEGORIES: &str = "5070";
+const TV_CATEGORIES: &str = "5000,5010,5020,5030,5040,5045,5050,5060,5070,5080";
+/// Waits before a failing indexer is asked again, and before an unavailable item is searched again.
+const INDEXER_BACKOFF: &[i64] = &[60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600];
+const SEARCH_BACKOFF: &[i64] = &[900, 3600, 6 * 3600, 24 * 3600];
+
+#[derive(Debug, thiserror::Error)]
+pub enum IndexerError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    #[error("the indexer could not be reached: {0}")]
+    Unreachable(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error("the indexer sent an answer AlphaReign cannot read: {0}")]
+    BadAnswer(String),
+}
+
+pub type IndexerResult<T> = Result<T, IndexerError>;
+
+/// An error of a definition site, as an indexer error.
+fn definition_error(error: ar_cardigann::CardigannError) -> IndexerError {
+    use ar_cardigann::CardigannError as E;
+    match error {
+        E::Refused(reason) => IndexerError::Refused(reason),
+        E::Unreachable(reason) => IndexerError::Unreachable(reason),
+        E::Unsupported(reason) => IndexerError::Invalid(format!("AlphaReign cannot use this site yet: {reason}.")),
+        E::BadDefinition(reason) => IndexerError::Invalid(format!("The definition cannot be read: {reason}.")),
+    }
+}
+
+pub use formats::{Condition, CustomFormat};
+
+/// The limits an admin sets on one indexer.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IndexerOptions {
+    pub daily_limit: Option<i64>,
+    pub min_seeders: Option<i64>,
+    pub seed_ratio_percent: Option<i64>,
+    pub seed_hours: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Indexer {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    /// The key itself is never sent to a browser.
+    pub has_api_key: bool,
+    pub enabled: bool,
+    pub priority: i64,
+    pub failures: i64,
+    pub disabled_until: Option<i64>,
+    pub last_error: Option<String>,
+    /// The most searches a day this indexer may be sent. `None` is no limit.
+    pub daily_limit: Option<i64>,
+    /// A torrent with fewer seeders than this is not taken.
+    pub min_seeders: Option<i64>,
+    /// How long torrents from here are seeded, when it differs from the setting for all torrents.
+    pub seed_ratio_percent: Option<i64>,
+    pub seed_hours: Option<i64>,
+    /// Searches sent in the last 24 hours and the last 7 days, how many of the week's failed,
+    /// and how long an answer took on average, in milliseconds.
+    pub calls_today: i64,
+    pub calls_week: i64,
+    pub failed_week: i64,
+    pub average_ms: i64,
+    /// For a site that AlphaReign searches by a definition: the id of that definition.
+    pub definition: Option<String>,
+    /// What the admin filled in for the definition. It can hold a password or a cookie, so
+    /// it is never sent to a browser.
+    #[serde(skip)]
+    pub config: std::collections::BTreeMap<String, String>,
+    #[serde(skip)]
+    api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub id: i64,
+    pub item_id: i64,
+    pub indexer_name: Option<String>,
+    pub title: String,
+    pub size_bytes: i64,
+    pub published_at: Option<i64>,
+    pub quality: Option<String>,
+    pub release_group: Option<String>,
+    pub score: i64,
+    /// The sum of the scores of the custom formats it matched.
+    pub format_score: i64,
+    /// Names of the custom formats it matched.
+    pub formats: Vec<String>,
+    /// The library's preferences it matched, best first.
+    pub preferred: Vec<String>,
+    /// It holds more than one episode: a season pack, a batch or a double episode.
+    pub pack: bool,
+    pub rejected_reason: Option<String>,
+    pub grabbed_at: Option<i64>,
+    /// `usenet` or `torrent`.
+    pub protocol: String,
+    /// How many peers have the whole torrent, when the indexer said.
+    pub seeders: Option<i64>,
+    /// The page of the release at the indexer.
+    pub info_url: Option<String>,
+    pub freeleech: bool,
+}
+
+/// True for a setting of a site whose value is not shown again: a password, a cookie, a key.
+fn is_secret_setting(definition: &ar_cardigann::Definition, name: &str) -> bool {
+    let kind = definition.settings.iter().find(|s| s.name == name).map(|s| s.kind.as_str()).unwrap_or("");
+    let lower = name.to_lowercase();
+    kind == "password" || ["cookie", "key", "pass", "token", "secret", "pin"].iter().any(|part| lower.contains(part))
+}
+
+/// True when a release name is of more than one episode: a season pack, a batch or a double episode.
+fn is_pack(release_title: &str) -> bool {
+    match ar_parser::parse_episode(release_title) {
+        Some(parsed) => parsed.full_season || parsed.episodes.len() > 1,
+        None => ar_parser::parse_anime(release_title).is_some_and(|parsed| parsed.episodes.len() > 1),
+    }
+}
+
+/// A release on the blocklist.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Blocked {
+    pub id: i64,
+    pub release_title: String,
+    pub reason: String,
+    pub at: i64,
+    pub title_id: Option<i64>,
+    pub title_name: Option<String>,
+}
+
+/// What a search ended with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum SearchOutcome {
+    /// A release was chosen and a download was created.
+    Grabbed { download_id: i64, release_title: String },
+    /// Nothing acceptable was found; the item is unavailable and a retry is queued.
+    NothingFound { found: usize, retry_in_secs: i64 },
+    /// The item is no longer wanted, so nothing was done.
+    NotWanted,
+}
+
+/// The custom formats and the scores the item's quality profile gives them.
+struct Scoring<'a> {
+    formats: Vec<formats::Compiled>,
+    scores: &'a std::collections::BTreeMap<i64, i64>,
+    min_score: i64,
+    /// What the title and then its library prefer, best first.
+    preferences: Vec<String>,
+    /// What the title and its library require of a release.
+    required: Vec<String>,
+    forbidden: Vec<String>,
+    /// The languages a release may say it is in: those of the setting and the one the title was
+    /// made in. `None` takes every language.
+    languages: Option<Vec<String>>,
+    /// The largest a movie or one episode may be, in bytes. 0 is no limit.
+    max_bytes: i64,
+    /// The release group the season started with, when the library keeps to it.
+    season_group: Option<String>,
+    /// The indexers the library prefers, by id, best first.
+    indexers: &'a [i64],
+    /// The whole season is wanted, so one release that holds it is better than many.
+    prefer_packs: bool,
+}
+
+/// The languages a release may say it is in: those of the setting and the one the title was
+/// made in. `None` takes every language: the setting says `any`, or the title's language is not
+/// known yet, and a dub is then better than a wrong refusal.
+fn taken_languages(setting: &str, original: Option<&str>) -> Option<Vec<String>> {
+    let mut taken: Vec<String> =
+        setting.split(',').map(ar_parser::language::language_code).filter(|code| !code.is_empty()).collect();
+    if taken.iter().any(|code| code == "any") {
+        return None;
+    }
+    taken.push(ar_parser::language::language_code(original.filter(|code| !code.trim().is_empty())?));
+    Some(taken)
+}
+
+/// What a search is looking for.
+enum Target<'a> {
+    Movie(decision::Wanted<'a>),
+    Episode(decision::WantedEpisode<'a>),
+    Album(decision::WantedAlbum<'a>),
+}
+
+#[derive(Clone)]
+pub struct Indexers {
+    db: Db,
+    jobs: Jobs,
+    catalog: Catalog,
+    lifecycle: Lifecycle,
+    http: reqwest::Client,
+    /// The site definitions, when the install has a place for them.
+    definitions: Option<ar_cardigann::Store>,
+    /// The releases of the feeds that were looked at already, so each is judged once.
+    seen_in_feeds: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// The newest releases of each indexer, by indexer id.
+type Feeds = std::collections::HashMap<i64, Vec<newznab::FoundRelease>>;
+
+/// What a look at the indexers' feeds brought.
+#[derive(Debug, Default, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedReport {
+    pub indexers: usize,
+    /// Releases that were not seen in an earlier look.
+    pub new_releases: usize,
+    /// Wanted items a new release could be for.
+    pub items: usize,
+    pub grabbed: usize,
+}
+
+/// What a torrent gains for its seeders: nothing for none or one, more for each doubling, at
+/// most 40. That is less than a proper gains, so seeders decide only between like releases.
+fn seeder_bonus(seeders: Option<i64>) -> i64 {
+    let seeders = seeders.unwrap_or(0).max(0) as f64;
+    ((seeders + 1.0).log2() * 4.0).round().min(40.0) as i64
+}
+
+/// The names worth a search of their own on a site that looks for words: names in Latin
+/// letters, and not one that only adds words to a name already chosen ("Overgeared: The Power
+/// of Items" is found by "Overgeared"). At most `most`.
+fn words_to_search<'a>(names: &[&'a str], most: usize) -> Vec<&'a str> {
+    let words = |name: &str| -> Vec<String> {
+        name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let mut chosen: Vec<(&str, Vec<String>)> = Vec::new();
+    for name in names {
+        let these = words(name);
+        if these.is_empty() || !name.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        if chosen.iter().any(|(_, kept)| kept.iter().all(|word| these.contains(word))) {
+            continue;
+        }
+        chosen.push((name, these));
+        if chosen.len() == most {
+            break;
+        }
+    }
+    chosen.into_iter().map(|(name, _)| name).collect()
+}
+
+/// A name with only its letters and digits, in lower case: how a title and a release are compared loosely.
+fn loose(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+impl Indexers {
+    pub fn new(db: Db, jobs: Jobs, catalog: Catalog, lifecycle: Lifecycle) -> Self {
+        Self {
+            db,
+            jobs,
+            catalog,
+            lifecycle,
+            http: newznab::http_client(),
+            definitions: None,
+            seen_in_feeds: Default::default(),
+        }
+    }
+
+    /// Read site definitions from `store`, so sites described by a definition can be added.
+    pub fn with_definitions(mut self, store: ar_cardigann::Store) -> Self {
+        self.definitions = Some(store);
+        self
+    }
+
+    pub fn definitions(&self) -> Option<&ar_cardigann::Store> {
+        self.definitions.as_ref()
+    }
+
+    /// Fetch the newest site definitions. Returns how many there are now.
+    pub async fn update_definitions(&self) -> IndexerResult<usize> {
+        let store = self.definitions.as_ref().ok_or(IndexerError::NotFound("The place for definitions"))?;
+        store.update(&self.http).await.map_err(definition_error)
+    }
+
+    fn definition_of(&self, indexer: &Indexer) -> IndexerResult<ar_cardigann::Definition> {
+        // Every use of a definition goes through here, so the engine always knows the current address.
+        ar_cardigann::set_flaresolverr(&self.text_setting("indexers.flaresolverr_url"));
+        let id = indexer.definition.as_deref().unwrap_or_default();
+        self.definitions.as_ref().and_then(|store| store.get(id)).ok_or_else(|| {
+            IndexerError::Invalid(format!("The definition “{id}” is not there. Fetch the site definitions again."))
+        })
+    }
+
+    /// Add a site that AlphaReign searches by a definition. `url` may be empty: the definition names the site's address.
+    pub fn create_site(
+        &self,
+        name: &str,
+        definition_id: &str,
+        url: &str,
+        config: &std::collections::BTreeMap<String, String>,
+    ) -> IndexerResult<Indexer> {
+        let url = url.trim();
+        Self::check(name, if url.is_empty() { "https://unset" } else { url })?;
+        let definition = self
+            .definitions
+            .as_ref()
+            .and_then(|store| store.get(definition_id))
+            .ok_or(IndexerError::NotFound("The definition"))?;
+        if let Some(reason) = definition.unsupported() {
+            return Err(IndexerError::Invalid(format!("AlphaReign cannot use {} yet: {reason}.", definition.name)));
+        }
+        let inserted = self.db.write().execute(
+            "INSERT INTO indexer (name, kind, url, definition, config, created_at) VALUES (?1, 'definition', ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO NOTHING",
+            params![name.trim(), url, definition_id, serde_json::to_string(config).unwrap_or_else(|_| "{}".into()), now()],
+        )?;
+        if inserted == 0 {
+            return Err(IndexerError::Invalid("An indexer with that name already exists.".into()));
+        }
+        let id: i64 =
+            self.db.read()?.query_row("SELECT id FROM indexer WHERE name = ?1", [name.trim()], |r| r.get(0))?;
+        self.get(id)
+    }
+
+    /// What is saved for a site, for a person to change: the definition, the address, and the
+    /// settings. Secret values are left out; their names are given in the second list.
+    pub fn site_settings(
+        &self,
+        id: i64,
+    ) -> IndexerResult<(String, std::collections::BTreeMap<String, String>, Vec<String>)> {
+        let indexer = self.get(id)?;
+        if indexer.kind != "definition" {
+            return Err(IndexerError::Invalid("That indexer is not a torrent site with a definition.".into()));
+        }
+        let definition = self.definition_of(&indexer)?;
+        let mut shown = std::collections::BTreeMap::new();
+        let mut secrets = Vec::new();
+        for (name, value) in &indexer.config {
+            if is_secret_setting(&definition, name) {
+                if !value.is_empty() {
+                    secrets.push(name.clone());
+                }
+            } else {
+                shown.insert(name.clone(), value.clone());
+            }
+        }
+        Ok((definition.id.clone(), shown, secrets))
+    }
+
+    /// What was filled in, with each secret that was left empty taken from what is saved.
+    fn merged_site_config(
+        &self,
+        id: i64,
+        config: &std::collections::BTreeMap<String, String>,
+    ) -> IndexerResult<std::collections::BTreeMap<String, String>> {
+        let indexer = self.get(id)?;
+        let definition = self.definition_of(&indexer)?;
+        let mut merged = config.clone();
+        for (name, saved) in &indexer.config {
+            let empty = merged.get(name).is_none_or(|value| value.is_empty());
+            if empty && is_secret_setting(&definition, name) {
+                merged.insert(name.clone(), saved.clone());
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Change a saved site. A secret left empty keeps its saved value.
+    pub fn update_site(
+        &self,
+        id: i64,
+        name: &str,
+        url: &str,
+        config: &std::collections::BTreeMap<String, String>,
+    ) -> IndexerResult<Indexer> {
+        let url = url.trim();
+        Self::check(name, if url.is_empty() { "https://unset" } else { url })?;
+        let merged = self.merged_site_config(id, config)?;
+        let taken: i64 = self.db.read()?.query_row(
+            "SELECT count(*) FROM indexer WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+            params![name.trim(), id],
+            |r| r.get(0),
+        )?;
+        if taken > 0 {
+            return Err(IndexerError::Invalid("An indexer with that name already exists.".into()));
+        }
+        // A change is a reason to try a site again that was backing off.
+        self.db.write().execute(
+            "UPDATE indexer SET name = ?1, url = ?2, config = ?3, failures = 0, disabled_until = NULL, last_error = NULL
+              WHERE id = ?4",
+            params![name.trim(), url, serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into()), id],
+        )?;
+        self.get(id)
+    }
+
+    /// Check a site and what was filled in for it, without saving: one search must go through.
+    pub async fn test_site(
+        &self,
+        definition_id: &str,
+        url: &str,
+        config: &std::collections::BTreeMap<String, String>,
+        saved: Option<i64>,
+    ) -> IndexerResult<usize> {
+        // For a saved site, secrets that were left empty are the saved ones.
+        let merged;
+        let config = match saved {
+            Some(id) => {
+                merged = self.merged_site_config(id, config)?;
+                &merged
+            }
+            None => config,
+        };
+        let definition = self
+            .definitions
+            .as_ref()
+            .and_then(|store| store.get(definition_id))
+            .ok_or(IndexerError::NotFound("The definition"))?;
+        ar_cardigann::set_flaresolverr(&self.text_setting("indexers.flaresolverr_url"));
+        let query = ar_cardigann::Query { kind: "search".into(), ..Default::default() };
+        let found = ar_cardigann::search(&definition, config, Some(url), &query).await.map_err(definition_error)?;
+        Ok(found.len())
+    }
+
+    /// Before a torrent of a definition site is fetched: find the real download link when the
+    /// search gave only the address of the release's page. The link is saved on the release.
+    pub async fn resolve_download(&self, download_id: i64) -> IndexerResult<()> {
+        let row: Option<(i64, String, Option<i64>)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT r.id, r.download_url, r.indexer_id FROM download d JOIN release r ON r.id = d.release_id WHERE d.id = ?1",
+                [download_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((release_id, address, Some(indexer_id))) = row else { return Ok(()) };
+        if address.starts_with("magnet:") {
+            return Ok(());
+        }
+        let Ok(indexer) = self.get(indexer_id) else { return Ok(()) };
+        if indexer.kind != "definition" {
+            return Ok(());
+        }
+        let definition = self.definition_of(&indexer)?;
+        let link = ar_cardigann::resolve_download(&definition, &indexer.config, Some(&indexer.url), &address)
+            .await
+            .map_err(definition_error)?;
+        if link != address {
+            self.db.write().execute("UPDATE release SET download_url = ?1 WHERE id = ?2", params![link, release_id])?;
+        }
+        // A site with a sign-in gives its torrent files to the signed-in session only.
+        if definition.login != "none" && !link.starts_with("magnet:") {
+            let file = ar_cardigann::fetch_torrent(&definition, &indexer.config, Some(&indexer.url), &link)
+                .await
+                .map_err(definition_error)?;
+            self.db.write().execute("UPDATE release SET torrent = ?1 WHERE id = ?2", params![file, release_id])?;
+        }
+        Ok(())
+    }
+
+    // ----- indexers ---------------------------------------------------------
+
+    pub fn list(&self) -> IndexerResult<Vec<Indexer>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, url, api_key, enabled, priority, failures, disabled_until, last_error,
+                    definition, config, daily_limit, min_seeders, seed_ratio_percent, seed_hours,
+                    (SELECT coalesce(sum(calls), 0) FROM indexer_query q WHERE q.indexer_id = indexer.id AND q.at > ?1),
+                    (SELECT coalesce(sum(calls), 0) FROM indexer_query q WHERE q.indexer_id = indexer.id AND q.at > ?2),
+                    (SELECT count(*) FROM indexer_query q WHERE q.indexer_id = indexer.id AND q.at > ?2 AND q.ok = 0),
+                    (SELECT coalesce(avg(ms), 0) FROM indexer_query q WHERE q.indexer_id = indexer.id AND q.at > ?2 AND q.ok = 1)
+             FROM indexer ORDER BY priority, name COLLATE NOCASE",
+        )?;
+        let rows = stmt
+            .query_map(params![now() - 86_400, now() - 7 * 86_400], |r| {
+                let api_key: String = r.get(4)?;
+                Ok(Indexer {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    url: r.get(3)?,
+                    has_api_key: !api_key.is_empty(),
+                    enabled: r.get(5)?,
+                    priority: r.get(6)?,
+                    failures: r.get(7)?,
+                    disabled_until: r.get(8)?,
+                    last_error: r.get(9)?,
+                    definition: r.get(10)?,
+                    config: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+                    daily_limit: r.get(12)?,
+                    min_seeders: r.get(13)?,
+                    seed_ratio_percent: r.get(14)?,
+                    seed_hours: r.get(15)?,
+                    calls_today: r.get(16)?,
+                    calls_week: r.get(17)?,
+                    failed_week: r.get(18)?,
+                    average_ms: r.get::<_, f64>(19)? as i64,
+                    api_key,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn get(&self, id: i64) -> IndexerResult<Indexer> {
+        self.list()?.into_iter().find(|i| i.id == id).ok_or(IndexerError::NotFound("The indexer"))
+    }
+
+    fn check(name: &str, url: &str) -> IndexerResult<()> {
+        if name.trim().is_empty() || name.chars().count() > 64 {
+            return Err(IndexerError::Invalid("The indexer name must be 1 to 64 characters.".into()));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(IndexerError::Invalid("The address must start with http:// or https://.".into()));
+        }
+        Ok(())
+    }
+
+    /// Check an address and key without saving them.
+    /// The API key saved for an indexer, to test a change that leaves the key as it is.
+    pub fn saved_key(&self, id: i64) -> IndexerResult<String> {
+        Ok(self.get(id)?.api_key)
+    }
+
+    pub async fn test(&self, kind: &str, url: &str, api_key: &str) -> IndexerResult<()> {
+        Self::check("test", url)?;
+        match kind {
+            "nyaa" => nyaa::test(&self.http, url).await,
+            _ => newznab::test(&self.http, url.trim(), api_key.trim()).await,
+        }
+    }
+
+    /// Add an indexer. `kind` is `newznab` (Usenet) or `torznab` (torrents).
+    pub fn create(&self, kind: &str, name: &str, url: &str, api_key: &str) -> IndexerResult<Indexer> {
+        Self::check(name, url)?;
+        if !matches!(kind, "newznab" | "torznab" | "nyaa") {
+            return Err(IndexerError::Invalid("The kind of an indexer is newznab, torznab or nyaa.".into()));
+        }
+        let inserted = {
+            let conn = self.db.write();
+            // Names are unique whatever the case.
+            let clash: i64 =
+                conn.query_row("SELECT count(*) FROM indexer WHERE name = ?1 COLLATE NOCASE", [name.trim()], |r| {
+                    r.get(0)
+                })?;
+            let n = if clash > 0 {
+                0
+            } else {
+                conn.execute(
+                    "INSERT INTO indexer (name, kind, url, api_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO NOTHING",
+                    params![name.trim(), kind, url.trim(), api_key.trim(), now()],
+                )?
+            };
+            (n > 0).then(|| conn.last_insert_rowid())
+        };
+        match inserted {
+            Some(id) => self.get(id),
+            None => Err(IndexerError::Invalid("An indexer with that name already exists.".into())),
+        }
+    }
+
+    /// Change an indexer. An empty `api_key` keeps the saved key.
+    pub fn update(
+        &self,
+        id: i64,
+        name: &str,
+        url: &str,
+        api_key: Option<&str>,
+        enabled: bool,
+    ) -> IndexerResult<Indexer> {
+        let current = self.get(id)?;
+        // A site with a definition may have no address of its own: the definition names it.
+        let needs_address = current.kind != "definition" || !url.trim().is_empty();
+        Self::check(name, if needs_address { url } else { "https://unset" })?;
+        let key = api_key.map(str::trim).filter(|k| !k.is_empty()).unwrap_or(&current.api_key);
+        // Saving is also how an admin clears a back-off after fixing the cause.
+        self.db.write().execute(
+            "UPDATE indexer SET name = ?1, url = ?2, api_key = ?3, enabled = ?4, failures = 0,
+                    disabled_until = NULL, last_error = NULL WHERE id = ?5",
+            params![name.trim(), url.trim(), key, enabled, id],
+        )?;
+        self.get(id)
+    }
+
+    /// Set the limits of an indexer. `None` takes a limit away.
+    pub fn set_options(&self, id: i64, options: &IndexerOptions) -> IndexerResult<Indexer> {
+        self.get(id)?;
+        let within = |value: Option<i64>, most: i64, what: &str| match value {
+            Some(value) if !(0..=most).contains(&value) => {
+                Err(IndexerError::Invalid(format!("{what} must be between 0 and {most}.")))
+            }
+            _ => Ok(()),
+        };
+        within(options.daily_limit, 100_000, "The searches a day")?;
+        within(options.min_seeders, 10_000, "The fewest seeders")?;
+        within(options.seed_ratio_percent, 10_000, "The seed ratio")?;
+        within(options.seed_hours, 100_000, "The seed time")?;
+        self.db.write().execute(
+            "UPDATE indexer SET daily_limit = ?1, min_seeders = ?2, seed_ratio_percent = ?3, seed_hours = ?4 WHERE id = ?5",
+            params![options.daily_limit, options.min_seeders, options.seed_ratio_percent, options.seed_hours, id],
+        )?;
+        self.get(id)
+    }
+
+    /// Note that an indexer was asked: how many calls it cost, how it went and how long it took.
+    fn note_query(&self, indexer: &Indexer, calls: i64, ok: bool, found: usize, ms: u128) -> IndexerResult<()> {
+        self.db.write().execute(
+            "INSERT INTO indexer_query (indexer_id, at, calls, ok, found, ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![indexer.id, now(), calls, ok, found as i64, ms.min(i64::MAX as u128) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Forget what is older than a month of the notes on how indexers were asked.
+    pub fn prune_queries(&self) -> IndexerResult<usize> {
+        Ok(self.db.write().execute("DELETE FROM indexer_query WHERE at < ?1", [now() - 30 * 86_400])?)
+    }
+
+    pub fn delete(&self, id: i64) -> IndexerResult<()> {
+        self.get(id)?;
+        self.db.write().execute("DELETE FROM indexer WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    fn mark_failure(&self, indexer: &Indexer, error: &IndexerError) -> IndexerResult<()> {
+        let wait = INDEXER_BACKOFF[(indexer.failures as usize).min(INDEXER_BACKOFF.len() - 1)];
+        self.db.write().execute(
+            "UPDATE indexer SET failures = failures + 1, disabled_until = ?1, last_error = ?2 WHERE id = ?3",
+            params![now() + wait, error.to_string(), indexer.id],
+        )?;
+        tracing::warn!(indexer = %indexer.name, wait, %error, "indexer failed, backing off");
+        Ok(())
+    }
+
+    fn mark_success(&self, indexer: &Indexer) -> IndexerResult<()> {
+        if indexer.failures > 0 || indexer.last_error.is_some() {
+            self.db.write().execute(
+                "UPDATE indexer SET failures = 0, disabled_until = NULL, last_error = NULL WHERE id = ?1",
+                [indexer.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ----- blocklist --------------------------------------------------------
+
+    /// Releases that failed and will not be taken again, newest first.
+    pub fn blocklist(&self, limit: i64) -> IndexerResult<Vec<Blocked>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT b.id, b.release_title, b.reason, b.at, t.id, t.name
+             FROM blocklist b LEFT JOIN item i ON i.id = b.item_id LEFT JOIN title t ON t.id = i.title_id
+             ORDER BY b.id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit], |r| {
+                Ok(Blocked {
+                    id: r.get(0)?,
+                    release_title: r.get(1)?,
+                    reason: r.get(2)?,
+                    at: r.get(3)?,
+                    title_id: r.get(4)?,
+                    title_name: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Take a release off the blocklist so it may be tried again.
+    pub fn unblock(&self, id: i64) -> IndexerResult<()> {
+        let guid: Option<String> =
+            self.db.read()?.query_row("SELECT guid FROM blocklist WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let guid = guid.ok_or(IndexerError::NotFound("The blocklist entry"))?;
+        let conn = self.db.write();
+        conn.execute("DELETE FROM blocklist WHERE guid = ?1", [&guid])?;
+        // The stored release is allowed again until the next search judges it afresh.
+        conn.execute(
+            "UPDATE release SET rejected_reason = NULL, grabbed_at = NULL
+             WHERE guid = ?1 AND rejected_reason LIKE 'It failed to download:%'",
+            [&guid],
+        )?;
+        Ok(())
+    }
+
+    // ----- custom formats ---------------------------------------------------
+
+    pub fn custom_formats(&self) -> IndexerResult<Vec<CustomFormat>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare("SELECT id, name, conditions FROM custom_format ORDER BY name COLLATE NOCASE")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CustomFormat {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    conditions: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Create a custom format, or change the one with `id`.
+    pub fn save_custom_format(&self, id: Option<i64>, format: &CustomFormat) -> IndexerResult<CustomFormat> {
+        format.compile().map_err(IndexerError::Invalid)?;
+        let name = format.name.trim();
+        let conditions = serde_json::to_string(&format.conditions).unwrap_or_else(|_| "[]".into());
+        let saved = {
+            let conn = self.db.write();
+            let clash: i64 = conn.query_row(
+                "SELECT count(*) FROM custom_format WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+                params![name, id.unwrap_or(0)],
+                |r| r.get(0),
+            )?;
+            if clash > 0 {
+                return Err(IndexerError::Invalid("A custom format with that name already exists.".into()));
+            }
+            match id {
+                Some(id) => {
+                    if conn.execute(
+                        "UPDATE custom_format SET name = ?1, conditions = ?2 WHERE id = ?3",
+                        params![name, conditions, id],
+                    )? == 0
+                    {
+                        return Err(IndexerError::NotFound("The custom format"));
+                    }
+                    id
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO custom_format (name, conditions, created_at) VALUES (?1, ?2, ?3)",
+                        params![name, conditions, now()],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            }
+        };
+        self.custom_formats()?.into_iter().find(|f| f.id == saved).ok_or(IndexerError::NotFound("The custom format"))
+    }
+
+    pub fn delete_custom_format(&self, id: i64) -> IndexerResult<()> {
+        if self.db.write().execute("DELETE FROM custom_format WHERE id = ?1", [id])? == 0 {
+            return Err(IndexerError::NotFound("The custom format"));
+        }
+        Ok(())
+    }
+
+    fn compiled_formats(&self) -> IndexerResult<Vec<formats::Compiled>> {
+        // A format that no longer compiles (saved by an older version) is skipped, not fatal.
+        Ok(self.custom_formats()?.iter().filter_map(|f| f.compile().ok()).collect())
+    }
+
+    /// What AlphaReign reads from a release name, and which custom formats it matches.
+    /// For trying out a name or a pattern.
+    pub fn explain_name(&self, name: &str, size_bytes: i64) -> IndexerResult<serde_json::Value> {
+        let episode = ar_parser::parse_episode(name);
+        let movie = ar_parser::parse_movie(name);
+        let parsed = episode.as_ref().map(|e| &e.release).or(movie.as_ref());
+        let matched: Vec<String> = self
+            .compiled_formats()?
+            .iter()
+            .filter(|f| f.matches(name, parsed, size_bytes))
+            .map(|f| f.name.clone())
+            .collect();
+        Ok(json!({
+            "quality": ar_parser::parse_quality(name),
+            "movie": movie,
+            "episode": episode,
+            "formats": matched,
+        }))
+    }
+
+    // ----- releases ---------------------------------------------------------
+
+    pub fn releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.item_id, i.name, r.title, r.size_bytes, r.published_at, r.quality, r.release_group,
+                    r.score, r.rejected_reason, r.grabbed_at, r.format_score, r.formats, r.preferred,
+                    r.protocol, r.seeders, r.info_url, r.freeleech
+             FROM release r LEFT JOIN indexer i ON i.id = r.indexer_id
+             WHERE r.item_id = ?1 ORDER BY (r.rejected_reason IS NOT NULL), r.score DESC, r.published_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([item_id], |r| {
+                Ok(Release {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    indexer_name: r.get(2)?,
+                    title: r.get(3)?,
+                    size_bytes: r.get(4)?,
+                    published_at: r.get(5)?,
+                    quality: r.get(6)?,
+                    release_group: r.get(7)?,
+                    score: r.get(8)?,
+                    rejected_reason: r.get(9)?,
+                    grabbed_at: r.get(10)?,
+                    format_score: r.get(11)?,
+                    formats: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
+                    preferred: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
+                    pack: is_pack(&r.get::<_, String>(3)?),
+                    protocol: r.get(14)?,
+                    seeders: r.get(15)?,
+                    info_url: r.get(16)?,
+                    freeleech: r.get(17)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Search every usable indexer for an item, store what was found, and grab the best release.
+    pub async fn search_item(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+        match self.search_item_now(item_id, attempt).await {
+            // The title was removed while the search ran: there is nothing left to search for.
+            Err(_) if self.lifecycle.item_state(item_id).is_err() => Ok(SearchOutcome::NotWanted),
+            other => other,
+        }
+    }
+
+    async fn search_item_now(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+        match self.lifecycle.item_state(item_id)? {
+            ItemState::Wanted | ItemState::Unavailable => {}
+            _ => return Ok(SearchOutcome::NotWanted),
+        }
+        // A season pack that is on its way for another episode brings this one too.
+        if let Some(outcome) = self.join_running_pack(item_id)? {
+            return Ok(outcome);
+        }
+        let (found, asked) = self.find_and_store(item_id, None).await?;
+        if let Some(outcome) = self.grab_best(item_id)? {
+            return Ok(outcome);
+        }
+        let detail = if asked == 0 {
+            "No indexer is set up or all are backing off after errors.".to_string()
+        } else if found == 0 {
+            "The indexers have no release for this title yet.".to_string()
+        } else {
+            format!("{found} releases were found, but none is allowed. Open the title to see why.")
+        };
+        // Said once, at the first try, and not again at each retry.
+        if attempt == 0 {
+            let named: Option<(i64, String)> = self
+                .db
+                .read()?
+                .query_row(
+                    "SELECT t.id, t.name FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                    [item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((title_id, name)) = named {
+                self.lifecycle.record(
+                    "unavailable",
+                    Some(title_id),
+                    Some(item_id),
+                    None,
+                    &format!("No release was found for {name}. {detail}"),
+                )?;
+            }
+        }
+        self.lifecycle.transition(item_id, ItemState::Unavailable, Some(&detail))?;
+        let retry_in_secs = SEARCH_BACKOFF[attempt.min(SEARCH_BACKOFF.len() - 1)];
+        self.jobs.enqueue_at(
+            JOB_SEARCH_ITEM,
+            json!({"itemId": item_id, "attempt": attempt + 1}),
+            0,
+            now() + retry_in_secs,
+        )?;
+        Ok(SearchOutcome::NothingFound { found, retry_in_secs })
+    }
+
+    /// Look at the newest releases of every indexer, once for all wanted items, and take what
+    /// is wanted. A new release is found this way within minutes, and it costs each indexer one
+    /// call however many items wait.
+    pub async fn poll_feeds(&self) -> IndexerResult<FeedReport> {
+        let mut report = FeedReport::default();
+        let mut feeds = Feeds::new();
+        let categories = [MOVIE_CATEGORIES, TV_CATEGORIES, MUSIC_CATEGORIES].join(",");
+        for indexer in self.list()? {
+            if !indexer.enabled || indexer.disabled_until.is_some_and(|until| until > now()) {
+                continue;
+            }
+            // A site with a definition has no feed that can be asked for in one way.
+            if indexer.kind == "definition" || indexer.daily_limit.is_some_and(|limit| indexer.calls_today + 1 > limit)
+            {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let result = if indexer.kind == "nyaa" {
+                nyaa::search(&self.http, &indexer.url, &[String::new()], nyaa::Section::Anime).await
+            } else {
+                newznab::latest(&self.http, &indexer.url, &indexer.api_key, &categories).await
+            };
+            self.note_query(
+                &indexer,
+                1,
+                result.is_ok(),
+                result.as_ref().map_or(0, Vec::len),
+                started.elapsed().as_millis(),
+            )?;
+            match result {
+                Ok(releases) => {
+                    self.mark_success(&indexer)?;
+                    report.indexers += 1;
+                    let mut seen = self.seen_in_feeds.lock().unwrap_or_else(|p| p.into_inner());
+                    // The note of what was seen is not kept for ever.
+                    if seen.len() > 50_000 {
+                        seen.clear();
+                    }
+                    let fresh: Vec<newznab::FoundRelease> =
+                        releases.into_iter().filter(|r| seen.insert(format!("{}:{}", indexer.id, r.guid))).collect();
+                    report.new_releases += fresh.len();
+                    feeds.insert(indexer.id, fresh);
+                }
+                Err(error) => self.mark_failure(&indexer, &error)?,
+            }
+        }
+        if report.new_releases == 0 {
+            return Ok(report);
+        }
+        let names: Vec<String> = feeds.values().flatten().map(|r| loose(&r.title)).collect();
+        // The items that wait for a release, with every name their title goes by.
+        let waiting: Vec<(i64, i64)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, title_id FROM item WHERE state IN ('wanted', 'unavailable') ORDER BY title_id LIMIT 2000",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut could_be: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+        for (item_id, title_id) in waiting {
+            let hit = match could_be.get(&title_id) {
+                Some(hit) => *hit,
+                None => {
+                    let title = self.catalog.title(title_id)?;
+                    let hit = std::iter::once(&title.name)
+                        .chain(title.original_name.iter())
+                        .chain(title.aliases.iter())
+                        .map(|name| loose(name))
+                        .filter(|name| name.chars().count() >= 3)
+                        .any(|name| names.iter().any(|release| release.contains(&name)));
+                    could_be.insert(title_id, hit);
+                    hit
+                }
+            };
+            if !hit {
+                continue;
+            }
+            report.items += 1;
+            if !matches!(self.lifecycle.item_state(item_id), Ok(ItemState::Wanted | ItemState::Unavailable)) {
+                continue;
+            }
+            self.find_and_store(item_id, Some(&feeds)).await?;
+            if matches!(self.grab_best(item_id)?, Some(SearchOutcome::Grabbed { .. })) {
+                report.grabbed += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Ask every usable indexer for an item and store each release with its verdict.
+    /// Returns how many releases were found and how many indexers were asked.
+    ///
+    /// With `feeds` no indexer is asked: the releases each one's feed gave are judged instead.
+    async fn find_and_store(&self, item_id: i64, feeds: Option<&Feeds>) -> IndexerResult<(usize, usize)> {
+        type Row = (
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        );
+        let (title_id, library_id, season, episode, item_runtime, item_kind, item_name, item_date, absolute): Row = self.db.read()?.query_row(
+            "SELECT t.id, t.library_id, i.season_number, i.episode_number, i.runtime_minutes, i.kind, i.name, i.air_date,
+                    i.absolute_number
+                 FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+        )?;
+        let alt: Option<(i64, i64)> = self
+            .db
+            .read()?
+            .query_row("SELECT alt_season, alt_episode FROM item WHERE id = ?1", [item_id], |r| {
+                Ok(r.get::<_, Option<i64>>(0)?.zip(r.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?
+            .flatten();
+        let title = self.catalog.title(title_id)?;
+        let album_name = item_name.unwrap_or_default();
+        let library = self.catalog.library(library_id.ok_or(IndexerError::NotFound("The title's library"))?)?;
+        let profile = self.catalog.quality_profile(library.quality_profile_id)?;
+        let mut names = vec![title.name.as_str()];
+        names.extend(title.original_name.as_deref().filter(|n| *n != title.name));
+        names.extend(title.aliases.iter().map(String::as_str));
+        // An episode is searched and judged as an episode; everything else as a movie.
+        let wanted = match (title.kind.as_str(), season, episode) {
+            ("artist", _, _) if item_kind == "album" => Target::Album(decision::WantedAlbum {
+                artist: &title.name,
+                album: &album_name,
+                year: item_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
+            }),
+            ("series", Some(season), Some(episode)) => Target::Episode(decision::WantedEpisode {
+                names: &names,
+                year: title.year,
+                qualities: &profile.qualities,
+                season,
+                episode,
+                runtime_minutes: item_runtime.or(title.runtime_minutes),
+                // Only in an anime library are names without a season read as episode counts.
+                absolute: absolute.filter(|_| library.kind == "anime" && library.type_settings.absolute_numbers),
+                alt,
+                air_date: item_date.as_deref(),
+            }),
+            _ => Target::Movie(decision::Wanted {
+                names: &names,
+                year: title.year,
+                qualities: &profile.qualities,
+                runtime_minutes: item_runtime.or(title.runtime_minutes),
+            }),
+        };
+        let imdb = title.external_ids.get("imdb").map(String::as_str);
+        let tvdb = title.external_ids.get("tvdb").map(String::as_str);
+        let scoring = Scoring {
+            formats: self.compiled_formats()?,
+            scores: &profile.format_scores,
+            min_score: profile.min_format_score,
+            // The title's own list comes before its library's.
+            preferences: title.preferences.iter().cloned().chain(library.release_preferences()).collect(),
+            required: title.required.iter().cloned().chain(library.release_required()).collect(),
+            forbidden: title.forbidden.iter().chain(&library.forbidden).cloned().collect(),
+            languages: match &wanted {
+                Target::Album(_) => None,
+                _ => taken_languages(
+                    &self.catalog.settings().get_text("releases.languages"),
+                    title.original_language.as_deref(),
+                ),
+            },
+            max_bytes: match &wanted {
+                Target::Album(_) => 0,
+                // The library's own limit goes before the one for all.
+                _ if library.type_settings.max_gb.is_some() => library.type_settings.max_gb.unwrap_or(0),
+                Target::Episode(_) => self.catalog.settings().get_int("releases.max_episode_gb"),
+                Target::Movie(_) => self.catalog.settings().get_int("releases.max_movie_gb"),
+            }
+            .max(0)
+                * 1_073_741_824,
+            season_group: if library.same_group { self.season_group(item_id)? } else { None },
+            indexers: &library.indexers,
+            prefer_packs: (library.by_season || title.retention == "keep") && self.season_is_wanted(item_id)?,
+        };
+
+        let mut found = 0usize;
+        let mut asked = 0usize;
+        for indexer in self.list()? {
+            if !indexer.enabled || indexer.disabled_until.is_some_and(|until| until > now()) {
+                continue;
+            }
+            // A library can keep its searches to the indexers it chose.
+            if library.indexers_only && !library.indexers.contains(&indexer.id) {
+                continue;
+            }
+            if let Some(feeds) = feeds {
+                for release in feeds.get(&indexer.id).into_iter().flatten() {
+                    // Only a release that names the title is worth judging.
+                    let release_name = loose(&release.title);
+                    if names
+                        .iter()
+                        .map(|name| loose(name))
+                        .any(|name| name.chars().count() >= 3 && release_name.contains(&name))
+                    {
+                        found += 1;
+                        self.store(item_id, &indexer, release, &wanted, &scoring)?;
+                    }
+                }
+                asked += 1;
+                continue;
+            }
+            // How many calls this search costs the indexer: one for each name or way it is asked.
+            let calls = match (&wanted, indexer.kind.as_str()) {
+                (Target::Album(_), _) => 1,
+                (_, "definition") => names.len().clamp(1, 3) as i64,
+                (Target::Episode(e), "nyaa") => {
+                    words_to_search(&names, 3).len().max(1) as i64
+                        * (1 + i64::from(e.alt.is_some()) + i64::from(e.absolute.is_some()))
+                }
+                (_, "nyaa") => names.len().clamp(1, 4) as i64,
+                (Target::Episode(e), _) if e.absolute.is_some() => 1 + names.len().min(4) as i64,
+                _ => 1,
+            };
+            if indexer.daily_limit.is_some_and(|limit| indexer.calls_today + calls > limit) {
+                tracing::debug!(indexer = %indexer.name, "the day's searches are used up; the indexer is left out");
+                continue;
+            }
+            asked += 1;
+            let started = std::time::Instant::now();
+            let result = if indexer.kind == "definition" {
+                self.search_site(&indexer, &wanted, &names, &title, library.kind == "anime").await
+            } else if indexer.kind == "nyaa" {
+                // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
+                let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
+                    Target::Movie(m) => (
+                        names
+                            .iter()
+                            .take(4)
+                            .map(|name| match m.year {
+                                Some(year) => format!("{name} {year}"),
+                                None => name.to_string(),
+                            })
+                            .collect(),
+                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                    ),
+                    Target::Episode(e) => (
+                        // The site finds whole words only, and "S01E05" is one word: an episode is
+                        // asked for in each way it is written, under the names that differ from each other.
+                        words_to_search(&names, 3)
+                            .into_iter()
+                            .flat_map(|name| {
+                                let mut ways = vec![format!("{name} S{:02}E{:02}", e.season, e.episode)];
+                                if let Some((season, episode)) = e.alt {
+                                    ways.push(format!("{name} S{season:02}E{episode:02}"));
+                                }
+                                if let Some(number) = e.absolute {
+                                    ways.push(format!("{name} {number:02}"));
+                                }
+                                ways
+                            })
+                            .collect(),
+                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                    ),
+                    Target::Album(a) => (vec![format!("{} {}", a.artist, a.album)], nyaa::Section::Audio),
+                };
+                let mut result = nyaa::search(&self.http, &indexer.url, &queries, section).await;
+                // Nothing for the exact episode: ask for the title alone, which brings its newest
+                // releases however they are numbered. Each is judged as any other.
+                if matches!(&result, Ok(list) if list.is_empty()) && matches!(wanted, Target::Episode(_)) {
+                    let wider: Vec<String> = words_to_search(&names, 2).into_iter().map(str::to_string).collect();
+                    result = nyaa::search(&self.http, &indexer.url, &wider, section).await;
+                }
+                result
+            } else {
+                match &wanted {
+                    Target::Movie(_) => {
+                        newznab::search_movie(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            MOVIE_CATEGORIES,
+                            imdb,
+                            &title.name,
+                            title.year,
+                        )
+                        .await
+                    }
+                    Target::Episode(e) => {
+                        let mut found = newznab::search_episode(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            TV_CATEGORIES,
+                            tvdb,
+                            &title.name,
+                            e.season,
+                            e.episode,
+                        )
+                        .await;
+                        // A show with an episode on most days is posted by its day: ask for that too.
+                        if let (Ok(list), Some(day)) =
+                            (&mut found, e.air_date.filter(|_| e.episode > 60 || e.season > 1900))
+                            && let Ok(more) = newznab::search_by_name(
+                                &self.http,
+                                &indexer.url,
+                                &indexer.api_key,
+                                TV_CATEGORIES,
+                                &format!("{} {}", title.name, day.replace('-', " ")),
+                            )
+                            .await
+                        {
+                            list.extend(more);
+                        }
+                        // Anime is posted under "Title - 30": ask by name and count as well.
+                        if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
+                            // The name in the catalogue and up to three other names: anime is mostly
+                            // posted under its Japanese name in Latin letters.
+                            for name in names.iter().take(4) {
+                                let query = format!("{name} {number:02}");
+                                if let Ok(more) = newznab::search_by_name(
+                                    &self.http,
+                                    &indexer.url,
+                                    &indexer.api_key,
+                                    ANIME_CATEGORIES,
+                                    &query,
+                                )
+                                .await
+                                {
+                                    list.extend(more);
+                                }
+                            }
+                        }
+                        // Nothing for the exact episode: ask for the title alone.
+                        if let Ok(list) = &mut found
+                            && list.is_empty()
+                            && let Ok(more) = newznab::search_by_name(
+                                &self.http,
+                                &indexer.url,
+                                &indexer.api_key,
+                                TV_CATEGORIES,
+                                &title.name,
+                            )
+                            .await
+                        {
+                            list.extend(more);
+                        }
+                        found
+                    }
+                    Target::Album(a) => {
+                        newznab::search_album(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            MUSIC_CATEGORIES,
+                            a.artist,
+                            a.album,
+                        )
+                        .await
+                    }
+                }
+            };
+            self.note_query(
+                &indexer,
+                calls,
+                result.is_ok(),
+                result.as_ref().map_or(0, Vec::len),
+                started.elapsed().as_millis(),
+            )?;
+            match result {
+                Ok(releases) => {
+                    self.mark_success(&indexer)?;
+                    found += releases.len();
+                    for release in releases {
+                        self.store(item_id, &indexer, &release, &wanted, &scoring)?;
+                    }
+                }
+                Err(error) => self.mark_failure(&indexer, &error)?,
+            }
+        }
+
+        Ok((found, asked))
+    }
+
+    /// Search a site through its definition, by each name of the title, up to three.
+    async fn search_site(
+        &self,
+        indexer: &Indexer,
+        wanted: &Target<'_>,
+        names: &[&str],
+        title: &ar_catalog::TitleDetail,
+        anime: bool,
+    ) -> IndexerResult<Vec<newznab::FoundRelease>> {
+        let definition = self.definition_of(indexer)?;
+        let id = |source: &str| title.external_ids.get(source).cloned();
+        let mut queries: Vec<ar_cardigann::Query> = Vec::new();
+        for name in names.iter().take(3) {
+            queries.push(match wanted {
+                Target::Movie(m) => ar_cardigann::Query {
+                    keywords: name.to_string(),
+                    year: m.year,
+                    kind: "movie".into(),
+                    imdb_id: id("imdb"),
+                    tmdb_id: id("tmdb_movie"),
+                    ..Default::default()
+                },
+                // An anime site is asked by the number from the first episode, as its releases are named.
+                Target::Episode(e) => match e.absolute.filter(|_| anime) {
+                    Some(number) => ar_cardigann::Query {
+                        keywords: format!("{name} {number:02}"),
+                        kind: "tv".into(),
+                        ..Default::default()
+                    },
+                    None => ar_cardigann::Query {
+                        keywords: name.to_string(),
+                        season: Some(e.season),
+                        episode: Some(e.episode),
+                        kind: "tv".into(),
+                        imdb_id: id("imdb"),
+                        tvdb_id: id("tvdb"),
+                        ..Default::default()
+                    },
+                },
+                Target::Album(a) => ar_cardigann::Query {
+                    keywords: format!("{} {}", a.artist, a.album),
+                    artist: Some(a.artist.to_string()),
+                    album: Some(a.album.to_string()),
+                    kind: "music".into(),
+                    ..Default::default()
+                },
+            });
+            if matches!(wanted, Target::Album(_)) {
+                break;
+            }
+        }
+        let mut found: Vec<newznab::FoundRelease> = Vec::new();
+        for (index, query) in queries.iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs_f64(definition.request_delay.clamp(1.0, 10.0))).await;
+            }
+            let releases = ar_cardigann::search(&definition, &indexer.config, Some(&indexer.url), query)
+                .await
+                .map_err(definition_error)?;
+            for release in releases {
+                if !found.iter().any(|known| known.guid == release.guid) {
+                    found.push(newznab::FoundRelease {
+                        title: release.title,
+                        guid: release.guid,
+                        download_url: release.download,
+                        size_bytes: release.size_bytes,
+                        published_at: release.published_at,
+                        seeders: release.seeders,
+                        passworded: false,
+                        info_url: None,
+                        freeleech: release.freeleech,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn store(
+        &self,
+        item_id: i64,
+        indexer: &Indexer,
+        release: &newznab::FoundRelease,
+        wanted: &Target,
+        scoring: &Scoring,
+    ) -> IndexerResult<()> {
+        let blocked: i64 =
+            self.db
+                .read()?
+                .query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [&release.guid], |r| r.get(0))?;
+        let mut verdict = match wanted {
+            Target::Movie(movie) => decision::evaluate(&release.title, release.size_bytes, movie),
+            Target::Episode(episode) => decision::evaluate_episode(&release.title, release.size_bytes, episode),
+            Target::Album(album) => decision::evaluate_album(&release.title, release.size_bytes, album),
+        };
+        let music_quality = matches!(wanted, Target::Album(_)).then(|| decision::music_quality(&release.title));
+        if blocked > 0 {
+            verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
+        }
+        if verdict.rejected.is_none() && release.passworded {
+            verdict.rejected = Some("The indexer says it needs a password".into());
+        }
+        let protocol = if indexer.kind == "newznab" { "usenet" } else { "torrent" };
+        if protocol == "torrent" {
+            // A torrent nobody seeds cannot be downloaded.
+            if verdict.rejected.is_none() && release.seeders == Some(0) {
+                verdict.rejected = Some("It has no seeders".into());
+            }
+            if verdict.rejected.is_none()
+                && let (Some(least), Some(seeders)) = (indexer.min_seeders, release.seeders)
+                && seeders < least
+            {
+                verdict.rejected = Some(format!("It has {seeders} seeders and this indexer needs {least}"));
+            }
+            // Usenet first: at the same quality the Usenet release is taken, also over a torrent proper.
+            verdict.score -= TORRENT_PENALTY;
+            // Between two torrents that are otherwise alike, the one that costs no ratio is taken.
+            if release.freeleech {
+                verdict.score += FREELEECH_BONUS;
+            }
+            // More seeders is a faster and surer download: between torrents that are otherwise
+            // alike, the one with more of them is taken.
+            verdict.score += seeder_bonus(release.seeders);
+        }
+        if verdict.rejected.is_none()
+            && let Some(entry) = preferences::missing(&scoring.required, &release.title)
+        {
+            verdict.rejected = Some(format!("It does not have “{entry}”, which is required"));
+        }
+        if verdict.rejected.is_none()
+            && let Some(entry) = scoring.forbidden.iter().find(|entry| preferences::matches(entry, &release.title))
+        {
+            verdict.rejected = Some(format!("It has “{entry}”, which is not wanted"));
+        }
+        if verdict.rejected.is_none()
+            && let Some(taken) = &scoring.languages
+            && let Some(parsed) = &verdict.parsed
+            && let Some(code) = ar_parser::language::unwanted_language(
+                &ar_parser::language::spoken(&release.title, Some(&parsed.title)),
+                taken,
+            )
+        {
+            verdict.rejected = Some(format!(
+                "It is in {}, which is not the title's language or one you take",
+                ar_parser::language::language_name(code)
+            ));
+        }
+        // A pack holds many episodes, so the limit for one does not say anything about it.
+        if verdict.rejected.is_none()
+            && scoring.max_bytes > 0
+            && release.size_bytes > scoring.max_bytes
+            && !is_pack(&release.title)
+        {
+            verdict.rejected = Some(format!(
+                "It is {} GB and the limit is {} GB",
+                release.size_bytes / 1_073_741_824,
+                scoring.max_bytes / 1_073_741_824
+            ));
+        }
+        // Custom formats: add up the scores of those that match, and hold the profile's minimum.
+        let matched: Vec<&formats::Compiled> = scoring
+            .formats
+            .iter()
+            .filter(|f| f.matches(&release.title, verdict.parsed.as_ref(), release.size_bytes))
+            .collect();
+        let format_score: i64 = matched
+            .iter()
+            .map(|f| scoring.scores.get(&f.id).copied().unwrap_or(0))
+            .sum::<i64>()
+            .clamp(-900_000, 900_000);
+        let format_names: Vec<&str> = matched.iter().map(|f| f.name.as_str()).collect();
+        if verdict.rejected.is_none() && format_score < scoring.min_score {
+            verdict.rejected = Some(format!(
+                "Its custom format score {format_score} is below the profile's minimum {}",
+                scoring.min_score
+            ));
+        }
+        let parsed = verdict.parsed.as_ref();
+        let group = preferences::group_of(&release.title, parsed.and_then(|p| p.release_group.as_deref()));
+        let (mut preference, mut preferred) =
+            preferences::score(&scoring.preferences, scoring.season_group.as_deref(), &release.title, group.as_deref());
+        // A pack normally comes after every single episode. When the whole season is wanted it comes first.
+        if scoring.prefer_packs && verdict.score < -decision::PACK_PENALTY / 2 {
+            verdict.score += decision::PACK_PENALTY;
+            preference += preferences::PACK_BONUS;
+            preferred.insert(0, preferences::WHOLE_SEASON.to_string());
+        }
+        // Quality decides first, then what the library prefers, then the rest.
+        let score = preferences::final_score(
+            verdict.score,
+            preference,
+            preferences::indexer_rank(scoring.indexers, indexer.id)
+                + if protocol == "usenet" { preferences::USENET_RANK } else { 0 },
+            format_score,
+        )
+        // The last word between releases that are equal in everything else: the exact count.
+        + release.seeders.unwrap_or(0).clamp(0, 500);
+        // A release seen before keeps its grabbed mark; its verdict is brought up to date.
+        self.db.write().execute(
+            "INSERT INTO release (item_id, indexer_id, protocol, title, guid, download_url, size_bytes, published_at,
+                                  quality, release_group, score, rejected_reason, found_at, format_score, formats, seeders,
+                                  preferred, info_url, freeleech)
+             VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)
+             ON CONFLICT(item_id, guid) DO UPDATE SET
+                 download_url = excluded.download_url, score = excluded.score, seeders = excluded.seeders,
+                 info_url = excluded.info_url, freeleech = excluded.freeleech,
+                 rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
+                 format_score = excluded.format_score, formats = excluded.formats,
+                 release_group = excluded.release_group, preferred = excluded.preferred",
+            params![
+                item_id,
+                indexer.id,
+                release.title,
+                release.guid,
+                release.download_url,
+                release.size_bytes,
+                release.published_at,
+                parsed.map(|p| p.quality).or(music_quality),
+                group,
+                score,
+                verdict.rejected,
+                now(),
+                format_score,
+                serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
+                protocol,
+                release.seeders,
+                serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
+                release.info_url,
+                release.freeleech
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Wait for a download of the same series that is under way and holds this episode: a
+    /// season pack, or a release of several episodes. Nothing is searched for then.
+    fn join_running_pack(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
+        let episode: Option<(i64, i64, i64)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT title_id, season_number, episode_number FROM item
+                  WHERE id = ?1 AND kind = 'episode' AND season_number IS NOT NULL AND episode_number IS NOT NULL",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((title_id, season, number)) = episode else { return Ok(None) };
+        let running: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.name FROM download d JOIN item i ON i.id = d.item_id
+                  WHERE i.title_id = ?1 AND d.item_id != ?2 AND d.is_upgrade = 0
+                    AND d.state NOT IN ('imported', 'failed', 'cancelled') ORDER BY d.id",
+            )?;
+            stmt.query_map(params![title_id, item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let holds = |name: &str| {
+            ar_parser::parse_episode(name).is_some_and(|parsed| {
+                i64::from(parsed.season) == season
+                    && (parsed.full_season
+                        || (parsed.episodes.len() > 1 && parsed.episodes.iter().any(|e| i64::from(*e) == number)))
+            })
+        };
+        let Some((download_id, release_title)) = running.into_iter().find(|(_, name)| holds(name)) else {
+            return Ok(None);
+        };
+        if self.lifecycle.item_state(item_id)? == ItemState::Unavailable {
+            self.lifecycle.transition(item_id, ItemState::Wanted, None)?;
+        }
+        self.db
+            .write()
+            .execute("UPDATE item SET pack_download_id = ?1 WHERE id = ?2", params![download_id, item_id])?;
+        self.lifecycle.transition(
+            item_id,
+            ItemState::Downloading,
+            Some("It comes with a release that is already downloading for another episode."),
+        )?;
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title }))
+    }
+
+    /// True when at least three episodes of the item's season are waiting for a release.
+    fn season_is_wanted(&self, item_id: i64) -> IndexerResult<bool> {
+        let waiting: i64 = self.db.read()?.query_row(
+            "SELECT count(*) FROM item me
+               JOIN item other ON other.title_id = me.title_id AND other.kind = 'episode'
+                              AND other.season_number IS me.season_number
+              WHERE me.id = ?1 AND me.kind = 'episode' AND other.state IN ('wanted', 'unavailable')",
+            [item_id],
+            |r| r.get(0),
+        )?;
+        Ok(waiting >= 3)
+    }
+
+    /// The release group the item's season started with: the group of the file of the earliest
+    /// other episode of the season that has, or had, a file. `None` for a movie or a first episode.
+    pub fn season_group(&self, item_id: i64) -> IndexerResult<Option<String>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.release_name, coalesce(f.release_group, f.anidb_group)
+               FROM item me
+               JOIN item other ON other.title_id = me.title_id AND other.id != me.id AND other.kind = 'episode'
+                              AND other.season_number IS me.season_number
+               JOIN media_file f ON f.item_id = other.id
+              WHERE me.id = ?1 AND me.kind = 'episode'
+              ORDER BY other.episode_number, f.id DESC",
+        )?;
+        let files: Vec<(Option<String>, Option<String>)> =
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(files
+            .iter()
+            .find_map(|(name, group)| preferences::group_of(name.as_deref().unwrap_or(""), group.as_deref())))
+    }
+
+    /// Grab the best stored release that is allowed and was not tried before.
+    /// Returns `None` when there is none.
+    pub fn grab_best(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
+        let best: Option<(i64, String, i64)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT id, title, size_bytes FROM release
+                 WHERE item_id = ?1 AND rejected_reason IS NULL AND grabbed_at IS NULL
+                 ORDER BY score DESC, published_at DESC, id LIMIT 1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((release_id, release_title, size)) = best else { return Ok(None) };
+
+        // The search took time, and the item may have got a download or a file meanwhile.
+        // A second download would then have no use and nothing to run it.
+        match self.lifecycle.item_state(item_id)? {
+            ItemState::Wanted => {}
+            // An unavailable item is wanted again before it can start downloading.
+            ItemState::Unavailable => self.lifecycle.transition(item_id, ItemState::Wanted, None)?,
+            _ => return Ok(Some(SearchOutcome::NotWanted)),
+        }
+        // The same release may already be on its way for another episode: a season pack that
+        // two wanted episodes both chose. This episode then waits for that download.
+        let running: Option<i64> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT d.id FROM download d
+                   JOIN release theirs ON theirs.id = d.release_id
+                   JOIN release mine ON mine.guid = theirs.guid AND mine.id = ?1
+                   JOIN item their_item ON their_item.id = d.item_id
+                   JOIN item my_item ON my_item.id = mine.item_id
+                  WHERE d.item_id != mine.item_id AND their_item.title_id = my_item.title_id
+                    AND d.state NOT IN ('imported', 'failed', 'cancelled')
+                  ORDER BY d.id LIMIT 1",
+                [release_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(download_id) = running {
+            self.db.write().execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release_id])?;
+            self.db
+                .write()
+                .execute("UPDATE item SET pack_download_id = ?1 WHERE id = ?2", params![download_id, item_id])?;
+            self.lifecycle.transition(
+                item_id,
+                ItemState::Downloading,
+                Some("It comes with a release that is already downloading for another episode."),
+            )?;
+            return Ok(Some(SearchOutcome::Grabbed { download_id, release_title }));
+        }
+        let download_id = {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release_id])?;
+            tx.execute(
+                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at)
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5)",
+                params![item_id, release_id, release_title, size, now()],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            id
+        };
+        self.lifecycle.transition(item_id, ItemState::Downloading, None)?;
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+        self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, &format!("Grabbed {release_title}"))?;
+        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 10)?;
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title }))
+    }
+
+    /// Grab one release chosen by a person, whatever the automatic rules said about it.
+    ///
+    /// Only a release on the blocklist is refused: it already failed once.
+    /// For an item that has a file, the release replaces the file when its download is imported.
+    pub fn grab_release(&self, release_id: i64) -> IndexerResult<SearchOutcome> {
+        let (item_id, title, size, guid): (i64, String, i64, String) = self
+            .db
+            .read()?
+            .query_row("SELECT item_id, title, size_bytes, guid FROM release WHERE id = ?1", [release_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?
+            .ok_or(IndexerError::NotFound("The release"))?;
+        // The person chose this release: that goes before every reason AlphaReign had not to take it,
+        // also an earlier failure. It comes off the blocklist and is tried again.
+        self.db.write().execute("DELETE FROM blocklist WHERE guid = ?1", [&guid])?;
+        // With a file on disk the release replaces it: the file stays until the new one is imported.
+        let replaces = match self.lifecycle.item_state(item_id)? {
+            ItemState::Wanted => false,
+            ItemState::Downloading => {
+                return Err(IndexerError::Invalid("A release is already downloading. Stop it first.".into()));
+            }
+            ItemState::OnDisk => {
+                let open: i64 = self.db.read()?.query_row(
+                    "SELECT count(*) FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled')",
+                    [item_id],
+                    |r| r.get(0),
+                )?;
+                if open > 0 {
+                    return Err(IndexerError::Invalid("A replacement is already downloading. Stop it first.".into()));
+                }
+                true
+            }
+            ItemState::Watched => {
+                return Err(IndexerError::Invalid(
+                    "The file is watched and is about to be removed. Mark it as not watched to replace it.".into(),
+                ));
+            }
+            // Picking a release by hand is also a way of asking for the item.
+            _ => {
+                self.lifecycle.transition(item_id, ItemState::Wanted, None)?;
+                false
+            }
+        };
+        let download_id = {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release_id])?;
+            tx.execute(
+                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade, by_hand)
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, ?6, 1)",
+                params![item_id, release_id, title, size, now(), replaces],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            id
+        };
+        if !replaces {
+            self.lifecycle.transition(item_id, ItemState::Downloading, None)?;
+        }
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+        self.lifecycle.record(
+            "grabbed",
+            Some(title_id),
+            Some(item_id),
+            None,
+            &if replaces {
+                format!("Grabbed {title} to replace the file (chosen by hand)")
+            } else {
+                format!("Grabbed {title} (chosen by hand)")
+            },
+        )?;
+        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 20)?;
+        Ok(SearchOutcome::Grabbed { download_id, release_title: title })
+    }
+
+    /// Search the indexers for an item and store what is found, without grabbing anything.
+    /// For a person who wants to choose. Returns how many releases the indexers gave.
+    pub async fn search_only(&self, item_id: i64) -> IndexerResult<usize> {
+        self.find_and_store(item_id, None).await.map(|(found, _)| found)
+    }
+
+    // ----- upgrades ---------------------------------------------------------
+
+    /// Items whose file is below their profile's cutoff and may be replaced, least recently checked first.
+    ///
+    /// Only items that are kept qualify: a file in a just-in-time library is deleted
+    /// after watching, so a better copy would be wasted effort.
+    pub fn upgrade_candidates(&self, limit: i64) -> IndexerResult<Vec<i64>> {
+        let jit_on = self.lifecycle_settings_jit()?;
+        // (item id, file quality, profile qualities, cutoff, retention)
+        type Row = (i64, Option<String>, String, Option<String>, String);
+        let rows: Vec<Row> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.id, f.quality, p.qualities, p.cutoff, coalesce(t.retention, l.retention, 'keep')
+                 FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
+                 JOIN quality_profile p ON p.id = l.quality_profile_id
+                 JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
+                 WHERE i.state = 'on_disk' AND p.upgrades_allowed = 1
+                   AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
+                                   AND d.state NOT IN ('imported', 'failed', 'cancelled'))
+                 ORDER BY coalesce(i.upgrade_checked_at, 0), i.id",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut candidates = Vec::new();
+        for (item_id, quality, qualities, cutoff, retention) in rows {
+            if jit_on && retention == "jit" {
+                continue;
+            }
+            let qualities: Vec<String> = serde_json::from_str(&qualities).unwrap_or_default();
+            let rank = |name: &str| qualities.iter().position(|q| q == name);
+            // No cutoff means the best quality in the profile.
+            let target = cutoff.as_deref().and_then(rank).unwrap_or(0);
+            // A file whose quality is unknown or not in the profile counts as the worst.
+            let current = quality.as_deref().and_then(rank).unwrap_or(usize::MAX);
+            if current > target {
+                candidates.push(item_id);
+                if candidates.len() as i64 >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Episodes on disk, not yet watched, whose file is from another release group than their
+    /// season started with, in libraries that keep to one group. Least recently checked first.
+    pub fn group_upgrade_candidates(&self, limit: usize) -> IndexerResult<Vec<i64>> {
+        // (item id, release name, release group)
+        let rows: Vec<(i64, Option<String>, Option<String>)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.id, f.release_name, coalesce(f.release_group, f.anidb_group)
+                 FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
+                 JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
+                 WHERE i.state = 'on_disk' AND i.kind = 'episode' AND l.same_group = 1
+                   AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
+                                   AND d.state NOT IN ('imported', 'failed', 'cancelled'))
+                 ORDER BY coalesce(i.upgrade_checked_at, 0), i.id",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut candidates = Vec::new();
+        for (item_id, name, group) in rows {
+            let Some(wanted) = self.season_group(item_id)? else { continue };
+            let current = preferences::group_of(name.as_deref().unwrap_or(""), group.as_deref());
+            if !current.is_some_and(|current| preferences::same_group(&current, &wanted)) {
+                candidates.push(item_id);
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// A text setting, read from the database. Empty when it is not set.
+    fn text_setting(&self, key: &str) -> String {
+        let raw: Option<String> = self
+            .db
+            .read()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| r.get(0)).optional().ok()
+            })
+            .flatten();
+        raw.and_then(|raw| serde_json::from_str::<String>(&raw).ok()).unwrap_or_default()
+    }
+
+    fn lifecycle_settings_jit(&self) -> IndexerResult<bool> {
+        let raw: Option<String> = self
+            .db
+            .read()?
+            .query_row("SELECT value FROM setting WHERE key = 'jit.enabled'", [], |r| r.get(0))
+            .optional()?;
+        Ok(raw.as_deref() == Some("true"))
+    }
+
+    /// Search for a better release of an item that is on disk, and grab it when there is one.
+    /// The file on disk stays in place until the new one is imported.
+    pub async fn search_upgrade(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
+        self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
+        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
+            return Ok(None);
+        }
+        let (current, qualities, file_name, file_group, same_group): (
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = self.db.read()?.query_row(
+            "SELECT f.quality, p.qualities, f.release_name, coalesce(f.release_group, f.anidb_group), l.same_group FROM item i
+             JOIN title t ON t.id = i.title_id
+             JOIN library l ON l.id = t.library_id JOIN quality_profile p ON p.id = l.quality_profile_id
+             JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 LIMIT 1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        let qualities: Vec<String> = serde_json::from_str(&qualities).unwrap_or_default();
+        let rank = |name: &str| qualities.iter().position(|q| q == name);
+        let current_rank = current.as_deref().and_then(rank).unwrap_or(usize::MAX);
+        // The group the season started with, when the file is from another group.
+        let file_group = preferences::group_of(file_name.as_deref().unwrap_or(""), file_group.as_deref());
+        let wanted_group = if same_group { self.season_group(item_id)? } else { None }
+            .filter(|wanted| !file_group.as_deref().is_some_and(|have| preferences::same_group(have, wanted)));
+
+        self.find_and_store(item_id, None).await?;
+        // What is preferred goes before quality: a file is not replaced by a better quality that
+        // matches less of what the title and its library prefer.
+        let entries: Vec<String> = {
+            let title_id: i64 =
+                self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+            let title = self.catalog.title(title_id)?;
+            let library = match title.library_id {
+                Some(id) => self.catalog.library(id)?.release_preferences(),
+                None => vec![],
+            };
+            title.preferences.into_iter().chain(library).collect()
+        };
+        // The group the season started with ranks above the list, as it does in a search.
+        let season = if same_group { self.season_group(item_id)? } else { None };
+        let liking = |name: &str, group: Option<&str>| preferences::score(&entries, season.as_deref(), name, group).0;
+        let file_liking = liking(file_name.as_deref().unwrap_or(""), file_group.as_deref());
+        // The best allowed release that was not tried before and is a better quality than the file,
+        // or is of the season's group at a quality that is not worse.
+        let better = self.releases(item_id)?.into_iter().find(|r| {
+            let Some(release_rank) = r.quality.as_deref().and_then(rank) else { return false };
+            if liking(&r.title, r.release_group.as_deref()) < file_liking {
+                return false;
+            }
+            let right_group = wanted_group.as_deref().is_some_and(|wanted| {
+                r.release_group.as_deref().is_some_and(|got| preferences::same_group(got, wanted))
+            });
+            r.rejected_reason.is_none()
+                && r.grabbed_at.is_none()
+                && (release_rank < current_rank || (right_group && release_rank <= current_rank))
+        });
+        let Some(release) = better else { return Ok(None) };
+
+        let download_id = {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release.id])?;
+            tx.execute(
+                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade)
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1)",
+                params![item_id, release.id, release.title, release.size_bytes, now()],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            id
+        };
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+        self.lifecycle.record(
+            "grabbed",
+            Some(title_id),
+            Some(item_id),
+            None,
+            &match (&wanted_group, release.quality.as_deref() == current.as_deref()) {
+                (Some(group), true) => {
+                    format!("Grabbed {} to keep the season with the release group {group}", release.title)
+                }
+                _ => format!(
+                    "Grabbed {} as an upgrade from {}",
+                    release.title,
+                    current.as_deref().unwrap_or("an unknown quality")
+                ),
+            },
+        )?;
+        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 0)?;
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
+    }
+
+    /// Episodes that waited for download `download_id` look for a release of their own again.
+    /// Call it when that download failed or was stopped. With a `reason` the release is also
+    /// ruled out for them, so they do not choose the same failed pack.
+    pub fn release_waiting(&self, download_id: i64, reason: Option<&str>) -> IndexerResult<usize> {
+        let waiting: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT id FROM item WHERE pack_download_id = ?1")?;
+            stmt.query_map([download_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for item_id in &waiting {
+            self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [item_id])?;
+            if let Some(reason) = reason {
+                self.db.write().execute(
+                    "UPDATE release SET rejected_reason = ?1
+                      WHERE item_id = ?2 AND guid = (SELECT r.guid FROM download d JOIN release r ON r.id = d.release_id WHERE d.id = ?3)",
+                    params![format!("It failed to download: {reason}"), item_id, download_id],
+                )?;
+            } else {
+                // The release itself is fine: it may be chosen again.
+                self.db.write().execute(
+                    "UPDATE release SET grabbed_at = NULL
+                      WHERE item_id = ?1 AND guid = (SELECT r.guid FROM download d JOIN release r ON r.id = d.release_id WHERE d.id = ?2)",
+                    params![item_id, download_id],
+                )?;
+            }
+            if self.lifecycle.item_state(*item_id)? != ItemState::Downloading {
+                continue;
+            }
+            self.lifecycle.transition(
+                *item_id,
+                ItemState::Wanted,
+                Some("The release it waited for did not arrive."),
+            )?;
+            if self.grab_best(*item_id)?.is_none() {
+                self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
+            }
+        }
+        Ok(waiting.len())
+    }
+
+    /// The same for every unfinished download of `item_id`, which is about to be stopped.
+    pub fn release_waiting_for_item(&self, item_id: i64) -> IndexerResult<usize> {
+        let downloads: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled')",
+            )?;
+            stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut released = 0;
+        for download in downloads {
+            released += self.release_waiting(download, None)?;
+        }
+        Ok(released)
+    }
+
+    /// A download failed for good: block its release and move to the next best one,
+    /// or search again when none is left.
+    pub fn download_failed(&self, download_id: i64, reason: &str) -> IndexerResult<()> {
+        let (item_id, release_id): (i64, Option<i64>) = self.db.read()?.query_row(
+            "SELECT item_id, release_id FROM download WHERE id = ?1",
+            [download_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        self.release_waiting(download_id, Some(reason))?;
+        let failed: Option<(i64, String)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT i.title_id, d.name FROM download d JOIN item i ON i.id = d.item_id WHERE d.id = ?1",
+                [download_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((title_id, name)) = failed {
+            self.lifecycle.record(
+                "download_failed",
+                Some(title_id),
+                Some(item_id),
+                None,
+                &format!("The download of {name} failed: {reason}"),
+            )?;
+        }
+        if let Some(release_id) = release_id {
+            self.db.write().execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at)
+                 SELECT item_id, guid, title, ?1, ?2 FROM release WHERE id = ?3",
+                params![reason, now(), release_id],
+            )?;
+            self.db.write().execute(
+                "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
+                params![format!("It failed to download: {reason}"), release_id],
+            )?;
+        }
+        if self.lifecycle.item_state(item_id)? != ItemState::Downloading {
+            // Cancelled in the meantime: nothing to retry.
+            return Ok(());
+        }
+        self.lifecycle.transition(
+            item_id,
+            ItemState::Wanted,
+            Some("The last download failed; trying the next release."),
+        )?;
+        if self.grab_best(item_id)?.is_none() {
+            self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::taken_languages;
+
+    #[test]
+    fn the_languages_taken_are_the_setting_and_the_titles_own() {
+        assert_eq!(taken_languages("en", Some("ja")), Some(vec!["en".to_string(), "ja".to_string()]));
+        assert_eq!(taken_languages(" EN , pt-BR ", Some("cn")).unwrap(), ["en", "pt", "zh"]);
+        assert_eq!(taken_languages("", Some("fr")).unwrap(), ["fr"]);
+        // Every language is taken when the setting says so, or the title's is not known.
+        assert_eq!(taken_languages("en, any", Some("fr")), None);
+        assert_eq!(taken_languages("en", None), None);
+        assert_eq!(taken_languages("en", Some(" ")), None);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::words_to_search;
+
+    #[test]
+    fn a_search_by_words_uses_the_names_that_differ() {
+        let names = [
+            "Overgeared",
+            "テムパル～アイテムの力～",
+            "Overgeared ~The Power of Items~",
+            "Overgeared: The Power of Items",
+            "TEMPAL ~Item no Chikara~",
+            "Tempal Item no Chikara",
+            "Tempal: The Power of Items",
+        ];
+        assert_eq!(
+            words_to_search(&names, 3),
+            ["Overgeared", "TEMPAL ~Item no Chikara~", "Tempal: The Power of Items"]
+        );
+        assert_eq!(words_to_search(&names, 1), ["Overgeared"]);
+        assert!(words_to_search(&["薬屋のひとりごと"], 3).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod seeder_tests {
+    use super::seeder_bonus;
+
+    #[test]
+    fn more_seeders_gain_more_but_never_as_much_as_a_proper() {
+        assert_eq!(seeder_bonus(None), 0);
+        assert_eq!(seeder_bonus(Some(0)), 0);
+        assert!(seeder_bonus(Some(3)) < seeder_bonus(Some(50)));
+        assert!(seeder_bonus(Some(50)) < seeder_bonus(Some(600)));
+        assert!(seeder_bonus(Some(1_000_000)) <= 40);
+    }
+}
