@@ -588,10 +588,14 @@ struct TitlesQuery {
 
 async fn list_titles(
     State(state): State<AppState>,
-    _user: User,
+    user: User,
     Query(query): Query<TitlesQuery>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"titles": state.catalog.titles(query.kind.as_deref())?})))
+    let mut titles = state.catalog.titles(query.kind.as_deref())?;
+    if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
+        titles.retain(|t| t.library_id.is_none_or(|l| allowed.contains(&l)));
+    }
+    Ok(Json(json!({"titles": titles})))
 }
 
 /// Look through a library's folder for files that were there before AlphaReign. The work is a job;
@@ -655,7 +659,10 @@ async fn remove_title(
     Ok(Json(json!({"ok": true, "freedBytes": freed})))
 }
 
-async fn get_title(State(state): State<AppState>, _user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+async fn get_title(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    if !crate::access::may_see_title(&state.db, &user, id)? {
+        return Err(ApiError::not_found("The title was not found."));
+    }
     Ok(Json(json!({"title": state.catalog.title(id)?})))
 }
 
@@ -910,8 +917,12 @@ async fn search_title(
     Ok(Json(json!({"ok": true, "searching": started})))
 }
 
-async fn list_libraries(State(state): State<AppState>, _user: User) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"libraries": state.catalog.libraries()?})))
+async fn list_libraries(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let mut libraries = state.catalog.libraries()?;
+    if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
+        libraries.retain(|l| allowed.contains(&l.id));
+    }
+    Ok(Json(json!({"libraries": libraries})))
 }
 
 #[derive(Deserialize)]

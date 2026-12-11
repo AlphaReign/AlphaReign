@@ -8,7 +8,7 @@
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use crate::AppState;
 use crate::auth::{Admin, User};
 use crate::error::{ApiError, ApiResult};
+use crate::login_guard::ClientIp;
 
 impl From<ar_stream::Error> for ApiError {
     fn from(e: ar_stream::Error) -> Self {
@@ -60,14 +61,23 @@ pub fn media() -> Router<AppState> {
         .route("/stream/{token}/a/{track}/index.m3u8", get(audio_playlist))
         .route("/stream/{token}/a/{track}/init.mp4", get(audio_init))
         .route("/stream/{token}/a/{track}/{segment}", get(audio_segment))
+        .route("/stream/{token}/s/{track}/index.m3u8", get(subtitle_playlist))
+        .route("/stream/{token}/s/{file}", get(subtitle_file))
 }
 
 async fn start(
     State(state): State<AppState>,
     user: User,
+    ClientIp(peer): ClientIp,
+    headers: HeaderMap,
     Json(body): Json<ar_stream::StartRequest>,
 ) -> ApiResult<Json<Value>> {
-    let started = state.streaming.start(user.id, body).await?;
+    if !crate::access::may_see_item(&state.db, &user, body.item_id)? {
+        return Err(ApiError::not_found("That item has no file to play."));
+    }
+    let remote = crate::access::is_remote(peer, &headers);
+    let limit = crate::access::stream_limit(&state.db, &state.settings, &user, remote)?;
+    let started = state.streaming.start(user.id, body, limit).await?;
     state.publish("playback", json!({"sessionId": started.session_id, "state": "started"}));
     Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
 }
@@ -240,10 +250,10 @@ async fn master(State(state): State<AppState>, Path(token): Path<String>) -> Res
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    match tokio::fs::read_to_string(s.dir.join("master.m3u8")).await {
-        Ok(text) => playlist(text),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    if s.master.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    playlist(s.master.clone())
 }
 
 async fn video_playlist(State(state): State<AppState>, Path(token): Path<String>) -> Response {
@@ -268,7 +278,7 @@ async fn init_of(state: &AppState, token: &str, video: bool, track: u32) -> Resp
         Err(r) => return r.into_response(),
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match s.init(&r).await {
+    match r.init(s.first_segment()).await {
         Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }).await,
         Err(e) => failed(e),
     }
@@ -283,7 +293,7 @@ async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match s.segment(&r, n).await {
+    match r.segment(n).await {
         Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }).await,
         Err(e) => failed(e),
     }
@@ -306,4 +316,41 @@ async fn audio_segment(
     Path((token, track, name)): Path<(String, u32, String)>,
 ) -> Response {
     segment_of(&state, &token, false, track, &name).await
+}
+
+/// A WebVTT rendition for HLS players: the whole subtitle as one segment.
+async fn subtitle_playlist(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    match session(&state, &token) {
+        Ok(s) => playlist(ar_stream::plan::subtitle_playlist(s.duration, &format!("../{track}.hls.vtt"))),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// A subtitle as a file: `3.vtt` (WebVTT), `3.hls.vtt` (WebVTT timed for the stream), `3.ass`,
+/// `3.sup` (PGS pictures).
+async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<(String, String)>) -> Response {
+    use ar_stream::command::SubtitleFormat;
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let (stem, format, kind, for_hls) = if let Some(stem) = file.strip_suffix(".hls.vtt") {
+        (stem, SubtitleFormat::WebVtt, "text/vtt", true)
+    } else if let Some(stem) = file.strip_suffix(".vtt") {
+        (stem, SubtitleFormat::WebVtt, "text/vtt", false)
+    } else if let Some(stem) = file.strip_suffix(".ass") {
+        (stem, SubtitleFormat::Ass, "text/x-ssa", false)
+    } else if let Some(stem) = file.strip_suffix(".sup") {
+        (stem, SubtitleFormat::Sup, "application/octet-stream", false)
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(index) = stem.parse::<u32>() else { return StatusCode::NOT_FOUND.into_response() };
+    if !s.decision_has_subtitle(index) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.streaming.subtitle(&s, index, format, for_hls).await {
+        Ok(path) => send_file(path, kind).await,
+        Err(e) => failed(e),
+    }
 }

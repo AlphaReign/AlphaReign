@@ -1,6 +1,7 @@
 //! AlphaReign's HTTP server: the JSON API under `/api/v1`, a live update stream, and
 //! the bundled front end.
 
+pub mod access;
 mod anidb_routes;
 pub mod auth;
 mod catalog_routes;

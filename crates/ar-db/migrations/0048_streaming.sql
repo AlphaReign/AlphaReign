@@ -24,3 +24,16 @@ CREATE TABLE play_position (
     PRIMARY KEY (user_id, item_id)
 ) STRICT;
 CREATE INDEX play_position_recent ON play_position(user_id, updated_at);
+
+-- Which libraries a user may see and watch. all_libraries = 1 (the default) sees every library;
+-- otherwise only those listed in user_library.
+ALTER TABLE user ADD COLUMN all_libraries INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE user_library (
+    user_id    INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+    library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, library_id)
+) STRICT;
+
+-- The most a user may stream from outside the home, in Mb/s. NULL follows the setting
+-- streaming.remote_max_mbps; 0 is no limit.
+ALTER TABLE user ADD COLUMN remote_max_mbps INTEGER;
