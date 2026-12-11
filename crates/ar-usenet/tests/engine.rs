@@ -330,8 +330,11 @@ async fn a_long_line_does_not_hide_the_download_at_work_and_the_summary_counts_a
     {
         let conn = w.db.write();
         // The first download is being unpacked; 150 wait behind it, 1 GB each.
-        conn.execute("UPDATE download SET state = 'unpacking', total_bytes = 1000, done_bytes = 1000 WHERE id = ?1", [first])
-            .unwrap();
+        conn.execute(
+            "UPDATE download SET state = 'unpacking', total_bytes = 1000, done_bytes = 1000 WHERE id = ?1",
+            [first],
+        )
+        .unwrap();
         for n in 0..150 {
             conn.execute(
                 "INSERT INTO download (item_id, protocol, name, state, total_bytes, created_at) VALUES (1, 'usenet', ?1, 'queued', 1000000000, ?2)",
