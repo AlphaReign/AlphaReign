@@ -20,6 +20,10 @@ pub use state::ItemState;
 /// Job that tells the notifications about one history entry.
 pub const JOB_NOTIFY: &str = "notify";
 pub const JOB_SEARCH_ITEM: &str = "search_item";
+/// The place in the queue of a search a person just asked for, by a request or a change to it.
+pub const SEARCH_ASKED_PRIORITY: i64 = 15;
+/// The place in the queue of a search the regular look started.
+pub const SEARCH_REGULAR_PRIORITY: i64 = 10;
 pub const JOB_CANCEL_DOWNLOAD: &str = "cancel_download";
 pub const JOB_LIBRARY_CHANGED: &str = "library_changed";
 pub const JOB_SWEEP: &str = "lifecycle_sweep";
@@ -986,16 +990,29 @@ impl Lifecycle {
             }
         }
 
+        // The episodes the request did not hold yet are added in one write. One write each took
+        // about a second for a long series on a slow disk, every time a setting of the title changed.
+        let new_items: Vec<i64> = owed.iter().copied().filter(|id| !request.item_ids.contains(id)).collect();
+        if !new_items.is_empty() {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            {
+                let mut insert =
+                    tx.prepare("INSERT OR IGNORE INTO request_item (request_id, item_id) VALUES (?1, ?2)")?;
+                for item_id in &new_items {
+                    insert.execute(params![request_id, item_id])?;
+                }
+            }
+            tx.commit()?;
+        }
+        // A search a person just asked for goes before the ones the regular look starts.
+        let priority = if again { SEARCH_ASKED_PRIORITY } else { SEARCH_REGULAR_PRIORITY };
         let mut newly_wanted = 0;
         for item_id in owed {
-            self.db.write().execute(
-                "INSERT OR IGNORE INTO request_item (request_id, item_id) VALUES (?1, ?2)",
-                params![request_id, item_id],
-            )?;
             let state = self.item_state(item_id)?;
             if may_become_wanted(state, again) {
                 self.transition(item_id, ItemState::Wanted, None)?;
-                self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
+                self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), priority)?;
                 newly_wanted += 1;
             }
         }
