@@ -657,12 +657,25 @@ impl Usenet {
             tracing::info!(download = id, renamed, "files got their real names back from the par2 set");
         }
         let mut repaired = false;
-        if !report.bad_needed_files().is_empty() {
+        // A whole file the par2 set names and the folder lacks: every article that came passed its
+        // check, and still an archive part is missing. Unpacking would end in "Missing volume".
+        let missing = post::missing_from_set(folder);
+        if !missing.is_empty() {
+            tracing::warn!(download = id, files = ?missing, "files of the post are missing; repairing with par2");
+        }
+        if !report.bad_needed_files().is_empty() || !missing.is_empty() {
             let bad = report.bad_articles();
             let total = report.total_articles();
             if post::main_par2(folder).is_none() {
                 return Err(UsenetError::Incomplete(format!(
                     "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
+                )));
+            }
+            if recovery.is_empty() && !missing.is_empty() {
+                return Err(UsenetError::Incomplete(format!(
+                    "the post lacks {} and has no recovery volumes to make {} again",
+                    name_list(&missing),
+                    if missing.len() == 1 { "it" } else { "them" }
                 )));
             }
             self.set_state(id, "repairing", None)?;
@@ -672,7 +685,13 @@ impl Usenet {
                 fetch(recovery, servers, folder, progress, cancel.clone()).await?
             };
             tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
-            post::repair(folder).await.map_err(UsenetError::Incomplete)?;
+            post::repair(folder).await.map_err(|e| {
+                UsenetError::Incomplete(if missing.is_empty() {
+                    e
+                } else {
+                    format!("the post lacks {} and the repair could not make it again: {e}", name_list(&missing))
+                })
+            })?;
             repaired = true;
         }
         if *cancel.borrow() {
@@ -746,6 +765,16 @@ impl Usenet {
 /// Whether `hour` is in the hours from `from` up to and with `to`. An end before the start runs through midnight.
 fn in_hours(hour: i64, from: i64, to: i64) -> bool {
     if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
+}
+
+/// "a.part02.rar", "a.part02.rar and a.part03.rar", or the first two and how many more.
+fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
 }
 
 #[cfg(test)]

@@ -287,3 +287,38 @@ async fn no_second_download_is_let_start_while_one_is_getting_its_nzb_or_fetchin
     // One that has only just started, and does not say so yet, holds the next one back too.
     assert!(!w.usenet.can_start(1));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_the_post_lacks_is_made_again_from_the_recovery_volumes() {
+    // A real par2 set of two parts. The post lists the first part, the index and the recovery
+    // volume, but not the second part: every article that comes is whole, and still a part is
+    // missing. Unpacked like that, an archive says "Missing volume".
+    let set = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/par2-missing");
+    let read = |name: &str| std::fs::read(set.join(name)).unwrap();
+    let mut fake = FakeServer::default();
+    let first = fake.post("show.part1.bin", &read("show.part1.bin"), 8_000);
+    let index = fake.post("show.par2", &read("show.par2"), 8_000);
+    let volume = fake.post("show.vol0+8.par2", &read("show.vol0+8.par2"), 8_000);
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&first.nzb_entry, &index.nzb_entry, &volume.nzb_entry], None), news).await;
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+    assert_eq!(std::fs::read(folder.join("show.part2.bin")).unwrap(), read("show.part2.bin"));
+    assert_eq!(std::fs::read(folder.join("show.part1.bin")).unwrap(), read("show.part1.bin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_the_post_lacks_with_no_recovery_volumes_is_named() {
+    let set = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/par2");
+    let read = |name: &str| std::fs::read(set.join(name)).unwrap();
+    let mut fake = FakeServer::default();
+    let first = fake.post("movie.part1.bin", &read("movie.part1.bin"), 8_000);
+    let index = fake.post("movie.par2", &read("movie.par2"), 8_000);
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&first.nzb_entry, &index.nzb_entry], None), news).await;
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert!(reason.contains("lacks movie.part2.bin"), "{reason}");
+}

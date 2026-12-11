@@ -76,6 +76,21 @@ pub fn main_par2(folder: &Path) -> Option<PathBuf> {
     par2.into_iter().next()
 }
 
+/// The files the par2 set names that are not in `folder`: whole files the post lacks, or that
+/// did not arrive. Run after [`restore_names`]. Empty when there is no par2 set.
+pub fn missing_from_set(folder: &Path) -> Vec<String> {
+    let Some(index) = main_par2(folder) else { return Vec::new() };
+    let Ok(set) = rust_par2::parse(&index) else { return Vec::new() };
+    let mut missing: Vec<String> = set
+        .files
+        .values()
+        .map(|file| file.filename.trim().to_string())
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']) && !folder.join(name).is_file())
+        .collect();
+    missing.sort();
+    missing
+}
+
 /// Repair the files in `folder` from its par2 set.
 ///
 /// AlphaReign does this itself. An installed par2 program is only asked when AlphaReign's own repair

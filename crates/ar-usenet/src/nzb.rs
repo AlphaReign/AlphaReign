@@ -91,11 +91,35 @@ pub fn parse(xml: &str) -> Result<Nzb, UsenetError> {
         let name = name_from_subject(&subject).unwrap_or_else(|| format!("file-{}", nzb.files.len() + 1));
         nzb.files.push(NzbFile { subject, name, groups, segments });
     }
+    merge_repeated_files(&mut nzb.files);
     if nzb.files.is_empty() {
         return Err(UsenetError::BadNzb("it lists no files".into()));
     }
     let _ = child_text; // kept for callers that read other NZB fields
     Ok(nzb)
+}
+
+/// One file listed twice, as an NZB of a post with a repost in it often has, becomes one entry
+/// with the articles of both. Kept twice, the second copy would be saved as `2-name`, and an
+/// archive with such a part reports a missing volume when it is unpacked.
+fn merge_repeated_files(files: &mut Vec<NzbFile>) {
+    let mut kept: Vec<NzbFile> = Vec::with_capacity(files.len());
+    for file in files.drain(..) {
+        // A file whose subject named nothing has a made-up name, which says nothing about others.
+        let named = !file.name.starts_with("file-");
+        match kept.iter_mut().find(|k| named && k.name.eq_ignore_ascii_case(&file.name)) {
+            Some(first) => {
+                for segment in file.segments {
+                    if !first.segments.iter().any(|s| s.number == segment.number) {
+                        first.segments.push(segment);
+                    }
+                }
+                first.segments.sort_by_key(|s| s.number);
+            }
+            None => kept.push(file),
+        }
+    }
+    *files = kept;
 }
 
 /// The file name in a subject such as `[1/8] - "movie.part01.rar" yEnc (1/200)`.
@@ -162,5 +186,30 @@ mod tests {
         assert_eq!(safe_file_name("a:b*c?.mkv").as_deref(), Some("abc.mkv"));
         assert_eq!(safe_file_name(".."), None);
         assert_eq!(safe_file_name("  "), None);
+    }
+}
+
+#[cfg(test)]
+mod repeated_tests {
+    use super::parse;
+
+    #[test]
+    fn a_file_listed_twice_is_one_file_with_the_articles_of_both() {
+        let xml = r#"<nzb>
+ <file subject="[1/2] - &quot;m.part01.rar&quot; yEnc (1/2)"><groups><group>a.b</group></groups>
+  <segments><segment bytes="10" number="1">one@x</segment></segments></file>
+ <file subject="[2/2] - &quot;m.part02.rar&quot; yEnc (1/1)"><groups><group>a.b</group></groups>
+  <segments><segment bytes="10" number="1">two@x</segment></segments></file>
+ <file subject="repost - &quot;M.PART01.RAR&quot; yEnc (2/2)"><groups><group>a.b</group></groups>
+  <segments><segment bytes="10" number="1">again@x</segment><segment bytes="10" number="2">rest@x</segment></segments></file>
+ <file subject="no name"><groups/><segments><segment bytes="1" number="1">a@x</segment></segments></file>
+ <file subject="no name either"><groups/><segments><segment bytes="1" number="1">b@x</segment></segments></file>
+</nzb>"#;
+        let nzb = parse(xml).unwrap();
+        let names: Vec<&str> = nzb.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["m.part01.rar", "m.part02.rar", "file-4", "file-5"]);
+        // The first copy's article 1 is kept, and article 2 comes from the repost.
+        let ids: Vec<&str> = nzb.files[0].segments.iter().map(|s| s.message_id.as_str()).collect();
+        assert_eq!(ids, ["one@x", "rest@x"]);
     }
 }
