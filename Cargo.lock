@@ -344,6 +344,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ar-stream"
+version = "0.1.7"
+dependencies = [
+ "ar-db",
+ "hex",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ar-subtitles"
 version = "0.1.7"
 dependencies = [
