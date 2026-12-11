@@ -245,3 +245,20 @@ async fn a_title_can_have_its_own_quality_profile_and_go_back_to_its_librarys() 
         server.put(&admin, &format!("/titles/{title}/quality-profile"), json!({"qualityProfileId": null})).await;
     assert_eq!(profile(saved), Some(1));
 }
+
+#[tokio::test]
+async fn a_collection_is_requested_into_a_movie_library_and_never_another_kind() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let shows = server.catalog.create_library("Shows", "series", "keep", 1).unwrap();
+    let answer = server
+        .http
+        .post(format!("{}/api/v1/collections/10/request?libraryId={}", server.base, shows.id))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 400);
+    let body: Value = answer.json().await.unwrap();
+    assert!(body.to_string().contains("Shows is not a movie library"), "{body}");
+}

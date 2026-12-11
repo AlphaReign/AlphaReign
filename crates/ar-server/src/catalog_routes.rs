@@ -517,7 +517,25 @@ async fn collection(State(state): State<AppState>, _user: User, Path(id): Path<i
 
 /// Request every movie of a collection that the person has not got or asked for yet. A movie
 /// that is not out yet waits for its day, as any requested movie does.
-async fn request_collection(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct CollectionRequest {
+    /// The movie library the movies that are not in the catalogue yet go in. Left out, the default one.
+    library_id: Option<i64>,
+}
+
+async fn request_collection(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+    Query(choice): Query<CollectionRequest>,
+) -> ApiResult<Json<Value>> {
+    if let Some(library) = choice.library_id {
+        let library = state.catalog.library(library)?;
+        if library.kind != "movie" {
+            return Err(ApiError::bad_request(format!("{} is not a movie library.", library.name)));
+        }
+    }
     let (c, parts) = collection_parts(&state, id).await?;
     let mine: Vec<i64> = state.lifecycle.requests(Some(user.id))?.into_iter().map(|r| r.title_id).collect();
     let (mut requested, mut skipped) = (0, 0);
@@ -530,7 +548,7 @@ async fn request_collection(State(state): State<AppState>, user: User, Path(id):
             continue;
         }
         let Some(tmdb_id) = part["tmdbId"].as_i64() else { continue };
-        let title_id = add_from_tmdb(&state, tmdb_id, Some("movie"), None).await?;
+        let title_id = add_from_tmdb(&state, tmdb_id, Some("movie"), choice.library_id).await?;
         match state.lifecycle.request_title(user.id, user.is_admin(), title_id) {
             Ok(_) => requested += 1,
             // The person's limit of titles is reached: what was asked for so far stays.

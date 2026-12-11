@@ -910,7 +910,8 @@ export const api = {
   resolveProblem: (id: number, action: 'replace' | 'subtitles' | 'close') => request<{ problem: Problem }>('PUT', `/problems/${id}/resolve`, { action }),
   discoverTitle: (kind: MediaKind, tmdbId: number) => request<DiscoverDetail>('GET', `/discover/${kind}/${tmdbId}`),
   collection: (id: number) => request<Collection>('GET', `/collections/${id}`),
-  requestCollection: (id: number) => request<{ requested: number; skipped: number; stopped: string | null }>('POST', `/collections/${id}/request`),
+  requestCollection: (id: number, libraryId?: number) =>
+    request<{ requested: number; skipped: number; stopped: string | null }>('POST', `/collections/${id}/request${libraryId ? `?libraryId=${libraryId}` : ''}`),
   person: (id: number) => request<Person>('GET', `/people/${id}`),
   titles: (kind?: string) => request<{ titles: TitleSummary[] }>('GET', `/titles${kind ? `?kind=${kind}` : ''}`),
   title: (id: number) => request<{ title: TitleDetail }>('GET', `/titles/${id}`),
