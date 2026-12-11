@@ -15,6 +15,7 @@ import { RequestButton } from '@/components/request-button'
 import { useLibraryChoice } from '@/hooks/use-library-choice'
 import { useSavePreferences } from '@/hooks/use-preferences'
 import { ApiError, api, type BrowseList, type BrowseSort, type MediaKind, type SearchPage, type SearchResult } from '@/lib/api'
+import { keepParam } from '@/lib/discover-card'
 import { selectClass } from '@/lib/styles'
 
 /** An artist is opened, not requested: the albums are asked for one by one on the artist's page. */
@@ -33,7 +34,7 @@ function ArtistButton({ result }: { result: SearchResult }) {
   if (result.titleId) {
     return (
       <Button variant="secondary" size="sm" className="w-full" render={<Link to={`/titles/${result.titleId}`} />}>
-        <CheckIcon /> Open artist
+        <CheckIcon /> View
       </Button>
     )
   }
@@ -115,9 +116,13 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
     setShowOwnedNow(show)
     savePreferences.mutate({ discoverShowOwned: show })
   }
+  // Titles added during this visit stay in the list when it loads again, so a card does not
+  // vanish under the hand. A new list starts afresh.
+  const kept = useRef(new Set<number>())
+  useEffect(() => kept.current.clear(), [kind, list, genre, sort, showOwned])
   const browse = useInfiniteQuery({
     queryKey: ['search', 'browse', kind, list, genre, sort, showOwned],
-    queryFn: ({ pageParam }) => api.browse(kind, list, pageParam, genre, sort, showOwned),
+    queryFn: ({ pageParam }) => api.browse(kind, list, pageParam, genre, sort, showOwned, keepParam(kept.current)),
     initialPageParam: 1,
     getNextPageParam: nextPage,
     // Wait for the saved choice, so the list is not read twice.
@@ -282,7 +287,13 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
               state={result.state}
               to={result.titleId ? `/titles/${result.titleId}` : result.tmdbId ? `/discover/${result.kind}/${result.tmdbId}` : undefined}
               detail={result.kind === 'music' ? (result.overview ?? undefined) : undefined}
-              action={result.kind === 'music' ? <ArtistButton result={result} /> : <RequestButton result={result} isAdmin={isAdmin} />}
+              action={
+                result.kind === 'music' ? (
+                  <ArtistButton result={result} />
+                ) : (
+                  <RequestButton result={result} isAdmin={isAdmin} onAdded={(tmdbId) => kept.current.add(tmdbId)} />
+                )
+              }
             />
           ))}
         </MediaGrid>

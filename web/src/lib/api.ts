@@ -878,10 +878,10 @@ export function imageUrl(path: string | null, size: 'w185' | 'w342' | 'w500' | '
 export const api = {
   search: (kind: MediaKind, q: string, page = 1) => request<SearchPage>('GET', `/search?kind=${kind}&q=${encodeURIComponent(q)}&page=${page}`),
   /** A list to browse when nothing is searched for. With a genre, every title of that genre in the order of `sort`. */
-  browse: (kind: MediaKind, list: BrowseList, page = 1, genre: number | null = null, sort: BrowseSort = 'popular', showOwned = false) =>
+  browse: (kind: MediaKind, list: BrowseList, page = 1, genre: number | null = null, sort: BrowseSort = 'popular', showOwned = false, keep = '') =>
     request<SearchPage>(
       'GET',
-      `/search?kind=${kind}&list=${list}&page=${page}${genre ? `&genre=${genre}&sort=${sort}` : ''}&owned=${showOwned ? 'show' : 'hide'}`,
+      `/search?kind=${kind}&list=${list}&page=${page}${genre ? `&genre=${genre}&sort=${sort}` : ''}&owned=${showOwned ? 'show' : 'hide'}${keep}`,
     ),
   /** Anime at AniDB whose names hold the words. */
   searchAnidb: (q: string) => request<{ results: AnidbResult[] }>('GET', `/anidb/search?q=${encodeURIComponent(q)}`),

@@ -69,6 +69,10 @@ struct SearchQuery {
     /// anything else leaves them out. A typed search always shows them.
     #[serde(default)]
     owned: Option<String>,
+    /// TMDB ids, joined by commas, of titles added during this visit to the page. They stay in
+    /// the list even when titles already in a library are hidden.
+    #[serde(default)]
+    keep: Option<String>,
 }
 
 /// A list to browse that leaves out titles already in a library reads up to this many more
@@ -100,9 +104,18 @@ async fn search(State(state): State<AppState>, user: User, Query(query): Query<S
     let list = query.list.as_deref().unwrap_or("trending");
     let sort = query.sort.as_deref().unwrap_or("popular");
     let (tmdb_ref, query_ref) = (&tmdb, &query);
+    let keep: Vec<i64> = query
+        .keep
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|id| id.trim().parse().ok())
+        .take(200)
+        .collect();
     let filled = fill_page(
         query.page.unwrap_or(1).max(1),
         hide_owned,
+        &keep,
         move |page| async move {
             let (tmdb, query) = (tmdb_ref, query_ref);
             // With nothing typed, a list to browse is given.
@@ -143,10 +156,11 @@ struct Filled {
 
 /// Read TMDB page `start` and make cards of it. With `hide_owned`, a card of a title in the
 /// catalogue is left out, and the next pages are read too (at most `EXTRA_PAGES`) until there
-/// are a page's worth of cards or the list ends.
+/// are a page's worth of cards or the list ends. A title whose TMDB id is in `keep` is never left out.
 async fn fill_page<Read>(
     start: u32,
     hide_owned: bool,
+    keep: &[i64],
     mut read: impl FnMut(u32) -> Read,
     mut card: impl FnMut(&Value) -> ApiResult<Option<Value>>,
 ) -> ApiResult<Filled>
@@ -159,7 +173,8 @@ where
         filled.pages = pages;
         for entry in &found {
             let Some(card) = card(entry)? else { continue };
-            if hide_owned && !card["titleId"].is_null() {
+            let kept = card["tmdbId"].as_i64().is_some_and(|id| keep.contains(&id));
+            if hide_owned && !card["titleId"].is_null() && !kept {
                 filled.hidden += 1;
             } else {
                 filled.results.push(card);
@@ -1224,10 +1239,15 @@ mod tests {
 
     /// A made-up TMDB list of `pages` pages of 20; each title whose id is in `owned` is in a library.
     async fn fill(start: u32, hide: bool, pages: u32, owned: &[i64]) -> (Filled, Vec<u32>) {
+        fill_keeping(start, hide, pages, owned, &[]).await
+    }
+
+    async fn fill_keeping(start: u32, hide: bool, pages: u32, owned: &[i64], keep: &[i64]) -> (Filled, Vec<u32>) {
         let read_pages = std::cell::RefCell::new(Vec::new());
         let filled = fill_page(
             start,
             hide,
+            keep,
             |page| {
                 read_pages.borrow_mut().push(page);
                 let first = i64::from(page - 1) * 20 + 1;
@@ -1258,6 +1278,15 @@ mod tests {
         assert_eq!(read, [1]);
         assert_eq!((filled.results.len(), filled.hidden), (20, 0));
         assert_eq!(filled.results.iter().filter(|card| !card["titleId"].is_null()).count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_title_added_during_the_visit_stays_in_the_list() {
+        let (filled, read) = fill_keeping(1, true, 10, &[2, 5], &[5]).await;
+        assert_eq!(read, [1, 2]);
+        assert_eq!(filled.hidden, 1);
+        let card = filled.results.iter().find(|card| card["tmdbId"] == 5).expect("the added title is still there");
+        assert_eq!(card["titleId"], 1005);
     }
 
     #[tokio::test]

@@ -162,6 +162,10 @@ async fn a_typed_search_shows_titles_already_in_the_library_and_the_lists_hide_t
     assert_eq!(page["results"].as_array().unwrap().len(), 37);
     assert_eq!(page["page"], 2);
 
+    // A title added during this visit stays, so its card does not vanish when the list loads again.
+    let page = server.get(&admin, "/search?kind=movie&list=trending&page=1&keep=5").await;
+    assert_eq!((owned_count(&page), page["hidden"].as_i64()), (1, Some(2)));
+
     // With the switch on, they show.
     let page = server.get(&admin, "/search?kind=movie&list=trending&page=1&owned=show").await;
     assert_eq!((owned_count(&page), page["results"].as_array().unwrap().len()), (3, 20));
