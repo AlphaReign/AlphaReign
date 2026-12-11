@@ -13,7 +13,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: node-first
+        uses: actions/setup-node@v7
+        continue-on-error: true
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - if: steps.node-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.node-first.outcome == 'failure'
+        uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
@@ -40,7 +53,18 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: rust-first
+        uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true
+        with:
+          components: rustfmt, clippy
+      - if: steps.rust-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.rust-first.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -67,7 +91,18 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: rust-first
+        uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true
+        with:
+          targets: ${{ matrix.target }}
+      - if: steps.rust-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.rust-first.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
@@ -86,7 +121,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t alphareign:ci .
+      # The base images come from Docker Hub, which is down now and then: one more try after a minute.
+      - run: docker build -t alphareign:ci . || { sleep 60; docker build -t alphareign:ci .; }
       # 7-Zip in the image must have its RAR decoder, or compressed RAR posts cannot be unpacked.
       - run: docker run --rm --entrypoint 7z alphareign:ci i | grep -E 'D +40305 +Rar5'
       # The image must start, answer on its port and write to both of its folders.

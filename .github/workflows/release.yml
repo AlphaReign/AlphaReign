@@ -19,7 +19,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: node-first
+        uses: actions/setup-node@v7
+        continue-on-error: true
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - if: steps.node-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.node-first.outcome == 'failure'
+        uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
@@ -52,7 +65,18 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: rust-first
+        uses: dtolnay/rust-toolchain@stable
+        continue-on-error: true
+        with:
+          targets: ${{ matrix.target }}
+      - if: steps.rust-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.rust-first.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
@@ -84,8 +108,30 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: buildx-first
+        uses: docker/setup-buildx-action@v4
+        continue-on-error: true
+      - if: steps.buildx-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.buildx-first.outcome == 'failure'
+        uses: docker/setup-buildx-action@v4
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: login-first
+        uses: docker/login-action@v4
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.login-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.login-first.outcome == 'failure'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -116,6 +162,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Each build keeps its digest as a file of the run, so when one build fails, "Re-run failed jobs"
+  # builds only that one again and this job then joins both.
   # Joins the two builds under the version's name, so `docker pull` takes the one that fits the
   # machine. :latest moves only for a real release, not for a trial such as v0.1.0-rc1.
   image:
@@ -127,8 +175,30 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: buildx-first
+        uses: docker/setup-buildx-action@v4
+        continue-on-error: true
+      - if: steps.buildx-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.buildx-first.outcome == 'failure'
+        uses: docker/setup-buildx-action@v4
+      # A fault of the runner or of a registry here is not the project's: the step is tried again once.
+      - id: login-first
+        uses: docker/login-action@v4
+        continue-on-error: true
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.login-first.outcome == 'failure'
+        name: Wait a minute before trying again
+        shell: bash
+        run: sleep 60
+      - if: steps.login-first.outcome == 'failure'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
