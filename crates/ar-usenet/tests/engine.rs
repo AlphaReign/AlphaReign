@@ -239,3 +239,49 @@ async fn a_large_post_that_cannot_be_repaired_stops_at_the_first_lost_article() 
     let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
     assert!(reason.contains("nothing to repair it with"), "{reason}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_second_download_is_let_start_while_one_is_getting_its_nzb_or_fetching() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.1995.1080p.BluRay.x264-GRP.mkv", &data(200_000, 1), 25_000);
+    let (_fake, news) = fake.start().await;
+    let nzb = nzb_document(&[&movie.nzb_entry], None);
+    let (w, id) = world(nzb.clone(), news).await;
+    // The NZB comes only when the test lets it: the download is "starting" until then.
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let wait = std::sync::Arc::new(tokio::sync::Mutex::new(Some(wait)));
+    let app = Router::new().route(
+        "/slow.nzb",
+        get(move || {
+            let (nzb, wait) = (nzb.clone(), wait.clone());
+            async move {
+                if let Some(wait) = wait.lock().await.take() {
+                    let _ = wait.await;
+                }
+                nzb
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let url = format!("http://{}/slow.nzb", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    w.db.write().execute("UPDATE release SET download_url = ?1", [url]).unwrap();
+
+    assert!(w.usenet.can_start());
+    let running = tokio::spawn({
+        let usenet = w.usenet.clone();
+        async move { usenet.run(id).await }
+    });
+    // While it waits for its NZB, a second download would only wait for its turn.
+    for _ in 0..100 {
+        if !w.usenet.can_start() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!w.usenet.can_start());
+    release.send(()).unwrap();
+    assert!(matches!(running.await.unwrap().unwrap(), Outcome::Ready { .. }));
+    // Done fetching: the next one may start.
+    assert!(w.usenet.can_start());
+}

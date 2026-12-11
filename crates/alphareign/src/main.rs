@@ -125,7 +125,7 @@ const JOB_IMPORT: &str = "import_download";
 
 /// Job that runs one torrent download. Torrents can take hours, so they have their own job
 /// and do not hold up the Usenet queue.
-const JOB_TORRENT: &str = "torrent_download";
+const JOB_TORRENT: &str = ar_indexers::JOB_TORRENT;
 /// Job that stops torrents that have seeded enough.
 const JOB_SEEDING: &str = "torrent_seeding";
 
@@ -206,6 +206,12 @@ impl JobHandler for TorrentDownload {
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
             ar_torrent::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
+            // The downloader could not start, which is no fault of this torrent: it stays queued,
+            // with the cause as its note, and is tried again in a minute.
+            ar_torrent::Outcome::Waiting { reason } => {
+                self.jobs.enqueue_at(JOB_TORRENT, payload, 10, ar_db::now() + 60).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "waiting", "reason": reason}))
+            }
         }
     }
 
@@ -830,6 +836,12 @@ impl JobHandler for Download {
         // sees to that. Two more can be at repair and unpacking meanwhile.
         3
     }
+
+    fn ready(&self) -> bool {
+        // A download that started while another fetches would only wait for its turn, holding a
+        // worker. It stays queued, in its place, until the one before it has its articles.
+        self.usenet.can_start()
+    }
 }
 
 /// Moves a finished download into its library, or gives up on the release when it holds no movie.
@@ -1359,6 +1371,16 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     jobs.schedule("housekeeping", 3600)?;
 
     let (stop, shutdown) = watch::channel(false);
+    // Torrents that an earlier version queued in the Usenet line move to their own: there a
+    // long line of Usenet downloads cannot keep them from starting.
+    let moved = db.write().execute(
+        "UPDATE job SET kind = ?1 WHERE kind = ?2 AND state = 'queued'
+            AND json_extract(payload, '$.downloadId') IN (SELECT id FROM download WHERE protocol = 'torrent')",
+        ar_db::rusqlite::params![JOB_TORRENT, ar_indexers::JOB_DOWNLOAD],
+    )?;
+    if moved > 0 {
+        tracing::info!(count = moved, "torrents waiting in the Usenet line moved to their own");
+    }
     let queue = tokio::spawn({
         let jobs = jobs.clone();
         let shutdown = shutdown.clone();

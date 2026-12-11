@@ -25,6 +25,14 @@ pub trait JobHandler: Send + Sync + 'static {
     fn concurrency(&self) -> usize {
         1
     }
+
+    /// Whether a job of this kind could make progress if it started now. While this is false,
+    /// no job of the kind is started: they keep their place in the queue and take no worker,
+    /// instead of starting only to wait. It is asked again each time the queue is looked at
+    /// (at least every second).
+    fn ready(&self) -> bool {
+        true
+    }
 }
 
 /// The priority of a job that runs on a schedule. Higher than any job started another way.
@@ -283,9 +291,9 @@ impl Jobs {
             .handlers
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .filter(|k| !blocked.contains(k))
-            .cloned()
+            .iter()
+            .filter(|(kind, handler)| !blocked.contains(kind) && handler.ready())
+            .map(|(kind, _)| kind.clone())
             .collect();
         if known.is_empty() {
             return Ok(None);
@@ -405,6 +413,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("job {id} never reached state {state}");
+    }
+
+    /// Runs only while its gate is open, and notes the order its jobs ran in.
+    struct Gated {
+        open: Arc<std::sync::atomic::AtomicBool>,
+        order: Arc<std::sync::Mutex<Vec<i64>>>,
+    }
+    #[async_trait]
+    impl JobHandler for Gated {
+        async fn run(&self, payload: Value) -> Result<Value, String> {
+            self.order.lock().unwrap().push(payload["n"].as_i64().unwrap());
+            Ok(json!({}))
+        }
+        fn ready(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kind_that_cannot_go_on_keeps_its_place_and_takes_no_worker() {
+        // One worker for everything: a waiting job that took it would stop the other kind.
+        let jobs = Jobs::new(Db::open_temp().unwrap(), 1);
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        jobs.register("gated", Gated { open: open.clone(), order: order.clone() });
+        let counter = Arc::new(AtomicUsize::new(0));
+        jobs.register("count", Count(counter.clone()));
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+
+        let gated: Vec<i64> = (1..=3).map(|n| jobs.enqueue("gated", json!({"n": n}), 10).unwrap()).collect();
+        // Queued after them and with a lower priority, the other kind still runs at once.
+        let other = jobs.enqueue("count", json!({}), 0).unwrap();
+        wait_for(&jobs, other, "done").await;
+        for id in &gated {
+            assert_eq!(jobs.list(50).unwrap().iter().find(|j| j.id == *id).unwrap().state, "queued");
+        }
+
+        // Open: they run, in the order they were queued.
+        open.store(true, Ordering::SeqCst);
+        wait_for(&jobs, gated[2], "done").await;
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
+
+        stop.send(true).unwrap();
+        runner.await.unwrap();
     }
 
     #[tokio::test]

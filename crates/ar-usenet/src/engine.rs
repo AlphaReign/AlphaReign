@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -106,6 +106,24 @@ pub struct Usenet {
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
     fetch_slot: Arc<tokio::sync::Mutex<()>>,
+    /// Downloads that have started and do not have the fetch slot yet: getting their NZB.
+    starting: Arc<AtomicUsize>,
+}
+
+/// Counts a download as starting until it has the fetch slot, or gives up.
+struct Starting(Arc<AtomicUsize>);
+
+impl Starting {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Usenet {
@@ -126,7 +144,15 @@ impl Usenet {
             speeds: Arc::default(),
             events,
             fetch_slot: Arc::default(),
+            starting: Arc::default(),
         }
+    }
+
+    /// Whether a queued download could start fetching now: none fetches, and none is about to.
+    /// A download that started now would otherwise only wait for its turn, holding a worker.
+    /// One that is being repaired or unpacked does not count; it needs no connection.
+    pub fn can_start(&self) -> bool {
+        self.starting.load(Ordering::SeqCst) == 0 && self.fetch_slot.try_lock().is_ok()
     }
 
     /// The folder downloads are made in: beside the libraries when a media folder is set,
@@ -516,6 +542,8 @@ impl Usenet {
         url: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Result<PathBuf, UsenetError> {
+        // Until it has the fetch slot, no other download is let start: see `can_start`.
+        let starting = Starting::new(&self.starting);
         let url = url.ok_or_else(|| UsenetError::Nzb("the release is gone from the database".into()))?;
         let servers: Vec<Server> = self.load_servers(true)?.into_iter().map(|(s, _)| s).collect();
         if servers.is_empty() {
@@ -530,6 +558,7 @@ impl Usenet {
                 _ = stop.wait_for(|stop| *stop) => return Err(UsenetError::Cancelled),
             }
         };
+        drop(starting);
 
         let folder_name = format!("{id}-{}", safe_file_name(name).unwrap_or_else(|| "download".into()));
         let folder_name: String = folder_name.chars().take(120).collect();

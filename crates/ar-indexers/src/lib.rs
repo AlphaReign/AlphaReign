@@ -16,6 +16,9 @@ use serde_json::json;
 
 /// Job that fetches a grabbed release. Handled by the download engines.
 pub const JOB_DOWNLOAD: &str = "download";
+/// Job that runs one torrent download. Torrents have their own job kind and limit, so a long
+/// line of Usenet downloads never keeps a torrent from starting, nor the other way round.
+pub const JOB_TORRENT: &str = "torrent_download";
 /// Job that looks at the newest releases of every indexer for all wanted items.
 pub const JOB_POLL_FEEDS: &str = "poll_feeds";
 /// Newznab movie categories: the whole 2000 range.
@@ -678,6 +681,15 @@ impl Indexers {
             params![options.daily_limit, options.min_seeders, options.seed_ratio_percent, options.seed_hours, id],
         )?;
         self.get(id)
+    }
+
+    /// Queue the job that runs a download: a torrent's own kind, or the Usenet one.
+    fn queue_download(&self, download_id: i64, priority: i64) -> IndexerResult<()> {
+        let protocol: String =
+            self.db.read()?.query_row("SELECT protocol FROM download WHERE id = ?1", [download_id], |r| r.get(0))?;
+        let kind = if protocol == "torrent" { JOB_TORRENT } else { JOB_DOWNLOAD };
+        self.jobs.enqueue(kind, json!({"downloadId": download_id}), priority)?;
+        Ok(())
     }
 
     /// Note that an indexer was asked: how many calls it cost, how it went and how long it took.
@@ -1740,7 +1752,7 @@ impl Indexers {
         let title_id: i64 =
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, &format!("Grabbed {release_title}"))?;
-        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 10)?;
+        self.queue_download(download_id, 10)?;
         Ok(Some(SearchOutcome::Grabbed { download_id, release_title }))
     }
 
@@ -1817,7 +1829,7 @@ impl Indexers {
                 format!("Grabbed {title} (chosen by hand)")
             },
         )?;
-        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 20)?;
+        self.queue_download(download_id, 20)?;
         Ok(SearchOutcome::Grabbed { download_id, release_title: title })
     }
 
@@ -2019,7 +2031,7 @@ impl Indexers {
                 ),
             },
         )?;
-        self.jobs.enqueue(JOB_DOWNLOAD, json!({"downloadId": download_id}), 0)?;
+        self.queue_download(download_id, 0)?;
         Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
     }
 
