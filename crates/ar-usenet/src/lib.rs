@@ -43,4 +43,4 @@ pub enum UsenetError {
     Unpack(String),
 }
 
-pub use engine::{Download, Outcome, ServerInfo, ServerInput, Usenet};
+pub use engine::{Download, Outcome, QueueSummary, ServerInfo, ServerInput, Usenet};

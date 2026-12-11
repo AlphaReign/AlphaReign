@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { StatCard, StatRow } from '@/components/stat-card'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { api, type Download, type Job } from '@/lib/api'
+import { api, type Download, type Job, type QueueSummary } from '@/lib/api'
 import { formatBytes, formatDuration, formatRelative, humanize } from '@/lib/format'
 
 export const ACTIVE_STATES: Download['state'][] = ['queued', 'downloading', 'verifying', 'repairing', 'unpacking', 'importing', 'paused']
@@ -68,13 +68,39 @@ function secondsLeft(download: Download): number | null {
   return Math.max(0, (download.totalBytes - download.doneBytes) / download.speed)
 }
 
+/** The steps after the download, in the words the summary uses. */
+const AFTER_STEPS: [Download['state'], string][] = [
+  ['verifying', 'checking'],
+  ['repairing', 'repairing'],
+  ['unpacking', 'unpacking'],
+  ['importing', 'moving into the library'],
+]
+
+/** "1 unpacking · 1 checking", or null when nothing is past its download. */
+function stepsNow(summary?: QueueSummary): string | null {
+  const parts = AFTER_STEPS.flatMap(([state, words]) => {
+    const n = summary?.steps[state] ?? 0
+    return n > 0 ? [`${n} ${words}`] : []
+  })
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
 /** Four numbers that answer "what is AlphaReign doing right now". */
 export function ActivitySummary({ downloads, jobs }: { downloads: Download[]; jobs: Job[] }) {
+  // The whole line: the list below shows only part of a long one.
+  const summary = useQuery({ queryKey: ['downloads', 'summary'], queryFn: api.downloadsSummary, refetchInterval: 10_000 }).data?.summary
   const active = downloads.filter(isActive)
   const downloading = active.filter((d) => d.state === 'downloading')
   const speed = downloading.reduce((sum, d) => sum + (d.speed ?? 0), 0)
   const left = downloading.reduce((sum, d) => sum + Math.max(0, d.totalBytes - d.doneBytes), 0)
-  const processing = active.filter((d) => ['verifying', 'repairing', 'unpacking', 'importing'].includes(d.state)).length
+  const afterDownload = stepsNow(summary)
+  const processing = summary
+    ? AFTER_STEPS.reduce((sum, [state]) => sum + (summary.steps[state] ?? 0), 0)
+    : active.filter((d) => ['verifying', 'repairing', 'unpacking', 'importing'].includes(d.state)).length
+  const waitingDownloads = summary?.waiting ?? active.filter((d) => d.state === 'queued').length
+  const atWork = summary
+    ? Object.entries(summary.steps).reduce((sum, [state, n]) => (state === 'queued' || state === 'paused' ? sum : sum + (n ?? 0)), 0)
+    : active.length
   const seeding = downloads.filter((d) => d.seeding).length
   const running = jobs.filter((j) => j.state === 'running').length
   const waiting = jobs.filter((j) => j.state === 'queued' && j.runAt <= Date.now() / 1000 + 5).length
@@ -83,24 +109,32 @@ export function ActivitySummary({ downloads, jobs }: { downloads: Download[]; jo
       <StatRow>
         <StatCard
           label="Downloads in progress"
-          value={String(active.length)}
+          value={String(atWork)}
           badge={
             <>
-              <DownloadIcon /> {downloading.length} downloading
+              <DownloadIcon /> {summary?.steps.downloading ?? downloading.length} downloading
             </>
           }
           note={
-            active.length === 0
-              ? 'Nothing right now'
-              : processing > 0
-                ? `${processing} being checked or unpacked`
+            atWork === 0
+              ? waitingDownloads > 0
+                ? 'The next one starts in a moment'
+                : 'Nothing right now'
+              : afterDownload
+                ? afterDownload[0].toUpperCase() + afterDownload.slice(1)
                 : downloading.every((d) => d.protocol === 'torrent')
                   ? 'Fetching torrents'
                   : downloading.some((d) => d.protocol === 'torrent')
                     ? 'Fetching from Usenet and torrents'
                     : 'Fetching from Usenet'
           }
-          detail={seeding > 0 ? `${seeding} ${seeding === 1 ? 'torrent is' : 'torrents are'} seeding` : 'Request a title and it shows here'}
+          detail={
+            waitingDownloads > 0
+              ? `${waitingDownloads} waiting${summary && summary.waitingBytes > 0 ? `, ${formatBytes(summary.waitingBytes)}` : ''}`
+              : seeding > 0
+                ? `${seeding} ${seeding === 1 ? 'torrent is' : 'torrents are'} seeding`
+                : 'Request a title and it shows here'
+          }
         />
         <StatCard
           label="Speed"
@@ -110,19 +144,31 @@ export function ActivitySummary({ downloads, jobs }: { downloads: Download[]; jo
               <GaugeIcon /> {((speed * 8) / 1_000_000).toFixed(0)} Mbit/s
             </>
           }
-          note={speed > 0 ? 'Downloading now' : 'Idle'}
+          note={speed > 0 ? 'Downloading now' : processing > 0 ? 'Checking and unpacking need no connection' : 'Idle'}
           detail="All connections together"
         />
         <StatCard
           label="Time left"
-          value={speed > 0 && left > 0 ? formatDuration(left / speed) : 'none'}
+          value={
+            summary?.usenetSecondsLeft && summary.usenetSecondsLeft > 0
+              ? `about ${formatDuration(summary.usenetSecondsLeft)}`
+              : speed > 0 && left > 0
+                ? formatDuration(left / speed)
+                : 'none'
+          }
           badge={
             <>
-              <TimerIcon /> {formatBytes(left)} to go
+              <TimerIcon /> {formatBytes(left + (summary?.waitingBytes ?? 0))} to go
             </>
           }
-          note={left > 0 ? 'At the speed of this moment' : 'Nothing is waiting'}
-          detail="Checking and unpacking come after"
+          note={
+            summary?.usenetSecondsLeft && summary.usenetSecondsLeft > 0
+              ? 'For the whole Usenet line, at the pace of the last downloads'
+              : left > 0
+                ? 'At the speed of this moment'
+                : 'Nothing is waiting'
+          }
+          detail="With checking and unpacking; a rough guess"
         />
         <StatCard
           label="Background work"

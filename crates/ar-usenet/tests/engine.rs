@@ -322,3 +322,42 @@ async fn a_part_the_post_lacks_with_no_recovery_volumes_is_named() {
     let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
     assert!(reason.contains("lacks movie.part2.bin"), "{reason}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_line_does_not_hide_the_download_at_work_and_the_summary_counts_all() {
+    let (_fake, news) = FakeServer::default().start().await;
+    let (w, first) = world(nzb_document(&[], None), news).await;
+    {
+        let conn = w.db.write();
+        // The first download is being unpacked; 150 wait behind it, 1 GB each.
+        conn.execute("UPDATE download SET state = 'unpacking', total_bytes = 1000, done_bytes = 1000 WHERE id = ?1", [first])
+            .unwrap();
+        for n in 0..150 {
+            conn.execute(
+                "INSERT INTO download (item_id, protocol, name, state, total_bytes, created_at) VALUES (1, 'usenet', ?1, 'queued', 1000000000, ?2)",
+                params![format!("Queued.{n}"), now()],
+            )
+            .unwrap();
+        }
+        // Two earlier ones took 100 s each for 500 MB: 5 MB a second from start to imported.
+        for _ in 0..2 {
+            conn.execute(
+                "INSERT INTO download (item_id, protocol, name, state, total_bytes, created_at, started_at, finished_at)
+                 VALUES (1, 'usenet', 'Done', 'imported', 500000000, 1, 1000, 1100)",
+                [],
+            )
+            .unwrap();
+        }
+    }
+    let list = w.usenet.downloads(100).unwrap();
+    assert_eq!((list[0].id, list[0].state.as_str()), (first, "unpacking"));
+    // Then the line in the order it runs.
+    assert_eq!(list[1].name, "Queued.0");
+    assert_eq!(list[2].name, "Queued.1");
+
+    let summary = w.usenet.queue_summary().unwrap();
+    assert_eq!(summary.steps.get("unpacking"), Some(&1));
+    assert_eq!((summary.waiting, summary.waiting_bytes), (150, 150_000_000_000));
+    assert_eq!(summary.usenet_bytes_a_second, Some(5_000_000));
+    assert_eq!(summary.usenet_seconds_left, Some(30_000));
+}

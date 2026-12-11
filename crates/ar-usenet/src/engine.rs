@@ -49,6 +49,25 @@ pub struct ServerInput {
     pub enabled: bool,
 }
 
+/// What the download line looks like as a whole. See [`Usenet::queue_summary`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSummary {
+    /// How many downloads, Usenet and torrents, are at each step that is not over: queued,
+    /// downloading, verifying, repairing, unpacking, importing, paused.
+    pub steps: std::collections::BTreeMap<String, i64>,
+    /// Downloads that wait for their turn.
+    pub waiting: i64,
+    /// Their size, as far as it is known.
+    pub waiting_bytes: i64,
+    /// The size of the Usenet downloads that wait.
+    pub usenet_waiting_bytes: i64,
+    /// The pace of the last Usenet downloads, from start to imported. None before there are any.
+    pub usenet_bytes_a_second: Option<i64>,
+    /// A rough time for the Usenet line at that pace.
+    pub usenet_seconds_left: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Download {
@@ -362,7 +381,13 @@ impl Usenet {
             "SELECT d.id, d.item_id, t.id, t.name, d.protocol, d.name, d.state, d.total_bytes, d.done_bytes, d.error,
                     d.created_at, d.started_at, d.finished_at, d.seeding, d.uploaded_bytes
              FROM download d JOIN item i ON i.id = d.item_id JOIN title t ON t.id = i.title_id
-             ORDER BY (d.state IN ('imported', 'failed', 'cancelled')), d.seeding DESC, d.id DESC LIMIT ?1",
+             -- What is being worked on first, then the line in the order it runs, then the past,
+             -- the newest first. A long line must not push the download at work off the list.
+             ORDER BY CASE WHEN d.state IN ('queued', 'paused') THEN 1
+                           WHEN d.state IN ('imported', 'failed', 'cancelled') THEN 2 ELSE 0 END,
+                      CASE WHEN d.state IN ('queued', 'paused') THEN d.id END,
+                      d.seeding DESC, d.id DESC
+             LIMIT ?1",
         )?;
         let speeds = self.speeds.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let rows = stmt
@@ -389,6 +414,48 @@ impl Usenet {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// How many downloads are at each step, how many wait and how big they are, and a rough
+    /// time for the Usenet line at the pace of the last downloads. Over every download, not
+    /// only the ones a list shows.
+    pub fn queue_summary(&self) -> Result<QueueSummary, UsenetError> {
+        let conn = self.db.read()?;
+        let mut summary = QueueSummary::default();
+        let mut stmt = conn.prepare(
+            "SELECT state, protocol, count(*), coalesce(sum(max(total_bytes - done_bytes, 0)), 0) FROM download
+              WHERE state NOT IN ('imported', 'failed', 'cancelled') GROUP BY state, protocol",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        for row in rows {
+            let (state, protocol, count, left) = row?;
+            *summary.steps.entry(state.clone()).or_default() += count;
+            if state == "queued" || state == "paused" {
+                summary.waiting += count;
+                summary.waiting_bytes += left;
+                if protocol == "usenet" {
+                    summary.usenet_waiting_bytes += left;
+                }
+            }
+        }
+        // The pace of the line: bytes over the time from start to imported, over the last Usenet
+        // downloads. Checking and unpacking are in it, as they are for the ones that wait.
+        let (bytes, seconds): (i64, i64) = conn.query_row(
+            "SELECT coalesce(sum(total_bytes), 0), coalesce(sum(finished_at - started_at), 0) FROM (
+                SELECT total_bytes, started_at, finished_at FROM download
+                 WHERE protocol = 'usenet' AND state = 'imported' AND started_at IS NOT NULL
+                   AND finished_at > started_at
+                 ORDER BY finished_at DESC LIMIT 20)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if bytes > 0 && seconds > 0 {
+            summary.usenet_bytes_a_second = Some(bytes / seconds);
+            summary.usenet_seconds_left = Some(summary.usenet_waiting_bytes.saturating_mul(seconds) / bytes);
+        }
+        Ok(summary)
     }
 
     fn set_state(&self, id: i64, state: &str, error: Option<&str>) -> Result<(), UsenetError> {

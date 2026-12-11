@@ -17,6 +17,7 @@ pub fn routes() -> Router<AppState> {
         .route("/usenet-servers/test", post(test_server))
         .route("/usenet-servers/{id}", put(update_server).delete(delete_server))
         .route("/downloads", get(list_downloads))
+        .route("/downloads/summary", get(downloads_summary))
         .route("/downloads/{id}/cancel", post(cancel_download))
         .route("/downloads/{id}/next", post(download_next))
         .route("/downloads/pause", post(pause_downloads))
@@ -131,6 +132,11 @@ async fn list_downloads(State(state): State<AppState>, _admin: Admin) -> ApiResu
         }
     }
     Ok(Json(json!({"downloads": downloads})))
+}
+
+/// The line as a whole: how many are at each step, how many wait, and a rough time.
+async fn downloads_summary(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"summary": state.usenet.queue_summary()?})))
 }
 
 /// Stop a download. Its item goes back to searching for another release.

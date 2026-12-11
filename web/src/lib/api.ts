@@ -713,6 +713,19 @@ export interface Download {
   speed: number | null
 }
 
+/** The download line as a whole, over every download and not only the ones a list shows. */
+export interface QueueSummary {
+  /** How many are at each step that is not over: queued, downloading, verifying, repairing, unpacking, importing, paused. */
+  steps: Partial<Record<Download['state'], number>>
+  waiting: number
+  waitingBytes: number
+  usenetWaitingBytes: number
+  /** The pace of the last Usenet downloads, from start to imported. */
+  usenetBytesASecond: number | null
+  /** A rough time for the Usenet line at that pace. */
+  usenetSecondsLeft: number | null
+}
+
 export interface Release {
   id: number
   itemId: number
@@ -998,6 +1011,7 @@ export const api = {
   updateUsenetServer: (id: number, body: UsenetServerInput) => request<{ server: UsenetServer }>('PUT', `/usenet-servers/${id}`, body),
   deleteUsenetServer: (id: number) => request<{ ok: boolean }>('DELETE', `/usenet-servers/${id}`),
   downloads: () => request<{ downloads: Download[] }>('GET', '/downloads'),
+  downloadsSummary: () => request<{ summary: QueueSummary }>('GET', '/downloads/summary'),
   downloadNext: (id: number) => request<{ ok: boolean }>('POST', `/downloads/${id}/next`),
   /** Pause every download, for good or for some minutes, or let them go on. */
   pauseDownloads: (paused: boolean, minutes?: number) => request<{ paused: boolean; until: number | null }>('POST', '/downloads/pause', { paused, minutes }),
