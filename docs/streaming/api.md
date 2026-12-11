@@ -29,18 +29,22 @@ Remote use is through the owner's own reverse proxy or VPN; there is no relay se
   "audioTrack": 1,
   "subtitleTrack": 3,
   "start": 1312.5,
+  "quality": "auto",
   "profile": {
     "containers": ["mp4"],
     "video": [{ "codec": "h264" }, { "codec": "hevc", "bitDepth": [8, 10], "hdr": ["hdr10", "hlg"], "maxWidth": 3840, "maxHeight": 2160 }],
-    "audio": [{ "codec": "aac", "maxChannels": 6 }, { "codec": "eac3", "maxChannels": 8 }],
+    "audio": [{ "codec": "aac", "maxChannels": 6 }, { "codec": "eac3", "maxChannels": 8, "atmos": true }],
     "subtitles": { "text": ["webvtt"], "styled": ["ass"], "image": ["pgs"] },
     "maxBitrate": 0
   }
 }
 ```
 
-`mediaFileId`, `audioTrack`, `subtitleTrack` and `start` are optional. Without `start` the server
-uses the person's resume position. Track numbers are the file's stream indexes, as listed in
+`mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
+server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
+as Atmos (`"atmos": true` on that codec), else the file's default. `quality` is `auto` (the best the
+limits allow) or a height: `2160p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
+user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
 
 Answer:
@@ -66,12 +70,17 @@ Answer:
 - `method`: `direct` (play `urls.file`), `remux` or `transcode` (play `urls.hls`).
 - `reasons` (fixed codes): `container_not_supported`, `video_codec_not_supported`,
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
-  `audio_codec_not_supported`, `audio_channels_not_supported`, `bitrate_over_limit`. More are added as
-  transcoding grows (`subtitle_burn_in`, ...).
-- Error codes: `not_found` (no file), `not_playable` (for now: the video needs converting, phase 3),
+  `audio_codec_not_supported`, `audio_channels_not_supported`, `bitrate_over_limit`., `quality_chosen`,
+  `subtitle_burn_in`, `keyframes_not_read`. New codes may be added; a client shows an unknown code as
+  it is.
+- `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the
+  client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
+  playlist and at `urls.subtitle`) or `burn` (in the picture). Tracks have `atmos` when the file's
+  track carries it.
+- Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
   `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`.
 
-### Change: `PATCH /api/v1/play/sessions/{id}` (phase 3)
+### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
 Body: any of `audioTrack`, `subtitleTrack`, `quality`. Same answer as Start. In draft 1 every audio
 track is already in the master playlist, so a client switches audio itself without asking.
@@ -127,16 +136,16 @@ cookies or headers. These responses are never compressed and never logged as slo
 | `/stream/{t}/v/index.m3u8` | Video playlist |
 | `/stream/{t}/v/init.mp4`, `/stream/{t}/v/{n}.m4s` | Video init segment and segment `n` |
 | `/stream/{t}/a/{track}/index.m3u8`, `.../init.mp4`, `.../{n}.m4s` | One audio track |
-| `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it (phase 3) |
-| `/stream/{t}/s/{track}/index.m3u8` | WebVTT rendition for players that only show HLS subtitles (phase 3) |
+| `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it |
+| `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
 | `/stream/{t}/trickplay/...` | Seek-bar pictures (0.2.x) |
 
 Playlists are complete VOD playlists from the first request (`#EXT-X-PLAYLIST-TYPE:VOD`,
 `#EXT-X-ENDLIST`), version 7, fMP4 segments, so every player can seek anywhere at once.
 
 - **Segments.** A remux cuts on the file's own keyframes, read from its index (Matroska Cues, MP4
-  sample tables), grouped to at least 3 s. A transcode will cut on a fixed grid with keyframes forced
-  on it (phase 3). Segment `n` always covers the same time, whichever ffmpeg run made it: this is
+  sample tables), grouped to at least 3 s. A transcode cuts on a fixed grid (a 1 s first segment, then
+  3 s) with keyframes forced on it. Segment `n` always covers the same time, whichever ffmpeg run made it: this is
   checked by a test that compares a seek's segments with a run from the start.
 - **Audio** is its own rendition on the same boundaries; switching tracks never touches the video.
 - **Timestamps** are the file's own, moved 10 s forward (no time may be below zero, which browsers

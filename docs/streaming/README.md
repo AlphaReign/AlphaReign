@@ -1,11 +1,14 @@
 # Streaming
 
-Status 2026-12-11: phase 1 is built on branch `streaming`, and remux playback in a browser is proven
-with exact seeking. Transcoding comes next (phase 3).
+Status 2026-12-11 (third run): phases 1 and 2 are built; phase 3 (transcoding) is built for software
+and VideoToolbox and measured, with Quick Sync, VAAPI and NVENC written and unit-tested but not yet
+run on their hardware; phase 4 (web player) is in, without ASS and PGS drawing yet. `shared.md` says
+what other jobs can use and how the branch can merge to main early.
 
 | File | What |
 |---|---|
 | `decisions.md` | The owner's answers to the design questions |
+| `shared.md` | What a convert job and the quality check can call; Atmos; merging to main early |
 | `api.md` | Contract draft 1: the session and segment API all clients follow |
 | `playback.md` | Direct play, remux or transcode; what a client says it can play |
 | `engine.md` | The engine interface a Rust engine can replace; sharing one machine; cache |
@@ -46,15 +49,22 @@ bitrate ladders. Seek-bar pictures come in 0.2.x.
    original file with byte ranges and no compression. Resume positions. The Streaming settings. ffmpeg
    found beside the program or on the system, tested at start (encoders with a real one-second encode,
    filters), shown on the Health page.
-2. **Engine and remux. Proven, not finished.** Sessions, media tokens, playlists from the index,
-   segments cut by us from ffmpeg's fragmented MP4, waiting without polling, throttling by not reading
-   ffmpeg, exact seeks. Measured in a browser against Jellyfin (`measurements.md`). Still to do: the
-   shared cache across sessions with its size cap, the start-of-file gap notice, an engine trait around
-   it (the code is already split that way), session sharing between tabs.
-3. **Transcode.** Software, VideoToolbox, Quick Sync, VAAPI, NVENC; tone mapping; WebVTT; burn-in
-   fallback; per-job fallback to software.
-4. **Web player and home.** Player page, Play buttons, watch-first home, subtitles drawn in the page,
-   info panel, Up next, per-library access.
+2. **Engine and remux. Done.** Sessions, media tokens, playlists from the index, segments cut by us
+   from ffmpeg's fragmented MP4, waiting without polling, throttling by not reading ffmpeg, exact
+   seeks, no gap at the start (the video keeps its edit list), renditions shared between sessions in a
+   cache with its size cap.
+3. **Transcode. Built.** One command builder (`command.rs`) for play and convert; software,
+   VideoToolbox (measured), Quick Sync, VAAPI, NVENC (arguments tested, hardware not yet run);
+   tone mapping (GPU, tonemapx, zscale, basic); a fixed grid with a one-second first segment and
+   forced keyframes, checked to give the same frames after a seek; a hardware run that fails falls
+   back to software; subtitles as WebVTT renditions and files, ASS and PGS as files, burn-in when the
+   client cannot draw them; Atmos-aware audio. The Docker image carries jellyfin-ffmpeg. Still to do:
+   runs on Quick Sync and VAAPI (the NAS, with permission), HDR kept as HDR (HEVC 10-bit) tested on an
+   HDR client.
+4. **Web player and home. Partly.** Player page, Play on title and episode pages, sound, subtitles,
+   quality, info panel, Continue watching on the home page, per-library access (server side; the
+   Users screen to set it is still to come). Still to do: ASS and PGS drawn in the page, Up next, the
+   rest of the watch-first home, the admin's home choice.
 5. **Several streams and measuring.** Budget, admission, priority, Now playing; harness runs on the
    reference NAS (with permission).
 6. **0.2.0.** Contract version 1 frozen, design tokens published, native sign-in.

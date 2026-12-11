@@ -80,6 +80,14 @@ package `AlphaReignKit` (API client, models, the capability profile, image cache
 `AVMediaSelectionGroup` (the master playlist's renditions). Picture in Picture, AirPlay, Now Playing
 info. Top Shelf on Apple TV later. Minimum OS versions are a question for the owner. Release 1.0.0.
 
+Proposed minimum versions (for the owner to confirm): iOS, iPadOS, tvOS and macOS 26, the versions
+of the year before 1.0.0. Reasons: one SwiftUI and AVKit generation to build and test against (the
+26 releases brought the new look the app follows, and the newest SwiftUI APIs for tvOS focus and
+windows on macOS); Swift 6 strict concurrency without fallbacks; most active Apple devices run the
+newest or the previous version. Cost: owners of devices that stopped at 18 cannot install it; which
+Apple TV, iPhone and Mac models those are is to be checked against Apple's lists before it is
+settled. Going down to 18 later is possible; going up after release is not kind to users.
+
 ### `windows`
 
 WinUI 3 (Windows App SDK) app in C#, with a .NET class library for the API client and models that the
