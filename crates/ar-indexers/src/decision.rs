@@ -121,6 +121,30 @@ pub struct WantedEpisode<'a> {
     pub air_date: Option<&'a str>,
 }
 
+/// Whether a reason for not taking a release says it is not this episode at all: another
+/// episode or season, another day, another series, or no episode named. Such a release was found
+/// by a wider search and is shown apart from the releases of the episode.
+pub fn is_another_episode(reason: &str) -> bool {
+    const OTHER: &[&str] = &[
+        "It is season ",
+        "It is episode ",
+        "It is all of season ",
+        "It is the episode of ",
+        "It is named by its day",
+        "The name “",
+        "The release name names no",
+    ];
+    OTHER.iter().any(|start| reason.starts_with(start))
+}
+
+impl WantedEpisode<'_> {
+    /// The season and episode as the title page shows them: in the other ordering of the series
+    /// when it has one, else in TMDB's.
+    pub fn shown(&self) -> (i64, i64) {
+        self.alt.unwrap_or((self.season, self.episode))
+    }
+}
+
 /// Whether a release's name, reduced to what must match, is one of the names of the series.
 /// "Doctor Who 2005" is "Doctor Who" when 2005 is its year, and a release that writes two
 /// names of the series one after the other, as in "Tempal: Item no Chikara (Overgeared)",
@@ -166,21 +190,35 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
         (Some(day), None) => return reject(format!("It is named by its day ({day}) and the episode has no day")),
         (None, _) => false,
     };
-    // One episode numbered in the other ordering of the series is this episode as well.
-    let by_other_numbering = by_day
-        || wanted.alt.is_some_and(|(season, episode)| {
-            i64::from(parsed.season) == season
-                && !parsed.full_season
-                && parsed.episodes.len() == 1
-                && i64::from(parsed.episodes[0]) == episode
-        });
-    if !by_other_numbering {
-        if i64::from(parsed.season) != wanted.season {
-            return reject(format!("It is season {}, not season {}", parsed.season, wanted.season));
-        }
-        // A whole season holds the episode. So does a release of several episodes that names it.
-        if !parsed.full_season && !parsed.episodes.iter().any(|e| i64::from(*e) == wanted.episode) {
-            return reject(format!("It is not episode {}", wanted.episode));
+    if !by_day {
+        // The episode is judged in the numbering the title page shows: the other ordering of the
+        // series when it has one (TMDB's one long season split as releases count it), else TMDB's.
+        let (season, episode) = wanted.shown();
+        let names = |number: i64| parsed.episodes.iter().any(|e| i64::from(*e) == number);
+        // A whole season holds the episode, unless TMDB counts the seasons another way than
+        // releases do: such a pack cannot be placed by TMDB's numbering. A release of several
+        // episodes that names it holds it too.
+        let in_shown =
+            i64::from(parsed.season) == season && (names(episode) || (parsed.full_season && wanted.alt.is_none()));
+        // A release numbered as TMDB numbers it is the episode too. A whole season of TMDB's is
+        // not, when releases count the seasons another way: their season 1 is not TMDB's.
+        let in_own = wanted.alt.is_some()
+            && i64::from(parsed.season) == wanted.season
+            && !parsed.full_season
+            && names(wanted.episode);
+        if !in_shown && !in_own {
+            let numbers = parsed.episodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" and ");
+            return reject(if i64::from(parsed.season) == season && !parsed.full_season {
+                format!("It is episode {numbers}, not episode {episode} of season {season}")
+            } else if parsed.full_season && i64::from(parsed.season) == season {
+                format!(
+                    "It is all of season {season}; a whole season is not taken for a series that TMDB counts in other seasons"
+                )
+            } else if parsed.full_season {
+                format!("It is all of season {}, not season {season} episode {episode}", parsed.season)
+            } else {
+                format!("It is season {} episode {numbers}, not season {season} episode {episode}", parsed.season)
+            });
         }
     }
     let pack = parsed.full_season || parsed.episodes.len() > 1;
@@ -220,25 +258,34 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
     if !matches_name {
         return reject(format!("The name “{}” is a different series", parsed.title));
     }
+    let (shown_season, shown_episode) = wanted.shown();
+    let numbers = parsed.episodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" and ");
     let number = match parsed.season {
-        // "Title S2 - 05": the number counts inside that season.
+        // "Title S2 - 05": the number counts inside that season, in the numbering releases use
+        // (the other ordering of the series when it has one), or in TMDB's own.
         Some(season) => match wanted.alt {
-            // The season the release names may be the one of the other ordering of the series.
-            Some((alt_season, alt_episode)) if i64::from(season) == alt_season && parsed.episodes.len() == 1 => {
-                alt_episode
-            }
+            Some((alt_season, alt_episode)) if i64::from(season) == alt_season => alt_episode,
+            _ if i64::from(season) == wanted.season => wanted.episode,
             _ => {
-                if i64::from(season) != wanted.season {
-                    return reject(format!("It is season {season}, not season {}", wanted.season));
-                }
-                wanted.episode
+                return reject(format!(
+                    "It is season {season} episode {numbers}, not season {shown_season} episode {shown_episode}"
+                ));
             }
         },
         // "Title - 30": the number counts from the first episode of the series.
         None => wanted.absolute.unwrap_or(wanted.episode),
     };
     if !parsed.episodes.iter().any(|e| i64::from(*e) == number) {
-        return reject(format!("It is not episode {number}"));
+        // Said in the numbering the title page shows, with the count when that is what was read.
+        return reject(match parsed.season {
+            Some(season) => {
+                format!("It is season {season} episode {numbers}, not season {shown_season} episode {shown_episode}")
+            }
+            None if wanted.alt.is_some() => {
+                format!("It is episode {numbers}, not episode {number} (season {shown_season} episode {shown_episode})")
+            }
+            None => format!("It is episode {numbers}, not episode {number}"),
+        });
     }
     let Some(rank) = wanted.qualities.iter().position(|q| q == parsed.quality) else {
         return reject(format!("{} is not in the quality profile", parsed.quality));
@@ -558,5 +605,91 @@ mod tests {
         // Another episode of that season, and a pack of it, are not taken this way.
         assert!(ok("The.Apothecary.Diaries.S02E08.1080p.WEB-DL.x264-GRP").is_some());
         assert!(ok("The.Apothecary.Diaries.S02.1080p.WEB-DL.x264-GRP").is_some());
+    }
+
+    #[test]
+    fn an_episode_of_a_split_season_is_judged_and_explained_in_the_numbering_shown() {
+        // TMDB has one long season; releases count three. Episode 56 of TMDB's season 1 is shown
+        // as season 3 episode 8.
+        let qualities = vec!["WEB-1080p".to_string(), "HDTV-1080p".to_string()];
+        let names = ["Made Up Show", "Tsukurareta Bangumi"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: None,
+            qualities: &qualities,
+            season: 1,
+            episode: 56,
+            runtime_minutes: None,
+            absolute: Some(56),
+            alt: Some((3, 8)),
+            air_date: None,
+        };
+        let why = |name: &str| evaluate_episode(name, 500 * 1024 * 1024, &wanted).rejected;
+        // Taken: the episode in every way it is written.
+        assert_eq!(why("Made.Up.Show.S03E08.1080p.WEB-DL.x264-GRP"), None);
+        assert_eq!(why("[Group] Made Up Show - S03E08 [WEB-DL 1080p] [ABCD1234] (Tsukurareta Bangumi S3 | S3)"), None);
+        assert_eq!(why("[Group] Made Up Show - 56 [1080p WEB]"), None);
+        assert_eq!(why("[Group] Tsukurareta Bangumi S3 - 08 [1080p WEB]"), None);
+        assert_eq!(why("SubsPlease.Tsukurareta.Bangumi.56.1080p.ABCD1234"), None);
+        assert_eq!(why("Made.Up.Show.S01E56.1080p.WEB-DL.x264-GRP"), None);
+        // Refused, and said in the numbering the page shows.
+        assert_eq!(
+            why("[Group] Made Up Show - S02E08 [WEB-DL 1080p] [ABCD1234] (Tsukurareta Bangumi S2 | S2)").as_deref(),
+            Some("It is season 2 episode 8, not season 3 episode 8")
+        );
+        assert_eq!(
+            why("[Group] Made Up Show - S02E05 [WEB-DL 1080p] [ABCD1234] (Tsukurareta Bangumi S2 | S2)").as_deref(),
+            Some("It is season 2 episode 5, not season 3 episode 8")
+        );
+        assert_eq!(
+            why("Made.Up.Show.S01E08.1080p.WEB-DL.x264-GRP").as_deref(),
+            Some("It is season 1 episode 8, not season 3 episode 8")
+        );
+        assert_eq!(
+            why("Made.Up.Show.S03E09.1080p.WEB-DL.x264-GRP").as_deref(),
+            Some("It is episode 9, not episode 8 of season 3")
+        );
+        assert_eq!(
+            why("[Group] Made Up Show - 55 [1080p WEB]").as_deref(),
+            Some("It is episode 55, not episode 56 (season 3 episode 8)")
+        );
+        assert_eq!(
+            why("[Group] Tsukurareta Bangumi S2 - 08 [1080p WEB]").as_deref(),
+            Some("It is season 2 episode 8, not season 3 episode 8")
+        );
+        // TMDB's season 1 as a whole is releases' season 1: it does not hold this episode.
+        assert_eq!(
+            why("Made.Up.Show.S01.1080p.WEB-DL.x264-GRP").as_deref(),
+            Some("It is all of season 1, not season 3 episode 8")
+        );
+    }
+
+    #[test]
+    fn a_release_of_another_episode_is_told_apart_from_one_that_is_not_allowed() {
+        let qualities = vec!["WEB-1080p".to_string()];
+        let names = ["Made Up Show"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: None,
+            qualities: &qualities,
+            season: 1,
+            episode: 56,
+            runtime_minutes: None,
+            absolute: Some(56),
+            alt: Some((3, 8)),
+            air_date: None,
+        };
+        let why = |name: &str| evaluate_episode(name, 500 * 1024 * 1024, &wanted).rejected.unwrap();
+        for other in [
+            "Made.Up.Show.S02E08.1080p.WEB-DL.x264-GRP",
+            "Made.Up.Show.S03E09.1080p.WEB-DL.x264-GRP",
+            "Made.Up.Show.S01.1080p.WEB-DL.x264-GRP",
+            "[Group] Made Up Show - 55 [1080p WEB]",
+            "Another.Show.S03E08.1080p.WEB-DL.x264-GRP",
+        ] {
+            assert!(is_another_episode(&why(other)), "{other}: {}", why(other));
+        }
+        // The episode, but not allowed: it stays with the releases of the episode.
+        assert!(!is_another_episode(&why("Made.Up.Show.S03E08.720p.WEB-DL.x264-GRP")));
     }
 }
