@@ -353,6 +353,7 @@ version = "0.1.14"
 dependencies = [
  "ar-db",
  "hex",
+ "libc",
  "rand 0.10.4",
  "serde",
  "serde_json",

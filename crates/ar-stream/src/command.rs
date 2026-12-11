@@ -631,7 +631,11 @@ mod tests {
             maps: vec![
                 Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(hdr_4k()) },
                 Map::Audio { index: 2, op: AudioOp::Copy, default: true },
-                Map::Audio { index: 1, op: AudioOp::Encode { codec: "eac3".into(), channels: 6, bitrate: 1024 }, default: false },
+                Map::Audio {
+                    index: 1,
+                    op: AudioOp::Encode { codec: "eac3".into(), channels: 6, bitrate: 1024 },
+                    default: false,
+                },
                 Map::Subtitle { index: 3, mov_text: false },
                 Map::Attachments,
             ],

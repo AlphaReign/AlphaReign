@@ -101,7 +101,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
     let index = keyframes::read_index(&mkv).unwrap();
     let grid = Arc::new(Grid::from_keyframes(&index.times, probed.duration, 3.0));
     assert!(grid.len() >= 6, "{grid:?}");
-    let rendition = |name: &str, grid: &Arc<Grid>, map: Map| {
+    let rendition_runs = |name: &str, grid: &Arc<Grid>, map: Map, max_runs: usize| {
         let r = Arc::new(Rendition::new(
             name.into(),
             dir.join(name),
@@ -112,11 +112,15 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
                 map,
                 fallback: None,
                 ahead: 100,
+                ahead_idle: 100,
+                max_runs,
+                load: ar_stream::session::Load::new(4),
             },
         ));
         r.attach();
         r
     };
+    let rendition = |name: &str, grid: &Arc<Grid>, map: Map| rendition_runs(name, grid, map, 1);
     let copy = || Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(source.clone()) };
     let whole = rendition("whole", &grid, copy());
     let seek = rendition("seek", &grid, copy());
@@ -191,6 +195,20 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
             a[0]
         );
     }
+    // With room for two runs, the first run (near the end) goes on while a second fills in from
+    // segment 1, and stops where the first one's segments begin: nothing is made twice.
+    let both = rendition_runs("both", &grid, copy(), 2);
+    both.segment(last - 1).await.unwrap();
+    both.segment(1).await.unwrap();
+    for n in 1..=last {
+        both.segment(n).await.unwrap();
+    }
+    assert_eq!(
+        both.ffmpeg_runs(),
+        2,
+        "the second run filled the gap up to what the first made; no third run was needed"
+    );
+    both.detach();
     for r in [whole, seek, sound, t_whole, t_seek] {
         r.detach();
     }

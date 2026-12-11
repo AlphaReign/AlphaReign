@@ -52,6 +52,57 @@ pub struct Spec {
     pub fallback: Option<Map>,
     /// Segments to make ahead of the viewer before waiting.
     pub ahead: usize,
+    /// Segments to make ahead while the machine has room to spare (transcodes: seeks then find
+    /// their place made). The same as `ahead` when it should not reach further.
+    pub ahead_idle: usize,
+    /// How many ffmpeg runs may make this rendition at once: a seek starts a new run and the
+    /// earlier ones go on, filling in what lies around.
+    pub max_runs: usize,
+    /// Work across the whole server, to know when it has room to spare.
+    pub load: Arc<Load>,
+}
+
+/// How busy the server is with making streams: runs that are working (not waiting for a viewer)
+/// against the budget this machine keeps up with.
+#[derive(Debug, Default)]
+pub struct Load {
+    pub working: AtomicUsize,
+    pub budget: AtomicUsize,
+}
+
+impl Load {
+    pub fn new(budget: usize) -> Arc<Load> {
+        Arc::new(Load { working: AtomicUsize::new(0), budget: AtomicUsize::new(budget.max(1)) })
+    }
+
+    /// Fewer runs working than the machine keeps up with.
+    pub fn has_room(&self) -> bool {
+        self.working.load(Ordering::SeqCst) < self.budget.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts a run as working while it lives.
+struct Working<'a>(&'a Load);
+
+impl<'a> Working<'a> {
+    fn new(load: &'a Load) -> Self {
+        load.working.fetch_add(1, Ordering::SeqCst);
+        Working(load)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.working.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One ffmpeg run of a rendition: its number, the next segment it will finish, its process.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    id: u64,
+    next: usize,
+    pid: Option<u32>,
 }
 
 pub struct Rendition {
@@ -67,10 +118,10 @@ pub struct Rendition {
 struct RenditionState {
     done: BTreeSet<usize>,
     init: bool,
-    /// Bumped at each new ffmpeg run; an older run stops when it sees a newer number.
+    /// The number of the last ffmpeg run started.
     generation: u64,
-    /// The running ffmpeg: its generation and the next segment it will finish.
-    running: Option<(u64, usize)>,
+    /// The ffmpeg runs going now. A run that is no longer listed stops.
+    running: Vec<Run>,
     /// The last segment asked for: the viewer is about here.
     wanted: usize,
     error: Option<String>,
@@ -151,7 +202,7 @@ impl Rendition {
     pub fn detach(&self) -> bool {
         let left = self.users.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
         if left == 0 {
-            self.lock().generation += 1;
+            self.lock().running.clear();
             self.changed.notify_waiters();
         }
         left == 0
@@ -176,12 +227,12 @@ impl Rendition {
         let mut freed = 0;
         let mut state = self.lock();
         let wanted = state.wanted;
-        let running = state.running.map(|(_, next)| next);
+        let running: Vec<usize> = state.running.iter().map(|r| r.next).collect();
         let drop: Vec<usize> = state
             .done
             .iter()
             .copied()
-            .filter(|n| *n + behind < wanted || *n > wanted + ahead.max(1) && running.is_none_or(|r| *n + 2 < r))
+            .filter(|n| *n + behind < wanted || *n > wanted + ahead.max(1) && running.iter().all(|r| *n + 2 < *r))
             .collect();
         for n in drop {
             let path = self.segment_path(n);
@@ -226,9 +277,10 @@ impl Rendition {
                     state.wanted = n;
                 }
                 if !ready(&state) {
-                    let near = match state.running {
-                        Some((_, next)) => init_only || (n >= next && n <= next + NEAR),
-                        None => false,
+                    let near = if init_only {
+                        !state.running.is_empty()
+                    } else {
+                        state.running.iter().any(|r| n >= r.next && n <= r.next + NEAR)
                     };
                     if !near {
                         self.spawn_run(&mut state, n);
@@ -253,19 +305,37 @@ impl Rendition {
         }
     }
 
-    /// Start a new ffmpeg run at segment `n`; an older run stops by itself.
+    /// Start a new ffmpeg run at segment `n`. Earlier runs go on (filling in around), up to
+    /// `max_runs`; past that, the one farthest from `n` stops. The new run is the one a viewer
+    /// waits for: the others go to the background priority.
     fn spawn_run(self: &Arc<Self>, state: &mut RenditionState, n: usize) {
+        let max_runs = self.spec().max_runs.max(1);
+        while state.running.len() >= max_runs {
+            let farthest = state
+                .running
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, r)| r.next.abs_diff(n))
+                .map(|(i, _)| i)
+                .expect("not empty");
+            state.running.remove(farthest);
+        }
+        for run in &state.running {
+            if let Some(pid) = run.pid {
+                background(pid);
+            }
+        }
         state.generation += 1;
         state.runs += 1;
-        state.running = Some((state.generation, n));
+        state.running.push(Run { id: state.generation, next: n, pid: None });
         let generation = state.generation;
         let rendition = self.clone();
         tokio::spawn(async move {
             let made_before = rendition.lock().done.len();
             let result = rendition.produce(generation, n).await;
             let mut state = rendition.lock();
-            if state.running.is_some_and(|(g, _)| g == generation) {
-                state.running = None;
+            if let Some(i) = state.running.iter().position(|r| r.id == generation) {
+                state.running.remove(i);
                 if let Err(e) = result {
                     let made_nothing = state.done.len() == made_before;
                     let mut spec = rendition.spec.lock().unwrap_or_else(|p| p.into_inner());
@@ -324,7 +394,11 @@ impl Rendition {
         let mut buffer: Vec<u8> = Vec::new();
         let mut working = Duration::ZERO;
         let mut since = Instant::now();
-        let stale = |r: &Rendition| r.lock().generation != generation || r.unused();
+        let stale = |r: &Rendition| r.unused() || !r.lock().running.iter().any(|run| run.id == generation);
+        if let Some(run) = self.lock().running.iter_mut().find(|run| run.id == generation) {
+            run.pid = child.id();
+        }
+        let _working = Working::new(&spec.load);
         loop {
             if stale(self) {
                 return Ok(());
@@ -346,6 +420,10 @@ impl Rendition {
                     let n = segment_of(time);
                     if n < start {
                         continue;
+                    }
+                    // Reached what another run made already: this run has filled its gap.
+                    if current.is_none() && n > start && self.lock().done.contains(&n) {
+                        return Ok(());
                     }
                     if current.is_some_and(|c| c != n) {
                         let finished = current.take().expect("checked");
@@ -421,24 +499,29 @@ impl Rendition {
         {
             let mut state = self.lock();
             state.done.insert(n);
-            if state.generation == generation {
-                state.running = Some((generation, n + 1));
+            if let Some(run) = state.running.iter_mut().find(|r| r.id == generation) {
+                run.next = n + 1;
             }
         }
         self.changed.notify_waiters();
-        let ahead = self.spec().ahead;
-        // Throttle: wait until the viewer comes within `ahead` segments.
+        let spec = self.spec();
+        // Throttle: wait until the viewer comes within `ahead` segments (further while the machine
+        // has room). A run waiting here does not count as working.
+        let mut waiting: Option<WaitingGuard> = None;
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let state = self.lock();
-                if state.generation != generation || self.unused() || n < state.wanted + ahead {
+                let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
+                let mine = state.running.iter().any(|r| r.id == generation);
+                if !mine || self.unused() || n < state.wanted + ahead {
                     return Ok(());
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            waiting.get_or_insert_with(|| WaitingGuard::new(&spec.load));
+            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
         }
     }
 }
@@ -464,6 +547,8 @@ pub struct Session {
     pub last_seen: Mutex<Instant>,
     pub position: Mutex<f64>,
     pub watched_marked: Mutex<bool>,
+    /// What it costs the machine, in 1080p conversions (see `cost`).
+    pub cost: f64,
 }
 
 impl Session {
@@ -522,5 +607,39 @@ impl Session {
     /// Whether the file has a subtitle stream with this index.
     pub fn decision_has_subtitle(&self, index: u32) -> bool {
         self.subtitle_indexes.contains(&index)
+    }
+}
+
+/// A run that waits for its viewer is not working: counted off while it waits.
+struct WaitingGuard(Arc<Load>);
+
+impl WaitingGuard {
+    fn new(load: &Arc<Load>) -> Self {
+        load.working.fetch_sub(1, Ordering::SeqCst);
+        WaitingGuard(load.clone())
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.0.working.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Lower a run's priority: it fills in around the viewer while another run serves them.
+fn background(pid: u32) {
+    #[cfg(unix)]
+    // SAFETY: setpriority only changes the scheduling priority of the given process.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 10);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+impl Rendition {
+    /// How many ffmpeg runs have made this rendition.
+    pub fn ffmpeg_runs(&self) -> u32 {
+        self.lock().runs
     }
 }

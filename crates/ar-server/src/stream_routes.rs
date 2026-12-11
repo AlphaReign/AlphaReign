@@ -28,6 +28,7 @@ impl From<ar_stream::Error> for ApiError {
             E::Db(inner) => inner.into(),
             E::NotFound => Self::not_found("That item has no file to play."),
             E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
+            E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
             E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
             E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
             E::Tool(why) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg_missing", why),

@@ -66,6 +66,8 @@ pub enum Error {
     NotPlayable(&'static str),
     #[error("watching in AlphaReign is switched off")]
     Disabled,
+    #[error("the server is converting as many streams as it can; try again when one ends, or a lower quality")]
+    Busy,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -88,6 +90,8 @@ struct Inner {
     /// Renditions in use, shared by the sessions that need the same thing.
     renditions: Mutex<HashMap<String, Arc<Rendition>>>,
     caps: RwLock<Option<Capabilities>>,
+    /// How busy making streams keeps the machine, against what it keeps up with.
+    load: Arc<session::Load>,
     /// One subtitle extraction at a time; each reads the whole file.
     extracting: tokio::sync::Mutex<()>,
 }
@@ -208,6 +212,7 @@ impl Streaming {
                 sessions: Mutex::new(HashMap::new()),
                 renditions: Mutex::new(HashMap::new()),
                 caps: RwLock::new(None),
+                load: session::Load::new(2),
                 extracting: tokio::sync::Mutex::new(()),
             }),
         }
@@ -232,6 +237,9 @@ impl Streaming {
             tracing::warn!(path = %self.ffmpeg().display(), "streaming: ffmpeg cannot be run");
         }
         *self.inner.caps.write().unwrap_or_else(|p| p.into_inner()) = Some(caps.clone());
+        let budget = self.budget();
+        self.inner.load.budget.store(budget.max(1), std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(budget, "streaming: 1080p conversions this machine keeps up with");
         caps
     }
 
@@ -365,7 +373,26 @@ impl Streaming {
             max_height: quality_height(request.quality.as_deref()),
             max_bitrate: limit,
         };
+        let mut choice = choice;
         let mut decision = plan::decide(&facts, &request.profile, &choice);
+        // Admission: a conversion must fit in what the machine keeps up with. A quality left to
+        // the server steps down to 720p first; past that the server says it is busy.
+        if decision.method == Method::Transcode {
+            let budget = self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst) as f64;
+            let used = self.units_in_use();
+            let fits = |d: &Decision| used + cost(&facts, d) <= budget + 0.01;
+            if !fits(&decision) {
+                let auto = choice.max_height.is_none();
+                if auto && facts.video().and_then(|v| v.height).unwrap_or(0) > 720 {
+                    choice.max_height = Some(720);
+                    decision = plan::decide(&facts, &request.profile, &choice);
+                    decision.reasons.push("server_busy");
+                }
+                if !fits(&decision) {
+                    return Err(Error::Busy);
+                }
+            }
+        }
         let start = match request.start {
             Some(s) => s,
             None => self.position(user_id, item_id)?.map(|p| p.position).unwrap_or(0.0),
@@ -392,13 +419,21 @@ impl Streaming {
         let id = hex::encode(rand::random::<[u8; 12]>());
         let token = hex::encode(rand::random::<[u8; 16]>());
         let base = format!("{media_file_id}-{}-{}-{:x}", stamp.0, stamp.1, grid.fingerprint());
-        let spec = |map: Map, fallback: Option<Map>| Spec {
-            input: path.clone(),
-            ffmpeg: self.ffmpeg(),
-            grid: grid.clone(),
-            map,
-            fallback,
-            ahead: ahead.max(3),
+        let spec = |map: Map, fallback: Option<Map>| {
+            let encode = matches!(map, Map::Video { op: VideoOp::Encode(_), .. });
+            Spec {
+                input: path.clone(),
+                ffmpeg: self.ffmpeg(),
+                grid: grid.clone(),
+                map,
+                fallback,
+                ahead: ahead.max(3),
+                // Transcodes reach ten minutes ahead while the machine has room: seeks then find their
+                // place made. Remuxes stay close: they are cheap to restart and large on disk.
+                ahead_idle: if encode { ((600.0 / grid.average()).ceil() as usize).max(ahead) } else { ahead.max(3) },
+                max_runs: 3,
+                load: self.inner.load.clone(),
+            }
         };
 
         let mut hardware_used = None;
@@ -537,6 +572,7 @@ impl Streaming {
             last_seen: Mutex::new(Instant::now()),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
+            cost: cost(&facts, &decision),
         });
         if let Some(hw) = &hardware_used {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
@@ -828,4 +864,47 @@ fn folder_size(path: &Path) -> u64 {
         return meta.len();
     }
     std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| folder_size(&e.path())).sum()
+}
+
+/// What a session costs the machine, in 1080p conversions: nothing for a remux; a conversion by
+/// the size it makes, plus decoding a larger source and tone mapping.
+pub fn cost(facts: &MediaFacts, decision: &Decision) -> f64 {
+    if decision.method != Method::Transcode {
+        return 0.0;
+    }
+    let pixels = |h: u32| (h as f64 / 1080.0).powi(2);
+    let out = decision.video.as_ref().and_then(|v| v.height).unwrap_or(1080);
+    let source = facts.video().and_then(|v| v.height).unwrap_or(1080);
+    let mut units = pixels(out).max(0.3) + 0.3 * pixels(source);
+    if decision.video.as_ref().is_some_and(|v| v.tone_map) {
+        units += 0.2 * pixels(source);
+    }
+    units
+}
+
+impl Streaming {
+    /// 1080p conversions this machine keeps up with: the setting when set, else from the
+    /// encoder test (24 frames a second each, half of the machine kept for decoding and the rest).
+    pub fn budget(&self) -> usize {
+        let set = self.inner.settings.get_int("streaming.max_conversions");
+        if set > 0 {
+            return set as usize;
+        }
+        let fps = self.capabilities().and_then(|c| c.fps_1080).unwrap_or(48.0);
+        ((fps / 24.0 / 2.0).floor() as usize).max(1)
+    }
+
+    /// The conversion work of the sessions now playing, in 1080p conversions.
+    fn units_in_use(&self) -> f64 {
+        self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.cost).sum()
+    }
+
+    /// For Now playing and the harness: the budget and what is in use.
+    pub fn load(&self) -> (usize, f64, usize) {
+        (
+            self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst),
+            self.units_in_use(),
+            self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
 }

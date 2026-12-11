@@ -19,6 +19,8 @@ pub struct Capabilities {
     pub filters: Vec<(String, bool)>,
     /// The hardware path chosen for converting video, or None for the processor.
     pub hardware: Option<String>,
+    /// Frames per second of 1080p the chosen encoder makes (6 s test, start-up taken off).
+    pub fps_1080: Option<f64>,
     /// When the test ran, seconds since 1970.
     pub tested_at: i64,
 }
@@ -195,5 +197,42 @@ pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str) -> Capabilities
         .filter(|e| e.works && e.encoder.starts_with("h264_"))
         .filter_map(|e| e.hardware.clone())
         .find(|h| wanted == "auto" || wanted == h);
+    caps.fps_1080 = throughput(ffmpeg, caps.hardware.as_deref()).await;
     caps
+}
+
+/// Frames per second of 1080p from the chosen path (hardware, else libx264 veryfast): one short
+/// run for the start-up time, one of 180 frames; the difference is the work.
+async fn throughput(ffmpeg: &Path, hardware: Option<&str>) -> Option<f64> {
+    let encoder = match hardware {
+        Some(hw) => format!("h264_{hw}"),
+        None => "libx264".into(),
+    };
+    let (_, _, before, after) = candidates().into_iter().find(|(e, ..)| *e == encoder)?;
+    let timed = |frames: u32| {
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
+        args.extend(before.iter().map(|s| s.to_string()));
+        args.extend(["-f".into(), "lavfi".into(), "-i".into(), "testsrc2=size=1920x1080:rate=30".into()]);
+        args.extend(["-frames:v".into(), frames.to_string()]);
+        args.extend(after.iter().map(|s| s.to_string()));
+        args.extend([
+            "-c:v".into(),
+            encoder.clone(),
+            "-b:v".into(),
+            "8M".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]);
+        async move {
+            let started = Instant::now();
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run(ffmpeg, &refs, Duration::from_secs(60)).await.ok()?;
+            Some(started.elapsed().as_secs_f64())
+        }
+    };
+    let start_up = timed(1).await?;
+    let full = timed(181).await?;
+    let work = (full - start_up).max(0.01);
+    Some(180.0 / work)
 }

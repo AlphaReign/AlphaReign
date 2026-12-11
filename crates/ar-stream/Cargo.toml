@@ -14,5 +14,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["process", "rt", "macros", "io-util", "fs", "sync", "time"] }
 tracing = "0.1.44"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
