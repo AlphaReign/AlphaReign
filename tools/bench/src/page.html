@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ar-bench</title></head>
+<body>
+<video id="v" muted playsinline style="width:640px"></video>
+<script src="/hls.js"></script>
+<script>
+// One measured playback. The harness serves this page, gives the run in /config and takes the
+// numbers at /result. The same player (hls.js, same settings) is used for every server, so only
+// the server differs.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const now = () => performance.now();
+
+async function start(c) {
+  if (c.target === 'alphareign') {
+    const r = await fetch(c.base + '/api/v1/play/sessions', {
+      method: 'POST',
+      headers: { 'X-Api-Key': c.auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId: c.itemId, start: 0, profile: c.profile }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(JSON.stringify(j));
+    return {
+      url: c.base + (j.urls.hls || j.urls.file),
+      hls: !!j.urls.hls,
+      method: j.method,
+      stop: () => fetch(c.base + '/api/v1/play/sessions/' + j.sessionId, { method: 'DELETE', headers: { 'X-Api-Key': c.auth } }),
+    };
+  }
+  const auth = `MediaBrowser Client="ar-bench", Device="bench", DeviceId="${c.deviceId}", Version="1", Token="${c.auth}"`;
+  const q = `UserId=${c.userId}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=140000000`;
+  const r = await fetch(`${c.base}/Items/${c.itemId}/PlaybackInfo?${q}`, {
+    method: 'POST',
+    headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ DeviceProfile: c.jellyfinProfile }),
+  });
+  const j = await r.json();
+  const ms = j.MediaSources[0];
+  const stop = () =>
+    fetch(`${c.base}/Videos/ActiveEncodings?deviceId=${c.deviceId}&playSessionId=${j.PlaySessionId}`, {
+      method: 'DELETE',
+      headers: { Authorization: auth },
+    });
+  if (ms.TranscodingUrl) {
+    // Jellyfin copies the video unless a reason names the video.
+    const reasons = (ms.TranscodingUrl.match(/TranscodeReasons=([^&]*)/) || [])[1] || '';
+    return { url: c.base + ms.TranscodingUrl, hls: true, method: /Video/.test(reasons) ? 'transcode' : 'remux', stop };
+  }
+  return { url: `${c.base}/Videos/${c.itemId}/stream?static=true&MediaSourceId=${ms.Id}&api_key=${c.auth}`, hls: false, method: 'direct', stop };
+}
+
+function nextFrame(v, atLeast) {
+  return new Promise((resolve) => {
+    const tick = (_t, meta) => {
+      if (atLeast === undefined || meta.mediaTime >= atLeast) resolve(meta.mediaTime);
+      else v.requestVideoFrameCallback(tick);
+    };
+    v.requestVideoFrameCallback(tick);
+  });
+}
+
+async function run() {
+  const c = await (await fetch('/config')).json();
+  const v = document.getElementById('v');
+  const res = { target: c.target, file: c.file, run: c.run, stalls: 0, stallMs: 0, errors: [], seeks: [] };
+  let playingSince = null, waitingAt = null, seeking = false;
+  v.addEventListener('waiting', () => { if (playingSince !== null && !seeking && waitingAt === null) { waitingAt = now(); res.stalls++; } });
+  v.addEventListener('playing', () => { if (waitingAt !== null) { res.stallMs += now() - waitingAt; waitingAt = null; } });
+  let hls = null, session = null, sent = false;
+  const send = async () => {
+    if (sent) return;
+    sent = true;
+    await fetch('/result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(res) });
+  };
+  // A run that hangs still reports how far it got.
+  setTimeout(() => { res.errors.push('watchdog at ' + res.stage); send(); }, c.limitSeconds * 1000);
+  res.stage = 'start';
+  try {
+    const t0 = now();
+    session = await start(c);
+    res.method = session.method;
+    res.apiMs = now() - t0;
+    if (session.hls && Hls.isSupported()) {
+      hls = new Hls({ startPosition: 0 });
+      hls.on(Hls.Events.ERROR, (_e, d) => res.errors.push((d.fatal ? 'fatal ' : '') + d.details + (d.error ? ': ' + d.error.message : '') + (d.frag ? ' frag ' + d.frag.type + ' ' + d.frag.sn : '')));
+      res.log = [];
+      const ranges = (b) => Array.from({ length: b.length }, (_, i) => b.start(i).toFixed(2) + '-' + b.end(i).toFixed(2)).join(' ');
+      hls.on(Hls.Events.FRAG_BUFFERED, (_e, d) => { if (res.log.length < 200) res.log.push(`${(now() | 0)} buffered ${d.frag.type} ${d.frag.sn} [${ranges(v.buffered)}] t=${v.currentTime.toFixed(2)}`); });
+      hls.on(Hls.Events.FRAG_LOADING, (_e, d) => { if (res.log.length < 200) res.log.push(`${(now() | 0)} loading ${d.frag.type} ${d.frag.sn}`); });
+      hls.loadSource(session.url);
+      hls.attachMedia(v);
+    } else {
+      v.src = session.url;
+    }
+    res.stage = 'load';
+    const first = nextFrame(v);
+    await v.play();
+    res.stage = 'play';
+    await first;
+    res.firstFrameMs = now() - t0;
+    playingSince = now();
+    await sleep(c.playSeconds * 1000);
+    res.disk = await (await fetch('/mark')).json();
+    for (const to of c.seeks) {
+      seeking = true;
+      res.stage = 'seek ' + to;
+      const ts = now();
+      v.currentTime = to;
+      await nextFrame(v, to - 0.25);
+      const frame = now() - ts;
+      // Playing again: the clock moves past the target.
+      while (v.currentTime < to + 0.2 && now() - ts < 30000) await sleep(10);
+      res.seeks.push({ to, frameMs: frame, playingMs: now() - ts });
+      seeking = false;
+      await sleep(c.afterSeekSeconds * 1000);
+    }
+    const q = v.getVideoPlaybackQuality();
+    res.droppedFrames = q.droppedVideoFrames;
+    res.totalFrames = q.totalVideoFrames;
+  } catch (e) {
+    res.errors.push('exception ' + (e && e.message ? e.message : String(e)));
+  }
+  try { if (session) await session.stop(); } catch (_) {}
+  if (hls) hls.destroy();
+  res.stage = 'done';
+  await send();
+}
+run();
+</script>
+</body>
+</html>
