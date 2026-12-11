@@ -1313,7 +1313,8 @@ impl Indexers {
         let title = self.catalog.title(title_id)?;
         let album_name = item_name.unwrap_or_default();
         let library = self.catalog.library(library_id.ok_or(IndexerError::NotFound("The title's library"))?)?;
-        let profile = self.catalog.quality_profile(library.quality_profile_id)?;
+        // The title's own profile when it has one, else its library's.
+        let profile = self.catalog.effective_quality_profile(title_id)?;
         let mut names = vec![title.name.as_str()];
         names.extend(title.original_name.as_deref().filter(|n| *n != title.name));
         names.extend(title.aliases.iter().map(String::as_str));
@@ -2378,7 +2379,7 @@ impl Indexers {
             let mut stmt = conn.prepare(
                 "SELECT i.id, f.quality, p.qualities, p.cutoff, coalesce(t.retention, l.retention, 'keep')
                  FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
-                 JOIN quality_profile p ON p.id = l.quality_profile_id
+                 JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
                  JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
                  WHERE i.state = 'on_disk' AND p.upgrades_allowed = 1
                    AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
@@ -2478,7 +2479,7 @@ impl Indexers {
         ) = self.db.read()?.query_row(
             "SELECT f.quality, p.qualities, f.release_name, coalesce(f.release_group, f.anidb_group), l.same_group FROM item i
              JOIN title t ON t.id = i.title_id
-             JOIN library l ON l.id = t.library_id JOIN quality_profile p ON p.id = l.quality_profile_id
+             JOIN library l ON l.id = t.library_id JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
              JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 LIMIT 1",
             [item_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),

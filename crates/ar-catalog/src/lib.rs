@@ -76,6 +76,8 @@ pub struct QualityProfile {
     pub format_scores: std::collections::BTreeMap<i64, i64>,
     /// How many libraries use the profile.
     pub library_count: i64,
+    /// How many titles use the profile as their own.
+    pub title_count: i64,
     /// One of the four levels AlphaReign comes with: Any, 4K, 1080p, 720p.
     pub built_in: bool,
 }
@@ -490,6 +492,10 @@ pub struct TitleDetail {
     pub retention: String,
     /// The title's own choice, when it has one. `None` follows the library.
     pub own_retention: Option<String>,
+    /// The quality profile it is searched by: its own, else its library's.
+    pub quality_profile_id: Option<i64>,
+    /// Its own quality profile, when it has one. `None` follows the library.
+    pub own_quality_profile_id: Option<i64>,
     pub external_ids: std::collections::BTreeMap<String, String>,
     /// Other names the title goes by, for matching release names.
     pub aliases: Vec<String>,
@@ -640,7 +646,8 @@ impl Catalog {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.qualities, p.cutoff, p.upgrades_allowed, p.min_format_score, p.format_scores,
-                    (SELECT count(*) FROM library l WHERE l.quality_profile_id = p.id), p.built_in
+                    (SELECT count(*) FROM library l WHERE l.quality_profile_id = p.id), p.built_in,
+                    (SELECT count(*) FROM title t WHERE t.quality_profile_id = p.id)
              FROM quality_profile p
              ORDER BY p.built_in DESC,
                       CASE p.name WHEN 'Any' THEN 0 WHEN '4K' THEN 1 WHEN '1080p' THEN 2 WHEN '720p' THEN 3 ELSE 4 END,
@@ -658,6 +665,7 @@ impl Catalog {
                     format_scores: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
                     library_count: r.get(7)?,
                     built_in: r.get(8)?,
+                    title_count: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -754,7 +762,44 @@ impl Catalog {
                 if profile.library_count == 1 { "library" } else { "libraries" }
             )));
         }
+        if profile.title_count > 0 {
+            return Err(CatalogError::Invalid(format!(
+                "{} is the own profile of {} {}. Set {} back to “As the library” or give {} another profile first.",
+                profile.name,
+                profile.title_count,
+                if profile.title_count == 1 { "title" } else { "titles" },
+                if profile.title_count == 1 { "it" } else { "them" },
+                if profile.title_count == 1 { "it" } else { "them" },
+            )));
+        }
         self.db.write().execute("DELETE FROM quality_profile WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The quality profile a title is searched and judged by: its own when it has one, else its
+    /// library's. A title on its library's follows a change of the library or its profile.
+    pub fn effective_quality_profile(&self, title_id: i64) -> CatalogResult<QualityProfile> {
+        let id: Option<i64> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT coalesce(t.quality_profile_id, l.quality_profile_id)
+                   FROM title t LEFT JOIN library l ON l.id = t.library_id WHERE t.id = ?1",
+                [title_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(CatalogError::NotFound("The title"))?;
+        self.quality_profile(id.ok_or(CatalogError::NotFound("The title's library"))?)
+    }
+
+    /// Give a title its own quality profile, or `None` to follow its library's again.
+    pub fn set_title_quality_profile(&self, id: i64, profile_id: Option<i64>) -> CatalogResult<()> {
+        self.title(id)?;
+        if let Some(profile_id) = profile_id {
+            self.quality_profile(profile_id)?;
+        }
+        self.db.write().execute("UPDATE title SET quality_profile_id = ?1 WHERE id = ?2", params![profile_id, id])?;
         Ok(())
     }
 
@@ -1225,7 +1270,7 @@ impl Catalog {
                 "SELECT t.id, t.kind, t.library_id, t.name, t.original_name, t.year, t.overview, t.status,
                         t.runtime_minutes, t.release_date, t.poster_path, t.backdrop_path,
                         coalesce(t.retention, l.retention, 'keep'), t.preferences, t.required, t.retention, t.forbidden,
-                        t.original_language
+                        t.original_language, coalesce(t.quality_profile_id, l.quality_profile_id), t.quality_profile_id
                  FROM title t LEFT JOIN library l ON l.id = t.library_id WHERE t.id = ?1",
                 [id],
                 |r| {
@@ -1245,6 +1290,8 @@ impl Catalog {
                         backdrop_path: r.get(11)?,
                         retention: r.get(12)?,
                         own_retention: r.get(15)?,
+                        quality_profile_id: r.get(18)?,
+                        own_quality_profile_id: r.get(19)?,
                         external_ids: Default::default(),
                         aliases: Vec::new(),
                         preferences: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),

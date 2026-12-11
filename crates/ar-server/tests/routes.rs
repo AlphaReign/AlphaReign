@@ -211,3 +211,37 @@ async fn an_add_from_anidb_goes_to_the_anime_library_asked_for_and_never_to_anot
     let body: Value = answer.json().await.unwrap();
     assert!(body.to_string().contains("Movies is not an anime library"), "{body}");
 }
+
+#[tokio::test]
+async fn a_title_can_have_its_own_quality_profile_and_go_back_to_its_librarys() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let movies = server.catalog.create_library("Movies", "movie", "keep", 1).unwrap();
+    server.own(&[7]);
+    let title: i64 = server.db.read().unwrap().query_row("SELECT id FROM title LIMIT 1", [], |r| r.get(0)).unwrap();
+    server.db.write().execute("UPDATE title SET library_id = ?1 WHERE id = ?2", [movies.id, title]).unwrap();
+    let profile = |body: Value| body["title"]["qualityProfileId"].as_i64();
+
+    // At first it follows the library.
+    let shown = server.get(&admin, &format!("/titles/{title}")).await;
+    assert_eq!(
+        (shown["title"]["qualityProfileId"].as_i64(), shown["title"]["ownQualityProfileId"].as_i64()),
+        (Some(1), None)
+    );
+    // Its own profile.
+    let saved = server.put(&admin, &format!("/titles/{title}/quality-profile"), json!({"qualityProfileId": 2})).await;
+    assert_eq!(profile(saved), Some(2));
+    // A profile used by a title cannot be deleted.
+    let answer = server
+        .http
+        .delete(format!("{}/api/v1/quality-profiles/2", server.base))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 400);
+    // Back to the library's.
+    let saved =
+        server.put(&admin, &format!("/titles/{title}/quality-profile"), json!({"qualityProfileId": null})).await;
+    assert_eq!(profile(saved), Some(1));
+}

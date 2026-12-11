@@ -178,7 +178,7 @@ impl Importer {
         };
         let plan: Vec<(PathBuf, Vec<i64>)> = match (episode, is_pack) {
             (Some((season, number)), true) => {
-                let qualities = self.catalog.quality_profile(library.quality_profile_id)?.qualities;
+                let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
                 let pack = PackPlan {
                     own_item: item_id,
                     download_id,

@@ -1256,3 +1256,26 @@ async fn a_pack_whose_file_list_shows_one_video_frees_its_episodes_at_once() {
     let blocked: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM blocklist", [], |r| r.get(0)).unwrap();
     assert_eq!(blocked, 0);
 }
+
+#[tokio::test]
+async fn a_title_with_its_own_quality_profile_is_judged_by_it_and_not_by_its_library() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    // The library allows 1080p only. The movie gets its own profile that takes 720p only.
+    let own: i64 = {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO quality_profile (name, qualities, created_at) VALUES ('Small', '[\"Bluray-720p\"]', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let title: i64 =
+        w.db.read().unwrap().query_row("SELECT title_id FROM item WHERE id = ?1", [w.item], |r| r.get(0)).unwrap();
+    w.db.write().execute("UPDATE title SET quality_profile_id = ?1 WHERE id = ?2", params![own, title]).unwrap();
+    let outcome = w.indexers.search_item(w.item, 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Heat.1995.720p.BluRay.x264-LOW");
+    let best = w.indexers.releases(w.item).unwrap().into_iter().find(|r| r.title.contains("-BEST")).unwrap();
+    assert!(best.rejected_reason.unwrap_or_default().contains("not in the quality profile"));
+}

@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/titles/{id}/files/delete", axum::routing::post(delete_title_files))
         .route("/items/{id}/file", axum::routing::delete(delete_item_file))
         .route("/titles/{id}/retention", axum::routing::put(set_title_retention))
+        .route("/titles/{id}/quality-profile", axum::routing::put(set_title_quality_profile))
         .route("/titles/{id}/library", axum::routing::put(move_title))
         .route("/libraries/{id}/default", axum::routing::put(set_default_library))
         .route("/libraries/{id}/name", axum::routing::put(rename_library))
@@ -825,6 +826,29 @@ async fn set_title_retention(
     // What the requests on the title ask for changes with it: with Keep, every episode that
     // was not watched. That starts now and does not wait for the next regular look.
     state.lifecycle.top_up_all(Some(id))?;
+    state.publish("titles", json!({"id": id}));
+    Ok(Json(json!({"title": state.catalog.title(id)?})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TitleQualityProfile {
+    /// `null` follows the library's profile again.
+    quality_profile_id: Option<i64>,
+}
+
+/// Give a title its own quality profile, or let it follow its library's again. Files on disk
+/// stay; the title's files are looked at first by the next search for upgrades.
+async fn set_title_quality_profile(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+    Json(body): Json<TitleQualityProfile>,
+) -> ApiResult<Json<Value>> {
+    state.catalog.set_title_quality_profile(id, body.quality_profile_id)?;
+    tracing::info!(title = id, profile = ?body.quality_profile_id, by = %admin.username, "quality profile of a title changed");
+    state.db.write().execute("UPDATE item SET upgrade_checked_at = NULL WHERE title_id = ?1", [id])?;
+    state.jobs.enqueue("upgrade_search", json!({}), 5)?;
     state.publish("titles", json!({"id": id}));
     Ok(Json(json!({"title": state.catalog.title(id)?})))
 }

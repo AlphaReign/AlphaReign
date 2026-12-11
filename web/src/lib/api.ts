@@ -201,6 +201,8 @@ export interface QualityProfile {
   minFormatScore: number
   formatScores: Record<string, number>
   libraryCount: number
+  /** How many titles use it as their own profile. */
+  titleCount: number
   builtIn: boolean
 }
 
@@ -540,6 +542,10 @@ export interface TitleDetail {
   retention: Retention
   /** The title's own choice, when it has one. Null follows the library. */
   ownRetention: Retention | null
+  /** The quality profile it is searched by: its own, else its library's. */
+  qualityProfileId: number | null
+  /** Its own quality profile; null follows the library. */
+  ownQualityProfileId: number | null
   externalIds: Record<string, string>
   items: Item[]
   /** What this title prefers in a release, best first. It comes before its library's list. */
@@ -942,6 +948,9 @@ export const api = {
   /** Put a title in the catalogue without requesting it. */
   addTitle: (body: { tmdbId: number; kind: MediaKind; libraryId?: number }) => request<{ title: TitleDetail }>('POST', '/titles', body),
   setTitleRetention: (id: number, retention: Retention | null) => request<{ title: TitleDetail }>('PUT', `/titles/${id}/retention`, { retention }),
+  /** A title's own quality profile, or null to follow its library's. */
+  setTitleQualityProfile: (id: number, qualityProfileId: number | null) =>
+    request<{ title: TitleDetail }>('PUT', `/titles/${id}/quality-profile`, { qualityProfileId }),
   setLibraryIndexers: (id: number, body: { indexers: number[]; indexersOnly: boolean }) =>
     request<{ library: Library }>('PUT', `/libraries/${id}/indexers`, body),
   setConversion: (id: number, convert: Conversion | null) => request<{ library: Library }>('PUT', `/libraries/${id}/convert`, { convert }),
