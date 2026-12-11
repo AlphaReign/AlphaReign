@@ -363,6 +363,9 @@ impl Streaming {
         if !self.inner.settings.get_bool("streaming.enabled") {
             return Err(Error::Disabled);
         }
+        if self.capabilities().is_none() {
+            self.detect_capabilities().await;
+        }
         let media_file_id = self.pick_file(request.item_id, request.media_file_id)?;
         let (path, item_id) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
         if item_id != request.item_id {

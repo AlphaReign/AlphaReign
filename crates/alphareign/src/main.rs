@@ -1723,8 +1723,13 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     state.streaming.clear_cache();
     tokio::spawn({
         let streaming = state.streaming.clone();
+        let on = state.settings.get_bool("streaming.enabled");
         async move {
-            streaming.detect_capabilities().await;
+            // Off, the test waits for the first stream: no ffmpeg work at start on a server that
+            // does not stream.
+            if on {
+                streaming.detect_capabilities().await;
+            }
         }
     });
     tokio::spawn({
