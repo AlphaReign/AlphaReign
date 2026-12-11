@@ -21,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/indexers/{id}/options", put(set_options))
         .route("/indexers/{id}/site", get(site_settings).put(update_site))
         .route("/blocklist", get(blocklist))
+        .route("/blocklist/clear", axum::routing::post(clear_blocklist))
         .route("/blocklist/{id}", axum::routing::delete(unblock))
         .route("/custom-formats", get(list_formats).post(create_format))
         .route("/custom-formats/explain", post(explain_name))
@@ -293,6 +294,18 @@ async fn explain_name(
 
 async fn blocklist(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"blocklist": state.indexers.blocklist(200)?})))
+}
+
+/// Take chosen entries, entries of one kind or reason, or all of them off the blocklist.
+async fn clear_blocklist(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(choice): Json<ar_indexers::BlocklistChoice>,
+) -> ApiResult<Json<Value>> {
+    let removed = state.indexers.clear_blocklist(&choice)?;
+    tracing::info!(removed, by = %admin.username, "releases taken off the blocklist");
+    state.publish("blocklist", json!({}));
+    Ok(Json(json!({"removed": removed})))
 }
 
 /// Take a release off the blocklist so it may be tried again.

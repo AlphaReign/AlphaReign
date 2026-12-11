@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CaptionsIcon, CaptionsOffIcon, DownloadIcon, Loader2Icon, RefreshCwIcon, SearchIcon, Trash2Icon, ZapIcon } from 'lucide-react'
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -50,7 +51,19 @@ function Row({ release, itemId, canGrab, replaces }: { release: Release; itemId:
             </a>
           )}
         </p>
-        {release.rejectedReason && <p className="mt-0.5 text-xs text-amber-600 dark:text-amber-400">Not taken: {release.rejectedReason}.</p>}
+        {release.rejectedReason && (
+          <p className="mt-0.5 text-xs text-amber-600 dark:text-amber-400">
+            Not taken: {release.rejectedReason}.
+            {(release.rejectedReason.includes('blocklist') || release.rejectedReason.startsWith('It failed to download')) && (
+              <>
+                {' '}
+                <Link to="/activity?tab=blocklist" className="underline">
+                  See the blocklist
+                </Link>
+              </>
+            )}
+          </p>
+        )}
       </div>
       <Button
         variant={release.rejectedReason ? 'ghost' : 'outline'}

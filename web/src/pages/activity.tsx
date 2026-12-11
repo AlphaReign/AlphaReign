@@ -2,12 +2,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { PauseIcon, PlayIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { ActivityIcon } from 'lucide-react'
-import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { ActivitySummary, NowDownloading, NowWorking, jobLabel } from '@/components/activity-now'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { BlocklistCard, DownloadsCard } from '@/components/downloads-card'
+import { DownloadsCard } from '@/components/downloads-card'
+import { BlocklistCard } from '@/components/blocklist-card'
 import { EmptyState, PageHeader } from '@/components/page'
 import { MissingCard } from '@/components/missing-card'
 import { PendingRequests } from '@/components/pending-requests'
@@ -39,6 +39,7 @@ const TABS = [
   { value: 'now', label: 'Now' },
   { value: 'downloads', label: 'Downloads' },
   { value: 'missing', label: 'Missing' },
+  { value: 'blocklist', label: 'Blocklist' },
   { value: 'history', label: 'History' },
   { value: 'jobs', label: 'Jobs' },
 ] as const
@@ -88,7 +89,10 @@ function PauseDownloads() {
 }
 
 export function ActivityPage() {
-  const [tab, setTab] = useState<Tab>('now')
+  // The tab is kept in the address, so a link can open the blocklist: /activity?tab=blocklist.
+  const [params, setParams] = useSearchParams()
+  const tab: Tab = TABS.find((option) => option.value === params.get('tab'))?.value ?? 'now'
+  const setTab = (value: Tab) => setParams(value === 'now' ? {} : { tab: value }, { replace: true })
   // The list of background jobs is for finding faults; it shows with the advanced options.
   const [advanced] = useAdvanced()
   const tabs = TABS.filter((option) => option.value !== 'jobs' || advanced || tab === 'jobs')
@@ -127,10 +131,10 @@ export function ActivityPage() {
         </>
       )}
       {tab === 'missing' && <MissingCard />}
+      {tab === 'blocklist' && <BlocklistCard />}
       {tab === 'downloads' && (
         <>
           <DownloadsCard />
-          <BlocklistCard />
         </>
       )}
       {tab === 'history' && (

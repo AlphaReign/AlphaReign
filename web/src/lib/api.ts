@@ -848,9 +848,22 @@ export interface Blocked {
   id: number
   releaseTitle: string
   reason: string
+  /** The reason without its details, to choose entries by. */
+  reasonKind: string
   at: number
+  /** Until when it is kept off; null is for good. */
+  until: number | null
+  protocol: 'torrent' | 'usenet' | null
   titleId: number | null
   titleName: string | null
+}
+
+/** Which entries to take off the blocklist. Entries must match every part given. */
+export interface BlocklistChoice {
+  ids?: number[]
+  protocol?: 'torrent' | 'usenet'
+  reason?: string
+  all?: boolean
 }
 
 /** Address of a poster or backdrop in AlphaReign's image cache. */
@@ -1001,6 +1014,7 @@ export const api = {
   syncMediaServers: () => request<{ report: SyncReport }>('POST', '/media-servers/sync'),
   blocklist: () => request<{ blocklist: Blocked[] }>('GET', '/blocklist'),
   unblock: (id: number) => request<{ ok: boolean }>('DELETE', `/blocklist/${id}`),
+  clearBlocklist: (choice: BlocklistChoice) => request<{ removed: number }>('POST', '/blocklist/clear', choice),
   indexers: () => request<{ indexers: Indexer[] }>('GET', '/indexers'),
   testIndexer: (body: IndexerInput) => request<{ ok: boolean }>('POST', '/indexers/test', body),
   createIndexer: (body: IndexerInput) => request<{ indexer: Indexer }>('POST', '/indexers', body),

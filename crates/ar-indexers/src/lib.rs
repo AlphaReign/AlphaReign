@@ -194,9 +194,34 @@ pub struct Blocked {
     pub id: i64,
     pub release_title: String,
     pub reason: String,
+    /// The reason without its details, to choose entries by: "the release is incomplete".
+    pub reason_kind: String,
     pub at: i64,
+    /// Until when it is kept off; `None` is for good.
+    pub until: Option<i64>,
+    /// `torrent` or `usenet`, when known.
+    pub protocol: Option<String>,
     pub title_id: Option<i64>,
     pub title_name: Option<String>,
+}
+
+/// Which entries of the blocklist to take off. Entries must match every part that is given;
+/// with none given, nothing is taken off unless `all` is set.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlocklistChoice {
+    pub ids: Option<Vec<i64>>,
+    /// `torrent` or `usenet`.
+    pub protocol: Option<String>,
+    /// A reason kind as [`Blocked::reason_kind`] gives it.
+    pub reason: Option<String>,
+    pub all: bool,
+}
+
+/// A reason without its details: what comes before the first ": " or " (".
+pub fn reason_kind(reason: &str) -> String {
+    let end = [reason.find(": "), reason.find(" (")].into_iter().flatten().min().unwrap_or(reason.len());
+    reason[..end].trim().to_string()
 }
 
 /// What a search ended with.
@@ -800,23 +825,58 @@ impl Indexers {
     pub fn blocklist(&self, limit: i64) -> IndexerResult<Vec<Blocked>> {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT b.id, b.release_title, b.reason, b.at, t.id, t.name
+            "SELECT b.id, b.release_title, b.reason, b.at, t.id, t.name, b.until, b.protocol
              FROM blocklist b LEFT JOIN item i ON i.id = b.item_id LEFT JOIN title t ON t.id = i.title_id
              ORDER BY b.id DESC LIMIT ?1",
         )?;
         let rows = stmt
             .query_map([limit], |r| {
+                let reason: String = r.get(2)?;
                 Ok(Blocked {
                     id: r.get(0)?,
                     release_title: r.get(1)?,
-                    reason: r.get(2)?,
+                    reason_kind: reason_kind(&reason),
+                    reason,
                     at: r.get(3)?,
                     title_id: r.get(4)?,
                     title_name: r.get(5)?,
+                    until: r.get(6)?,
+                    protocol: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// Take the chosen entries off the blocklist; their releases may be taken again. Returns how
+    /// many entries went.
+    pub fn clear_blocklist(&self, choice: &BlocklistChoice) -> IndexerResult<usize> {
+        if choice.ids.is_none() && choice.protocol.is_none() && choice.reason.is_none() && !choice.all {
+            return Err(IndexerError::Invalid("Choose what to take off the blocklist.".into()));
+        }
+        let ids = choice.ids.as_ref().map(|ids| serde_json::to_string(ids).unwrap_or_else(|_| "[]".into()));
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS unblocked (guid TEXT); DELETE FROM unblocked;")?;
+        let chosen = "(?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
+             AND (?2 IS NULL OR protocol = ?2)
+             AND (?3 IS NULL OR reason = ?3 OR reason LIKE ?3 || ': %' OR reason LIKE ?3 || ' (%')";
+        tx.execute(
+            &format!("INSERT INTO unblocked (guid) SELECT guid FROM blocklist WHERE {chosen}"),
+            params![ids, choice.protocol, choice.reason],
+        )?;
+        let removed =
+            tx.execute(&format!("DELETE FROM blocklist WHERE {chosen}"), params![ids, choice.protocol, choice.reason])?;
+        // A release that is off the list altogether may be taken again.
+        tx.execute(
+            "UPDATE release SET rejected_reason = NULL, grabbed_at = NULL
+              WHERE guid IN (SELECT guid FROM unblocked) AND guid NOT IN (SELECT guid FROM blocklist)
+                AND rejected_reason LIKE 'It failed to download:%'",
+            [],
+        )?;
+        tx.execute("DELETE FROM unblocked", [])?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Take a release off the blocklist so it may be tried again.

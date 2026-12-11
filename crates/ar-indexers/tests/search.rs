@@ -932,3 +932,66 @@ async fn a_failure_of_the_moment_keeps_a_release_off_for_a_while_and_one_not_its
     assert_eq!(last, ("no peer answered (it failed 3 times)".to_string(), None));
     assert!(release(best).rejected_reason.is_some_and(|why| why.contains("failed 3 times")));
 }
+
+#[tokio::test]
+async fn the_blocklist_is_cleared_by_choice_by_kind_by_reason_or_all_at_once() {
+    use ar_indexers::BlocklistChoice;
+    let w = world().await;
+    let add = |guid: &str, protocol: &str, reason: &str| {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason)
+             VALUES (?1, ?2, ?3, ?3, 'x', 1, 'It failed to download: ' || ?4)",
+            ar_db::rusqlite::params![w.item, protocol, guid, reason],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol) VALUES (?1, ?2, ?2, ?3, 1, ?4)",
+            ar_db::rusqlite::params![w.item, guid, reason, protocol],
+        )
+        .unwrap();
+    };
+    add("u1", "usenet", "the release is incomplete: 40 of 900 articles are missing");
+    add("u2", "usenet", "the release is incomplete: 3 of 80 articles are missing");
+    add("u3", "usenet", "Missing volume");
+    add("t1", "torrent", "no peer answered (it failed 3 times)");
+    add("t2", "torrent", "the torrent stopped with an error: disk");
+    add("t3", "torrent", "Removed by hand");
+    let left = || -> Vec<String> {
+        let mut list: Vec<String> = w.indexers.blocklist(100).unwrap().into_iter().map(|b| b.release_title).collect();
+        list.sort();
+        list
+    };
+    let listed = w.indexers.blocklist(100).unwrap();
+    let u1 = listed.iter().find(|b| b.release_title == "u1").unwrap();
+    assert_eq!((u1.reason_kind.as_str(), u1.protocol.as_deref()), ("the release is incomplete", Some("usenet")));
+    assert_eq!(listed.iter().find(|b| b.release_title == "t1").unwrap().reason_kind, "no peer answered");
+
+    // Nothing chosen takes nothing off.
+    assert!(w.indexers.clear_blocklist(&BlocklistChoice::default()).is_err());
+    // By reason: both incomplete posts, whatever their details.
+    let n = w
+        .indexers
+        .clear_blocklist(&BlocklistChoice { reason: Some("the release is incomplete".into()), ..Default::default() });
+    assert_eq!(n.unwrap(), 2);
+    assert_eq!(left(), ["t1", "t2", "t3", "u3"]);
+    // Their releases may be taken again.
+    let rejected: Option<String> =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT rejected_reason FROM release WHERE guid = 'u1'", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(rejected, None);
+    // By kind.
+    let n = w.indexers.clear_blocklist(&BlocklistChoice { protocol: Some("torrent".into()), ..Default::default() });
+    assert_eq!(n.unwrap(), 3);
+    assert_eq!(left(), ["u3"]);
+    // Chosen ones, then all.
+    add("t4", "torrent", "Removed by hand");
+    add("t5", "torrent", "Removed by hand");
+    let t4 = w.indexers.blocklist(100).unwrap().into_iter().find(|b| b.release_title == "t4").unwrap().id;
+    assert_eq!(w.indexers.clear_blocklist(&BlocklistChoice { ids: Some(vec![t4]), ..Default::default() }).unwrap(), 1);
+    assert_eq!(left(), ["t5", "u3"]);
+    assert_eq!(w.indexers.clear_blocklist(&BlocklistChoice { all: true, ..Default::default() }).unwrap(), 2);
+    assert!(left().is_empty());
+}
