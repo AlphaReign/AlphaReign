@@ -339,9 +339,11 @@ impl Rendition {
                         self.changed.notify_waiters();
                     }
                 }
-                Some(Piece::Fragment { time, bytes }) => {
+                Some(Piece::Fragment { time, duration, bytes }) => {
                     let time = time - TIMELINE_OFFSET;
-                    let n = if video { grid.segment_of_video(time) } else { grid.segment_at(time) }.min(grid.len() - 1);
+                    let segment_of =
+                        |t: f64| if video { grid.segment_of_video(t) } else { grid.segment_at(t) }.min(grid.len() - 1);
+                    let n = segment_of(time);
                     if n < start {
                         continue;
                     }
@@ -358,6 +360,19 @@ impl Rendition {
                     }
                     current = Some(n);
                     buffer.extend_from_slice(&bytes);
+                    // This fragment ends where the next segment begins: the segment is whole now, not
+                    // when the next fragment (a whole segment later) is written.
+                    if duration > 0.0 && segment_of(time + duration) > n {
+                        current = None;
+                        working += since.elapsed();
+                        self.record_speed(&grid, n, working);
+                        working = Duration::ZERO;
+                        self.finish(generation, n, &mut buffer).await?;
+                        since = Instant::now();
+                        if stale(self) {
+                            return Ok(());
+                        }
+                    }
                 }
                 None => {
                     if let Some(finished) = current.take() {

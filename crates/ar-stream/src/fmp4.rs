@@ -9,8 +9,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub enum Piece {
     /// Everything before the first fragment: ftyp, moov.
     Init(Vec<u8>),
-    /// One fragment: its decode start time in seconds, and its bytes (moof and mdat).
-    Fragment { time: f64, bytes: Vec<u8> },
+    /// One fragment: its decode start time and its length in seconds, and its bytes (moof and mdat).
+    Fragment { time: f64, duration: f64, bytes: Vec<u8> },
 }
 
 /// Splits a fragmented MP4 stream.
@@ -18,11 +18,11 @@ pub struct Splitter<R> {
     reader: R,
     init: Vec<u8>,
     init_sent: bool,
-    /// Timescale of each track, by track id, from the moov.
-    timescales: Vec<(u32, u32)>,
-    /// Bytes of the fragment being gathered.
+    /// Timescale and default sample length of each track, by track id, from the moov.
+    tracks: Vec<(u32, u32, u32)>,
+    /// The moof of the fragment whose mdat comes next, with its time and length.
     pending: Vec<u8>,
-    pending_time: Option<f64>,
+    pending_span: (f64, f64),
 }
 
 const MAX_BOX: u64 = 1 << 31;
@@ -33,9 +33,9 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
             reader,
             init: Vec::new(),
             init_sent: false,
-            timescales: Vec::new(),
+            tracks: Vec::new(),
             pending: Vec::new(),
-            pending_time: None,
+            pending_span: (0.0, 0.0),
         }
     }
 
@@ -70,31 +70,34 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
         Ok(Some((kind, bytes)))
     }
 
-    /// The next init segment or fragment. `None` at the end of the stream.
+    /// The next init segment or fragment, the moment it is complete. `None` at the end.
     pub async fn next(&mut self) -> std::io::Result<Option<Piece>> {
         loop {
             let Some((kind, bytes)) = self.next_box().await? else {
-                return Ok(self.flush());
+                if !self.init_sent && !self.init.is_empty() {
+                    self.init_sent = true;
+                    return Ok(Some(Piece::Init(std::mem::take(&mut self.init))));
+                }
+                return Ok(None);
             };
             match &kind {
                 b"moof" => {
+                    self.pending_span = self.fragment_span(&bytes).unwrap_or((0.0, 0.0));
+                    self.pending = bytes;
                     if !self.init_sent {
                         self.init_sent = true;
-                        let piece = Piece::Init(std::mem::take(&mut self.init));
-                        self.pending_time = self.fragment_time(&bytes);
-                        self.pending = bytes;
-                        return Ok(Some(piece));
-                    }
-                    let done = self.flush();
-                    self.pending_time = self.fragment_time(&bytes);
-                    self.pending = bytes;
-                    if done.is_some() {
-                        return Ok(done);
+                        return Ok(Some(Piece::Init(std::mem::take(&mut self.init))));
                     }
                 }
-                b"mdat" if self.init_sent => self.pending.extend_from_slice(&bytes),
+                // The data of the moof before it: the fragment is whole.
+                b"mdat" if !self.pending.is_empty() => {
+                    let mut fragment = std::mem::take(&mut self.pending);
+                    fragment.extend_from_slice(&bytes);
+                    let (time, duration) = self.pending_span;
+                    return Ok(Some(Piece::Fragment { time, duration, bytes: fragment }));
+                }
                 b"moov" => {
-                    self.timescales = timescales(&bytes);
+                    self.tracks = tracks(&bytes);
                     self.init.extend_from_slice(&bytes);
                 }
                 // Index boxes are not needed: the playlist is ours.
@@ -105,23 +108,24 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
         }
     }
 
-    fn flush(&mut self) -> Option<Piece> {
-        if self.pending.is_empty() {
-            if !self.init_sent && !self.init.is_empty() {
-                self.init_sent = true;
-                return Some(Piece::Init(std::mem::take(&mut self.init)));
-            }
-            return None;
-        }
-        let bytes = std::mem::take(&mut self.pending);
-        Some(Piece::Fragment { time: self.pending_time.take().unwrap_or(0.0), bytes })
-    }
-
-    /// The decode time of the fragment's first track, from its tfhd and tfdt.
-    fn fragment_time(&self, moof: &[u8]) -> Option<f64> {
+    /// The decode time and the length of the fragment's first track, from tfhd, tfdt and trun.
+    fn fragment_span(&self, moof: &[u8]) -> Option<(f64, f64)> {
         let traf = child(&moof[8..], b"traf")?;
         let tfhd = child(traf, b"tfhd")?;
+        let flags = u32::from_be_bytes(tfhd.get(0..4)?.try_into().ok()?) & 0x00ff_ffff;
         let track = u32::from_be_bytes(tfhd.get(4..8)?.try_into().ok()?);
+        let (scale, mut default_duration) =
+            self.tracks.iter().find(|(id, _, _)| *id == track).map(|(_, s, d)| (*s, *d)).unwrap_or((1000, 0));
+        let mut at = 8;
+        if flags & 0x01 != 0 {
+            at += 8;
+        }
+        if flags & 0x02 != 0 {
+            at += 4;
+        }
+        if flags & 0x08 != 0 {
+            default_duration = u32::from_be_bytes(tfhd.get(at..at + 4)?.try_into().ok()?);
+        }
         let tfdt = child(traf, b"tfdt")?;
         // With B-frames the first decode time is below zero; ffmpeg writes it as a wrapped number.
         let time = if tfdt[0] == 1 {
@@ -129,8 +133,29 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
         } else {
             u32::from_be_bytes(tfdt.get(4..8)?.try_into().ok()?) as i32 as i64
         };
-        let scale = self.timescales.iter().find(|(id, _)| *id == track).map(|(_, s)| *s).unwrap_or(1000);
-        Some(time as f64 / scale.max(1) as f64)
+        let mut length: u64 = 0;
+        if let Some(trun) = child(traf, b"trun") {
+            let flags = u32::from_be_bytes(trun.get(0..4)?.try_into().ok()?) & 0x00ff_ffff;
+            let count = u32::from_be_bytes(trun.get(4..8)?.try_into().ok()?) as usize;
+            let mut at = 8;
+            if flags & 0x001 != 0 {
+                at += 4;
+            }
+            if flags & 0x004 != 0 {
+                at += 4;
+            }
+            let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
+            for i in 0..count {
+                let sample = at + i * per_sample;
+                length += if flags & 0x100 != 0 {
+                    u32::from_be_bytes(trun.get(sample..sample + 4)?.try_into().ok()?) as u64
+                } else {
+                    default_duration as u64
+                };
+            }
+        }
+        let scale = scale.max(1) as f64;
+        Some((time as f64 / scale, length as f64 / scale))
     }
 }
 
@@ -150,8 +175,27 @@ fn child<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
-/// Each track's id and media timescale, from a moov box.
-fn timescales(moov: &[u8]) -> Vec<(u32, u32)> {
+/// Each track's id, media timescale and default sample length (from mvex/trex), from a moov box.
+fn tracks(moov: &[u8]) -> Vec<(u32, u32, u32)> {
+    let defaults: Vec<(u32, u32)> = child(&moov[8..], b"mvex")
+        .map(|mvex| {
+            let mut out = Vec::new();
+            let mut body = mvex;
+            while body.len() >= 8 {
+                let size = u32::from_be_bytes(body[..4].try_into().unwrap_or_default()) as usize;
+                if size < 8 || size > body.len() {
+                    break;
+                }
+                if &body[4..8] == b"trex" && size >= 28 {
+                    let id = u32::from_be_bytes(body[12..16].try_into().unwrap_or_default());
+                    let duration = u32::from_be_bytes(body[20..24].try_into().unwrap_or_default());
+                    out.push((id, duration));
+                }
+                body = &body[size..];
+            }
+            out
+        })
+        .unwrap_or_default();
     let mut out = Vec::new();
     let mut body = &moov[8..];
     while body.len() >= 8 {
@@ -170,7 +214,8 @@ fn timescales(moov: &[u8]) -> Vec<(u32, u32)> {
                 Some(u32::from_be_bytes(mdhd.get(at..at + 4)?.try_into().ok()?))
             });
             if let (Some(id), Some(scale)) = (id, scale) {
-                out.push((id, scale));
+                let duration = defaults.iter().find(|(t, _)| *t == id).map(|(_, d)| *d).unwrap_or(0);
+                out.push((id, scale, duration));
             }
         }
         body = &body[size..];
@@ -207,7 +252,13 @@ mod tests {
     fn fragment(track: u32, decode: u64, payload: &[u8]) -> Vec<u8> {
         let tfhd = boxed(b"tfhd", &full(0, &track.to_be_bytes()));
         let tfdt = boxed(b"tfdt", &full(1, &decode.to_be_bytes()));
-        [boxed(b"moof", &boxed(b"traf", &[tfhd, tfdt].concat())), boxed(b"mdat", payload)].concat()
+        // Two samples of 1001 ticks each (90 kHz), lengths written per sample.
+        let mut trun = vec![0u8, 0, 0x01, 0x00];
+        trun.extend_from_slice(&2u32.to_be_bytes());
+        trun.extend_from_slice(&1001u32.to_be_bytes());
+        trun.extend_from_slice(&1001u32.to_be_bytes());
+        let trun = boxed(b"trun", &trun);
+        [boxed(b"moof", &boxed(b"traf", &[tfhd, tfdt, trun].concat())), boxed(b"mdat", payload)].concat()
     }
 
     #[tokio::test]
@@ -227,8 +278,9 @@ mod tests {
         assert!(init.starts_with(&ftyp));
         let mut times = Vec::new();
         while let Some(piece) = split.next().await.unwrap() {
-            let Piece::Fragment { time, bytes } = piece else { panic!("one init") };
+            let Piece::Fragment { time, duration, bytes } = piece else { panic!("one init") };
             assert_eq!(&bytes[4..8], b"moof");
+            assert!((duration - 2002.0 / 90_000.0).abs() < 1e-9, "{duration}");
             times.push(time);
         }
         assert_eq!(times, vec![0.0, 5.005, 10.01, -0.083_411_111_111_111_11]);
