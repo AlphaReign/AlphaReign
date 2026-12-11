@@ -117,6 +117,8 @@ export interface Account {
 export interface Preferences {
   theme?: 'light' | 'dark' | 'system'
   colorScheme?: string
+  /** Discover shows titles already in a library in its lists. Left out means no. */
+  discoverShowOwned?: boolean
 }
 
 export interface SetupStatus {
@@ -381,6 +383,8 @@ export interface SearchPage {
   configured: boolean
   /** For the recommended list: how many of the person's own titles it was made from. */
   basedOn?: number
+  /** How many titles already in a library were left out of this page. */
+  hidden?: number
   /** Not there for music, which has one page. */
   page?: number
   pages?: number
@@ -874,8 +878,11 @@ export function imageUrl(path: string | null, size: 'w185' | 'w342' | 'w500' | '
 export const api = {
   search: (kind: MediaKind, q: string, page = 1) => request<SearchPage>('GET', `/search?kind=${kind}&q=${encodeURIComponent(q)}&page=${page}`),
   /** A list to browse when nothing is searched for. With a genre, every title of that genre in the order of `sort`. */
-  browse: (kind: MediaKind, list: BrowseList, page = 1, genre: number | null = null, sort: BrowseSort = 'popular') =>
-    request<SearchPage>('GET', `/search?kind=${kind}&list=${list}&page=${page}${genre ? `&genre=${genre}&sort=${sort}` : ''}`),
+  browse: (kind: MediaKind, list: BrowseList, page = 1, genre: number | null = null, sort: BrowseSort = 'popular', showOwned = false) =>
+    request<SearchPage>(
+      'GET',
+      `/search?kind=${kind}&list=${list}&page=${page}${genre ? `&genre=${genre}&sort=${sort}` : ''}&owned=${showOwned ? 'show' : 'hide'}`,
+    ),
   /** Anime at AniDB whose names hold the words. */
   searchAnidb: (q: string) => request<{ results: AnidbResult[] }>('GET', `/anidb/search?q=${encodeURIComponent(q)}`),
   /** Add an anime found at AniDB; it is read in the background. */

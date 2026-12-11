@@ -65,7 +65,17 @@ struct SearchQuery {
     sort: Option<String>,
     #[serde(default)]
     page: Option<u32>,
+    /// `show` keeps titles already in a library in the lists to browse and in Recommended;
+    /// anything else leaves them out. A typed search always shows them.
+    #[serde(default)]
+    owned: Option<String>,
 }
+
+/// A list to browse that leaves out titles already in a library reads up to this many more
+/// TMDB pages to fill a page, so the page is not short or empty while the list goes on.
+const EXTRA_PAGES: u32 = 4;
+/// What TMDB gives on one page.
+const TMDB_PAGE: usize = 20;
 
 /// One search hit: TMDB id, name, year, overview, poster and rating.
 /// Search the metadata source. Each result says whether it is already in the catalogue.
@@ -79,28 +89,89 @@ async fn search(State(state): State<AppState>, user: User, Query(query): Query<S
         "series" | "anime" => true,
         _ => return Err(ApiError::bad_request("Search movies, series, anime or music.")),
     };
-    if query.q.trim().is_empty() && query.list.as_deref() == Some("recommended") {
-        return recommended(&state, &user, kind, series).await;
+    let browsing = query.q.trim().is_empty();
+    let show_owned = query.owned.as_deref() == Some("show");
+    if browsing && query.list.as_deref() == Some("recommended") {
+        return recommended(&state, &user, kind, series, show_owned).await;
     }
-    let page = query.page.unwrap_or(1).max(1);
+    // A person who types a name is often looking for their own copy, so a search hides nothing.
+    let hide_owned = browsing && !show_owned;
     let tmdb = state.catalog.tmdb();
-    // With nothing typed, a list to browse is given.
-    let (found, pages) = if query.q.trim().is_empty() {
-        let list = query.list.as_deref().unwrap_or("trending");
-        let sort = query.sort.as_deref().unwrap_or("popular");
-        tmdb.browse(series, kind == "anime", list, query.genre, sort, page).await?
-    } else {
-        tmdb.search_page(series, &query.q, page).await?
-    };
-    let mut results = Vec::with_capacity(found.len());
-    for entry in &found {
-        if let Some(mut card) = tmdb_card(&state, entry, Some(series))? {
-            // The kind that was asked for stays: an anime library is chosen by it.
-            card["kind"] = json!(kind);
-            results.push(card);
+    let list = query.list.as_deref().unwrap_or("trending");
+    let sort = query.sort.as_deref().unwrap_or("popular");
+    let (tmdb_ref, query_ref) = (&tmdb, &query);
+    let filled = fill_page(
+        query.page.unwrap_or(1).max(1),
+        hide_owned,
+        move |page| async move {
+            let (tmdb, query) = (tmdb_ref, query_ref);
+            // With nothing typed, a list to browse is given.
+            Ok(if browsing {
+                tmdb.browse(series, kind == "anime", list, query.genre, sort, page).await?
+            } else {
+                tmdb.search_page(series, &query.q, page).await?
+            })
+        },
+        |entry| {
+            Ok(tmdb_card(&state, entry, Some(series))?.map(|mut card| {
+                // The kind that was asked for stays: an anime library is chosen by it.
+                card["kind"] = json!(kind);
+                card
+            }))
+        },
+    )
+    .await?;
+    // `page` is the last TMDB page read, so the next request goes on after it.
+    Ok(Json(json!({
+        "results": filled.results,
+        "page": filled.page,
+        "pages": filled.pages,
+        "hidden": filled.hidden,
+        "configured": tmdb.is_configured(),
+    })))
+}
+
+/// One page for Discover, and the last TMDB page read for it.
+#[derive(Debug)]
+struct Filled {
+    results: Vec<Value>,
+    page: u32,
+    pages: u32,
+    /// Titles left out because they are in a library already.
+    hidden: usize,
+}
+
+/// Read TMDB page `start` and make cards of it. With `hide_owned`, a card of a title in the
+/// catalogue is left out, and the next pages are read too (at most `EXTRA_PAGES`) until there
+/// are a page's worth of cards or the list ends.
+async fn fill_page<Read>(
+    start: u32,
+    hide_owned: bool,
+    mut read: impl FnMut(u32) -> Read,
+    mut card: impl FnMut(&Value) -> ApiResult<Option<Value>>,
+) -> ApiResult<Filled>
+where
+    Read: std::future::Future<Output = ApiResult<(Vec<Value>, u32)>>,
+{
+    let mut filled = Filled { results: Vec::new(), page: start, pages: 1, hidden: 0 };
+    for extra in 0..=EXTRA_PAGES {
+        let (found, pages) = read(filled.page).await?;
+        filled.pages = pages;
+        for entry in &found {
+            let Some(card) = card(entry)? else { continue };
+            if hide_owned && !card["titleId"].is_null() {
+                filled.hidden += 1;
+            } else {
+                filled.results.push(card);
+            }
         }
+        // TMDB gives no page past 500.
+        if !hide_owned || filled.results.len() >= TMDB_PAGE || filled.page >= pages.min(500) || extra == EXTRA_PAGES {
+            break;
+        }
+        filled.page += 1;
     }
-    Ok(Json(json!({"results": results, "page": page, "pages": pages, "configured": tmdb.is_configured()})))
+    Ok(filled)
 }
 
 #[derive(Deserialize)]
@@ -151,7 +222,13 @@ async fn refresh_title(State(state): State<AppState>, _admin: Admin, Path(id): P
 
 /// Titles a person may like, from what they watched and asked for lately: what TMDB recommends
 /// for each of those, the ones that come up most first. What the person has already is left out.
-async fn recommended(state: &AppState, user: &User, kind: &str, series: bool) -> ApiResult<Json<Value>> {
+async fn recommended(
+    state: &AppState,
+    user: &User,
+    kind: &str,
+    series: bool,
+    show_owned: bool,
+) -> ApiResult<Json<Value>> {
     let tmdb = state.catalog.tmdb();
     // The person's latest titles of this kind: watched, requested or saved for later.
     let seeds: Vec<(i64, String)> = {
@@ -209,8 +286,9 @@ async fn recommended(state: &AppState, user: &User, kind: &str, series: bool) ->
         if series && (card["kind"] == "anime") != (kind == "anime") {
             continue;
         }
-        // In the catalogue already, or on the person's list: nothing new to them.
-        if !card["titleId"].is_null() || card["tmdbId"].as_i64().is_some_and(|id| saved.contains(&id)) {
+        // In the catalogue already (unless asked for), or on the person's list: nothing new to them.
+        if (!show_owned && !card["titleId"].is_null()) || card["tmdbId"].as_i64().is_some_and(|id| saved.contains(&id))
+        {
             continue;
         }
         card["kind"] = json!(kind);
@@ -275,7 +353,7 @@ fn tmdb_card(state: &AppState, entry: &Value, series: Option<bool>) -> ApiResult
     let date = entry[if series { "first_air_date" } else { "release_date" }].as_str().unwrap_or_default();
     let title_id = state.catalog.title_id_for(if series { "tmdb_tv" } else { "tmdb_movie" }, &tmdb_id.to_string())?;
     let item_state = match title_id {
-        Some(id) => state.catalog.titles(None)?.into_iter().find(|t| t.id == id).and_then(|t| t.state),
+        Some(id) => state.catalog.title_state(id)?,
         None => None,
     };
     Ok(Some(json!({
@@ -1138,4 +1216,67 @@ async fn image(
     let (bytes, content_type) = state.catalog.tmdb().image(&size, &file).await?;
     Ok(([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "private, max-age=604800")], bytes)
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up TMDB list of `pages` pages of 20; each title whose id is in `owned` is in a library.
+    async fn fill(start: u32, hide: bool, pages: u32, owned: &[i64]) -> (Filled, Vec<u32>) {
+        let read_pages = std::cell::RefCell::new(Vec::new());
+        let filled = fill_page(
+            start,
+            hide,
+            |page| {
+                read_pages.borrow_mut().push(page);
+                let first = i64::from(page - 1) * 20 + 1;
+                async move { Ok(((first..first + 20).map(|id| json!({"id": id})).collect(), pages)) }
+            },
+            |entry| {
+                let id = entry["id"].as_i64().unwrap();
+                Ok(Some(json!({"tmdbId": id, "titleId": owned.contains(&id).then_some(id + 1000)})))
+            },
+        )
+        .await
+        .unwrap();
+        (filled, read_pages.into_inner())
+    }
+
+    #[tokio::test]
+    async fn titles_already_in_a_library_are_left_out_and_the_page_is_filled_from_the_next() {
+        // Five of the first twenty are in a library: the next page fills up the gap.
+        let (filled, read) = fill(1, true, 10, &[2, 5, 7, 11, 19]).await;
+        assert_eq!(read, [1, 2]);
+        assert_eq!(filled.hidden, 5);
+        assert_eq!(filled.results.len(), 35);
+        assert!(filled.results.iter().all(|card| card["titleId"].is_null()));
+        assert_eq!((filled.page, filled.pages), (2, 10));
+
+        // Shown: all twenty, five of them with their title.
+        let (filled, read) = fill(1, false, 10, &[2, 5, 7, 11, 19]).await;
+        assert_eq!(read, [1]);
+        assert_eq!((filled.results.len(), filled.hidden), (20, 0));
+        assert_eq!(filled.results.iter().filter(|card| !card["titleId"].is_null()).count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_titles_are_all_in_a_library_is_not_empty_while_the_list_goes_on() {
+        let owned: Vec<i64> = (1..=60).collect();
+        let (filled, read) = fill(1, true, 10, &owned).await;
+        assert_eq!(read, [1, 2, 3, 4]);
+        assert_eq!((filled.results.len(), filled.hidden, filled.page), (20, 60, 4));
+
+        // At most four more pages are read for one request; the next request goes on from there.
+        let owned: Vec<i64> = (1..=200).collect();
+        let (filled, read) = fill(1, true, 10, &owned).await;
+        assert_eq!(read, [1, 2, 3, 4, 5]);
+        assert!(filled.results.is_empty());
+        assert_eq!(filled.page, 5);
+
+        // The list ends: nothing more is read.
+        let (filled, read) = fill(1, true, 2, &owned).await;
+        assert_eq!(read, [1, 2]);
+        assert_eq!((filled.page, filled.pages), (2, 2));
+    }
 }
