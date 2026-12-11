@@ -1,7 +1,5 @@
 # Playback decision
 
-Marks like **[Q3]** point to a question in `questions.md`; that point changes with the answer.
-
 ## Three ways to play, cheapest first
 
 1. **Direct play.** The client receives the original file over HTTP with byte ranges. No ffmpeg runs.
@@ -33,32 +31,29 @@ asks AVFoundation; Android asks MediaCodecList). No hand-written device tables o
 
 ```json
 {
-  "client": { "kind": "web", "name": "Safari 20 on macOS", "version": "0.2.0" },
-  "containers": ["mp4", "webm", "hls-fmp4"],
+  "containers": ["mp4", "webm"],
   "video": [
-    { "codec": "h264", "profiles": ["high"], "max_level": "5.1", "max_width": 3840, "max_height": 2160, "bit_depth": [8] },
-    { "codec": "hevc", "profiles": ["main", "main10"], "bit_depth": [8, 10], "hdr": ["hdr10", "hlg", "dovi-8.1"] },
-    { "codec": "av1", "bit_depth": [8, 10], "hdr": ["hdr10"] }
+    { "codec": "h264", "maxWidth": 3840, "maxHeight": 2160 },
+    { "codec": "hevc", "bitDepth": [8, 10], "hdr": ["hdr10", "hlg", "dovi"] },
+    { "codec": "av1", "bitDepth": [8, 10], "hdr": ["hdr10"] }
   ],
   "audio": [
-    { "codec": "aac", "max_channels": 8 },
-    { "codec": "eac3", "max_channels": 8 },
-    { "codec": "ac3", "max_channels": 6 },
-    { "codec": "opus", "max_channels": 2 }
+    { "codec": "aac", "maxChannels": 8 },
+    { "codec": "eac3", "maxChannels": 8 },
+    { "codec": "ac3", "maxChannels": 6 },
+    { "codec": "opus", "maxChannels": 2 }
   ],
   "subtitles": { "text": ["webvtt"], "styled": ["ass"], "image": ["pgs"] },
-  "display": { "width": 3840, "height": 2160, "hdr": true },
-  "max_bitrate": 120000000,
-  "network": "lan"
+  "maxBitrate": 120000000
 }
 ```
 
 - `subtitles.styled` and `subtitles.image` list what the client can draw itself. The web player can
-  draw ASS and PGS in the page **[Q5]**; a client that cannot is sent WebVTT or a burned-in picture.
-- `network` is `lan` or `remote`, worked out by the server from the address and confirmed by the
-  client's own bandwidth estimate **[Q1]**.
-- `max_bitrate` comes from the user's choice in the player (Auto, Original, 20, 8, 4, 2 Mb/s) and from
-  limits the admin sets per user or for remote play **[Q8]**.
+  draw ASS and PGS in the page; a client that cannot is sent WebVTT or a burned-in picture.
+- Whether a client is at home or outside is worked out by the server from its address. Outside the
+  home is through the owner's own reverse proxy or VPN.
+- `maxBitrate` comes from the user's choice in the player (Auto, Original, 20, 8, 4, 2 Mb/s) and from
+  limits the admin sets: original quality at home, at most 8 Mb/s outside by default, changeable per user (also to no limit).
 
 ## The order of tests
 
@@ -91,4 +86,4 @@ Play never waits for ffprobe. A file not read yet is read at Play (18 to 60 ms m
 Watch state today is "played or not", with no position. Streaming adds a position per user and item,
 saved by the player every 10 seconds and at pause, stop and leave. Near the end (default 90 percent,
 or the start of the credits once known) the item is marked watched through the same path as a watch
-reported by Plex or Jellyfin, so the delete-after-watching rule applies the same way **[Q6]**.
+reported by Plex or Jellyfin, so the delete-after-watching rule applies the same way. Positions are not synced with Plex or Jellyfin; watched marks are sent to them in a later version.

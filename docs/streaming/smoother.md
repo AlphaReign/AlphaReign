@@ -38,3 +38,11 @@ baseline.
 
 "Smoother than Jellyfin" is reached when every line is at or past its target and better than the
 Jellyfin baseline, on the Mac and on the reference NAS.
+
+## First results (2026-12-11, `measurements.md` section 9)
+
+Remux on the Mac: first picture 253 to 278 ms against Jellyfin's 341 to 343 ms; seeks 15 ms against
+12 ms when both have the place made, 84 ms against 58 ms when we restart and Jellyfin has the whole film
+made already; 158 MB written against 927 MB after 4 s of a 20-minute film; no stalls on either. Not
+yet "smoother than Jellyfin" by the table above: transcodes and the NAS are where Jellyfin's
+complaints are, and both are still to be measured.

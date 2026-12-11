@@ -14,4 +14,5 @@
 | Native sign-in and media tokens | A media URL with a token can be passed on | Short-lived tokens bound to one session and user; revoked at stop |
 | Store rules (Apple, Google, Amazon, Roku, Samsung, LG, Microsoft, Sony) | Reviews take time, some need a company (Sony) | Start the account and review steps early for the first client; PlayStation only if Sony allows |
 | Browser codec gaps | Firefox has no HEVC; Chrome only with hardware | Profile from the browser itself; H.264 fallback |
-| Legal exposure of a public streaming server | Remote streaming to many users raises questions Plex and Jellyfin face | Decided by **[Q1]**: LAN and user's own reverse proxy first |
+| Remote use | A token in a media URL can be passed on | Home network and the owner's own proxy or VPN (decided); tokens per session, ended with it |
+| Two branches on one machine | The start-up tests write into a shared temp folder; a newer schema on one branch breaks the other's runs | Seen 2026-12-11; fix belongs on main (a fresh folder per test run) |

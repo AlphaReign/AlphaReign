@@ -1,56 +1,109 @@
-# Client families and repositories
+# Client families, repositories and briefs
 
-Every client follows the contract in `api.md`, plays HLS with fMP4 segments (all the platforms below
-play it), and looks like the server's web app: same colours (exported from `web/src/color-schemes.css`
-as a shared design-token file), same Geist font, same light and dark modes, same layout of title pages
-and rows. The server team publishes the tokens with the contract.
+Every client follows the contract in `api.md`, plays HLS with fMP4 segments (every platform below
+plays it), and looks like the server's web app.
 
-## Can one app serve several devices?
+## One app per family?
 
-**Apple: yes, one app.** One SwiftUI multiplatform target builds for iPhone, iPad, Mac and Apple TV
-(Apple: "Configuring a multiplatform app target"), with a local Swift package for the API client and
-models. What differs: focus navigation on Apple TV, windows and menus on the Mac, the player view.
-AVPlayer everywhere; it cannot play DTS, TrueHD, ASS or PGS, so the server converts audio and sends
-WebVTT or a burned-in picture, unless a second engine (libmpv, LGPL, allowed when linked dynamically)
-is added later. One App Store record gives one purchase on all devices. Repo `apple`.
+- **Apple: yes, one app.** One SwiftUI multiplatform target for iPhone, iPad, Mac and Apple TV, with
+  a local Swift package for the API client and models. Per platform: focus navigation on Apple TV,
+  windows and menus on the Mac, the player view. AVPlayer everywhere; it cannot play DTS, TrueHD, ASS
+  or PGS, so the server converts audio and sends WebVTT or a burned-in picture (a second engine such as
+  libmpv, LGPL and linked dynamically, can come later). One App Store record covers all four.
+- **Android: one repository, two apps.** One Gradle project for phones and tablets, Google TV and
+  Android TV, Nvidia Shield and Fire TV on Fire OS: modules `core`, `player` (Media3), `mobile`
+  (Compose), `tv` (Compose for TV), with Play and Amazon flavours. Amazon's newest Fire TV sticks run
+  Vega OS, which runs no Android apps: they get their own React Native client.
+- **Web family: one repository for the TV packages.** The dedicated web app is the server's own app
+  (decided), built so its web part also ships on its own (`web-player.md`). The Chromecast receiver,
+  Samsung (Tizen) and LG (webOS) packages reuse that standalone build with a remote-control focus layer
+  and their own player wrapper.
+- **Windows and Xbox: one repository.** WinUI 3 for Windows now (decided); a UWP app for Xbox later,
+  sharing a .NET library.
+- **Roku:** its own repository, BrightScript and SceneGraph.
+- **PlayStation:** parked; Sony gives tools only to approved partners.
 
-**Android: one repo, two apps.** One Gradle project for phones and tablets, Google TV / Android TV,
-Nvidia Shield and Fire TV on Fire OS: modules `core` (API, models), `player` (Media3 ExoPlayer), `mobile`
-(Jetpack Compose) and `tv` (Compose for TV), with a Play and an Amazon build flavor. A single APK for both
-phone and TV is possible, but phone and TV screens share little; two apps from one repo is what most do.
-Repo `android`.
-Exception: Amazon's newest Fire TV sticks run Vega OS (Linux, React Native), which cannot run Android
-apps. They need their own React Native client **[Q14]**.
+## Repositories to create (when the owner says go)
 
-**Web family: one repo.** The dedicated web app, the Chromecast receiver, Samsung Tizen and LG webOS can
-all be one TypeScript code base with several builds. What differs: remote-control focus navigation, the
-player wrapper (hls.js, Samsung AVPlay, webOS video), packaging and store review. Whether the dedicated
-web app is the server's own app or a separate hosted one is **[Q11]**. Repo `web-tv` (name to settle).
+Private in the AlphaReign organisation; one folder under `~/work/alphareign/`, one agent each
+(`alphareign-<folder>`).
 
-**Windows and Xbox: one repo, one or two apps [Q13].** Xbox accepts only UWP apps (the Windows App SDK
-and WinUI 3 do not run there). Choice: one C# UWP app for both (one app, older UI framework), or WinUI 3
-for Windows plus a UWP app for Xbox, sharing a .NET library. Player: MediaPlayerElement; HEVC on PC needs
-Microsoft's HEVC extension. Repo `windows`.
+| Repository | Covers | Language and framework | Group |
+|---|---|---|---|
+| `apple` | iPhone, iPad, Mac, Apple TV | Swift 6, SwiftUI (one multiplatform target), AVKit | 1 (its release is 1.0.0) |
+| `windows` | Windows PC now; Xbox later | C#, .NET, WinUI 3 / Windows App SDK; UWP for Xbox later | 1 |
+| `android` | Phones, tablets, Google TV / Android TV, Nvidia Shield, Fire TV on Fire OS | Kotlin, Jetpack Compose, Compose for TV, Media3 | 2 |
+| `roku` | Roku players and Roku TVs | BrightScript, SceneGraph | 2 |
+| `web-tv` | Chromecast receiver, Samsung Tizen, LG webOS | TypeScript, React (the server's standalone web build), Cast receiver framework | 3 |
+| `firetv-vega` | Fire TV on Vega OS | React Native, TypeScript, Vega SDK | 3 |
 
-**Roku: its own repo.** BrightScript and SceneGraph; shares nothing but the contract. Plays HLS fMP4,
-H.264, HEVC, AV1 on newer models, passes AC-3, E-AC-3 and DTS to the receiver, WebVTT subtitles. Repo `roku`.
+## Where the server's look is defined
 
-**PlayStation: not open.** Sony gives tools only to approved partners under NDA; access is a business
-step, not a technical one. Plex has a PS5 app; Jellyfin has none **[Q14]**.
+A client matches these, not a picture of them:
 
-## Order
+- `web/src/index.css`: the theme (Tailwind 4 `@theme`), radius (0.625rem base, scaled sizes), the
+  font (Geist Variable), light and dark.
+- `web/src/color-schemes.css`: 26 colour schemes, each with light and dark values, as CSS variables in
+  OKLCH (background, foreground, card, primary, muted, accent, border, ring, sidebar, chart colours).
+  `web/src/lib/color-schemes.ts` lists them; the person's choice is saved on their account
+  (`/api/v1/auth/preferences`), so a client shows the same colours as the web app.
+- `web/src/components/ui/`: the components (shadcn, style "base-nova" on Base UI): button, card,
+  badge, sheet, sidebar, dropdown menu, switch, tooltip, avatar, skeleton. Icons: Lucide.
+- Dark is the default.
+- Phase 6 adds `docs/streaming/design-tokens.json`, made from these files by a small Rust tool, so a
+  Swift, Kotlin, C# or BrightScript client reads the same values instead of copying them.
 
-1. `apple` (iPhone, Mac, Apple TV: three of the owner's four devices in one app). Its release is 1.0.0.
-2. `windows` (the fourth device).
-3. `android` and `roku` (testers' devices).
-4. `web-tv` (Chromecast, Samsung, LG), Fire TV on Vega, Xbox, PlayStation if Sony allows.
+## Brief for every client agent
 
-Client work starts only once the contract is frozen (phase 6 in `README.md`). Each repo gets its own
-agent and is created private in the AlphaReign organisation at that time.
+- **Goal:** a native app that plays AlphaReign's titles as smoothly as the web player, looks like the
+  web app, and follows `docs/streaming/api.md` (contract draft 1; version 1 is frozen at 0.2.0).
+- **First version:** sign in (device token, phase 6 on the server; until then an API key in a debug
+  build), the watch-first home (Continue watching, Recently added, libraries), a title page,
+  play with resume, audio and subtitle choice, progress reports, the info view (method and reasons).
+- **Capability profile:** from what the platform says it decodes, not a fixed list (AVFoundation,
+  MediaCodecList, Windows media capabilities, Roku `CanDecodeVideo`/`CanDecodeAudio`).
+- **Test media:** never real films. `tools/bench` in the server repository makes test files
+  (`ar-bench media`) and starts a scratch server with them (`ar-bench alphareign-up`).
+- **Measure** first picture, seek time and stalls the same way as `tools/bench` does for the browser,
+  and report them.
+- **Rules:** the platform's native language and current UI framework; no AI or model named in code,
+  commits or files; plain, short English; commit in small steps; ask before anything outside the
+  repository.
+- **Ask, do not assume:** list questions for the owner before building what the brief leaves open
+  (store accounts, names, icons, minimum OS versions).
 
-## What the server must give the clients
+### `apple`
 
-- The contract (`api.md`), frozen and versioned.
-- Sign-in for native apps (a device token, or a code shown on the TV and confirmed on a phone) **[Q1]**.
-- Design tokens and the screen layouts as reference.
-- A test server with test media (generated, not real films) for each client's automated tests.
+One Xcode project, one SwiftUI multiplatform app target (iOS, iPadOS, macOS, tvOS) and a local Swift
+package `AlphaReignKit` (API client, models, the capability profile, image cache). AVPlayer with
+`AVPlayerViewController` (iOS, tvOS) and `AVPlayerView` (macOS). Audio tracks through
+`AVMediaSelectionGroup` (the master playlist's renditions). Picture in Picture, AirPlay, Now Playing
+info. Top Shelf on Apple TV later. Minimum OS versions are a question for the owner. Release 1.0.0.
+
+### `windows`
+
+WinUI 3 (Windows App SDK) app in C#, with a .NET class library for the API client and models that the
+later Xbox (UWP) app shares. `MediaPlayerElement` with `AdaptiveMediaSource` for HLS. HEVC on PC needs
+Microsoft's HEVC extension: the capability profile asks, and the server converts when it is missing.
+
+### `android`
+
+Gradle project: `core` (API, models, profile from MediaCodecList), `player` (Media3 ExoPlayer, HLS),
+`mobile` (Jetpack Compose, Material 3), `tv` (Compose for TV); flavours `play` and `amazon`. Leanback
+launcher entry for the TV app; 64-bit and 16 KB page support for Google TV.
+
+### `roku`
+
+SceneGraph app: a Video node playing the HLS URL; audio through `availableAudioTracks`; WebVTT
+subtitles. The profile from `roDeviceInfo` (`CanDecodeVideo`, `CanDecodeAudio`). Testers use Roku's
+beta channels.
+
+### `web-tv`
+
+Packages the server's standalone web build: a remote-control focus layer, Samsung AVPlay or HTML5
+video on Tizen, HTML5 video on webOS, and a Cast receiver (Cast receiver framework, HLS fMP4). The
+senders (the Cast button) live in each client app.
+
+### `firetv-vega`
+
+React Native app for Vega OS, sharing TypeScript API code with the web app where it can.

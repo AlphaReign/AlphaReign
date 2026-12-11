@@ -1,12 +1,38 @@
-# The transcoder, its interface, and sharing one machine
+# The engine, its interface, and sharing one machine
 
-## A new crate: `ar-stream`
+## The crate `ar-stream` (built)
 
-Owns sessions, the job manager, the segment cache and the engines. `ar-server` gets thin routes for
-`/api/v1/play` and `/stream`. File facts (streams, keyframe index) are read by `ar-import` after a scan
-or import and stored with the media file.
+| Module | What |
+|---|---|
+| `tools` | Finds ffmpeg and ffprobe: the Streaming setting, else beside the program, else the system's |
+| `caps` | Tests ffmpeg at start: version, a one-second real encode per encoder, filters; picks the hardware |
+| `facts` | Every stream of a file (codec, profile, level, size, bit depth, frame rate, colour, HDR and Dolby Vision, channels, language, flags) and its chapters, from ffprobe; stored in `media_facts` |
+| `keyframes` | The keyframe index from the file's own Matroska Cues or MP4 sample tables (milliseconds, a few kilobytes read); from packets when there is none |
+| `plan` | The decision per stream, the segment grid, the HLS playlists |
+| `fmp4` | Splits ffmpeg's fragmented MP4 into the init segment and timed fragments |
+| `session` | Sessions and renditions: runs ffmpeg, groups fragments into our segments, waits, throttles, seeks |
 
-## The engine interface
+`ar-server` has thin routes (`stream_routes.rs`); the media routes sit outside compression.
+
+## How a remux run works (built)
+
+1. ffmpeg copies one stream (`-c copy`, or converts audio to AAC) from the segment's keyframe on
+   (`-ss`), keeping the file's timestamps (`-copyts`, shifted 10 s forward with `-output_ts_offset` so
+   none is below zero), and writes fragmented MP4 with one fragment per keyframe to its stdout.
+2. We read the pipe, split it into the init segment and fragments, read each fragment's time from its
+   `tfdt`, and put it in the segment the grid says. ffmpeg never decides a cut.
+3. A finished segment is written to the session's folder and every request waiting for it is woken.
+4. Once the run is "Prepare ahead" (120 s) past the last request, we stop reading. ffmpeg blocks on
+   the full pipe and uses no processor until the viewer comes nearer. No signals, no timers.
+5. A request far from the running ffmpeg starts a new run there; the old run stops when it sees a newer
+   run number. What was made stays.
+
+A test (`crates/ar-stream/tests/real_ffmpeg.rs`) makes a file with B-frames and irregular keyframes,
+remuxes it from the start and from a seek, and checks that the segments after the seek hold the same
+frames as the full run and start exactly on their keyframes; and that the Rust index readers give the
+same keyframes as ffprobe's packet scan for MKV, MP4 with the index at the front, and at the end.
+
+## The engine interface (phase 2, around what is built)
 
 Everything outside the engine speaks in our own terms: a job description in, segments out. Nothing
 outside the engine builds an ffmpeg argument. A Rust engine can then take over one kind of job at a
@@ -52,7 +78,7 @@ Engines planned:
 | Engine | Jobs | When |
 |---|---|---|
 | `FfmpegEngine` | everything | 0.2.0 |
-| `RustRemux` | video copy and audio copy into fMP4, straight from the source file by byte ranges, no process | after 0.2.0, first piece of the Rust engine **[Q12]** |
+| `RustRemux` | video copy and audio copy into fMP4, straight from the source file by byte ranges, no process | right after 0.2.0, the first piece of the Rust engine |
 | `RustEngine` | decode, filter, encode with hardware APIs | long term |
 
 The remux path is the best first piece for Rust: no decoding, a seek costs nothing (each segment is cut
@@ -60,17 +86,15 @@ from the index), and it is the path most plays will take.
 
 ## ffmpeg as engine 1
 
-- One ffmpeg process per job, started with `tokio::process`, killed on drop (as `ar-import` already does).
-- Segments are learned the moment ffmpeg closes them: ffmpeg's segment muxer can write each finished
-  segment's name to a pipe we read (`-segment_list pipe:1`), not by polling the folder. The playlist the
-  client sees is ours, never ffmpeg's. (To be proven in phase 2: fMP4 output through the segment muxer.)
-- Exact cuts: keyframes are forced on the grid (`-force_key_frames` for software and VideoToolbox, a fixed
+- One ffmpeg process per run, started with `tokio::process`, killed when dropped.
+- Segments are cut by us from ffmpeg's fragmented MP4 on a pipe (above); the playlist the client sees
+  is ours, never ffmpeg's.
+- Transcode (phase 3): keyframes are forced on the grid (`-force_key_frames` for software and VideoToolbox, a fixed
   GOP for Quick Sync and NVENC), and a seek starts ffmpeg at the exact grid time with output timestamps
   offset to the source timeline, so segment `n` is the same whichever run made it. Jellyfin's seek
   stalls come from not doing this (`smoother.md`).
 - First segment short (1 s) where the grid allows; measured 260 ms against 530 to 740 ms for 4 s.
-- Pause and resume: SIGSTOP and SIGCONT on Linux and macOS; the job object or `NtSuspendProcess` on
-  Windows. Not keys on stdin, which needs a patched ffmpeg.
+- Pause and resume: by not reading ffmpeg's output (built). Works the same on every system.
 - Hardware: tested at start-up with a one-second encode per path (VideoToolbox, Quick Sync, VAAPI,
   NVENC, AMF). A path that fails the test is not offered. A job whose hardware fails mid-way is
   restarted in software at the same segment without the viewer seeing more than a short wait.
@@ -78,13 +102,13 @@ from the index), and it is the path most plays will take.
   else software, else (weak CPU, no working hardware) the decision offers the HDR original to clients
   that can show it, and a clear "this needs a stronger server" otherwise.
 
-### Which ffmpeg **[Q3]**
+### Which ffmpeg
 
-The ffmpeg on the Mac lacks libass and zimg; the Debian ffmpeg in the Docker image lacks the Intel
-media driver for Quick Sync. Recommended: the Docker image carries a known full build (jellyfin-ffmpeg is
-GPL-3 and packaged for Debian, with Quick Sync, VAAPI, NVENC, libass, zimg and libplacebo), and the plain
-programs look for ffmpeg next to themselves, then on PATH, and report in Health what is missing. Our own
-build later. Note: a build with x264 and x265 is GPL, which fits AlphaReign's GPL-3.
+Decided: the Docker image carries jellyfin-ffmpeg (GPL-3, with Quick Sync, VAAPI, NVENC, libass, zimg
+and libplacebo), and the example Docker file passes the graphics device. The plain programs use the
+ffmpeg set in Settings, else one beside the program, else the system's (built), and the Health page
+says what it lacks (built). Our own build later. A build with x264 and x265 is GPL, which fits
+AlphaReign's GPL-3. The Docker change is phase 3.
 
 ## Several streams on one machine
 
@@ -97,20 +121,19 @@ build later. Note: a build with x264 and x265 is GPL, which fits AlphaReign's GP
   of software); else refused with "server busy" and what is running. Never admitted to stall.
 - **Throttling** is always on and runs on the real play position from the progress reports and segment
   requests, not on timers: a job runs until it is 120 s ahead of the viewer, pauses, and resumes at 60 s
-  ahead (settings). Remuxes are throttled the same way, so a 1000x remux does not fill the disk.
+  ahead (settings). Built for remux by not reading the pipe. Remuxes are throttled the same way, so a 1000x remux does not fill the disk.
   Once every viewer is buffered, each job needs only 1x, so the budget is what limits real viewers.
 - **Priority.** A segment someone is waiting for beats read-ahead, read-ahead beats pre-warm, and all of
   them beat background work (conversion, keyframe indexing, probing). ffmpeg for playback runs at
   normal priority; conversion jobs drop to the background priority that `ar-work` already uses.
 - **Downloads.** On a NAS that downloads and streams at once, unpacking and disk writes compete with
-  segment reads. Playback reads come first; a setting can pause unpacking while someone is watching
-  **[Q7]**.
+  segment reads. Playback reads come first; on a server the budget calls weak, unpacking waits while someone watches; downloads go on.
 - **Limits** per user (streams at once, max quality, transcode allowed) and per server (max transcodes),
-  default "automatic" **[Q7]**.
+  default "automatic" from the measured budget; an admin can set numbers.
 
 ## Segment cache
 
-- Folder: `<data>/cache/stream/<file>-<plan>/` (a separate folder can be set, e.g. an SSD) **[Q9]**.
+- Folder: `<data>/cache/stream/` by default, 10 GB, both settings (built: per session, cleared at start and when a session ends; shared by plan with the cap is phase 2).
 - Keyed by file, plan (codec, size, bitrate, tone map, burned subtitle) and segment number, so two
   viewers of the same file and plan share segments, and seeking back is free.
 - Size cap (default 10 GB), least recently used out first; segments of a live session are kept

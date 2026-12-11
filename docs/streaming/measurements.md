@@ -126,9 +126,61 @@ UHD 600 with Quick Sync (hardware decode H.264, HEVC 8 and 10-bit, VP9; no AV1; 
 to be measured there later with permission: Quick Sync end to end is the only workable transcode path,
 AV1 sources will be slow, and a RAM disk for segments is not affordable.
 
+## 9. AlphaReign against Jellyfin in a browser (second run, 2026-12-11)
+
+`tools/bench` plays the same generated files with the same player (hls.js 1.7.5 in headless Chrome
+158, a new browser for each run) against AlphaReign (branch `streaming`, native on the Mac, port 8383)
+and Jellyfin 12.4 with jellyfin-ffmpeg 8.1.3 (Docker on the same Mac, port 8096). Files: 1080p H.264,
+6 Mb/s, keyframes 2 to 5 s apart, B-frames. "Remux" has AAC, "Dts" DTS 5.1 (both servers copy the
+video and convert the sound to AAC stereo), "Direct" is an MP4 both send as it is, "Long" is 20 minutes
+with AAC. The browser asks for H.264 and AAC stereo in MP4 from both, in each server's own terms.
+Each run: Play, 4 s of playing, then seeks to 90, 30, 150 and 60 s (600, 120, 1100 and 300 s on Long),
+3 s of playing after each. Timings are in the page (Play click to the first picture shown; seek to the
+first picture at the new place).
+
+Three-minute files, 5 runs each:
+
+| File | Server | First picture, median (range) | Seek to picture, median (worst) | Stalls |
+|---|---|---|---|---|
+| Remux | AlphaReign | 278 ms (271-395) | 15 ms (43) | 0 |
+| Remux | Jellyfin | 341 ms (308-475) | 12 ms (60) | 0 |
+| Dts | AlphaReign | 253 ms (226-276) | 16 ms (47) | 0 |
+| Dts | Jellyfin | 343 ms (315-351) | 11 ms (54) | 0 |
+| Direct | AlphaReign | 151 ms (134-275) | 13 ms (35) | 0 |
+| Direct | Jellyfin | 157 ms (149-310) | 19 ms (96) | 0 |
+
+Twenty-minute file, 3 runs each:
+
+| | AlphaReign | Jellyfin |
+|---|---|---|
+| First picture, median | 328 ms | 326 ms |
+| Seek to picture, median (worst) | 84 ms (115) | 58 ms (65) |
+| Written to disk after 4 s of playing | 158 MB | 927 MB (the whole film) |
+| Stalls | 0 | 0 |
+
+What this shows, and what it does not:
+
+- Remux starts 60 to 90 ms sooner on the three-minute files (about a quarter), the same on the long
+  one. Direct play is the same.
+- On this Mac Jellyfin remuxes a whole film in about a second (no throttling: it is off by default and
+  forced off since 2025), so its seeks are reads of finished files. Ours restart ffmpeg at the
+  keyframe when the place is not made yet: 84 ms against 58 ms. On a slower disk or CPU (the NAS),
+  Jellyfin cannot finish ahead and must restart too, which is where its seek stalls are reported; that
+  is the next comparison to make.
+- Jellyfin wrote the whole film (927 MB) for 4 s of watching; AlphaReign wrote what it had prepared
+  ahead (2 minutes plus what the player buffers). With ten viewers of 4K remuxes that is the difference
+  between filling the cache disk and not.
+- One notice remains on our side: hls.js steps over a 0.18 s gap at the very start of a remux. It costs
+  no stall; it is to be removed.
+- Fairness: Jellyfin runs in Docker, which reads the files through the virtual machine's file sharing;
+  AlphaReign runs natively. The difference is small for files read at hundreds of MB per second, but
+  the next runs put AlphaReign in Docker as well.
+
 ## Still to measure
 
-- The same tests on the NAS (only with the owner's permission), and in Docker on this Mac with a CPU limit.
-- Real films: grain, film cuts, long GOPs, Dolby Vision, PGS subtitles.
-- Click to first picture in a browser, not only first segment on disk.
-- Jellyfin on the same machine and sources, same tests (see `smoother.md`).
+- Transcodes (phase 3): first picture, seek, stalls, CPU, several at once; Jellyfin in software on the
+  same files.
+- The same runs on the NAS (only with the owner's permission), and in Docker on this Mac with a CPU
+  limit as a stand-in.
+- Seeks into a long film before it is prepared, on a disk slow enough to show the difference.
+- Real-world shaped files: Dolby Vision, PGS and ASS subtitles, several audio tracks.
