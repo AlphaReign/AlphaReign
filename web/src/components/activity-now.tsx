@@ -361,12 +361,9 @@ export function NowWorking({ jobs, loading }: { jobs: Job[]; loading: boolean })
   )
 }
 
-/** The number of downloads in progress, for the badge in the side bar. */
+/** The number of downloads in progress, for the badge in the side bar. From the summary: the
+ * whole list was fetched on every page only to be counted. */
 export function useActiveDownloadCount(enabled: boolean) {
-  const downloads = useQuery({
-    queryKey: ['downloads'],
-    queryFn: api.downloads,
-    enabled,
-  })
-  return downloads.data?.downloads.filter(isActive).length ?? 0
+  const summary = useQuery({ queryKey: ['downloads', 'summary'], queryFn: api.downloadsSummary, enabled })
+  return Object.values(summary.data?.summary.steps ?? {}).reduce((sum, n) => sum + (n ?? 0), 0)
 }
