@@ -4,6 +4,8 @@ FROM node:26-slim AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
+# The page is built for the server's version, which it reads from Cargo.toml.
+COPY Cargo.toml /src/Cargo.toml
 COPY web/ ./
 RUN npm run build
 

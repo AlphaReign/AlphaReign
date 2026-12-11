@@ -6,8 +6,10 @@ import { defineConfig } from 'vite'
 
 // The version the page is built for: the server's, from its Cargo.toml. A page of another version
 // reloads itself, or asks to, when the server it talks to was updated.
-const cargo = fs.readFileSync(path.resolve(import.meta.dirname, '../Cargo.toml'), 'utf8')
-const version = /^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1] ?? 'unknown'
+// AR_VERSION wins; without either the page does not compare versions ("unknown").
+const cargoFile = path.resolve(import.meta.dirname, '../Cargo.toml')
+const cargo = fs.existsSync(cargoFile) ? fs.readFileSync(cargoFile, 'utf8') : ''
+const version = process.env.AR_VERSION || (/^version\s*=\s*"([^"]+)"/m.exec(cargo)?.[1] ?? 'unknown')
 
 // The dev server proxies API calls to a locally running AlphaReign binary.
 export default defineConfig({
