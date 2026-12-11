@@ -235,7 +235,11 @@ function TitleRetention({ title, isAdmin, request }: { title: TitleDetail; isAdm
   )
 }
 
-/** The library a title is in. An admin can move it, with its files, to another library that holds its kind. */
+/**
+ * The library a title is in. An admin can move it, with its files, to another library that holds its
+ * kind. Shown on the page itself, not inside the title's settings, so it is there however the page
+ * was reached: from a list, a bookmark or a new tab.
+ */
 function TitleLibrary({ title }: { title: TitleDetail }) {
   const queryClient = useQueryClient()
   const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, staleTime: 60_000 })
@@ -256,11 +260,11 @@ function TitleLibrary({ title }: { title: TitleDetail }) {
     },
     onError: (error) => toast.error(error.message),
   })
-  if (!current || others.length === 0) return null
+  if (!libraries.data || others.length === 0) return null
   return (
     <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-border/60 p-4">
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium">Library: {current.name}</p>
+        <p className="text-sm font-medium">Library: {current?.name ?? 'none yet'}</p>
         <p className="text-xs text-muted-foreground">
           Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s quality, preferences and choice
           to keep files.
@@ -303,6 +307,7 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
   })
   return (
     <div className="mt-8 grid gap-3">
+      {isAdmin && <TitleLibrary title={title} />}
       <div>
         <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
           <SlidersHorizontalIcon /> Settings for this title{count > 0 ? ` (${count})` : ''}
@@ -337,7 +342,6 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
               />
             </div>
           )}
-          {isAdmin && <TitleLibrary title={title} />}
           {title.kind !== 'artist' && <TitleRetention title={title} isAdmin={isAdmin} request={request} />}
           {isAdmin && <TitlePreferences title={title} />}
         </>
