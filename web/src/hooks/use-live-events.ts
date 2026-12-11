@@ -1,7 +1,7 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import type { Download } from '@/lib/api'
-import { NEW_VERSION_EVENT, isOtherVersion } from '../lib/version.ts'
+import { NEW_VERSION_EVENT, SERVER_VERSION_KEY, isOtherVersion } from '../lib/version.ts'
 
 // Keeps cached data fresh: the server sends one message per change and the
 // matching queries are refetched. The browser reconnects by itself.
@@ -51,6 +51,8 @@ function handle(queryClient: QueryClient, data: string) {
     // of view reloads itself, one in view asks to.
     if (event.type === 'hello') {
       const version = event.data?.version
+      // Kept for the left menu, which shows the version that is running, not the one the page was built for.
+      if (typeof version === 'string') queryClient.setQueryData(SERVER_VERSION_KEY, version)
       if (isOtherVersion(version, __AR_VERSION__)) {
         if (document.visibilityState === 'hidden') window.location.reload()
         else window.dispatchEvent(new CustomEvent(NEW_VERSION_EVENT, { detail: version }))
