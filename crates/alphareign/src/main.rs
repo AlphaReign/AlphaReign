@@ -948,8 +948,9 @@ impl JobHandler for RefreshSeries {
                 }
             }
         }
-        // Series that AniDB alone knows are read from AniDB again, a few at each run.
-        if self.anidb.is_configured() {
+        // Series that AniDB alone knows are read from AniDB again, a few at each run. That goes
+        // with adding titles from AniDB, not with hashing files.
+        if self.anidb.why_no_titles().is_none() {
             for (title_id, aid) in self.catalog.anidb_series_due().map_err(|e| e.to_string())? {
                 match ar_sources::anidb_series::refresh(&self.catalog, &self.anidb, title_id, aid).await {
                     Ok(added) => {

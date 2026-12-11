@@ -880,6 +880,9 @@ export const api = {
   searchAnidb: (q: string) => request<{ results: AnidbResult[] }>('GET', `/anidb/search?q=${encodeURIComponent(q)}`),
   /** Add an anime found at AniDB; it is read in the background. */
   addAnidb: (aid: number, body: { libraryId?: number; request: boolean }) => request<{ jobId: number; library: string }>('POST', `/anidb/${aid}/add`, body),
+  /** How the add of an anime from AniDB went. */
+  anidbAdded: (job: number) =>
+    request<{ state: 'adding' } | { state: 'added'; titleId: number } | { state: 'failed'; reason: string }>('GET', `/anidb/added/${job}`),
   genres: (kind: MediaKind) => request<{ genres: { id: number; name: string }[] }>('GET', `/genres?kind=${kind}`),
   notices: () => request<{ notices: Notice[]; unread: number }>('GET', '/notices'),
   readNotices: () => request<{ ok: boolean }>('POST', '/notices/read'),

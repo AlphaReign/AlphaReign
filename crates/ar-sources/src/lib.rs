@@ -276,12 +276,12 @@ impl Sources {
                 "it is known by its AniDB id alone ({aid}), and only an anime library takes such a title"
             ));
         }
-        let anidb = self.anidb.as_ref().filter(|anidb| anidb.is_configured()).ok_or_else(|| {
-            format!(
-                "it is known by its AniDB id alone ({aid}) and TVDB does not have it. Fill in AniDB under Settings, \
-                 Anime, and import again: AlphaReign then reads it from AniDB"
-            )
-        })?;
+        let Some(anidb) = self.anidb.as_ref() else {
+            return Err(format!("it is known by its AniDB id alone ({aid}), and AniDB is not set up"));
+        };
+        if let Some(why) = anidb.why_no_titles() {
+            return Err(format!("it is known by its AniDB id alone ({aid}), and it cannot be read from AniDB: {why}"));
+        }
         let series = anidb_series::fetch(anidb, aid)
             .await
             .map_err(|e| format!("AniDB could not be asked about anime {aid}: {e}"))?
@@ -302,20 +302,27 @@ impl Sources {
         }
         let mut one = [AppTitle { series: true, anime: true, anidb: Some(aid), ..Default::default() }];
         self.tie_anidb_to_tvdb(&mut one).await;
-        if let Some(tvdb) = one[0].tvdb {
-            let ids = Ids { series: true, tmdb: None, tvdb: Some(tvdb), imdb: None };
-            if let Ok(found) = self.title_for(&ids, library.id).await {
-                self.db
-                    .write()
-                    .execute(
-                        "INSERT OR IGNORE INTO external_id (title_id, source, value) VALUES (?1, 'anidb', ?2)",
-                        params![found.0, aid.to_string()],
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(found);
+        // Why the TVDB way did not give the title, said if AniDB cannot give it either.
+        let tvdb_why = match one[0].tvdb {
+            None => format!("the anime list ties AniDB anime {aid} to no TVDB series"),
+            Some(tvdb) => {
+                let ids = Ids { series: true, tmdb: None, tvdb: Some(tvdb), imdb: None };
+                match self.title_for(&ids, library.id).await {
+                    Ok(found) => {
+                        self.db
+                            .write()
+                            .execute(
+                                "INSERT OR IGNORE INTO external_id (title_id, source, value) VALUES (?1, 'anidb', ?2)",
+                                params![found.0, aid.to_string()],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        return Ok(found);
+                    }
+                    Err(why) => format!("TVDB series {tvdb} could not be added through TMDB: {why}"),
+                }
             }
-        }
-        self.anidb_title(aid, &library).await
+        };
+        self.anidb_title(aid, &library).await.map_err(|why| format!("{tvdb_why}; {why}"))
     }
 
     /// Use this list and fetch none. For tests.

@@ -11,7 +11,10 @@ use crate::auth::User;
 use crate::error::{ApiError, ApiResult};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/anidb/search", get(search)).route("/anidb/{aid}/add", post(add))
+    Router::new()
+        .route("/anidb/search", get(search))
+        .route("/anidb/{aid}/add", post(add))
+        .route("/anidb/added/{job}", get(added))
 }
 
 #[derive(Deserialize)]
@@ -76,10 +79,34 @@ async fn add(
     if library.kind != "anime" {
         return Err(ApiError::bad_request(format!("{} is not an anime library.", library.name)));
     }
+    // Said now, not after a job that could only fail.
+    if let Some(why) = state.anidb.why_no_titles() {
+        return Err(ApiError::bad_request(format!("Anime cannot be added from AniDB: {why}.")));
+    }
     let job = state.jobs.enqueue(
         ar_sources::JOB_ADD_ANIME,
         json!({"aid": aid, "libraryId": library.id, "userId": user.id, "request": body.request}),
         10,
     )?;
     Ok(Json(json!({"jobId": job, "library": library.name})))
+}
+
+/// How an add from AniDB went: still running, added (with the title), or not added and why.
+async fn added(State(state): State<AppState>, _user: User, Path(job): Path<i64>) -> ApiResult<Json<Value>> {
+    let Some(ar_jobs::JobOutcome { kind, state: job_state, result, error }) = state.jobs.get(job)? else {
+        return Err(ApiError::not_found("That add was not found."));
+    };
+    if kind != ar_sources::JOB_ADD_ANIME {
+        return Err(ApiError::not_found("That add was not found."));
+    }
+    Ok(Json(match job_state.as_str() {
+        "queued" | "running" => json!({"state": "adding"}),
+        "done" => match result.as_ref().and_then(|r| r["titleId"].as_i64()) {
+            Some(title_id) => json!({"state": "added", "titleId": title_id}),
+            None => {
+                json!({"state": "failed", "reason": result.as_ref().and_then(|r| r["reason"].as_str()).unwrap_or("it was not added")})
+            }
+        },
+        _ => json!({"state": "failed", "reason": error.unwrap_or_else(|| "the add stopped".into())}),
+    }))
 }

@@ -471,7 +471,16 @@ async fn list_folders(_admin: Admin, Query(query): Query<FolderQuery>) -> ApiRes
 /// Sign in to AniDB with what is saved in the settings.
 async fn test_anidb(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     match state.anidb.test().await {
-        Ok(message) => Ok(Json(json!({"ok": true, "message": message}))),
+        Ok(message) => {
+            // Which of the two uses of AniDB are on.
+            let on_off = |on: bool| if on { "on" } else { "off" };
+            let switches = format!(
+                " Adding titles from AniDB is {}; hashing anime files is {}.",
+                on_off(state.settings.get_bool("anidb.add_titles")),
+                on_off(state.settings.get_bool("anidb.enabled"))
+            );
+            Ok(Json(json!({"ok": true, "message": format!("{message}{switches}")})))
+        }
         Err(error) => {
             let mut message = error.to_string();
             if let Some(first) = message.get_mut(..1) {

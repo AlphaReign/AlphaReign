@@ -608,3 +608,45 @@ async fn a_series_that_anidb_alone_knows_is_in_the_catalogue_and_can_be_requeste
     assert_eq!(w.catalog.refresh_series(id).await.unwrap(), 0);
     assert!(w.catalog.anidb_series_due().unwrap().is_empty());
 }
+
+/// A fake AniDB that answers every packet with "out of service".
+async fn closed_anidb() -> String {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 4096];
+        while let Ok((read, from)) = socket.recv_from(&mut buffer).await {
+            let packet = String::from_utf8_lossy(&buffer[..read]).into_owned();
+            let tag = packet.split("tag=").nth(1).unwrap_or_default().to_string();
+            socket.send_to(format!("{tag} 601 ANIDB OUT OF SERVICE - TRY AGAIN LATER").as_bytes(), from).await.unwrap();
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn adding_an_anime_from_anidb_names_the_real_reason_and_needs_no_hashing() {
+    let w = world().await;
+    let settings = Settings::load(w.db.clone()).unwrap();
+    let anidb = ar_anidb::AniDb::with_server(settings.clone(), &closed_anidb().await);
+    let sources = w.sources.clone().with_anime_list(ar_anidb::mapping::AnimeList::parse("")).with_anidb(anidb);
+
+    // No account: the refusal says so, and says why the TVDB way gave nothing.
+    let why = sources.add_anime(9001, w.anime).await.unwrap_err();
+    assert!(why.contains("ties AniDB anime 9001 to no TVDB series"), "{why}");
+    assert!(why.contains("user name, password and client name"), "{why}");
+    assert!(!why.contains("import again"), "{why}");
+
+    // An account, hashing off and adding titles on: AniDB itself is asked.
+    for (key, value) in [("anidb.username", "someone"), ("anidb.password", "secret"), ("anidb.client", "testclient")] {
+        settings.set(key, json!(value)).unwrap();
+    }
+    settings.set("anidb.enabled", json!(false)).unwrap();
+    let why = sources.add_anime(9001, w.anime).await.unwrap_err();
+    assert!(why.contains("AniDB could not be asked about anime 9001"), "{why}");
+
+    // Adding titles off: the refusal names that switch.
+    settings.set("anidb.add_titles", json!(false)).unwrap();
+    let why = sources.add_anime(9001, w.anime).await.unwrap_err();
+    assert!(why.contains("Add and update titles from AniDB"), "{why}");
+}
