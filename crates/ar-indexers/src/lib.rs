@@ -2104,17 +2104,37 @@ impl Indexers {
     pub fn tie_pack(&self, download_id: i64, item_id: i64, release_title: &str) -> IndexerResult<usize> {
         let Some(info) = self.season_info(item_id)? else { return Ok(0) };
         let release_title = release_title.split('|').next().unwrap_or(release_title);
+        // A name of the series that stands for a later season ("Made Up Show II S01") is that season.
+        let title = self.catalog.title(info.title_id)?;
+        let mut names = vec![title.name.as_str()];
+        names.extend(title.original_name.as_deref());
+        names.extend(title.aliases.iter().map(String::as_str));
+        let series = ar_parser::parse_episode(release_title)
+            .map(|p| p.release.title)
+            .or_else(|| ar_parser::parse_anime(release_title).map(|p| p.title))
+            .unwrap_or_default();
+        let named = ar_parser::season_named(&series, &names).map(i64::from);
+        let in_season = |own: i64| match named {
+            Some(named) if own <= 1 => named,
+            _ => own,
+        };
         // What the pack holds, in the numbering releases use: (season, episode, count from the first).
         let holds: Box<dyn Fn(i64, i64, Option<i64>) -> bool> =
             if let Some((seasons, _)) = decision::pack_seasons(release_title) {
+                let seasons = match seasons {
+                    decision::PackSeasons::One(own) => decision::PackSeasons::One(in_season(own)),
+                    other => other,
+                };
                 Box::new(move |season, _, _| seasons.holds(season))
             } else if let Some(parsed) = ar_parser::parse_episode(release_title).filter(|p| p.episodes.len() > 1) {
+                let own = in_season(i64::from(parsed.season));
                 Box::new(move |season, episode, _| {
-                    season == i64::from(parsed.season) && parsed.episodes.iter().any(|e| i64::from(*e) == episode)
+                    season == own && parsed.episodes.iter().any(|e| i64::from(*e) == episode)
                 })
             } else if let Some(parsed) = ar_parser::parse_anime(release_title).filter(|p| p.episodes.len() > 1) {
-                Box::new(move |season, episode, absolute| match parsed.season {
-                    Some(own) => season == i64::from(own) && parsed.episodes.iter().any(|e| i64::from(*e) == episode),
+                let own = parsed.season.map(i64::from).map(in_season).or(named);
+                Box::new(move |season, episode, absolute| match own {
+                    Some(own) => season == own && parsed.episodes.iter().any(|e| i64::from(*e) == episode),
                     None => absolute.is_some_and(|n| parsed.episodes.iter().any(|e| i64::from(*e) == n)),
                 })
             } else {

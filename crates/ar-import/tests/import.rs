@@ -897,3 +897,47 @@ async fn a_file_of_unknown_quality_is_read_and_replaced_by_a_pack_only_when_that
             .unwrap();
     assert_eq!(deleted_files, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_named_after_a_later_season_goes_to_that_season() {
+    let w = world("Heat", "[Group] Made Up Show II S01 (BD 1080p)");
+    let library = w.catalog.create_library("Anime", "anime", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Made Up Show', year = 2015, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO title_alias (title_id, name) VALUES (1, 'Made Up Show II')", []).unwrap();
+        // The download is for season 2 episode 1; season 1 episodes 1 and 2 are wanted too.
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = 2, episode_number = 1, absolute_number = 3 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for (season, episode, absolute) in [(2, 2, 4), (1, 1, 1), (1, 2, 2)] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, absolute_number, state, state_changed_at)
+                 VALUES (1, 'episode', ?1, ?2, ?3, 'wanted', ?4)",
+                params![season, episode, absolute, now()],
+            )
+            .unwrap();
+        }
+    }
+    for number in 1..=2 {
+        file(&w.folder.join(format!("[Group] Made Up Show II - 0{number} (BD 1080p).mkv")), 40 * MB);
+    }
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let state = |season: i64, episode: i64| -> String {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM item WHERE title_id = 1 AND season_number = ?1 AND episode_number = ?2",
+                [season, episode],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!([state(2, 1), state(2, 2), state(1, 1), state(1, 2)], ["on_disk", "on_disk", "wanted", "wanted"]);
+}

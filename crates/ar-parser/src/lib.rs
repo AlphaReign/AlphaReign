@@ -365,6 +365,34 @@ fn episode_beside_season(name: &str, start: usize, end: usize, grouped: bool) ->
     Some((episode, start))
 }
 
+// A season marker at the end of a series name: "Title IV", "Title 3", "Title 2nd Season",
+// "Title Season 2", "Title S2". "Part 2" is left out: it is often the second half of one season.
+static NAME_SEASON: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^(?P<base>.+?)[\s._:-]+(?:(?P<roman>II|III|IV|V|VI|VII|VIII|IX|X)|(?P<digit>[2-9])|(?P<nth>\d{1,2})(?:st|nd|rd|th)[\s._]+Season|Season[\s._]+(?P<word>\d{1,2})|S(?P<s>\d{1,2}))$",
+    )
+});
+
+/// The season a release's series name stands for, when it is one of the series' names with a
+/// season marker at its end: "Made Up Show IV" is season 4 when "Made Up Show" is a name of the
+/// series. Anime is often posted under such a name with its episodes counted inside that season
+/// ("Made Up Show IV - 12" is season 4 episode 12). `None` when the name carries no marker, or
+/// what comes before the marker is not a name of the series.
+pub fn season_named(series: &str, known: &[&str]) -> Option<u32> {
+    let c = NAME_SEASON.captures(series.trim())?;
+    let base = normalize_title(&c["base"]);
+    if base.is_empty() || !known.iter().any(|name| normalize_title(name) == base) {
+        return None;
+    }
+    if let Some(roman) = c.name("roman") {
+        return ["ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"]
+            .iter()
+            .position(|r| roman.as_str().eq_ignore_ascii_case(r))
+            .map(|index| index as u32 + 2);
+    }
+    ["digit", "nth", "word", "s"].iter().find_map(|key| c.name(key)).and_then(|m| m.as_str().parse().ok())
+}
+
 /// Parse an episode or season release name. Returns `None` when it names no season.
 pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
     let name = EXTENSION.replace(name.trim(), "");
@@ -730,5 +758,20 @@ mod tests {
         ] {
             assert!(read(name).2, "{name} must stay a whole season");
         }
+    }
+
+    #[test]
+    fn a_series_name_with_a_season_marker_stands_for_that_season() {
+        let names = ["Made Up Show", "Made Up Show II", "Made Up Show III", "Made Up Show IV"];
+        assert_eq!(season_named("Made Up Show IV", &names), Some(4));
+        assert_eq!(season_named("Made Up Show II", &names), Some(2));
+        assert_eq!(season_named("Made Up Show 3", &names), Some(3));
+        assert_eq!(season_named("Made Up Show 2nd Season", &names), Some(2));
+        assert_eq!(season_named("Made Up Show Season 3", &names), Some(3));
+        assert_eq!(season_named("Made Up Show", &names), None);
+        // What comes before the marker must be a name of the series.
+        assert_eq!(season_named("Other Show IV", &names), None);
+        // A number that is part of the name is no season.
+        assert_eq!(season_named("Made Up Show 100", &["Made Up Show 100"]), None);
     }
 }

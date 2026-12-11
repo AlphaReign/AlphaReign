@@ -243,10 +243,23 @@ impl Importer {
                 // only when it is better.
                 self.fill_unknown_qualities(Some(title_id), 1000).await?;
                 let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
+                // A name of the series that stands for a later season ("Made Up Show II S01") is that season.
+                let mut names = vec![title.name.clone()];
+                names.extend(title.original_name.clone());
+                names.extend(title.aliases.iter().cloned());
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let series = parsed_episode.as_ref().map(|p| p.release.title.clone()).unwrap_or_default();
+                let pack_seasons = match (pack_seasons, ar_parser::season_named(&series, &name_refs)) {
+                    (Some(ar_parser::PackSeasons::One(own)), Some(named)) if own <= 1 => {
+                        Some(ar_parser::PackSeasons::One(i64::from(named)))
+                    }
+                    (seasons, _) => seasons,
+                };
                 let pack = PackPlan {
                     own_item: item_id,
                     download_id,
                     seasons: pack_seasons,
+                    names: names.clone(),
                     anime,
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
@@ -523,6 +536,17 @@ impl Importer {
             let Some(name) = video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // A file in a pack names its episode: by season and number, or the anime way.
             let Some(named) = episodes_named(&name, pack.anime) else { continue };
+            // "Made Up Show IV - 12.mkv" is episode 12 of season 4.
+            let series = ar_parser::parse_episode(&name)
+                .map(|p| p.release.title)
+                .or_else(|| ar_parser::parse_anime(&name).map(|p| p.title))
+                .unwrap_or_default();
+            let names: Vec<&str> = pack.names.iter().map(String::as_str).collect();
+            let named = match (named, ar_parser::season_named(&series, &names).map(i64::from)) {
+                (Named::InSeason(own, numbers), Some(season)) if own <= 1 => Named::InSeason(season, numbers),
+                (Named::FromFirst(numbers), Some(season)) => Named::InSeason(season, numbers),
+                (named, _) => named,
+            };
             // A file of a season the pack does not hold is not taken.
             if let (Named::InSeason(season, _), Some(seasons)) = (&named, pack.seasons)
                 && !seasons.holds(*season)
@@ -1517,6 +1541,8 @@ struct PackPlan<'a> {
     download_id: i64,
     /// The seasons it holds, as releases number them. `None` when its name does not say.
     seasons: Option<ar_parser::PackSeasons>,
+    /// The names of the series, to read a later season from a file's name ("Made Up Show IV - 12").
+    names: Vec<String>,
     anime: bool,
     /// Its quality, and the profile's qualities best first.
     quality: Option<&'a str>,

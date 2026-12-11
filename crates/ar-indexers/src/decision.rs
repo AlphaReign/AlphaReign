@@ -299,6 +299,12 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
     if !matches_name {
         return reject(format!("The name “{}” is a different series", release.title));
     }
+    // "Made Up Show II S01E05": a name of the series that stands for a later season counts as
+    // that season, and its "S01" is the first of that name.
+    let release_season: u32 = match ar_parser::season_named(&release.title, wanted.names) {
+        Some(named) if parsed.season <= 1 => named,
+        _ => parsed.season,
+    };
     // A release named by its day is the episode that aired on that day.
     let by_day = match (&parsed.air_date, wanted.air_date) {
         (Some(day), Some(aired)) if day == aired => true,
@@ -315,25 +321,25 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
         // releases do: such a pack cannot be placed by TMDB's numbering. A release of several
         // episodes that names it holds it too.
         let in_shown =
-            i64::from(parsed.season) == season && (names(episode) || (parsed.full_season && wanted.alt.is_none()));
+            i64::from(release_season) == season && (names(episode) || (parsed.full_season && wanted.alt.is_none()));
         // A release numbered as TMDB numbers it is the episode too. A whole season of TMDB's is
         // not, when releases count the seasons another way: their season 1 is not TMDB's.
         let in_own = wanted.alt.is_some()
-            && i64::from(parsed.season) == wanted.season
+            && i64::from(release_season) == wanted.season
             && !parsed.full_season
             && names(wanted.episode);
         if !in_shown && !in_own {
             let numbers = parsed.episodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" and ");
-            return reject(if i64::from(parsed.season) == season && !parsed.full_season {
+            return reject(if i64::from(release_season) == season && !parsed.full_season {
                 format!("It is episode {numbers}, not episode {episode} of season {season}")
-            } else if parsed.full_season && i64::from(parsed.season) == season {
+            } else if parsed.full_season && i64::from(release_season) == season {
                 format!(
                     "It is all of season {season}; a whole season is not taken for a series that TMDB counts in other seasons"
                 )
             } else if parsed.full_season {
-                format!("It is all of season {}, not season {season} episode {episode}", parsed.season)
+                format!("It is all of season {}, not season {season} episode {episode}", release_season)
             } else {
-                format!("It is season {} episode {numbers}, not season {season} episode {episode}", parsed.season)
+                format!("It is season {} episode {numbers}, not season {season} episode {episode}", release_season)
             });
         }
     }
@@ -405,6 +411,11 @@ pub fn evaluate_season(release_title: &str, size_bytes: i64, wanted: &WantedSeas
     };
     let Some(release) = parse_episode(release_title).map(|p| p.release).or_else(|| parse_movie(release_title)) else {
         return reject(None, "The release name could not be read".into());
+    };
+    // "Made Up Show II S01": a name of the series that stands for a later season is that season.
+    let seasons = match (seasons, ar_parser::season_named(&release.title, wanted.names)) {
+        (PackSeasons::One(own), Some(named)) if own <= 1 => PackSeasons::One(i64::from(named)),
+        (seasons, _) => seasons,
     };
     // For a pack of several seasons or the whole series, the name is what comes before that.
     let name = release_title[..at].trim_matches(|c: char| !c.is_alphanumeric());
@@ -502,7 +513,13 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
     }
     let (shown_season, shown_episode) = wanted.shown();
     let numbers = parsed.episodes.iter().map(u32::to_string).collect::<Vec<_>>().join(" and ");
-    let number = match parsed.season {
+    // "Made Up Show IV - 12": a name of the series that stands for a later season counts as that
+    // season, with the episode counted inside it.
+    let season = match ar_parser::season_named(&parsed.title, wanted.names) {
+        Some(named) if parsed.season.is_none_or(|own| own <= 1) => Some(named),
+        _ => parsed.season,
+    };
+    let number = match season {
         // "Title S2 - 05": the number counts inside that season, in the numbering releases use
         // (the other ordering of the series when it has one), or in TMDB's own.
         Some(season) => match wanted.alt {
@@ -519,7 +536,7 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
     };
     if !parsed.episodes.iter().any(|e| i64::from(*e) == number) {
         // Said in the numbering the title page shows, with the count when that is what was read.
-        return reject(match parsed.season {
+        return reject(match season {
             Some(season) => {
                 format!("It is season {season} episode {numbers}, not season {shown_season} episode {shown_episode}")
             }
@@ -1081,5 +1098,51 @@ mod tests {
             let why = evaluate_episode(name, 11 * GB, &episode).rejected.unwrap_or_default();
             assert!(why.contains("taken only for several seasons"), "{name}: {why}");
         }
+    }
+
+    #[test]
+    fn a_name_of_the_series_with_a_later_season_in_it_is_that_season() {
+        let q = profile();
+        let names = ["Made Up Show", "Made Up Show II", "Made Up Show III", "Made Up Show IV"];
+        let episode = |season: i64, episode: i64, absolute: i64| WantedEpisode {
+            names: &names,
+            year: Some(2015),
+            qualities: &q,
+            season,
+            episode,
+            runtime_minutes: Some(24),
+            absolute: Some(absolute),
+            alt: None,
+            air_date: None,
+        };
+        let why = |name: &str, wanted: &WantedEpisode| evaluate_episode(name, GB, wanted).rejected.unwrap_or_default();
+        let later = "[Group] Made Up Show IV - 12 [WEB 1080p]";
+        assert!(why(later, &episode(1, 12, 12)).contains("season 4"), "{}", why(later, &episode(1, 12, 12)));
+        assert_eq!(why(later, &episode(4, 12, 51)), "");
+        assert_eq!(why("[Group] Made Up Show - 12 [WEB 1080p]", &episode(1, 12, 12)), "");
+        assert_eq!(why("[Group] Made Up Show 3 - 05 [WEB 1080p]", &episode(3, 5, 31)), "");
+        assert!(why("[Group] Made Up Show 3 - 05 [WEB 1080p]", &episode(1, 5, 5)).contains("season 3"));
+        // "S01" after a later season's name is the first of that name.
+        assert!(why("Made.Up.Show.II.S01E03.1080p.WEB-DL.x264-GRP", &episode(1, 3, 3)).contains("season 2"));
+        assert_eq!(why("Made.Up.Show.II.S01E03.1080p.WEB-DL.x264-GRP", &episode(2, 3, 16)), "");
+
+        // As a season pack.
+        let pack = "[Group] Made Up Show II S01 (BD 1080p)";
+        let as_season = |season: i64| {
+            let wanted = WantedSeason {
+                names: &names,
+                year: Some(2015),
+                qualities: &q,
+                season,
+                episodes: 13,
+                series_episodes: 52,
+                seasons_wanted: 1,
+                runtime_minutes: Some(24),
+                max_episode_bytes: 0,
+            };
+            evaluate_season(pack, 20 * GB, &wanted).rejected.unwrap_or_default()
+        };
+        assert!(as_season(1).starts_with("It is all of season 2"), "{}", as_season(1));
+        assert_eq!(as_season(2), "");
     }
 }
