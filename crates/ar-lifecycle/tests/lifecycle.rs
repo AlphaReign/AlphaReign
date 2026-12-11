@@ -1069,3 +1069,48 @@ fn a_search_a_person_asked_for_goes_before_the_ones_the_regular_look_starts() {
     w.lifecycle.top_up_all(None).unwrap();
     assert_eq!(priorities(&w), [10]);
 }
+
+#[test]
+fn an_episode_left_downloading_with_nothing_on_its_way_is_searched_for_again() {
+    let w = world(false);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "keep");
+    let (title, episodes) = w.series("Made Up Show", library, 4, "Ended");
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    let set = |item: i64, sql: &str, value: Option<i64>| {
+        w.db.write().execute(sql, ar_db::rusqlite::params![value, item]).unwrap();
+    };
+    // Episode 1: its pack was imported long ago and did not bring it.
+    let pack = download_of(&w, episodes[3], "imported");
+    w.db.write().execute("UPDATE download SET finished_at = 1 WHERE id = ?1", [pack]).unwrap();
+    // Episode 2: its pack is still downloading.
+    let running = download_of(&w, episodes[3], "downloading");
+    // Episode 3: a download of its own is queued.
+    download_of(&w, episodes[2], "queued");
+    for (item, waits) in [(episodes[0], Some(pack)), (episodes[1], Some(running)), (episodes[2], None)] {
+        w.db.write().execute("UPDATE item SET state = 'downloading' WHERE id = ?1", [item]).unwrap();
+        set(item, "UPDATE item SET pack_download_id = ?1 WHERE id = ?2", waits);
+    }
+    w.db.write().execute("DELETE FROM job", []).unwrap();
+
+    let report = w.lifecycle.sweep().unwrap();
+    assert_eq!(report.stranded, 1);
+    assert_eq!(w.states(&episodes[..3]), ["wanted", "downloading", "downloading"]);
+    let waits: Option<i64> =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT pack_download_id FROM item WHERE id = ?1", [episodes[0]], |r| r.get(0))
+            .unwrap();
+    assert_eq!(waits, None);
+    let searched: i64 = w
+        .db
+        .read()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM job WHERE kind = ?1 AND state = 'queued' AND json_extract(payload, '$.itemId') = ?2",
+            ar_db::rusqlite::params![ar_lifecycle::JOB_SEARCH_ITEM, episodes[0]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(searched, 1);
+}
