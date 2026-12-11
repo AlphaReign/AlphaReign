@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import type { Download } from '@/lib/api'
 
@@ -21,30 +21,85 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   resync: [['jobs'], ['settings'], ['system-status'], ['titles'], ['title'], ['home'], ['requests'], ['libraries']],
 }
 
+function handle(queryClient: QueryClient, data: string) {
+  try {
+    const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number } }
+    // Progress arrives every second: update the cached row instead of asking the server again.
+    if (event.type === 'downloads' && event.data?.doneBytes !== undefined) {
+      const { id, doneBytes, speed } = event.data
+      queryClient.setQueryData<{ downloads: Download[] }>(
+        ['downloads'],
+        (old) => old && { downloads: old.downloads.map((d) => (d.id === id ? { ...d, doneBytes, speed: speed ?? null } : d)) },
+      )
+      return
+    }
+    for (const queryKey of QUERIES_BY_EVENT[event.type] ?? []) {
+      void queryClient.invalidateQueries({ queryKey })
+    }
+  } catch {
+    // A message that is not JSON carries nothing we can use.
+  }
+}
+
+/** What was missed while the tab had no stream is fetched again. */
+function resync(queryClient: QueryClient) {
+  for (const queryKey of QUERIES_BY_EVENT.resync) void queryClient.invalidateQueries({ queryKey })
+}
+
+/**
+ * One event stream for all tabs, through a shared worker: over plain http a browser has six
+ * connections to a server for all its tabs, and each stream holds one. Where there is no shared
+ * worker, a tab keeps its own stream only while it is in view.
+ */
+function connect(queryClient: QueryClient): () => void {
+  if (typeof SharedWorker !== 'undefined') {
+    try {
+      const worker = new SharedWorker(new URL('../lib/events-worker.ts', import.meta.url), { type: 'module', name: 'alphareign-events' })
+      worker.port.onmessage = (message) => handle(queryClient, String(message.data))
+      worker.port.start()
+      const leave = () => worker.port.postMessage('leave')
+      // A page kept by the browser for Back and Forward comes back.
+      const back = (event: PageTransitionEvent) => {
+        if (event.persisted) {
+          worker.port.postMessage('join')
+          resync(queryClient)
+        }
+      }
+      window.addEventListener('pagehide', leave)
+      window.addEventListener('pageshow', back)
+      return () => {
+        leave()
+        window.removeEventListener('pagehide', leave)
+        window.removeEventListener('pageshow', back)
+        worker.port.close()
+      }
+    } catch {
+      // Fall through to a stream of the tab's own.
+    }
+  }
+  let source: EventSource | null = null
+  const follow = () => {
+    if (document.visibilityState === 'visible' && source === null) {
+      source = new EventSource('/api/v1/events')
+      source.onmessage = (message) => handle(queryClient, message.data)
+      resync(queryClient)
+    } else if (document.visibilityState !== 'visible' && source !== null) {
+      source.close()
+      source = null
+    }
+  }
+  follow()
+  document.addEventListener('visibilitychange', follow)
+  return () => {
+    document.removeEventListener('visibilitychange', follow)
+    source?.close()
+  }
+}
+
 export function useLiveEvents(enabled: boolean) {
   const queryClient = useQueryClient()
   useEffect(() => {
     if (!enabled) return
-    const source = new EventSource('/api/v1/events')
-    source.onmessage = (message) => {
-      try {
-        const event = JSON.parse(message.data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number } }
-        // Progress arrives every second: update the cached row instead of asking the server again.
-        if (event.type === 'downloads' && event.data?.doneBytes !== undefined) {
-          const { id, doneBytes, speed } = event.data
-          queryClient.setQueryData<{ downloads: Download[] }>(
-            ['downloads'],
-            (old) => old && { downloads: old.downloads.map((d) => (d.id === id ? { ...d, doneBytes, speed: speed ?? null } : d)) },
-          )
-          return
-        }
-        for (const queryKey of QUERIES_BY_EVENT[event.type] ?? []) {
-          void queryClient.invalidateQueries({ queryKey })
-        }
-      } catch {
-        // A message that is not JSON carries nothing we can use.
-      }
-    }
-    return () => source.close()
+    return connect(queryClient)
   }, [enabled, queryClient])
 }
