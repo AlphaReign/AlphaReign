@@ -468,6 +468,11 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         // Long gaps between the forced ones; the encoder adds no keyframes of its own.
         a.extend(["-g".into(), "600".into()]);
     }
+    // Colour flags on the output make ffmpeg add a software conversion, which frames on the GPU
+    // cannot go through: the hardware filters set the colour themselves.
+    if hw_frames {
+        return;
+    }
     if hdr_out {
         // HDR kept (10-bit HEVC or AV1): pass the colour description on.
         for (flag, value) in [
@@ -587,6 +592,7 @@ mod tests {
     #[test]
     fn each_hardware_path_keeps_frames_on_the_gpu() {
         let vt = joined(&encode(Hardware::VideoToolbox, Some(ToneMap::Hardware), None));
+        assert!(!vt.contains("-colorspace"), "colour flags break frames on the GPU: {vt}");
         assert!(vt.contains("-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld"), "{vt}");
         assert!(vt.contains("scale_vt=w=-2:h=1080:color_matrix=bt709"), "{vt}");
         let qsv = joined(&encode(Hardware::Qsv, Some(ToneMap::Hardware), None));
