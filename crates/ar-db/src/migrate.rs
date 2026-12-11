@@ -52,6 +52,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (40, include_str!("../migrations/0040_import_source.sql")),
     (41, include_str!("../migrations/0041_anidb_series.sql")),
     (42, include_str!("../migrations/0042_original_language.sql")),
+    (43, include_str!("../migrations/0043_blocklist_until.sql")),
+    (44, include_str!("../migrations/0044_blocklist_cleanup.sql")),
 ];
 
 pub fn latest_version() -> i64 {

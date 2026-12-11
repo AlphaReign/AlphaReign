@@ -424,6 +424,66 @@ mod tests {
     }
 
     #[test]
+    fn releases_blocked_for_faults_not_their_own_are_let_go_and_real_failures_stay() {
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'series', 'Made Up Show', 'made up show', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'episode', 'wanted', 1);",
+        )
+        .unwrap();
+        let cases = [
+            ("g-wanted", "torrent", "The item is no longer wanted.", false),
+            ("g-peer", "torrent", "no peer answered, so the torrent could not be started", false),
+            ("g-nothing", "torrent", "nothing arrived for 30 minutes; nobody seems to seed it", false),
+            ("g-dht", "torrent", "the torrent downloader could not start: error creating dir \"/.cache\"", false),
+            ("g-cancel", "usenet", "cancelled by an admin", false),
+            ("g-disk", "usenet", "not enough disk space: 9 GB are needed and 2 GB are free", false),
+            ("g-noserver", "usenet", "no Usenet server is set up", false),
+            ("g-incomplete", "usenet", "the release is incomplete: 40 of 900 articles are missing", true),
+            ("g-unpack", "usenet", "Missing volume: x.part02.rar", true),
+            ("g-hand", "torrent", "Removed by hand", true),
+        ];
+        for (guid, protocol, reason, _) in cases {
+            conn.execute(
+                "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason)
+                 VALUES (1, ?1, ?2, ?2, 'x', 1, 'It failed to download: ' || ?3)",
+                rusqlite::params![protocol, guid, reason],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol) VALUES (1, ?1, ?1, ?2, 1, ?3)",
+                rusqlite::params![guid, reason, protocol],
+            )
+            .unwrap();
+        }
+        // A release blocked once for a fault not its own and once for a real one stays blocked.
+        conn.execute(
+            "INSERT INTO blocklist (item_id, guid, release_title, reason, at) VALUES (1, 'g-peer', 'g-peer', 'the release is incomplete: gone', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("../migrations/0044_blocklist_cleanup.sql")).unwrap();
+
+        let blocked = |guid: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [guid], |r| r.get(0)).unwrap()
+        };
+        let rejected = |guid: &str| -> bool {
+            conn.query_row("SELECT rejected_reason IS NOT NULL FROM release WHERE guid = ?1", [guid], |r| r.get(0))
+                .unwrap()
+        };
+        for (guid, _, _, stays) in cases {
+            if guid == "g-peer" {
+                continue;
+            }
+            assert_eq!(blocked(guid) > 0, stays, "{guid}");
+            assert_eq!(rejected(guid), stays, "{guid}");
+        }
+        assert_eq!(blocked("g-peer"), 1, "only the real failure is left");
+        assert!(rejected("g-peer"));
+    }
+
+    #[test]
     fn a_write_never_copies_the_log_in_itself_and_a_checkpoint_does() {
         let db = Db::open_temp().unwrap();
         let auto: i64 = db.write().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();

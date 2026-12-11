@@ -281,6 +281,16 @@ impl Torrents {
     }
 
     /// Take the torrent of a download out of the downloader and delete its files.
+    /// Take a torrent out of the downloader and keep its files, to go on later.
+    async fn set_aside(&self, id: i64) {
+        if let (Ok(Some(hash)), Some(session)) = (self.info_hash_of(id), self.session.get())
+            && let Ok(key) = TorrentIdOrHash::parse(&hash)
+            && let Err(error) = session.delete(key, false).await
+        {
+            tracing::debug!(download = id, %error, "the torrent was not in the downloader");
+        }
+    }
+
     pub async fn remove(&self, id: i64) {
         if let (Ok(Some(hash)), Some(session)) = (self.info_hash_of(id), self.session.get())
             && let Ok(key) = TorrentIdOrHash::parse(&hash)
@@ -382,6 +392,8 @@ impl Torrents {
                 Ok(Outcome::Failed { reason })
             }
             Ok(Outcome::Waiting { reason }) => {
+                // It waits outside the downloader with what it has; it is added again when tried again.
+                self.set_aside(id).await;
                 self.set_state(id, "queued", Some(&reason))?;
                 Ok(Outcome::Waiting { reason })
             }
@@ -499,7 +511,8 @@ impl Torrents {
                 if let Ok(free) = fs4::available_space(&folder)
                     && free < needed
                 {
-                    return Ok(Outcome::Failed {
+                    // The disk, not the release: the torrent waits and is tried again.
+                    return Ok(Outcome::Waiting {
                         reason: format!(
                             "not enough disk space: {} GB are needed and {} GB are free",
                             needed / 1_073_741_824,

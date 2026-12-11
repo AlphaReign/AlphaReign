@@ -664,3 +664,13 @@ async fn a_new_video_is_converted_as_its_library_asks() {
     // A second look finds nothing to do.
     assert!(w.importer.items_to_convert(10).unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_for_an_item_no_longer_wanted_is_not_the_releases_fault() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("Heat.1995.1080p.BluRay.x264-GRP.mkv"), 900 * MB);
+    // The request went while it downloaded.
+    w.lifecycle.transition(1, ItemState::NotOnDisk, None).unwrap();
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(matches!(error, ImportError::NotWanted), "{error}");
+}

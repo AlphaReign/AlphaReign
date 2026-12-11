@@ -205,7 +205,7 @@ async fn the_best_allowed_release_is_grabbed() {
 
     // The download fails: that release is blocked and the next best one is grabbed without a new search.
     let calls = w.fake.calls.load(Ordering::SeqCst);
-    w.indexers.download_failed(download_id, "too many missing articles").unwrap();
+    w.indexers.download_failed(download_id, "too many missing articles", ar_indexers::Blame::Release).unwrap();
     assert_eq!(w.fake.calls.load(Ordering::SeqCst), calls);
     assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
     let grabbed: Vec<String> =
@@ -216,7 +216,7 @@ async fn the_best_allowed_release_is_grabbed() {
 
     // The second one fails too: nothing is left, so a new search is queued.
     let second: i64 = w.db.read().unwrap().query_row("SELECT max(id) FROM download", [], |r| r.get(0)).unwrap();
-    w.indexers.download_failed(second, "password protected").unwrap();
+    w.indexers.download_failed(second, "password protected", ar_indexers::Blame::Release).unwrap();
     assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Wanted);
     assert_eq!(w.queued("search_item"), 2, "the first request's search and the new one");
 }
@@ -331,7 +331,7 @@ async fn a_person_can_look_first_and_pick_a_release_the_rules_rejected() {
 
     // After it fails it is on the blocklist, and AlphaReign does not take it again by itself.
     let download: i64 = w.db.read().unwrap().query_row("SELECT max(id) FROM download", [], |r| r.get(0)).unwrap();
-    w.indexers.download_failed(download, "damaged").unwrap();
+    w.indexers.download_failed(download, "damaged", ar_indexers::Blame::Release).unwrap();
     let blocked = w.indexers.blocklist(10).unwrap();
     assert_eq!((blocked.len(), blocked[0].title_name.as_deref()), (1, Some("Heat")));
     assert!(blocked[0].reason.contains("damaged"));
@@ -352,7 +352,7 @@ async fn a_person_can_look_first_and_pick_a_release_the_rules_rejected() {
     let marked: bool =
         w.db.read().unwrap().query_row("SELECT by_hand FROM download WHERE id = ?1", [by_hand], |r| r.get(0)).unwrap();
     assert!(marked);
-    w.indexers.download_failed(by_hand, "damaged again").unwrap();
+    w.indexers.download_failed(by_hand, "damaged again", ar_indexers::Blame::Release).unwrap();
     let blocked = w.indexers.blocklist(10).unwrap();
     w.indexers.unblock(blocked[0].id).unwrap();
     assert!(w.indexers.blocklist(10).unwrap().is_empty());
@@ -554,7 +554,7 @@ async fn two_episodes_share_one_season_pack_download() {
     };
     let fail = |download: i64| {
         w.db.write().execute("UPDATE download SET state = 'failed' WHERE id = ?1", [download]).unwrap();
-        w.indexers.download_failed(download, "test").unwrap();
+        w.indexers.download_failed(download, "test", ar_indexers::Blame::Release).unwrap();
     };
 
     w.indexers.search_item(second, 0).await.unwrap();
@@ -882,4 +882,53 @@ async fn what_is_preferred_is_taken_before_a_better_quality() {
     assert_eq!(release_title, "Heat.1995.1080p.WEB-DL.x264-WEB");
     let releases = w.indexers.releases(w.item).unwrap();
     assert_eq!(releases[0].preferred, ["LOW | WEB"]);
+}
+
+#[tokio::test]
+async fn a_failure_of_the_moment_keeps_a_release_off_for_a_while_and_one_not_its_own_not_at_all() {
+    use ar_indexers::Blame;
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    assert!(matches!(w.indexers.search_item(w.item, 0).await.unwrap(), SearchOutcome::Grabbed { .. }));
+    let latest =
+        || -> i64 { w.db.read().unwrap().query_row("SELECT max(id) FROM download", [], |r| r.get(0)).unwrap() };
+    let best = "Heat.1995.1080p.BluRay.x264-BEST";
+    let release = |title: &str| w.indexers.releases(w.item).unwrap().into_iter().find(|r| r.title == title).unwrap();
+    let rows = || -> Vec<(String, Option<i64>)> {
+        let conn = w.db.read().unwrap();
+        let mut stmt = conn.prepare("SELECT reason, until FROM blocklist ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+
+    // No peer answered: kept off for a while, not rejected for good, and the next release is taken.
+    w.indexers.download_failed(latest(), "no peer answered", Blame::Moment).unwrap();
+    let blocked = rows();
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0].1.is_some_and(|until| until > ar_db::now() + 11 * 3600), "{blocked:?}");
+    assert_eq!(release(best).rejected_reason, None);
+    assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
+    assert!(release("Heat.1995.1080p.WEB-DL.x264-WEB").grabbed_at.is_some());
+
+    // A person stops the next one: nothing goes on the blocklist. The release under a block in
+    // force is not taken, so a new search is queued.
+    w.indexers.download_failed(latest(), "cancelled by an admin", Blame::NotTheRelease).unwrap();
+    assert_eq!(rows().len(), 1);
+    assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Wanted);
+    assert!(w.indexers.grab_best(w.item).unwrap().is_none());
+
+    // When the block has run out, the release is taken again.
+    let run_out =
+        || w.db.write().execute("UPDATE blocklist SET until = ?1 WHERE until IS NOT NULL", [ar_db::now() - 1]).unwrap();
+    run_out();
+    assert!(
+        matches!(w.indexers.grab_best(w.item).unwrap(), Some(SearchOutcome::Grabbed { ref release_title, .. }) if release_title == best)
+    );
+    // The third failure of the moment blocks it for good.
+    w.indexers.download_failed(latest(), "no peer answered", Blame::Moment).unwrap();
+    run_out();
+    assert!(matches!(w.indexers.grab_best(w.item).unwrap(), Some(SearchOutcome::Grabbed { .. })));
+    w.indexers.download_failed(latest(), "no peer answered", Blame::Moment).unwrap();
+    let last = rows().pop().unwrap();
+    assert_eq!(last, ("no peer answered (it failed 3 times)".to_string(), None));
+    assert!(release(best).rejected_reason.is_some_and(|why| why.contains("failed 3 times")));
 }

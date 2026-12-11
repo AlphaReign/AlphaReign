@@ -129,7 +129,7 @@ async fn a_post_with_lost_articles_and_no_par2_fails_with_a_reason_and_leaves_no
     let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
 
     let outcome = w.usenet.run(id).await.unwrap();
-    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    let Outcome::Failed { reason, .. } = outcome else { panic!("expected Failed, got {outcome:?}") };
     assert!(reason.contains("1 of 10 articles are missing or damaged"), "{reason}");
     assert!(!reason.contains("secret-key"));
     let (state, error) = w.state(id);
@@ -146,12 +146,12 @@ async fn nothing_on_the_server_and_a_bad_nzb_are_reported_plainly() {
     fake.articles.clear();
     let (_fake, news) = fake.start().await;
     let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
-    let Outcome::Failed { reason } = w.usenet.run(id).await.unwrap() else { panic!() };
+    let Outcome::Failed { reason, .. } = w.usenet.run(id).await.unwrap() else { panic!() };
     assert!(reason.contains("none of its articles are on the server"), "{reason}");
 
     let (_fake, news) = FakeServer::default().start().await;
     let (w, id) = world("<html>Sign in</html>".into(), news).await;
-    let Outcome::Failed { reason } = w.usenet.run(id).await.unwrap() else { panic!() };
+    let Outcome::Failed { reason, .. } = w.usenet.run(id).await.unwrap() else { panic!() };
     assert!(reason.contains("NZB"), "{reason}");
 }
 
@@ -236,7 +236,7 @@ async fn a_large_post_that_cannot_be_repaired_stops_at_the_first_lost_article() 
     let (_fake, news) = fake.start().await;
     let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
     let outcome = w.usenet.run(id).await.unwrap();
-    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    let Outcome::Failed { reason, .. } = outcome else { panic!("expected Failed, got {outcome:?}") };
     assert!(reason.contains("nothing to repair it with"), "{reason}");
 }
 
@@ -319,7 +319,7 @@ async fn a_part_the_post_lacks_with_no_recovery_volumes_is_named() {
     let (w, id) = world(nzb_document(&[&first.nzb_entry, &index.nzb_entry], None), news).await;
 
     let outcome = w.usenet.run(id).await.unwrap();
-    let Outcome::Failed { reason } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    let Outcome::Failed { reason, .. } = outcome else { panic!("expected Failed, got {outcome:?}") };
     assert!(reason.contains("lacks movie.part2.bin"), "{reason}");
 }
 

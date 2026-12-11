@@ -1642,8 +1642,8 @@ impl Lifecycle {
         }
         if block {
             self.db.write().execute(
-                "INSERT INTO blocklist (item_id, guid, release_title, reason, at)
-                 SELECT r.item_id, r.guid, r.title, 'Removed by hand', ?1
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol)
+                 SELECT r.item_id, r.guid, r.title, 'Removed by hand', ?1, r.protocol
                    FROM release r JOIN media_file f ON f.item_id = r.item_id AND f.release_name = r.title
                   WHERE r.item_id = ?2 AND f.deleted_at IS NULL
                     AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid)

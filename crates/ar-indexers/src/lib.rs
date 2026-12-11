@@ -119,6 +119,26 @@ pub struct Indexer {
     api_key: String,
 }
 
+/// Whose fault a failed or stopped download is, which decides what the blocklist does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blame {
+    /// The release itself is bad: an incomplete post, a broken archive, no video in it. It is
+    /// not taken again, for this item or another.
+    Release,
+    /// It may be the moment's and not the release's: no peer answered, nothing arrived, the
+    /// file could not be fetched. Kept off for [`RETRY_AFTER_SECS`]; the
+    /// [`MOMENT_FAILURES_FOR_GOOD`]th such failure blocks it for good.
+    Moment,
+    /// Not the release's at all: the item was no longer wanted, a person stopped it, the
+    /// downloader could not start. Nothing goes on the blocklist.
+    NotTheRelease,
+}
+
+/// How long a release that failed for a reason of the moment is kept off.
+pub const RETRY_AFTER_SECS: i64 = 12 * 3600;
+/// After this many failures of the moment a release is blocked for good.
+pub const MOMENT_FAILURES_FOR_GOOD: i64 = 3;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
@@ -735,6 +755,46 @@ impl Indexers {
     }
 
     // ----- blocklist --------------------------------------------------------
+
+    /// Put a release on the blocklist as `blame` says. See [`Blame`].
+    fn block(&self, release_id: i64, reason: &str, blame: Blame) -> IndexerResult<()> {
+        let insert = |reason: &str, until: Option<i64>| -> IndexerResult<()> {
+            self.db.write().execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, until, protocol)
+                 SELECT item_id, guid, title, ?1, ?2, ?3, protocol FROM release WHERE id = ?4",
+                params![reason, now(), until, release_id],
+            )?;
+            Ok(())
+        };
+        match blame {
+            Blame::NotTheRelease => {}
+            Blame::Release => {
+                insert(reason, None)?;
+                self.db.write().execute(
+                    "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
+                    params![format!("It failed to download: {reason}"), release_id],
+                )?;
+            }
+            Blame::Moment => {
+                let earlier: i64 = self.db.read()?.query_row(
+                    "SELECT count(*) FROM blocklist WHERE guid = (SELECT guid FROM release WHERE id = ?1)",
+                    [release_id],
+                    |r| r.get(0),
+                )?;
+                if earlier + 1 >= MOMENT_FAILURES_FOR_GOOD {
+                    return self.block(
+                        release_id,
+                        &format!("{reason} (it failed {} times)", earlier + 1),
+                        Blame::Release,
+                    );
+                }
+                insert(reason, Some(now() + RETRY_AFTER_SECS))?;
+                // It may be taken again once the block has run out.
+                self.db.write().execute("UPDATE release SET grabbed_at = NULL WHERE id = ?1", [release_id])?;
+            }
+        }
+        Ok(())
+    }
 
     /// Releases that failed and will not be taken again, newest first.
     pub fn blocklist(&self, limit: i64) -> IndexerResult<Vec<Blocked>> {
@@ -1464,18 +1524,27 @@ impl Indexers {
         wanted: &Target,
         scoring: &Scoring,
     ) -> IndexerResult<()> {
-        let blocked: i64 =
-            self.db
-                .read()?
-                .query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [&release.guid], |r| r.get(0))?;
+        // (blocked for good, blocked until): only blocks that are in force count.
+        let (for_good, until): (i64, Option<i64>) = self.db.read()?.query_row(
+            "SELECT count(*) FILTER (WHERE until IS NULL), max(until) FILTER (WHERE until > ?2)
+               FROM blocklist WHERE guid = ?1",
+            params![&release.guid, now()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let mut verdict = match wanted {
             Target::Movie(movie) => decision::evaluate(&release.title, release.size_bytes, movie),
             Target::Episode(episode) => decision::evaluate_episode(&release.title, release.size_bytes, episode),
             Target::Album(album) => decision::evaluate_album(&release.title, release.size_bytes, album),
         };
         let music_quality = matches!(wanted, Target::Album(_)).then(|| decision::music_quality(&release.title));
-        if blocked > 0 {
+        if for_good > 0 {
             verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
+        } else if let Some(until) = until {
+            let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
+            verdict.rejected = Some(format!(
+                "It failed to download a short while ago, which may not be its fault; it is tried again in {hours} {}",
+                if hours == 1 { "hour" } else { "hours" }
+            ));
         }
         if verdict.rejected.is_none() && release.passworded {
             verdict.rejected = Some("The indexer says it needs a password".into());
@@ -1700,10 +1769,11 @@ impl Indexers {
             .db
             .read()?
             .query_row(
-                "SELECT id, title, size_bytes FROM release
+                "SELECT id, title, size_bytes FROM release r
                  WHERE item_id = ?1 AND rejected_reason IS NULL AND grabbed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid AND (b.until IS NULL OR b.until > ?2))
                  ORDER BY score DESC, published_at DESC, id LIMIT 1",
-                [item_id],
+                params![item_id, now()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
@@ -2103,9 +2173,9 @@ impl Indexers {
         Ok(released)
     }
 
-    /// A download failed for good: block its release and move to the next best one,
-    /// or search again when none is left.
-    pub fn download_failed(&self, download_id: i64, reason: &str) -> IndexerResult<()> {
+    /// A download failed or was stopped: put its release on the blocklist as `blame` says, and
+    /// move to the next best release, or search again when none is left.
+    pub fn download_failed(&self, download_id: i64, reason: &str, blame: Blame) -> IndexerResult<()> {
         let (item_id, release_id): (i64, Option<i64>) = self.db.read()?.query_row(
             "SELECT item_id, release_id FROM download WHERE id = ?1",
             [download_id],
@@ -2131,15 +2201,7 @@ impl Indexers {
             )?;
         }
         if let Some(release_id) = release_id {
-            self.db.write().execute(
-                "INSERT INTO blocklist (item_id, guid, release_title, reason, at)
-                 SELECT item_id, guid, title, ?1, ?2 FROM release WHERE id = ?3",
-                params![reason, now(), release_id],
-            )?;
-            self.db.write().execute(
-                "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
-                params![format!("It failed to download: {reason}"), release_id],
-            )?;
+            self.block(release_id, reason, blame)?;
         }
         if self.lifecycle.item_state(item_id)? != ItemState::Downloading {
             // Cancelled in the meantime: nothing to retry.

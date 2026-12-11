@@ -193,7 +193,8 @@ impl JobHandler for TorrentDownload {
         if let Err(error) = self.indexers.resolve_download(id).await {
             let reason = format!("the download link could not be found: {error}");
             self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
-            self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+            // The site may be down for now: the release is tried again later.
+            self.indexers.download_failed(id, &reason, ar_indexers::Blame::Moment).map_err(|e| e.to_string())?;
             return Ok(json!({"outcome": "failed", "reason": reason}));
         }
         match self.torrents.run(id).await.map_err(|e| e.to_string())? {
@@ -202,7 +203,10 @@ impl JobHandler for TorrentDownload {
                 Ok(json!({"outcome": "ready"}))
             }
             ar_torrent::Outcome::Failed { reason } => {
-                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+                // No peer, nothing arriving, a file that could not be fetched: the torrent may be
+                // fine another time. It is kept off for a while, and blocked for good only when
+                // it fails again and again.
+                self.indexers.download_failed(id, &reason, ar_indexers::Blame::Moment).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
             ar_torrent::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
@@ -817,8 +821,9 @@ impl JobHandler for Download {
                 self.jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "ready"}))
             }
-            ar_usenet::Outcome::Failed { reason } => {
-                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+            ar_usenet::Outcome::Failed { reason, lasting } => {
+                let blame = if lasting { ar_indexers::Blame::Release } else { ar_indexers::Blame::Moment };
+                self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
             ar_usenet::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
@@ -889,8 +894,24 @@ impl JobHandler for ImportDownload {
                     self.usenet.remove_folder(id);
                     self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 }
-                self.indexers.download_failed(id, &reason).map_err(|e| e.to_string())?;
+                self.indexers.download_failed(id, &reason, ar_indexers::Blame::Release).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "unusable", "reason": reason}))
+            }
+            // Another release filled the item, or its request went: the download is let go, and
+            // its release stays allowed.
+            Err(ar_import::ImportError::NotWanted) => {
+                let reason = "The item is no longer wanted.";
+                if torrent {
+                    self.torrents.remove(id).await;
+                    self.torrents.mark(id, "cancelled", Some(reason)).map_err(|e| e.to_string())?;
+                } else {
+                    self.usenet.remove_folder(id);
+                    self.usenet.mark(id, "cancelled", Some(reason)).map_err(|e| e.to_string())?;
+                }
+                self.indexers
+                    .download_failed(id, reason, ar_indexers::Blame::NotTheRelease)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "not wanted"}))
             }
             // Anything else (a full disk, a locked file) may pass, so the job is tried again.
             Err(other) => Err(other.to_string()),

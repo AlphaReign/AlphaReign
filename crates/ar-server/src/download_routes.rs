@@ -150,7 +150,9 @@ async fn cancel_download(
     } else {
         state.usenet.cancel(id)?;
     }
-    state.indexers.download_failed(id, "cancelled by an admin")?;
+    // A person stopping a download says nothing against its release: the next one is taken,
+    // and this one stays allowed for other items.
+    state.indexers.download_failed(id, "cancelled by an admin", ar_indexers::Blame::NotTheRelease)?;
     tracing::info!(download = id, by = %admin.username, "download cancelled");
     Ok(Json(json!({"ok": true})))
 }

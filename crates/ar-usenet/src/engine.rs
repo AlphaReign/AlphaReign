@@ -98,9 +98,12 @@ pub enum Outcome {
     Ready {
         folder: PathBuf,
     },
-    /// It cannot be completed from this release. The reason is for the admin.
+    /// It cannot be completed from this release. The reason is for the admin. `lasting` is
+    /// true when the release itself is bad (an incomplete post, a broken archive, a bad NZB),
+    /// false when it may have been the moment (the NZB could not be fetched, a file error).
     Failed {
         reason: String,
+        lasting: bool,
     },
     Cancelled,
     /// Nothing is wrong with the release: the disk is too full or no server answers. The
@@ -593,7 +596,7 @@ impl Usenet {
                 Ok(Outcome::Cancelled)
             }
             Err(error @ (UsenetError::Db(_) | UsenetError::Sqlite(_))) => Err(error),
-            Err(error @ (UsenetError::NoSpace { .. } | UsenetError::ServersDown(_))) => {
+            Err(error @ (UsenetError::NoSpace { .. } | UsenetError::ServersDown(_) | UsenetError::NoServer)) => {
                 // The fault is here or at the provider, so the release is kept and tried again.
                 let reason = error.to_string();
                 self.set_state(id, "queued", Some(&reason))?;
@@ -601,9 +604,17 @@ impl Usenet {
             }
             Err(error) => {
                 let reason = error.to_string();
+                let lasting = matches!(
+                    error,
+                    UsenetError::Incomplete(_)
+                        | UsenetError::Unpack(_)
+                        | UsenetError::BadNzb(_)
+                        | UsenetError::BadArticle(_)
+                        | UsenetError::Invalid(_)
+                );
                 self.remove_folder(id);
                 self.set_state(id, "failed", Some(&reason))?;
-                Ok(Outcome::Failed { reason })
+                Ok(Outcome::Failed { reason, lasting })
             }
         }
     }

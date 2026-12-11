@@ -35,6 +35,10 @@ pub enum ImportError {
     /// The download holds nothing usable. Another release should be tried.
     #[error("{0}")]
     Unusable(String),
+    /// The item does not want the download any more: another release filled it, or its request
+    /// went. No fault of the release.
+    #[error("the item is no longer wanted")]
+    NotWanted,
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -97,7 +101,7 @@ impl Importer {
         if state != expected && !chosen {
             // The request was cancelled while the download finished.
             let _ = std::fs::remove_dir_all(folder);
-            return Err(ImportError::Unusable("The item is no longer wanted.".into()));
+            return Err(ImportError::NotWanted);
         }
 
         // An album is a folder of sound files, not one video.
