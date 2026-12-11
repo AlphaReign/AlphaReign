@@ -104,7 +104,7 @@ impl JobHandler for CheckFiles {
 }
 
 /// Searches the indexers for one wanted item and grabs the best release.
-struct SearchItem(ar_indexers::Indexers);
+struct SearchItem(ar_indexers::Indexers, ar_db::Settings);
 
 #[async_trait]
 impl JobHandler for SearchItem {
@@ -116,7 +116,9 @@ impl JobHandler for SearchItem {
     }
 
     fn concurrency(&self) -> usize {
-        2
+        // Each indexer answers one search at a time however many run, so more at once only
+        // asks different indexers side by side and clears a long queue sooner.
+        self.1.get_int("indexers.searches_at_once").clamp(1, 6) as usize
     }
 }
 
@@ -1481,7 +1483,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     jobs.register(ar_server::download_routes::JOB_RESUME, ResumeDownloads(state.settings.clone()));
     jobs.register(ar_lifecycle::JOB_CHECK_FILES, CheckFiles(state.lifecycle.clone()));
     jobs.schedule(ar_lifecycle::JOB_CHECK_FILES, 3600)?;
-    jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone()));
+    jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone(), state.settings.clone()));
     jobs.register(
         ar_indexers::JOB_DOWNLOAD,
         Download {

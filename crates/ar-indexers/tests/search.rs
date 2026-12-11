@@ -26,6 +26,10 @@ struct Fake {
     dubs: Arc<AtomicBool>,
     /// How many times a whole season was asked for, by season with no episode.
     season_asks: Arc<AtomicUsize>,
+    /// When each movie search came in.
+    movie_asks: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    /// How long each answer takes, in milliseconds.
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -43,6 +47,13 @@ async fn api(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, String) {
     fake.calls.fetch_add(1, Ordering::SeqCst);
+    if q.get("t").map(String::as_str) == Some("movie") {
+        fake.movie_asks.lock().unwrap().push(std::time::Instant::now());
+    }
+    let delay = fake.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     if fake.broken.load(Ordering::SeqCst) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "down".into());
     }
@@ -1278,4 +1289,30 @@ async fn a_title_with_its_own_quality_profile_is_judged_by_it_and_not_by_its_lib
     assert_eq!(grabbed_name(&outcome), "Heat.1995.720p.BluRay.x264-LOW");
     let best = w.indexers.releases(w.item).unwrap().into_iter().find(|r| r.title.contains("-BEST")).unwrap();
     assert!(best.rejected_reason.unwrap_or_default().contains("not in the quality profile"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_indexers_of_one_search_are_asked_side_by_side() {
+    let w = world().await;
+    w.indexers.create("newznab", "First", &w.url, "key").unwrap();
+    w.indexers.create("newznab", "Second", &format!("{}/", w.url), "key").unwrap();
+    w.fake.delay_ms.store(800, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    w.indexers.search_only(w.item).await.unwrap();
+    // Each answers in 0.8 s: one after the other would take 1.6 s at least.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500), "{:?}", started.elapsed());
+    assert_eq!(w.fake.movie_asks.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_indexer_answers_one_search_at_a_time_with_a_pause_between() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let (first, second) = tokio::join!(w.indexers.search_only(w.item), w.indexers.search_only(w.item));
+    first.unwrap();
+    second.unwrap();
+    let asks = w.fake.movie_asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2);
+    let gap = asks[1].duration_since(asks[0]);
+    assert!(gap >= std::time::Duration::from_millis(1900), "{gap:?}");
 }

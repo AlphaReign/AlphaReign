@@ -222,6 +222,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "futures-util",
  "regex",
  "reqwest",
  "serde",

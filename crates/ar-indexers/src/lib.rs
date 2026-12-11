@@ -331,7 +331,17 @@ pub struct Indexers {
     definitions: Option<ar_cardigann::Store>,
     /// The releases of the feeds that were looked at already, so each is judged once.
     seen_in_feeds: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Each indexer's turn: one search at a time on it, whatever number of searches run.
+    turns: IndexerTurns,
 }
+
+/// One lane per indexer, holding when its last search started.
+type IndexerTurns = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>>>>,
+>;
+
+/// The least time between the start of two searches of the same indexer.
+const INDEXER_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The newest releases of each indexer, by indexer id.
 type Feeds = std::collections::HashMap<i64, Vec<newznab::FoundRelease>>;
@@ -446,6 +456,7 @@ impl Indexers {
             http: newznab::http_client(),
             definitions: None,
             seen_in_feeds: Default::default(),
+            turns: Default::default(),
         }
     }
 
@@ -1344,8 +1355,6 @@ impl Indexers {
                 runtime_minutes: item_runtime.or(title.runtime_minutes),
             }),
         };
-        let imdb = title.external_ids.get("imdb").map(String::as_str);
-        let tvdb = title.external_ids.get("tvdb").map(String::as_str);
         let scoring = Scoring {
             formats: self.compiled_formats()?,
             scores: &profile.format_scores,
@@ -1395,6 +1404,7 @@ impl Indexers {
 
         let mut found = 0usize;
         let mut asked = 0usize;
+        let mut asks: Vec<(Indexer, i64)> = Vec::new();
         for indexer in self.list()? {
             if !indexer.enabled || indexer.disabled_until.is_some_and(|until| until > now()) {
                 continue;
@@ -1442,161 +1452,45 @@ impl Indexers {
                 continue;
             }
             asked += 1;
-            let started = std::time::Instant::now();
-            // What the search really cost, when it is known: a site stops early once it has found something.
-            let mut calls_made = calls;
-            let result = if let Some(season) = pack_season {
-                self.search_season_on(&indexer, &names, &title, season, library.kind == "anime").await.map(
-                    |(list, made)| {
-                        calls_made = made;
-                        list
-                    },
-                )
-            } else if indexer.kind == "definition" {
-                self.search_site(&indexer, &wanted, &names, &title, library.kind == "anime").await.map(
-                    |(list, made)| {
-                        calls_made = made;
-                        list
-                    },
-                )
-            } else if indexer.kind == "nyaa" {
-                // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
-                let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
-                    Target::Movie(m) => (
-                        names
-                            .iter()
-                            .take(4)
-                            .map(|name| match m.year {
-                                Some(year) => format!("{name} {year}"),
-                                None => name.to_string(),
-                            })
-                            .collect(),
-                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
-                    ),
-                    Target::Episode(e) => (
-                        // The site finds whole words only, and "S01E05" is one word: an episode is
-                        // asked for in each way it is written, under the names that differ from each other.
-                        words_to_search(&names, 3)
-                            .into_iter()
-                            .flat_map(|name| {
-                                let mut ways = vec![format!("{name} S{:02}E{:02}", e.season, e.episode)];
-                                if let Some((season, episode)) = e.alt {
-                                    ways.push(format!("{name} S{season:02}E{episode:02}"));
-                                }
-                                if let Some(number) = e.absolute {
-                                    ways.push(format!("{name} {number:02}"));
-                                }
-                                ways
-                            })
-                            .collect(),
-                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
-                    ),
-                    Target::Album(a) => (vec![format!("{} {}", a.artist, a.album)], nyaa::Section::Audio),
-                };
-                let mut result = nyaa::search(&self.http, &indexer.url, &queries, section).await;
-                // Nothing for the exact episode: ask for the title alone, which brings its newest
-                // releases however they are numbered. Each is judged as any other.
-                if matches!(&result, Ok(list) if list.is_empty()) && matches!(wanted, Target::Episode(_)) {
-                    let wider: Vec<String> = words_to_search(&names, 2).into_iter().map(str::to_string).collect();
-                    result = nyaa::search(&self.http, &indexer.url, &wider, section).await;
+            asks.push((indexer, calls));
+        }
+        // The indexers are asked side by side. Each one answers one search at a time, with a
+        // pause after the one before, however many searches run.
+        let anime = library.kind == "anime";
+        let answers = futures_util::future::join_all(asks.into_iter().map(|(indexer, calls)| {
+            let (wanted, names, title) = (&wanted, &names, &title);
+            async move {
+                let turn = self.indexer_turn(indexer.id).await;
+                // Another search may have used the day's calls while this one waited its turn.
+                let fresh = self.get(indexer.id).ok();
+                if fresh.is_some_and(|fresh| fresh.daily_limit.is_some_and(|limit| fresh.calls_today + calls > limit)) {
+                    return (indexer, None);
                 }
-                result
-            } else {
-                match &wanted {
-                    Target::Movie(_) => {
-                        newznab::search_movie(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            MOVIE_CATEGORIES,
-                            imdb,
-                            &title.name,
-                            title.year,
-                        )
-                        .await
-                    }
-                    Target::Episode(e) => {
-                        let mut found = newznab::search_episode(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            TV_CATEGORIES,
-                            tvdb,
-                            &title.name,
-                            e.season,
-                            e.episode,
-                        )
-                        .await;
-                        // A show with an episode on most days is posted by its day: ask for that too.
-                        if let (Ok(list), Some(day)) =
-                            (&mut found, e.air_date.filter(|_| e.episode > 60 || e.season > 1900))
-                            && let Ok(more) = newznab::search_by_name(
-                                &self.http,
-                                &indexer.url,
-                                &indexer.api_key,
-                                TV_CATEGORIES,
-                                &format!("{} {}", title.name, day.replace('-', " ")),
-                            )
-                            .await
-                        {
-                            list.extend(more);
-                        }
-                        // Anime is posted under "Title - 30": ask by name and count as well.
-                        if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
-                            // The name in the catalogue and up to three other names that differ and
-                            // are in Latin letters: anime is mostly posted under its Japanese name
-                            // written that way, and a name in another script finds nothing.
-                            for name in words_to_search(&names, 4) {
-                                let query = format!("{name} {number:02}");
-                                if let Ok(more) = newznab::search_by_name(
-                                    &self.http,
-                                    &indexer.url,
-                                    &indexer.api_key,
-                                    ANIME_CATEGORIES,
-                                    &query,
-                                )
-                                .await
-                                {
-                                    list.extend(more);
-                                }
-                            }
-                        }
-                        // Nothing for the exact episode: ask for the title alone.
-                        if let Ok(list) = &mut found
-                            && list.is_empty()
-                            && let Ok(more) = newznab::search_by_name(
-                                &self.http,
-                                &indexer.url,
-                                &indexer.api_key,
-                                TV_CATEGORIES,
-                                &title.name,
-                            )
-                            .await
-                        {
-                            list.extend(more);
-                        }
-                        found
-                    }
-                    Target::Album(a) => {
-                        newznab::search_album(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            MUSIC_CATEGORIES,
-                            a.artist,
-                            a.album,
-                        )
-                        .await
-                    }
+                let started = std::time::Instant::now();
+                let (result, calls_made) =
+                    self.ask_indexer(&indexer, wanted, names, title, anime, pack_season, calls).await;
+                // Noted before the turn ends, so the next search of this indexer sees the calls.
+                let noted = self.note_query(
+                    &indexer,
+                    calls_made,
+                    result.is_ok(),
+                    result.as_ref().map_or(0, Vec::len),
+                    started.elapsed().as_millis(),
+                );
+                drop(turn);
+                if let Err(error) = noted {
+                    tracing::warn!(indexer = %indexer.name, %error, "the search could not be noted");
                 }
+                (indexer, Some(result))
+            }
+        }))
+        .await;
+        for (indexer, result) in answers {
+            let Some(result) = result else {
+                tracing::debug!(indexer = %indexer.name, "the day's searches were used up meanwhile; the indexer is left out");
+                asked -= 1;
+                continue;
             };
-            self.note_query(
-                &indexer,
-                calls_made,
-                result.is_ok(),
-                result.as_ref().map_or(0, Vec::len),
-                started.elapsed().as_millis(),
-            )?;
             match result {
                 Ok(releases) => {
                     self.mark_success(&indexer)?;
@@ -1610,6 +1504,184 @@ impl Indexers {
         }
 
         Ok((found, asked))
+    }
+
+    /// Ask one indexer for what is wanted, in each way it can be asked. Returns what it found and
+    /// how many calls that took: a site stops early once it has found something.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_indexer(
+        &self,
+        indexer: &Indexer,
+        wanted: &Target<'_>,
+        names: &[&str],
+        title: &ar_catalog::TitleDetail,
+        anime: bool,
+        pack_season: Option<i64>,
+        calls: i64,
+    ) -> (IndexerResult<Vec<newznab::FoundRelease>>, i64) {
+        let imdb = title.external_ids.get("imdb").map(String::as_str);
+        let tvdb = title.external_ids.get("tvdb").map(String::as_str);
+        let mut calls_made = calls;
+        let result = if let Some(season) = pack_season {
+            self.search_season_on(indexer, names, title, season, anime).await.map(|(list, made)| {
+                calls_made = made;
+                list
+            })
+        } else if indexer.kind == "definition" {
+            self.search_site(indexer, wanted, names, title, anime).await.map(|(list, made)| {
+                calls_made = made;
+                list
+            })
+        } else if indexer.kind == "nyaa" {
+            // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
+            let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
+                Target::Movie(m) => (
+                    names
+                        .iter()
+                        .take(4)
+                        .map(|name| match m.year {
+                            Some(year) => format!("{name} {year}"),
+                            None => name.to_string(),
+                        })
+                        .collect(),
+                    if anime { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                ),
+                Target::Episode(e) => (
+                    // The site finds whole words only, and "S01E05" is one word: an episode is
+                    // asked for in each way it is written, under the names that differ from each other.
+                    words_to_search(names, 3)
+                        .into_iter()
+                        .flat_map(|name| {
+                            let mut ways = vec![format!("{name} S{:02}E{:02}", e.season, e.episode)];
+                            if let Some((season, episode)) = e.alt {
+                                ways.push(format!("{name} S{season:02}E{episode:02}"));
+                            }
+                            if let Some(number) = e.absolute {
+                                ways.push(format!("{name} {number:02}"));
+                            }
+                            ways
+                        })
+                        .collect(),
+                    if anime { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                ),
+                Target::Album(a) => (vec![format!("{} {}", a.artist, a.album)], nyaa::Section::Audio),
+            };
+            let mut result = nyaa::search(&self.http, &indexer.url, &queries, section).await;
+            // Nothing for the exact episode: ask for the title alone, which brings its newest
+            // releases however they are numbered. Each is judged as any other.
+            if matches!(&result, Ok(list) if list.is_empty()) && matches!(wanted, Target::Episode(_)) {
+                let wider: Vec<String> = words_to_search(names, 2).into_iter().map(str::to_string).collect();
+                result = nyaa::search(&self.http, &indexer.url, &wider, section).await;
+            }
+            result
+        } else {
+            match &wanted {
+                Target::Movie(_) => {
+                    newznab::search_movie(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        MOVIE_CATEGORIES,
+                        imdb,
+                        &title.name,
+                        title.year,
+                    )
+                    .await
+                }
+                Target::Episode(e) => {
+                    let mut found = newznab::search_episode(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        TV_CATEGORIES,
+                        tvdb,
+                        &title.name,
+                        e.season,
+                        e.episode,
+                    )
+                    .await;
+                    // A show with an episode on most days is posted by its day: ask for that too.
+                    if let (Ok(list), Some(day)) =
+                        (&mut found, e.air_date.filter(|_| e.episode > 60 || e.season > 1900))
+                        && let Ok(more) = newznab::search_by_name(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            TV_CATEGORIES,
+                            &format!("{} {}", title.name, day.replace('-', " ")),
+                        )
+                        .await
+                    {
+                        list.extend(more);
+                    }
+                    // Anime is posted under "Title - 30": ask by name and count as well.
+                    if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
+                        // The name in the catalogue and up to three other names that differ and
+                        // are in Latin letters: anime is mostly posted under its Japanese name
+                        // written that way, and a name in another script finds nothing.
+                        for name in words_to_search(names, 4) {
+                            let query = format!("{name} {number:02}");
+                            if let Ok(more) = newznab::search_by_name(
+                                &self.http,
+                                &indexer.url,
+                                &indexer.api_key,
+                                ANIME_CATEGORIES,
+                                &query,
+                            )
+                            .await
+                            {
+                                list.extend(more);
+                            }
+                        }
+                    }
+                    // Nothing for the exact episode: ask for the title alone.
+                    if let Ok(list) = &mut found
+                        && list.is_empty()
+                        && let Ok(more) = newznab::search_by_name(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            TV_CATEGORIES,
+                            &title.name,
+                        )
+                        .await
+                    {
+                        list.extend(more);
+                    }
+                    found
+                }
+                Target::Album(a) => {
+                    newznab::search_album(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        MUSIC_CATEGORIES,
+                        a.artist,
+                        a.album,
+                    )
+                    .await
+                }
+            }
+        };
+        (result, calls_made)
+    }
+
+    /// Wait for this indexer's turn: one search at a time on each indexer, and at least
+    /// `INDEXER_PAUSE` after the one before. Hold the returned guard while asking it.
+    async fn indexer_turn(&self, indexer_id: i64) -> tokio::sync::OwnedMutexGuard<Option<std::time::Instant>> {
+        let lane = {
+            let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.entry(indexer_id).or_default().clone()
+        };
+        let mut guard = lane.lock_owned().await;
+        if let Some(last) = *guard {
+            let since = last.elapsed();
+            if since < INDEXER_PAUSE {
+                tokio::time::sleep(INDEXER_PAUSE - since).await;
+            }
+        }
+        *guard = Some(std::time::Instant::now());
+        guard
     }
 
     /// Ask one indexer for a whole season: by season number where it can, and by words. Returns
