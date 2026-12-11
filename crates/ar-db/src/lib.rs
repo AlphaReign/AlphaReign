@@ -4,9 +4,12 @@ mod migrate;
 pub mod settings;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use r2d2_sqlite::SqliteConnectionManager;
@@ -76,11 +79,33 @@ struct GateState {
     held: bool,
     /// Writes of threads that answer a person, waiting for the writer.
     front_waiting: usize,
+    /// Where in the code the writer was taken that holds it now.
+    holder: Option<&'static Location<'static>>,
 }
 
+/// A write that held the writer for long, or a write of the page that waited long for it.
+/// Kept to be seen in the log and asked for by [`Db::slow_writes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlowWrite {
+    /// The writer was held this long by the code at `at`.
+    Held { at: String, ms: u64, background: bool },
+    /// A write of the page at `at` waited this long, behind the code at `behind`.
+    Waited { at: String, ms: u64, behind: Option<String> },
+}
+
+/// A write that holds the writer longer than this is noted.
+const SLOW_HOLD: Duration = Duration::from_millis(500);
+/// A write of the page that waits longer than this for the writer is noted.
+const SLOW_WAIT: Duration = Duration::from_millis(200);
+/// How many notes are kept.
+const SLOW_KEPT: usize = 50;
+
 impl WriteGate {
-    fn enter(&self, background: bool) {
+    /// Wait for the writer and take it. Returns where the code was that held it when this one
+    /// had to wait.
+    fn enter(&self, background: bool, at: &'static Location<'static>) -> Option<&'static Location<'static>> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let behind = state.holder.filter(|_| state.held);
         if background {
             while state.held || state.front_waiting > 0 {
                 state = self.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -93,6 +118,8 @@ impl WriteGate {
             state.front_waiting -= 1;
         }
         state.held = true;
+        state.holder = Some(at);
+        behind
     }
 
     fn leave(&self) {
@@ -105,6 +132,10 @@ impl WriteGate {
 pub struct WriteGuard<'a> {
     conn: Option<MutexGuard<'a, Connection>>,
     gate: &'a WriteGate,
+    slow: &'a Mutex<VecDeque<SlowWrite>>,
+    at: &'static Location<'static>,
+    since: Instant,
+    background: bool,
 }
 
 impl Deref for WriteGuard<'_> {
@@ -124,7 +155,21 @@ impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         self.conn.take();
         self.gate.leave();
+        let held = self.since.elapsed();
+        if held > SLOW_HOLD {
+            let ms = held.as_millis() as u64;
+            tracing::warn!(ms, at = %self.at, background = self.background, "a write held the database writer for long");
+            note(self.slow, SlowWrite::Held { at: self.at.to_string(), ms, background: self.background });
+        }
     }
+}
+
+fn note(slow: &Mutex<VecDeque<SlowWrite>>, entry: SlowWrite) {
+    let mut kept = slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.len() >= SLOW_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(entry);
 }
 
 /// Handle to the database: one writer connection and two pools of readers.
@@ -139,6 +184,8 @@ impl Drop for WriteGuard<'_> {
 pub struct Db {
     writer: Arc<Mutex<Connection>>,
     gate: Arc<WriteGate>,
+    /// Writes that held the writer for long, and page writes that waited long for it.
+    slow: Arc<Mutex<VecDeque<SlowWrite>>>,
     readers: r2d2::Pool<SqliteConnectionManager>,
     background_readers: r2d2::Pool<SqliteConnectionManager>,
     path: Arc<PathBuf>,
@@ -170,6 +217,7 @@ impl Db {
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             gate: Arc::new(WriteGate::default()),
+            slow: Arc::default(),
             readers,
             background_readers,
             path: Arc::new(path.to_path_buf()),
@@ -188,11 +236,30 @@ impl Db {
     /// The writer connection. Hold it only for the length of one statement or transaction.
     ///
     /// On a background thread this waits for every write that answers a person.
+    ///
+    /// A write that holds the writer for long, and a write of the page that waits long for it,
+    /// are noted in the log with where in the code they are; see [`Self::slow_writes`].
+    #[track_caller]
     pub fn write(&self) -> WriteGuard<'_> {
-        self.gate.enter(on_background_thread());
+        let at = Location::caller();
+        let background = on_background_thread();
+        let asked = Instant::now();
+        let behind = self.gate.enter(background, at);
+        let waited = asked.elapsed();
+        if !background && waited > SLOW_WAIT {
+            let ms = waited.as_millis() as u64;
+            let behind = behind.map(|place| place.to_string());
+            tracing::warn!(ms, at = %at, behind = behind.as_deref().unwrap_or("unknown"), "a write of the page waited for the database writer");
+            note(&self.slow, SlowWrite::Waited { at: at.to_string(), ms, behind });
+        }
         // The gate lets one in at a time, so this lock is free.
         let conn = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        WriteGuard { conn: Some(conn), gate: &self.gate }
+        WriteGuard { conn: Some(conn), gate: &self.gate, slow: &self.slow, at, since: Instant::now(), background }
+    }
+
+    /// The last writes that held the writer for long, and page writes that waited long for it.
+    pub fn slow_writes(&self) -> Vec<SlowWrite> {
+        self.slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect()
     }
 
     /// A read-only connection: from the pool of background work on a background thread, else
@@ -301,6 +368,43 @@ mod tests {
         assert_eq!(order.lock().unwrap()[0], "front");
         let rows: i64 = db.read().unwrap().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn a_long_hold_and_a_page_write_that_waited_are_noted_with_where_they_are() {
+        let db = Db::open_temp().unwrap();
+        let (held, release) = std::sync::mpsc::channel::<()>();
+        let background = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                mark_background_thread();
+                let conn = db.write();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+                drop(conn);
+            }
+        });
+        release.recv().unwrap();
+        // The page asks while background work holds the writer.
+        db.write().execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+        background.join().unwrap();
+        let notes = db.slow_writes();
+        let here = file!();
+        assert!(
+            notes.iter().any(|n| matches!(n, SlowWrite::Waited { at, ms, behind: Some(behind) }
+                if at.starts_with(here) && *ms >= 300 && behind.starts_with(here))),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(
+                |n| matches!(n, SlowWrite::Held { at, ms, background: true } if at.starts_with(here) && *ms >= 500)
+            ),
+            "{notes:?}"
+        );
+        // A short write is not noted.
+        let before = db.slow_writes().len();
+        db.write().execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        assert_eq!(db.slow_writes().len(), before);
     }
 
     #[test]

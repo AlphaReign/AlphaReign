@@ -144,10 +144,33 @@ impl AppState {
     }
 }
 
+/// A request that takes longer than this is noted in the log.
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a request is worth a line in the log: slow, and not the event stream, which stays
+/// open for as long as the page does.
+fn is_slow(path: &str, took: std::time::Duration) -> bool {
+    took >= SLOW_REQUEST && !path.ends_with("/events")
+}
+
+/// Note a slow request in the log, with its method, path, answer and time.
+async fn note_slow_requests(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    let took = started.elapsed();
+    if is_slow(&path, took) {
+        tracing::warn!(%method, %path, status = response.status().as_u16(), ms = took.as_millis() as u64, "a slow request");
+    }
+    response
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", routes::api(state.clone()))
         .fallback(web::serve)
+        .layer(axum::middleware::from_fn(note_slow_requests))
         .layer(CompressionLayer::new())
         // A request that fails is told to the person who made it. In the log it is a warning:
         // a server that does not answer a connection test is not a fault of AlphaReign.
@@ -219,4 +242,16 @@ pub async fn serve(state: AppState, addr: SocketAddr, mut shutdown: watch::Recei
             }
         })
         .await
+}
+
+#[cfg(test)]
+mod slow_tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_slow_request_is_noted_and_the_event_stream_is_not() {
+        assert!(super::is_slow("/api/v1/titles/3", Duration::from_millis(800)));
+        assert!(!super::is_slow("/api/v1/titles/3", Duration::from_millis(120)));
+        assert!(!super::is_slow("/api/v1/events", Duration::from_secs(3600)));
+    }
 }
