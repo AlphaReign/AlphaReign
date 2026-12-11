@@ -1,0 +1,40 @@
+# Faster, better, smoother than Jellyfin: what that means and how it is measured
+
+Read from Jellyfin's server and web source (GPL-2.0; read for behaviour only, no code copied) and
+from Emby and Plex documentation and forums. Links are to public issues and threads.
+
+## Where they lose time or break, and what we do instead
+
+| Their behaviour | Effect users report | Ours |
+|---|---|---|
+| Jellyfin serves a segment only when the next one exists, found by polling the folder every 100 ms, and waits for 2 segments before the first byte (3 s segments when transcoding, 6 s when copying) | Slow start; minutes on network storage ([#11050](https://github.com/jellyfin/jellyfin/issues/11050)) | A segment is served the moment it is closed, signalled in-process; first segment 1 s. Measured 260 ms to the first segment on the Mac |
+| Remux playlists built from keyframes counted from 0 (MKV only; other files get equal lengths), but ffmpeg restarted with `-ss` cuts relative to its new start | Seek stalls, endless buffering, 0.5 s gaps ([#18383](https://github.com/jellyfin/jellyfin/issues/18383), [#16070](https://github.com/jellyfin/jellyfin/issues/16070), [#18376](https://github.com/jellyfin/jellyfin/issues/18376)); same freeze in Emby on LG | Keyframe index for every file in the background; transcodes on a fixed grid with forced keyframes; seeks start on the grid with timestamps kept on the source timeline. Later: Rust remux that cuts each segment straight from the index |
+| Any seek more than about 24 s ahead kills ffmpeg | Restarts; with throttling on, restart loops every 30 s after half an hour ([#18879](https://github.com/jellyfin/jellyfin/issues/18879)) | Restart is cheap (measured 50 ms remux, 600 ms transcode), but the cache keeps what was made, a near seek waits on the running job, and seeking back never restarts |
+| One audio track muxed into the video; a switch is a new session and a new ffmpeg | Slow switch, sometimes a full transcode ([#15988](https://github.com/jellyfin/jellyfin/issues/15988)) | Audio as separate HLS renditions: switch without touching video |
+| PGS and VobSub burned in on most clients; ASS burned in unless a setting is on | A free remux becomes a 4K decode and encode; 0.7x on Plex, stutter on Jellyfin | Draw ASS and PGS in the client; burn-in only as a last resort |
+| Throttling and segment cleaning off by default (forced off by a 2025 Jellyfin migration), timer-based, racy | Disk fills with fast remuxes ([#16608](https://github.com/jellyfin/jellyfin/issues/16608)) | Always on, driven by the play position, remuxes included |
+| No admission control or queue; hardware chosen by hand; hardware decode of HEVC off by default; no software retry when hardware fails | Two transcodes freeze a 4-core NAS; HDR fails on J4125-class machines | Measured budget, admission at a cheaper plan instead of stalling, hardware tested at start-up, software fallback per job |
+| Hardware transcoding and tone mapping are paid features in Plex and Emby | | Free, as in Jellyfin |
+
+## The numbers that decide it
+
+All measured by an automated harness: a headless browser plays through hls.js and the native player,
+records player events, and the server records its own timings per session. The same files and the same
+actions are run against Jellyfin (in Docker on the same machine, same files) so every number has a
+baseline.
+
+| Measure | How | Target to call it better (first proposal) |
+|---|---|---|
+| Click to first picture, direct play / remux / transcode | Play click to the first `playing` event | Under 0.5 s / 0.8 s / 1.2 s on the Mac; NAS targets set after the first NAS run; and at least 2x faster than Jellyfin on each |
+| Seek to picture, inside the buffer / outside / far | Seek to `playing` | 0.1 s / 0.6 s remux, 1.0 s transcode |
+| Stalls per hour of playback at 1x | `waiting` events after start | 0 on the LAN, with 4 simultaneous streams on the NAS |
+| Seek gaps | Buffered ranges and decode errors after 100 random seeks | 0 gaps, 0 errors (Jellyfin baseline measured) |
+| Audio track switch | Switch to new sound heard | Under 1 s, video never stops |
+| Subtitle on | Switch to first line shown | Under 0.5 s, never a transcode for text, ASS or PGS in the web player |
+| Streams before anyone stalls | Add 1080p transcodes until one stalls | Equal to the measured budget; Jellyfin baseline on the same machine |
+| CPU per stream | Server spans and process stats | Remux under 2% of one core at 1x |
+| Disk used by the cache | Peak per session | Within the cap, always |
+| Remux share | Share of plays that are direct or remux | Reported per client type; higher is better |
+
+"Smoother than Jellyfin" is reached when every line is at or past its target and better than the
+Jellyfin baseline, on the Mac and on the reference NAS.
