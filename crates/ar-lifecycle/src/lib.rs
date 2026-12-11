@@ -1121,6 +1121,24 @@ impl Lifecycle {
         Ok(())
     }
 
+    /// Cancel the open requests on a title: every one for an admin, else the user's own. What was
+    /// asked for and has no file stops being searched for; files that are there stay. Returns how
+    /// many requests were cancelled. A title with none is left as it is.
+    pub fn cancel_title_requests(&self, user_id: i64, is_admin: bool, title_id: i64) -> LifecycleResult<usize> {
+        let ids: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM request WHERE title_id = ?1 AND state IN ('active', 'pending')
+                    AND (?2 OR user_id = ?3) ORDER BY id",
+            )?;
+            stmt.query_map(params![title_id, is_admin, user_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for id in &ids {
+            self.cancel_request(user_id, is_admin, *id)?;
+        }
+        Ok(ids.len())
+    }
+
     /// The downloads of a title that are not finished, for the caller to stop before `remove_title`.
     pub fn open_downloads(&self, title_id: i64) -> LifecycleResult<Vec<i64>> {
         let conn = self.db.read()?;

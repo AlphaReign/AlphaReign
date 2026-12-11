@@ -15,6 +15,7 @@ pub fn routes() -> Router<AppState> {
         .route("/requests", get(list_requests).post(create_request))
         .route("/requests/{id}", delete(cancel_request).put(set_keep_ahead))
         .route("/requests/{id}/scope", axum::routing::put(set_scope))
+        .route("/titles/{id}/requests", delete(cancel_title_requests))
         .route("/titles/{id}/follow", get(follow_state).put(set_follow))
         .route("/titles/{id}/watched", get(watched_items).put(mark_watched_many))
         .route("/items/{id}/watched", axum::routing::post(mark_watched).delete(mark_unwatched))
@@ -190,6 +191,21 @@ async fn cancel_request(State(state): State<AppState>, user: User, Path(id): Pat
     state.publish("requests", json!({"id": id}));
     state.publish("titles", json!({}));
     Ok(Json(json!({"ok": true})))
+}
+
+/// Take back the open requests on a title: an admin's call takes back everyone's, anyone
+/// else's only their own. Files that are there stay.
+async fn cancel_title_requests(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let cancelled = state.lifecycle.cancel_title_requests(user.id, user.is_admin(), id)?;
+    if cancelled > 0 {
+        state.publish("requests", json!({"titleId": id}));
+        state.publish("titles", json!({}));
+    }
+    Ok(Json(json!({"cancelled": cancelled})))
 }
 
 /// Mark an item as watched by the caller, as if a media server had reported it.

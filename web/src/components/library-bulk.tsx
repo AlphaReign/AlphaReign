@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { DownloadIcon, FolderInputIcon, Loader2Icon, SearchIcon, Trash2Icon, XIcon } from 'lucide-react'
+import { BanIcon, DownloadIcon, FolderInputIcon, Loader2Icon, SearchIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -80,6 +80,20 @@ export function LibraryBulkBar({
         </span>
         <Button size="sm" disabled={busy} onClick={() => void run('Requesting', 'Requested', requestable, (title) => api.createRequest({ titleId: title.id }))}>
           <DownloadIcon /> Request
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          title={isAdmin ? 'Take back every request on the selected titles. Files that are there stay.' : 'Take back your request on the selected titles.'}
+          onClick={() => {
+            const what = isAdmin ? 'every request' : 'your request'
+            if (window.confirm(`Take back ${what} on ${count(requestable.length)}? Nothing more is searched for them; files that are there stay.`)) {
+              void run('Removing requests', 'Removed the requests on', requestable, (title) => api.cancelTitleRequests(title.id))
+            }
+          }}
+        >
+          <BanIcon /> Remove request
         </Button>
         {isAdmin && (
           <>

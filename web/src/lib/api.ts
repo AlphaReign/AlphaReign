@@ -941,6 +941,8 @@ export const api = {
   approveRequest: (id: number) => request<{ request: MediaRequest }>('POST', `/requests/${id}/approve`),
   declineRequest: (id: number) => request<{ ok: boolean }>('POST', `/requests/${id}/decline`),
   cancelRequest: (id: number) => request<{ ok: boolean }>('DELETE', `/requests/${id}`),
+  /** Take back the open requests on a title: every one for an admin, else the caller's own. */
+  cancelTitleRequests: (titleId: number) => request<{ cancelled: number }>('DELETE', `/titles/${titleId}/requests`),
   playLinks: (titleId: number) => request<{ links: { server: string; kind: MediaServerKind; url: string }[] }>('GET', `/titles/${titleId}/play`),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),

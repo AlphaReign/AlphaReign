@@ -962,3 +962,29 @@ fn a_request_made_with_a_scope_never_wants_what_is_outside_it() {
     assert!(later.from_date.is_some() && later.item_ids.is_empty());
     assert_eq!(w.states(&episodes), ["not_on_disk"; 3]);
 }
+
+#[test]
+fn the_requests_on_a_title_are_removed_at_once() {
+    let w = world(false);
+    let (ana, ben, boss) = (w.user("ana", "user"), w.user("ben", "user"), w.user("boss", "admin"));
+    let library = w.library("Films", "keep");
+    let (title, item) = w.movie("Stalker", library);
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    w.lifecycle.request_title(ben, false, title).unwrap();
+
+    // A user takes back only their own request: Ben still wants it.
+    assert_eq!(w.lifecycle.cancel_title_requests(ana, false, title).unwrap(), 1);
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Wanted);
+    assert_eq!(w.lifecycle.cancel_title_requests(ana, false, title).unwrap(), 0);
+
+    // An admin takes back every request; nothing is searched for any more.
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    assert_eq!(w.lifecycle.cancel_title_requests(boss, true, title).unwrap(), 2);
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::NotOnDisk);
+    assert!(w.lifecycle.requests(None).unwrap().is_empty());
+
+    // A title nobody asked for is left as it is.
+    let (other, other_item) = w.movie("Solaris", library);
+    assert_eq!(w.lifecycle.cancel_title_requests(boss, true, other).unwrap(), 0);
+    assert_eq!(w.lifecycle.item_state(other_item).unwrap(), ItemState::NotOnDisk);
+}
