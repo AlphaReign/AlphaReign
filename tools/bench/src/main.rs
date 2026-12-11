@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
             run(&dir(2)?, &target, runs, hlsjs).await
         }
         Some("report") => report(&dir(2)?),
+        Some("fragments") => fragments(&args[2..]).await,
         Some("down") => down(&dir(2)?),
         _ => bail!("usage: ar-bench media|alphareign-up|jellyfin-up|run|report|down DIR ..."),
     }
@@ -665,4 +666,39 @@ fn docker_cpu() -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// Run ffmpeg with these arguments (writing fragmented MP4 to stdout) and print when each
+/// fragment comes out of the pipe: to see delays between the encoder and the reader.
+async fn fragments(args: &[String]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let started = std::time::Instant::now();
+    let mut child = tokio::process::Command::new("ffmpeg")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut out = child.stdout.take().context("no stdout")?;
+    let mut window: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut seen = 0;
+    loop {
+        let n = out.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        window.extend_from_slice(&buf[..n]);
+        let mut at = 0;
+        while let Some(pos) = window[at..].windows(4).position(|w| w == b"moof") {
+            seen += 1;
+            println!("fragment {seen} at {} ms", started.elapsed().as_millis());
+            at += pos + 4;
+        }
+        let keep = window.len().saturating_sub(3);
+        window.drain(..keep.max(at).min(window.len()));
+    }
+    println!("end at {} ms", started.elapsed().as_millis());
+    let _ = child.wait().await;
+    Ok(())
 }

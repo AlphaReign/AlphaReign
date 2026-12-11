@@ -427,9 +427,8 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
             } else {
                 a.extend(["-tag:v".into(), "hvc1".into()]);
             }
-            if !e.slow {
-                a.extend(["-realtime".into(), "1".into()]);
-            }
+            // No -realtime: it paces the encoder (3 s of picture every 360 ms instead of every
+            // 210 ms, measured), which makes every seek wait.
         }
         (_, Hardware::Qsv) => a.extend([
             "-preset".into(),
@@ -597,6 +596,7 @@ mod tests {
     fn each_hardware_path_keeps_frames_on_the_gpu() {
         let vt = joined(&encode(Hardware::VideoToolbox, Some(ToneMap::Hardware), None));
         assert!(!vt.contains("-colorspace"), "colour flags break frames on the GPU: {vt}");
+        assert!(!vt.contains("-realtime"), "-realtime paces the encoder: {vt}");
         assert!(vt.contains("-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld"), "{vt}");
         assert!(vt.contains("scale_vt=w=-2:h=1080:color_matrix=bt709"), "{vt}");
         let qsv = joined(&encode(Hardware::Qsv, Some(ToneMap::Hardware), None));
