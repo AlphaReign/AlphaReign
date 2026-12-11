@@ -279,7 +279,7 @@ impl PackSeasons {
 // "S01-S03", "S1 - S3", "S01 to S03", or "S01-03" written tight. "Title S2 - 07" is an anime
 // episode (season 2, episode 7), not seasons 2 to 7.
 static SEASON_SPAN: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:^|[\s._\[(-])S(?:(\d{1,2})[\s._]*(?:-|to)[\s._]*S(\d{1,2})|(\d{2})-(\d{2}))(?:$|[\s._\])-])")
+    re(r"(?i)(?:^|[\s._\[(-])S(?:(\d{1,2})[\s._]*(?:-|to)[\s._]*S(\d{1,2})|(\d{1,2})-(\d{1,2}))(?:$|[\s._\])+-])")
 });
 // "Seasons 1-3", "Season 1 - 3", "Season 1 to 3".
 static SEASON_WORD_SPAN: LazyLock<Regex> = LazyLock::new(|| {
@@ -296,6 +296,13 @@ pub fn pack_seasons(release_title: &str) -> Option<(PackSeasons, usize)> {
     let start = |m: regex::Match| m.start() + usize::from(m.as_str().starts_with([' ', '.', '_', '[', '(', '-']));
     for pattern in [&*SEASON_SPAN, &*SEASON_WORD_SPAN] {
         if let Some(c) = pattern.captures(release_title) {
+            // Written tight, both numbers have the same width ("S1-3", "S01-04"); "S2-07" is
+            // episode 7 of season 2 the anime way.
+            if let (Some(first), Some(last)) = (c.get(3), c.get(4))
+                && first.as_str().len() != last.as_str().len()
+            {
+                continue;
+            }
             let first = c.get(1).or(c.get(3))?.as_str().parse::<i64>().ok()?;
             let last = c.get(2).or(c.get(4))?.as_str().parse::<i64>().ok()?;
             if last > first {
@@ -678,6 +685,11 @@ mod tests {
         assert_eq!(seasons("Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP"), Some(PackSeasons::One(2)));
         assert_eq!(seasons("[Group] Made Up Anime S2 (BD 1080p)"), Some(PackSeasons::One(2)));
         assert_eq!(seasons("Made Up Show Complete Series 1080p"), Some(PackSeasons::All));
+        assert_eq!(seasons("[Group] Made Up Show (S1-3 + Movies + OVA + Specials)"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made Up Show S1-3 1080p"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made.Up.Show.S01-S03.1080p"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made Up Show Seasons 1-3 1080p"), Some(PackSeasons::Span(1, 3)));
+        assert_ne!(seasons("[Group] Made Up Show S2-07 [1080p]"), Some(PackSeasons::Span(2, 7)));
         assert_eq!(seasons("Made.Up.Show.S02E03.1080p"), None);
     }
 

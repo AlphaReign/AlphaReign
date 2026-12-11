@@ -337,6 +337,19 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
             });
         }
     }
+    // A pack of several seasons, or of the whole series, is judged only as a season pack, where
+    // it is taken when more than one season is wanted. Judged as one episode it never is.
+    match pack_seasons(release_title) {
+        Some((PackSeasons::Span(first, last), _)) => {
+            return reject(format!(
+                "It is all of seasons {first} to {last}; such a pack is taken only for several seasons"
+            ));
+        }
+        Some((PackSeasons::All, _)) => {
+            return reject("It is the whole series; such a pack is taken only for several seasons".into());
+        }
+        _ => {}
+    }
     let pack = parsed.full_season || parsed.episodes.len() > 1;
     if release.hardcoded_subs {
         return reject("It has burned-in subtitles".into());
@@ -1007,6 +1020,17 @@ mod tests {
         assert!(why("Made Up Show Complete Series 1080p BluRay x264-GRP", 1).contains("only one season is wanted"));
         assert!(why("Made.Up.Show.S01-S03.1080p.BluRay.x264-GRP", 1).contains("only one season is wanted"));
         assert!(why("Made.Up.Show.S03-S04.1080p.BluRay.x264-GRP", 2).starts_with("It is all of seasons 3 to 4"));
+        // Every way of naming several seasons, with one season wanted.
+        for name in [
+            "[Group] Made Up Show (S1-3 + Movies + OVA + Specials) [1080p BluRay]",
+            "Made.Up.Show.S1-3.1080p.BluRay.x264-GRP",
+            "Made.Up.Show.S01-S03.1080p.BluRay.x264-GRP",
+            "Made Up Show Seasons 1-3 1080p BluRay",
+            "Made Up Show Complete Series 1080p BluRay x264-GRP",
+        ] {
+            assert!(why(name, 1).contains("only one season is wanted"), "{name}: {}", why(name, 1));
+            assert_eq!(why(name, 2), "", "{name}");
+        }
     }
 
     #[test]
@@ -1033,5 +1057,29 @@ mod tests {
         assert_eq!(pack_seasons("Made Up Show Seasons 1-3 720p").map(|p| p.0), Some(PackSeasons::Span(1, 3)));
         assert_eq!(pack_seasons("Made Up Show The Complete Series 1080p").map(|p| p.0), Some(PackSeasons::All));
         assert_eq!(pack_seasons("Made.Up.Show.S02E05.1080p"), None);
+    }
+
+    #[test]
+    fn a_pack_of_several_seasons_is_never_taken_as_one_episode() {
+        let q = profile();
+        let names = ["Made Up Show"];
+        let episode = WantedEpisode {
+            names: &names,
+            year: Some(2015),
+            qualities: &q,
+            season: 1,
+            episode: 12,
+            runtime_minutes: Some(24),
+            absolute: None,
+            alt: None,
+            air_date: None,
+        };
+        for name in [
+            "[Group] Made Up Show (S1-3 + Movies + OVA + Specials) [1080p BluRay]",
+            "Made.Up.Show.S01-S03.1080p.BluRay.x264-GRP",
+        ] {
+            let why = evaluate_episode(name, 11 * GB, &episode).rejected.unwrap_or_default();
+            assert!(why.contains("taken only for several seasons"), "{name}: {why}");
+        }
     }
 }
