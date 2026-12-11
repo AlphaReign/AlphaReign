@@ -143,6 +143,9 @@ struct PreferencesBody {
     color_scheme: Option<String>,
     /// Discover shows titles already in a library in the lists to browse.
     discover_show_owned: Option<bool>,
+    /// The page that opens first: `watch` (Continue watching, Next up, the libraries) or `server`
+    /// (requests and what the server does).
+    home: Option<String>,
 }
 
 async fn set_preferences(
@@ -174,6 +177,12 @@ async fn set_preferences(
     }
     if let Some(show) = body.discover_show_owned {
         saved["discoverShowOwned"] = json!(show);
+    }
+    if let Some(home) = body.home {
+        if !matches!(home.as_str(), "watch" | "server") {
+            return Err(ApiError::bad_request("The home page is watch or server."));
+        }
+        saved["home"] = json!(home);
     }
     state.db.write().execute(
         "UPDATE user SET preferences = ?1 WHERE id = ?2",

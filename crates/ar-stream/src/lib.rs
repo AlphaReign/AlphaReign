@@ -122,6 +122,8 @@ pub struct Started {
     pub start: f64,
     pub urls: Urls,
     pub tracks: Tracks,
+    /// The next episode, for Up next; null for a movie or the last episode.
+    pub next: Option<NextItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -578,7 +580,17 @@ impl Streaming {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
         }
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session);
-        Ok(Started { contract: CONTRACT, session_id: id, decision, duration: facts.duration, start, urls, tracks })
+        let next = self.next_item(item_id)?;
+        Ok(Started {
+            contract: CONTRACT,
+            session_id: id,
+            decision,
+            duration: facts.duration,
+            start,
+            urls,
+            tracks,
+            next,
+        })
     }
 
     fn master(&self, facts: &MediaFacts, decision: &Decision, audio: &[Arc<Rendition>]) -> String {
@@ -906,5 +918,44 @@ impl Streaming {
             self.units_in_use(),
             self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst),
         )
+    }
+}
+
+/// The episode after another, for Up next.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NextItem {
+    pub item_id: i64,
+    pub name: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+}
+
+impl Streaming {
+    /// The next episode of the same series that has a file, after `item_id`; None for a movie
+    /// or the last episode. Specials (season 0) are left out.
+    pub fn next_item(&self, item_id: i64) -> Result<Option<NextItem>> {
+        let conn = self.inner.db.read()?;
+        let next = conn
+            .query_row(
+                "SELECT n.id, n.name, n.season_number, n.episode_number
+                   FROM item i JOIN item n ON n.title_id = i.title_id AND n.kind = 'episode'
+                  WHERE i.id = ?1 AND i.kind = 'episode' AND n.season_number > 0
+                    AND (n.season_number, n.episode_number) > (i.season_number, i.episode_number)
+                    AND EXISTS (SELECT 1 FROM media_file f WHERE f.item_id = n.id AND f.deleted_at IS NULL)
+                  ORDER BY n.season_number, n.episode_number LIMIT 1",
+                [item_id],
+                |r| {
+                    Ok(NextItem {
+                        item_id: r.get(0)?,
+                        name: r.get(1)?,
+                        season_number: r.get(2)?,
+                        episode_number: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(ar_db::DbError::from)?;
+        Ok(next)
     }
 }

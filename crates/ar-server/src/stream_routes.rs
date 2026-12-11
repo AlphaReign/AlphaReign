@@ -47,6 +47,7 @@ pub fn routes() -> Router<AppState> {
         .route("/play/sessions/{id}/progress", post(progress))
         .route("/play/positions/{item_id}", get(position).put(set_position))
         .route("/play/continue", get(continue_watching))
+        .route("/play/next-up", get(next_up))
         .route("/play/capabilities", get(capabilities).post(test_again))
         .route("/play/files/{id}/facts", get(file_facts).post(read_file_facts))
 }
@@ -389,4 +390,66 @@ async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<
         Ok(path) => send_file(path, kind).await,
         Err(e) => failed(e),
     }
+}
+
+/// For the home page: for each series the person watched lately, the next episode with a file
+/// that they have not watched and are not in the middle of.
+async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let finished: Vec<(i64, i64)> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.title_id, i.id FROM (
+                 SELECT item_id, played_at AS at FROM watch_state WHERE user_id = ?1
+                 UNION ALL
+                 SELECT item_id, updated_at AS at FROM play_position
+                  WHERE user_id = ?1 AND duration > 0 AND position >= duration * 0.9
+             ) w JOIN item i ON i.id = w.item_id
+             WHERE i.kind = 'episode'
+             ORDER BY w.at DESC LIMIT 300",
+        )?;
+        stmt.query_map([user.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for (title_id, item_id) in finished {
+        if !seen.insert(title_id) || items.len() >= 20 {
+            continue;
+        }
+        let Some(next) = state.streaming.next_item(item_id)? else { continue };
+        let conn = state.db.read()?;
+        let watched: bool = conn
+            .query_row("SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2", [user.id, next.item_id], |_| {
+                Ok(())
+            })
+            .is_ok();
+        let started: bool = conn
+            .query_row(
+                "SELECT 1 FROM play_position WHERE user_id = ?1 AND item_id = ?2 AND position >= 1",
+                [user.id, next.item_id],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if watched || started {
+            continue;
+        }
+        let Ok((name, poster, library)) =
+            conn.query_row("SELECT name, poster_path, library_id FROM title WHERE id = ?1", [title_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?))
+            })
+        else {
+            continue;
+        };
+        if let (Some(allowed), Some(library)) = (&allowed, library)
+            && !allowed.contains(&library)
+        {
+            continue;
+        }
+        items.push(json!({
+            "itemId": next.item_id, "titleId": title_id, "titleName": name, "posterPath": poster,
+            "itemName": next.name, "seasonNumber": next.season_number, "episodeNumber": next.episode_number,
+            "position": 0, "duration": null,
+        }));
+    }
+    Ok(Json(json!({"items": items})))
 }
