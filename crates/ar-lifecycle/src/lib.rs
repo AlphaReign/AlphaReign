@@ -866,7 +866,7 @@ impl Lifecycle {
             if self.owner_of(item.id)?.is_some() {
                 continue;
             }
-            if state == ItemState::Downloading {
+            if state == ItemState::Downloading || self.has_unfinished_download(item.id)? {
                 self.jobs.enqueue(JOB_CANCEL_DOWNLOAD, json!({"itemId": item.id}), 20)?;
             }
             self.transition(item.id, ItemState::NotOnDisk, None)?;
@@ -993,7 +993,7 @@ impl Lifecycle {
                 params![request_id, item_id],
             )?;
             let state = self.item_state(item_id)?;
-            if state.can_become(ItemState::Wanted) && (again || state != ItemState::Unavailable) {
+            if may_become_wanted(state, again) {
                 self.transition(item_id, ItemState::Wanted, None)?;
                 self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
                 newly_wanted += 1;
@@ -1069,6 +1069,15 @@ impl Lifecycle {
         Ok(requests)
     }
 
+    /// Whether the item has a download of its own that is not finished, whatever its state says.
+    fn has_unfinished_download(&self, item_id: i64) -> LifecycleResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The user whose request the item's file belongs to: the oldest active request on it.
     pub fn owner_of(&self, item_id: i64) -> LifecycleResult<Option<(i64, i64)>> {
         Ok(self
@@ -1108,11 +1117,14 @@ impl Lifecycle {
             if self.owner_of(item_id)?.is_some() {
                 continue;
             }
+            // Its downloads stop, also when its state does not say it is downloading: a search
+            // that found nothing new may have called it unavailable while one ran.
+            if self.has_unfinished_download(item_id)? {
+                self.jobs.enqueue(JOB_CANCEL_DOWNLOAD, json!({"itemId": item_id}), 20)?;
+            }
             match self.item_state(item_id)? {
-                ItemState::Wanted | ItemState::Unavailable => self.transition(item_id, ItemState::NotOnDisk, None)?,
-                ItemState::Downloading => {
-                    self.jobs.enqueue(JOB_CANCEL_DOWNLOAD, json!({"itemId": item_id}), 20)?;
-                    self.transition(item_id, ItemState::NotOnDisk, None)?;
+                ItemState::Wanted | ItemState::Unavailable | ItemState::Downloading => {
+                    self.transition(item_id, ItemState::NotOnDisk, None)?
                 }
                 // A file that is already on disk stays; with no requester left it is simply kept.
                 _ => {}
@@ -1988,6 +2000,18 @@ fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// `relative` joined to `root`, or `None` when the result would leave `root`.
+/// Whether a request may make an item wanted and search for it: only an item with no file and
+/// no download. Not `ItemState::can_become`, which lists every move the states allow, among them
+/// downloading -> wanted for a download that failed: taken here, each sweep made an episode that
+/// was downloading wanted again, and another release of it was grabbed.
+fn may_become_wanted(state: ItemState, again: bool) -> bool {
+    match state {
+        ItemState::NotOnDisk | ItemState::Deleted => true,
+        ItemState::Unavailable => again,
+        ItemState::Wanted | ItemState::Downloading | ItemState::OnDisk | ItemState::Watched => false,
+    }
+}
+
 fn resolve_inside(root: &Path, relative: &str) -> Option<PathBuf> {
     let relative = Path::new(relative);
     if relative.is_absolute() {
