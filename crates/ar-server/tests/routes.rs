@@ -35,6 +35,7 @@ async fn serve(app: Router) -> String {
 
 struct Server {
     db: Db,
+    catalog: ar_catalog::Catalog,
     base: String,
     http: reqwest::Client,
 }
@@ -57,8 +58,9 @@ impl Server {
         let tmdb =
             Tmdb::with_bases(settings, data_dir.join("cache"), &format!("{tmdb_url}/3"), &format!("{tmdb_url}/img"));
         state.catalog = state.catalog.clone().with_tmdb(tmdb);
+        let catalog = state.catalog.clone();
         let base = serve(ar_server::router(state)).await;
-        Self { db, base, http: reqwest::Client::new() }
+        Self { db, catalog, base, http: reqwest::Client::new() }
     }
 
     /// Make the first account, which is the admin, and return its session cookie.
@@ -190,4 +192,22 @@ async fn the_choice_to_show_owned_titles_is_kept_for_each_person() {
         (saved["preferences"]["discoverShowOwned"].clone(), saved["preferences"]["theme"].clone()),
         (json!(true), json!("dark"))
     );
+}
+
+#[tokio::test]
+async fn an_add_from_anidb_goes_to_the_anime_library_asked_for_and_never_to_another_kind() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let movies = server.catalog.create_library("Movies", "movie", "keep", 1).unwrap();
+    let answer = server
+        .http
+        .post(format!("{}/api/v1/anidb/9001/add", server.base))
+        .header("cookie", &admin)
+        .json(&json!({"request": false, "libraryId": movies.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 400);
+    let body: Value = answer.json().await.unwrap();
+    assert!(body.to_string().contains("Movies is not an anime library"), "{body}");
 }

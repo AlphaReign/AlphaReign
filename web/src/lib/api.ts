@@ -988,6 +988,8 @@ export const api = {
   setKeepAhead: (id: number, keepAhead: number | null) => request<{ request: MediaRequest }>('PUT', `/requests/${id}`, { keepAhead }),
   history: () => request<{ history: HistoryEntry[] }>('GET', '/history'),
   health: () => request<{ problems: HealthProblem[] }>('GET', '/system/health'),
+  /** What the server says about itself; here only its version is used. */
+  serverVersion: () => request<{ version: string }>('GET', '/system/status').then((status) => status.version),
   missing: () => request<{ items: MissingItem[] }>('GET', '/missing'),
   calendarFeed: () => request<{ path: string }>('GET', '/calendar/feed'),
   calendar: () => request<{ from: string; to: string; today: string; entries: CalendarEntry[] }>('GET', '/calendar'),

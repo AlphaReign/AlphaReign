@@ -162,6 +162,39 @@ pub async fn search_episode(
     Ok(found)
 }
 
+/// Search for a whole season: with the TV search by season alone when the indexer knows the
+/// series, and by the words "Name S02".
+pub async fn search_season(
+    http: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    categories: &str,
+    tvdb_id: Option<&str>,
+    name: &str,
+    season: i64,
+) -> Result<Vec<FoundRelease>, IndexerError> {
+    let season_text = season.to_string();
+    let mut found = Vec::new();
+    if let Some(tvdb) = tvdb_id.filter(|id| !id.is_empty()) {
+        let query =
+            [("t", "tvsearch"), ("tvdbid", tvdb), ("season", &season_text), ("cat", categories), ("limit", "100")];
+        match call(http, base, api_key, &query).await {
+            Ok(xml) => found = parse_results(&xml)?,
+            Err(IndexerError::Refused(reason)) if reason.to_lowercase().contains("function") => {}
+            Err(other) => return Err(other),
+        }
+    }
+    let query = format!("{name} S{season:02}");
+    let xml =
+        call(http, base, api_key, &[("t", "search"), ("q", &query), ("cat", categories), ("limit", "100")]).await?;
+    for release in parse_results(&xml)? {
+        if !found.iter().any(|known: &FoundRelease| known.guid == release.guid) {
+            found.push(release);
+        }
+    }
+    Ok(found)
+}
+
 /// A plain search by words, in the given categories.
 pub async fn search_by_name(
     http: &reqwest::Client,

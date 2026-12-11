@@ -1041,3 +1041,31 @@ fn a_cancel_stops_every_download_of_the_item_whatever_its_state_says() {
     assert_eq!(w.queued("cancel_download"), cancels + 1, "its download is stopped");
     assert_eq!(w.lifecycle.item_state(episodes[0]).unwrap(), ItemState::NotOnDisk);
 }
+
+#[test]
+fn a_search_a_person_asked_for_goes_before_the_ones_the_regular_look_starts() {
+    let w = world(false);
+    let ana = w.user("ana", "admin");
+    let library = w.series_library("Series", "keep");
+    let (title, items) = w.series("Made Up Show", library, 3, "Returning Series");
+    w.lifecycle.request_title(ana, true, title).unwrap();
+    let priorities = |w: &World| -> Vec<i64> {
+        let mut found: Vec<i64> = w
+            .jobs
+            .list(100)
+            .unwrap()
+            .iter()
+            .filter(|j| j.kind == ar_lifecycle::JOB_SEARCH_ITEM && j.state == "queued")
+            .map(|j| j.priority)
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(priorities(&w), [15, 15, 15], "the request's own searches");
+
+    // An episode that is wanted again later is found by the regular look, which waits its turn.
+    w.db.write().execute("UPDATE item SET state = 'not_on_disk' WHERE id = ?1", [items[0]]).unwrap();
+    w.db.write().execute("DELETE FROM job", []).unwrap();
+    w.lifecycle.top_up_all(None).unwrap();
+    assert_eq!(priorities(&w), [10]);
+}

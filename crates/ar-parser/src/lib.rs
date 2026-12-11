@@ -255,6 +255,69 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"\d{1,4}"));
 // A release group or site in brackets in front of the name: "[Group] Series - S01E02".
 static LEADING_BRACKET: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\[[^\]]*\]\s*[-_. ]*"));
 
+/// The seasons a pack release holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackSeasons {
+    /// One whole season: "Show.S02.1080p", "Show Season 2".
+    One(i64),
+    /// Several whole seasons: "Show.S01-S03", "Show Seasons 1-3".
+    Span(i64, i64),
+    /// The whole series: "Show Complete Series", "Show.Complete.1080p".
+    All,
+}
+
+impl PackSeasons {
+    pub fn holds(&self, season: i64) -> bool {
+        match *self {
+            PackSeasons::One(one) => one == season,
+            PackSeasons::Span(first, last) => (first..=last).contains(&season),
+            PackSeasons::All => season > 0,
+        }
+    }
+}
+
+// "S01-S03", "S1 - S3", "S01 to S03", or "S01-03" written tight. "Title S2 - 07" is an anime
+// episode (season 2, episode 7), not seasons 2 to 7.
+static SEASON_SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[\s._\[(-])S(?:(\d{1,2})[\s._]*(?:-|to)[\s._]*S(\d{1,2})|(\d{2})-(\d{2}))(?:$|[\s._\])-])")
+});
+// "Seasons 1-3", "Season 1 - 3", "Season 1 to 3".
+static SEASON_WORD_SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[\s._\[(-])Seasons?[\s._]*(\d{1,2})[\s._]*(?:-|to)[\s._]*(\d{1,2})(?:$|[\s._\])-])")
+});
+// "Complete Series", "Complete Collection", "Complete" on its own.
+static COMPLETE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:^|[\s._\[(-])(?:The[\s._]+)?Complete(?:[\s._]+(?:Series|Collection|Seasons))?(?:$|[\s._\])-])")
+});
+
+/// The seasons a release name says it holds whole, and where in the name that is said, so that
+/// what comes before it is the series name. `None` for a release of single episodes.
+pub fn pack_seasons(release_title: &str) -> Option<(PackSeasons, usize)> {
+    let start = |m: regex::Match| m.start() + usize::from(m.as_str().starts_with([' ', '.', '_', '[', '(', '-']));
+    for pattern in [&*SEASON_SPAN, &*SEASON_WORD_SPAN] {
+        if let Some(c) = pattern.captures(release_title) {
+            let first = c.get(1).or(c.get(3))?.as_str().parse::<i64>().ok()?;
+            let last = c.get(2).or(c.get(4))?.as_str().parse::<i64>().ok()?;
+            if last > first {
+                return Some((PackSeasons::Span(first, last), start(c.get(0)?)));
+            }
+        }
+    }
+    if let Some(parsed) = parse_episode(release_title) {
+        // "Title S2 - 07" is episode 7 of season 2 the anime way, not all of season 2.
+        let anime_episode =
+            crate::parse_anime(release_title).is_some_and(|p| p.season.is_some() && !p.episodes.is_empty());
+        if parsed.full_season && parsed.air_date.is_none() && !anime_episode {
+            // The series name is what the reader found before the season.
+            let at = release_title.len() - release_title.trim_start().len();
+            return Some((PackSeasons::One(i64::from(parsed.season)), at));
+        }
+        return None;
+    }
+    let c = COMPLETE.find(release_title)?;
+    Some((PackSeasons::All, start(c)))
+}
+
 /// Parse an episode or season release name. Returns `None` when it names no season.
 pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
     let name = EXTENSION.replace(name.trim(), "");
@@ -554,5 +617,19 @@ mod tests {
         assert_eq!(normalize_title("Fast & Furious"), normalize_title("Fast and Furious"));
         assert_eq!(normalize_title("The"), "the");
         assert_ne!(normalize_title("Alien"), normalize_title("Aliens"));
+    }
+
+    #[test]
+    fn the_seasons_a_pack_holds_are_read_and_an_anime_episode_is_not_a_span() {
+        let seasons = |name: &str| pack_seasons(name).map(|p| p.0);
+        assert_eq!(seasons("Made.Up.Show.S01-S03.1080p"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made.Up.Show.S01-03.1080p"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made Up Show S1 - S3 720p"), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(seasons("Made Up Show Seasons 1 to 4"), Some(PackSeasons::Span(1, 4)));
+        assert_eq!(seasons("[Group] Made Up Anime S2 - 07 (1080p)"), None);
+        assert_eq!(seasons("Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP"), Some(PackSeasons::One(2)));
+        assert_eq!(seasons("[Group] Made Up Anime S2 (BD 1080p)"), Some(PackSeasons::One(2)));
+        assert_eq!(seasons("Made Up Show Complete Series 1080p"), Some(PackSeasons::All));
+        assert_eq!(seasons("Made.Up.Show.S02E03.1080p"), None);
     }
 }

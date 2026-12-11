@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ActivityIcon,
   CirclePlusIcon,
@@ -16,6 +16,7 @@ import {
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useActiveDownloadCount } from '@/components/activity-now'
 import { Logo } from '@/components/logo'
+import { SERVER_VERSION_KEY, versionLabel } from '@/lib/version'
 import { NoticesBell } from '@/components/notices-bell'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import {
@@ -91,6 +92,15 @@ function NavGroup({ label, items, badges, className }: { label?: string; items: 
       </SidebarGroupContent>
     </SidebarGroup>
   )
+}
+
+/** The version of the server that is running, small under the profile. The live stream says it
+ *  again after an update, so it changes without a reload. */
+function ServerVersion() {
+  const version = useQuery({ queryKey: SERVER_VERSION_KEY, queryFn: api.serverVersion, staleTime: Infinity, retry: false })
+  const label = versionLabel(version.data)
+  if (!label) return null
+  return <p className="truncate px-2 text-[11px] text-muted-foreground/80 group-data-[collapsible=icon]:hidden">{label}</p>
 }
 
 function UserMenu({ user }: { user: User }) {
@@ -194,6 +204,7 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
               <UserMenu user={user} />
             </SidebarMenuItem>
           </SidebarMenu>
+          <ServerVersion />
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
