@@ -49,12 +49,12 @@ today unless it is switched on:
 - Migration 0048: `media_facts`, `play_position`, `user_library`, `user.all_libraries` (default 1:
   every user sees every library, as now), `user.remote_max_mbps`. The number is renumbered above
   main's newest at each merge.
-- `streaming.enabled` should default to off on main until 0.2.0 (one line in `settings.rs`); the play
-  routes then refuse, and the Play buttons are hidden when it is off (to be added before the merge).
+- `streaming.enabled` defaults to off until 0.2.0: the play routes refuse, and the Play buttons are
+  hidden (the page asks `/auth/me`, which says whether it is on).
 - The facts job runs either way. On a large library its first pass reads every file's streams
   once (about 50 ms each, 50 files per ten minutes); that is the part the quality check needs.
 - The Docker image with jellyfin-ffmpeg and the graphics device in the example compose file are
   independent of the switch; they also give the convert job hardware encoders.
 
-Suggested: the release agent merges `streaming` after the next run here has added the off switch and
-the hidden Play buttons; the commit to merge will be named in the report to iris.
+Ready: the release agent can merge `streaming` as it is (the commit is named in the report to iris),
+renumbering migration 0048 if main has a 0048 by then.
