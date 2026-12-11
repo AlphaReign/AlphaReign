@@ -531,6 +531,49 @@ mod tests {
     }
 
     #[test]
+    fn releases_blocked_for_good_for_a_fault_of_the_moment_are_let_go() {
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'movie', 'Made Up Film', 'made up film', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'wanted', 1);",
+        )
+        .unwrap();
+        // (guid, reason, until, stays)
+        let cases = [
+            ("g-nzb", "the NZB file could not be fetched: error sending request", None, false),
+            ("g-link", "the download link could not be found: the site answered 503", None, false),
+            ("g-added", "the torrent could not be added: timed out", None, false),
+            ("g-bad", "the NZB file is not usable: it lists no files", None, true),
+            ("g-thrice", "the NZB file could not be fetched: timed out (it failed 3 times)", None, true),
+            ("g-later", "the NZB file could not be fetched: timed out", Some(9_999_999_999i64), true),
+            ("g-real", "the release is incomplete: 40 of 900 articles are missing", None, true),
+        ];
+        for (guid, reason, until, _) in cases {
+            conn.execute(
+                "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason)
+                 VALUES (1, 'usenet', ?1, ?1, 'x', 1, 'It failed to download: ' || ?2)",
+                rusqlite::params![guid, reason],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, until, protocol) VALUES (1, ?1, ?1, ?2, 1, ?3, 'usenet')",
+                rusqlite::params![guid, reason, until],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(include_str!("../migrations/0046_blocklist_cleanup_moments.sql")).unwrap();
+        for (guid, _, _, stays) in cases {
+            let blocked: i64 =
+                conn.query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [guid], |r| r.get(0)).unwrap();
+            let rejected: bool = conn
+                .query_row("SELECT rejected_reason IS NOT NULL FROM release WHERE guid = ?1", [guid], |r| r.get(0))
+                .unwrap();
+            assert_eq!((blocked > 0, rejected), (stays, stays), "{guid}");
+        }
+    }
+
+    #[test]
     fn a_write_never_copies_the_log_in_itself_and_a_checkpoint_does() {
         let db = Db::open_temp().unwrap();
         let auto: i64 = db.write().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
