@@ -200,6 +200,11 @@ impl Db {
         let mut writer = Connection::open(path)?;
         configure(&writer)?;
         migrate::run(&mut writer, path)?;
+        // The writer never copies the log into the database itself: left to SQLite, the commit
+        // that fills the log does it, with the disk syncs, while it holds the one writer. On a
+        // busy disk that took seconds, and every write of the page waited. A thread of its own
+        // does it instead; see `start_checkpoints`.
+        writer.pragma_update(None, "wal_autocheckpoint", 0)?;
 
         // Readers open the file normally and are then made query-only. A connection
         // opened with the read-only flag cannot always take part in WAL locking.
@@ -214,14 +219,25 @@ impl Db {
         // Opened as they are needed: a test or a short command never starts background work.
         let background_readers = r2d2::Pool::builder().max_size(8).min_idle(Some(0)).build(manager())?;
 
+        let writer = Arc::new(Mutex::new(writer));
+        start_checkpoints(path, Arc::downgrade(&writer));
         Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             gate: Arc::new(WriteGate::default()),
             slow: Arc::default(),
             readers,
             background_readers,
             path: Arc::new(path.to_path_buf()),
         })
+    }
+
+    /// Copy what the write-ahead log holds into the database now, without waiting for writers
+    /// or readers: what cannot be copied yet is copied the next time. Returns the pages in the
+    /// log and the pages copied. A thread does this every few seconds by itself.
+    pub fn checkpoint(&self) -> DbResult<(i64, i64)> {
+        let conn = Connection::open(self.path.as_ref())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(checkpoint(&conn)?)
     }
 
     /// Open a fresh database in a new temporary folder. For tests.
@@ -321,6 +337,43 @@ impl Db {
     }
 }
 
+/// How often the write-ahead log is copied into the database.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(10);
+
+/// A passive checkpoint: it takes no write lock, so writes go on meanwhile.
+fn checkpoint(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+}
+
+/// Copy the log into the database every few seconds, on a thread and a connection of its own,
+/// for as long as the database is open (`alive` is the writer).
+fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
+    let path = path.to_path_buf();
+    let _ = std::thread::Builder::new().name("ar-checkpoint".into()).spawn(move || {
+        let Ok(conn) = Connection::open(&path) else { return };
+        let _ = conn.busy_timeout(Duration::from_secs(5));
+        loop {
+            std::thread::sleep(CHECKPOINT_EVERY);
+            if alive.upgrade().is_none() {
+                return;
+            }
+            let started = Instant::now();
+            match checkpoint(&conn) {
+                Ok((log, copied)) if started.elapsed() > SLOW_HOLD => {
+                    tracing::info!(
+                        ms = started.elapsed().as_millis() as u64,
+                        log,
+                        copied,
+                        "the database log was copied in"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "the database log could not be copied in"),
+            }
+        }
+    });
+}
+
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -368,6 +421,22 @@ mod tests {
         assert_eq!(order.lock().unwrap()[0], "front");
         let rows: i64 = db.read().unwrap().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn a_write_never_copies_the_log_in_itself_and_a_checkpoint_does() {
+        let db = Db::open_temp().unwrap();
+        let auto: i64 = db.write().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        assert_eq!(auto, 0, "the writer leaves the log to the checkpoint thread");
+        db.write().execute_batch("CREATE TABLE t (x BLOB)").unwrap();
+        // Far more than the 1,000 pages after which SQLite would copy the log in during a commit.
+        for _ in 0..300 {
+            db.write().execute("INSERT INTO t (x) VALUES (zeroblob(20000))", []).unwrap();
+        }
+        let wal = db.path().with_extension("db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 4_000_000, "the log grew: no commit copied it in");
+        let (log, copied) = db.checkpoint().unwrap();
+        assert!(log > 1000 && copied == log, "{log} pages in the log, {copied} copied");
     }
 
     #[test]
