@@ -1172,7 +1172,7 @@ export const api = {
   updateUser: (id: number, body: { role?: 'admin' | 'user'; disabled?: boolean; password?: string; titleLimit?: number }) =>
     request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
-  me: () => request<{ user: User }>('GET', '/auth/me'),
+  me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),
   siteDefinitions: () => request<{ definitions: SiteDefinition[] }>('GET', '/indexers/definitions'),
   updateSiteDefinitions: () => request<{ count: number }>('POST', '/indexers/definitions'),

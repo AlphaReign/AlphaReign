@@ -1,3 +1,4 @@
+import { useStreaming } from '@/hooks/use-streaming'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeftIcon,
@@ -393,6 +394,7 @@ export function TitlePage({ user }: { user: User }) {
   const pending = useQuery({ queryKey: ['requests', 'pending'], queryFn: api.pendingRequests })
   const request = useRequestTitle()
   const cancel = useCancelRequest()
+  const streaming = useStreaming()
 
   if (title.isPending) return <Skeleton className="h-96 w-full" />
   if (title.isError) {
@@ -490,7 +492,7 @@ export function TitlePage({ user }: { user: User }) {
                 <WatchedButton itemId={item.id} watched={item.state === 'watched'} label={t.name} />
               )}
               {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
-              {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
                 <Button render={<Link to={`/watch/${item.id}?name=${encodeURIComponent(t.name)}`} />}>
                   <PlayIcon /> Play
                 </Button>

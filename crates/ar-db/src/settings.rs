@@ -703,7 +703,7 @@ pub fn definitions() -> &'static [SettingDef] {
             group: "Streaming",
             label: "Watch in AlphaReign",
             help: "People can play titles in this app: the file as it is when the device can play it, otherwise repackaged or converted on the fly with ffmpeg.",
-            default: || json!(true),
+            default: || json!(false),
             min: None,
             max: None,
         },

@@ -122,8 +122,9 @@ async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<(Coo
     Ok((jar.add(auth::expired_cookie()), Json(json!({"ok": true}))))
 }
 
-async fn me(user: User) -> Json<Value> {
-    Json(json!({"user": user}))
+async fn me(State(state): State<AppState>, user: User) -> Json<Value> {
+    // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
+    Json(json!({"user": user, "streaming": state.settings.get_bool("streaming.enabled")}))
 }
 
 /// What the signed-in person chose for themself: light or dark, the colour scheme, and whether

@@ -1,3 +1,4 @@
+import { useStreaming } from '@/hooks/use-streaming'
 import { ReportProblem } from '@/components/report-problem'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronDownIcon, EyeIcon, EyeOffIcon, ListIcon, Loader2Icon, PlayIcon, SearchIcon, Trash2Icon } from 'lucide-react'
@@ -133,6 +134,7 @@ function Season({
   mark: (itemIds: number[], watched: boolean) => void
   marking: boolean
 }) {
+  const streaming = useStreaming()
   const [expanded, setExpanded] = useState(open)
   const [releasesFor, setReleasesFor] = useState<number | null>(null)
   const onDisk = episodes.filter((e) => e.state === 'on_disk' || e.state === 'watched').length
@@ -199,7 +201,7 @@ function Season({
                   ) : (
                     <span className="shrink-0 text-xs text-muted-foreground">Not aired</span>
                   )}
-                  {(episode.state === 'on_disk' || episode.state === 'watched') && (
+                  {streaming && (episode.state === 'on_disk' || episode.state === 'watched') && (
                     <Button
                       variant="ghost"
                       size="icon-sm"
