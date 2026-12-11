@@ -278,7 +278,12 @@ impl Session {
             }
         }
         args.extend(["-output_ts_offset".into(), format!("{TIMELINE_OFFSET}")]);
-        args.extend(["-use_editlist", "0", "-avoid_negative_ts", "disabled", "-f", "mp4", "pipe:1"].map(String::from));
+        // Video keeps an edit list: it tells the player that the first frame shows after its decode
+        // time (B-frames), so the first fraction of a second is not a hole.
+        if !matches!(r.kind, RenditionKind::Video { .. }) {
+            args.extend(["-use_editlist".into(), "0".into()]);
+        }
+        args.extend(["-avoid_negative_ts", "disabled", "-f", "mp4", "pipe:1"].map(String::from));
         args
     }
 
