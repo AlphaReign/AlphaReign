@@ -114,6 +114,11 @@ export interface Account {
   hasPassword: boolean
   activeTitles: number
   linkedAccounts: string | null
+  /** Sees every library (the default); otherwise only those in `libraries`. */
+  allLibraries: boolean
+  libraries: number[]
+  /** Most Mb/s outside the home: null follows the setting, 0 is no limit. */
+  remoteMaxMbps: number | null
 }
 
 export interface Preferences {
@@ -1169,7 +1174,10 @@ export const api = {
   changePassword: (current: string, next: string) => request<{ ok: boolean }>('PUT', '/auth/password', { current, new: next }),
   users: () => request<{ users: Account[] }>('GET', '/users'),
   createUser: (body: { username: string; password: string; role: 'admin' | 'user' }) => request<{ users: Account[] }>('POST', '/users', body),
-  updateUser: (id: number, body: { role?: 'admin' | 'user'; disabled?: boolean; password?: string; titleLimit?: number }) =>
+  updateUser: (
+    id: number,
+    body: { role?: 'admin' | 'user'; disabled?: boolean; password?: string; titleLimit?: number; allLibraries?: boolean; libraries?: number[]; remoteMaxMbps?: number },
+  ) =>
     request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
   me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
