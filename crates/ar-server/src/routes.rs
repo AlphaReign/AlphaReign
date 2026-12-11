@@ -305,6 +305,14 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "connections",
         );
     }
+    if let Some(why) = state.torrents.start_problem() {
+        add(
+            "error",
+            format!("The torrent downloader cannot start: {why}. Torrents wait and are tried again every minute."),
+            "AlphaReign must be able to write to its data folder. In Docker, check the owner of the folder mounted at /data, and that the torrent port is free.",
+            "downloads",
+        );
+    }
     let usenet_servers = count("SELECT count(*) FROM usenet_server WHERE enabled = 1")?;
     let usenet_indexers = count("SELECT count(*) FROM indexer WHERE enabled = 1 AND kind = 'newznab'")?;
     if usenet_indexers > 0 && usenet_servers == 0 {

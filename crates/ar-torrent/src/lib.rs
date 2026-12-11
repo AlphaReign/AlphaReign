@@ -12,9 +12,11 @@ use std::time::Duration;
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, Settings, now};
 use librqbit::api::TorrentIdOrHash;
+use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, broadcast, watch};
@@ -45,7 +47,15 @@ pub enum Outcome {
         reason: String,
     },
     Cancelled,
+    /// The torrent downloader could not start, for a cause that is not this torrent's. The
+    /// download stays queued, with the cause as its note, and is tried again later.
+    Waiting {
+        reason: String,
+    },
 }
+
+/// How long a failed start of the torrent downloader is remembered before it is tried again.
+const START_RETRY_SECS: i64 = 60;
 
 #[derive(Clone)]
 pub struct Torrents {
@@ -57,6 +67,8 @@ pub struct Torrents {
     state_dir: PathBuf,
     /// Made at the first torrent, so an install that uses no torrents opens no port.
     session: Arc<OnceCell<Arc<Session>>>,
+    /// Why the downloader could not start the last time it was tried, and when.
+    start_error: Arc<Mutex<Option<(String, i64)>>>,
     cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     speeds: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
@@ -105,6 +117,7 @@ impl Torrents {
             fixed_root: None,
             state_dir: data_dir.join("torrent-state"),
             session: Arc::default(),
+            start_error: Arc::default(),
             cancels: Arc::default(),
             speeds: Arc::default(),
             events,
@@ -146,14 +159,61 @@ impl Torrents {
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
     }
 
+    /// Why the torrent downloader cannot start, while that is so. `None` when it runs, or when
+    /// no torrent has needed it yet.
+    pub fn start_problem(&self) -> Option<String> {
+        if self.session.get().is_some() {
+            return None;
+        }
+        self.start_error.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(why, _)| why.clone())
+    }
+
+    /// The folder the downloader keeps its own notes in: the torrents to go on with after a
+    /// restart, and what the DHT learned. Inside the data folder, whatever the home folder is.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Start the torrent downloader if it does not run yet. A start that failed is not tried
+    /// again for a minute; the cause is kept for [`Self::start_problem`].
+    pub async fn start(&self) -> Result<(), TorrentError> {
+        self.session().await.map(|_| ())
+    }
+
     async fn session(&self) -> Result<Arc<Session>, TorrentError> {
+        if self.session.get().is_none()
+            && let Some((why, at)) = self.start_error.lock().unwrap_or_else(|p| p.into_inner()).clone()
+            && now() - at < START_RETRY_SECS
+        {
+            return Err(TorrentError::Engine(why));
+        }
+        let started = self.start_session().await;
+        let mut memo = self.start_error.lock().unwrap_or_else(|p| p.into_inner());
+        match &started {
+            Ok(_) => *memo = None,
+            Err(TorrentError::Engine(why)) => *memo = Some((why.clone(), now())),
+            Err(other) => *memo = Some((other.to_string(), now())),
+        }
+        started
+    }
+
+    async fn start_session(&self) -> Result<Arc<Session>, TorrentError> {
         let session = self
             .session
             .get_or_try_init(|| async {
                 let root = self.downloads_root();
-                std::fs::create_dir_all(&root)?;
-                std::fs::create_dir_all(&self.state_dir)?;
+                std::fs::create_dir_all(&root)
+                    .map_err(|e| TorrentError::Engine(format!("the folder {} cannot be made: {e}", root.display())))?;
+                std::fs::create_dir_all(&self.state_dir).map_err(|e| {
+                    TorrentError::Engine(format!("the folder {} cannot be made: {e}", self.state_dir.display()))
+                })?;
                 let port = self.settings.get_int("torrents.listen_port").clamp(1024, 65535) as u16;
+                // The port peers are told to use. It differs from the one listened on when a
+                // container or a router maps another outside port to it (6882 outside, 6881 inside).
+                let announce = match self.settings.get_int("torrents.announce_port") {
+                    p @ 1024..=65535 => p as u16,
+                    _ => port,
+                };
                 let limit = |key: &str| {
                     let bytes = self.settings.get_int(key).clamp(0, 4_000_000) as u32 * 1024;
                     std::num::NonZeroU32::new(bytes)
@@ -162,7 +222,19 @@ impl Torrents {
                     // Without a port to be reached on, a torrent can take but hardly give back.
                     listen: Some(ListenerOptions {
                         listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+                        announce_port: Some(announce),
                         enable_upnp_port_forwarding: self.settings.get_bool("torrents.upnp"),
+                        ..Default::default()
+                    }),
+                    // Everything the downloader writes stays in the data folder. Left to itself,
+                    // the DHT keeps its notes under the home folder, which a container user may
+                    // not have: "/.cache/com.rqbit.dht: Permission denied".
+                    dht: Some(DhtSessionConfig {
+                        port: Some(port),
+                        persistence: Some(DhtPersistenceConfig {
+                            config_filename: Some(self.state_dir.join("dht.json")),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ratelimits: LimitsConfig {
@@ -281,6 +353,13 @@ impl Torrents {
             self.set_state(id, "failed", Some("the release is gone from the database"))?;
             return Ok(Outcome::Failed { reason: "the release is gone from the database".into() });
         };
+        // A downloader that cannot start is no fault of this torrent: it waits, with the cause.
+        if let Err(error) = self.session().await {
+            let reason = error.to_string();
+            self.db.write().execute("UPDATE download SET error = ?1 WHERE id = ?2", params![reason, id])?;
+            let _ = self.events.send(json!({"id": id, "state": "queued"}));
+            return Ok(Outcome::Waiting { reason });
+        }
         let (stop, cancel) = watch::channel(false);
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id, stop);
         let result = self.run_inner(id, &name, &url, cancel).await;
@@ -301,6 +380,15 @@ impl Torrents {
                 self.remove(id).await;
                 self.set_state(id, "failed", Some(&reason))?;
                 Ok(Outcome::Failed { reason })
+            }
+            Ok(Outcome::Waiting { reason }) => {
+                self.set_state(id, "queued", Some(&reason))?;
+                Ok(Outcome::Waiting { reason })
+            }
+            Err(error @ TorrentError::Engine(_)) => {
+                let reason = error.to_string();
+                self.set_state(id, "queued", Some(&reason))?;
+                Ok(Outcome::Waiting { reason })
             }
             Err(error @ (TorrentError::Db(_) | TorrentError::Sqlite(_))) => Err(error),
             Err(error) => {
@@ -324,7 +412,7 @@ impl Torrents {
         let folder = self.downloads_root().join(&folder_name);
         std::fs::create_dir_all(&folder)?;
         self.db.write().execute(
-            "UPDATE download SET state = 'downloading', folder = ?1, started_at = coalesce(started_at, ?2) WHERE id = ?3",
+            "UPDATE download SET state = 'downloading', folder = ?1, started_at = coalesce(started_at, ?2), error = NULL WHERE id = ?3",
             params![folder_name, now(), id],
         )?;
         let _ = self.events.send(json!({"id": id, "state": "downloading"}));

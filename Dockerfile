@@ -29,8 +29,12 @@ USER alphareign
 # mount the folder your Plex or Jellyfin reads there.
 # Every setting can be given as a variable too, such as AR_JIT_KEEP_AHEAD=3, or as a file
 # with AR_..._FILE for a secret. `alphareign --env-help` prints them all; https://alphareign.com/docs/environment/ has the list.
-ENV AR_DATA_DIR=/data AR_MEDIA_DIR=/media
+# HOME is set too: a user given with --user often has no home folder, and nothing may write
+# outside /data and /media. AlphaReign itself keeps everything in the data folder.
+ENV AR_DATA_DIR=/data AR_MEDIA_DIR=/media HOME=/data
 VOLUME ["/data", "/media"]
-# 8282 is the web page. 6881 is for torrents: publish it too when you use them.
+# 8282 is the web page. 6881 is for torrents (TCP and UDP): publish it too when you use them.
+# When 6881 is taken on the host, publish another, such as 6882:6881, and set
+# AR_TORRENTS_ANNOUNCE_PORT=6882 so that peers are told the port that reaches AlphaReign.
 EXPOSE 8282 6881/tcp 6881/udp
 ENTRYPOINT ["alphareign"]
