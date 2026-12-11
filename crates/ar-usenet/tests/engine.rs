@@ -267,21 +267,23 @@ async fn no_second_download_is_let_start_while_one_is_getting_its_nzb_or_fetchin
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     w.db.write().execute("UPDATE release SET download_url = ?1", [url]).unwrap();
 
-    assert!(w.usenet.can_start());
+    assert!(w.usenet.can_start(0));
     let running = tokio::spawn({
         let usenet = w.usenet.clone();
         async move { usenet.run(id).await }
     });
     // While it waits for its NZB, a second download would only wait for its turn.
     for _ in 0..100 {
-        if !w.usenet.can_start() {
+        if !w.usenet.can_start(0) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(!w.usenet.can_start());
+    assert!(!w.usenet.can_start(0));
     release.send(()).unwrap();
     assert!(matches!(running.await.unwrap().unwrap(), Outcome::Ready { .. }));
     // Done fetching: the next one may start.
-    assert!(w.usenet.can_start());
+    assert!(w.usenet.can_start(0));
+    // One that has only just started, and does not say so yet, holds the next one back too.
+    assert!(!w.usenet.can_start(1));
 }

@@ -26,11 +26,13 @@ pub trait JobHandler: Send + Sync + 'static {
         1
     }
 
-    /// Whether a job of this kind could make progress if it started now. While this is false,
+    /// Whether a job of this kind could make progress if it started now, with `running` jobs of
+    /// the kind running already (some of them perhaps only just started). While this is false,
     /// no job of the kind is started: they keep their place in the queue and take no worker,
     /// instead of starting only to wait. It is asked again each time the queue is looked at
-    /// (at least every second).
-    fn ready(&self) -> bool {
+    /// (at least every second), and before each job of the kind is started.
+    fn ready(&self, running: usize) -> bool {
+        let _ = running;
         true
     }
 }
@@ -292,7 +294,10 @@ impl Jobs {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .filter(|(kind, handler)| !blocked.contains(kind) && handler.ready())
+            .filter(|(kind, handler)| {
+                let running = self.running.read().unwrap_or_else(|p| p.into_inner()).get(*kind).copied().unwrap_or(0);
+                !blocked.contains(kind) && handler.ready(running)
+            })
             .map(|(kind, _)| kind.clone())
             .collect();
         if known.is_empty() {
@@ -426,8 +431,9 @@ mod tests {
             self.order.lock().unwrap().push(payload["n"].as_i64().unwrap());
             Ok(json!({}))
         }
-        fn ready(&self) -> bool {
-            self.open.load(Ordering::SeqCst)
+        fn ready(&self, running: usize) -> bool {
+            // Like the Usenet line: only when nothing of the kind has just started.
+            self.open.load(Ordering::SeqCst) && running == 0
         }
     }
 

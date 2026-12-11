@@ -108,9 +108,11 @@ pub struct Usenet {
     fetch_slot: Arc<tokio::sync::Mutex<()>>,
     /// Downloads that have started and do not have the fetch slot yet: getting their NZB.
     starting: Arc<AtomicUsize>,
+    /// Downloads past fetching: being repaired or unpacked. They need no connection.
+    processing: Arc<AtomicUsize>,
 }
 
-/// Counts a download as starting until it has the fetch slot, or gives up.
+/// Counts a download in a stage (starting, or past fetching) while it is there.
 struct Starting(Arc<AtomicUsize>);
 
 impl Starting {
@@ -145,14 +147,18 @@ impl Usenet {
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
+            processing: Arc::default(),
         }
     }
 
-    /// Whether a queued download could start fetching now: none fetches, and none is about to.
-    /// A download that started now would otherwise only wait for its turn, holding a worker.
-    /// One that is being repaired or unpacked does not count; it needs no connection.
-    pub fn can_start(&self) -> bool {
-        self.starting.load(Ordering::SeqCst) == 0 && self.fetch_slot.try_lock().is_ok()
+    /// Whether a queued download could start fetching now, with `running` downloads started
+    /// already: none fetches and none is about to, so every one that runs is being repaired or
+    /// unpacked (those need no connection). A download that started otherwise would only wait
+    /// for its turn, holding a worker.
+    pub fn can_start(&self, running: usize) -> bool {
+        self.starting.load(Ordering::SeqCst) == 0
+            && running <= self.processing.load(Ordering::SeqCst)
+            && self.fetch_slot.try_lock().is_ok()
     }
 
     /// The folder downloads are made in: beside the libraries when a media folder is set,
@@ -601,6 +607,7 @@ impl Usenet {
         let fetched = crate::fetch::fetch_checked(&main, &servers, &folder, &progress, cancel.clone(), &checks).await;
         // The articles are here: the next download can start while this one is repaired and unpacked.
         drop(slot);
+        let _processing = Starting::new(&self.processing);
         let report = match fetched {
             Ok(report) => report,
             Err(error) => {

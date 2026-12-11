@@ -837,10 +837,10 @@ impl JobHandler for Download {
         3
     }
 
-    fn ready(&self) -> bool {
+    fn ready(&self, running: usize) -> bool {
         // A download that started while another fetches would only wait for its turn, holding a
         // worker. It stays queued, in its place, until the one before it has its articles.
-        self.usenet.can_start()
+        self.usenet.can_start(running)
     }
 }
 
