@@ -1094,18 +1094,36 @@ fn runtimes() -> Result<(tokio::runtime::Runtime, tokio::runtime::Runtime)> {
         .context("cannot start the threads of the page")?;
     let work = tokio::runtime::Builder::new_multi_thread()
         .thread_name("ar-work")
-        .on_thread_start(ar_db::mark_background_thread)
+        .on_thread_start(start_background_thread)
         .enable_all()
         .build()
         .context("cannot start the threads of background work")?;
     Ok((page, work))
 }
 
+/// How much lower than the page's the priority of background threads is, on Linux (nice).
+#[cfg(target_os = "linux")]
+const BACKGROUND_NICE: i32 = 10;
+
+/// A thread of background work: its database use waits for the page's, and on Linux the system
+/// gives it the processor after the threads that answer the page. On a small machine that is
+/// busy with downloads, other containers and more, a click is then answered first.
+fn start_background_thread() {
+    ar_db::mark_background_thread();
+    #[cfg(target_os = "linux")]
+    // SAFETY: setpriority with the id of the calling thread changes only that thread. Raising the
+    // nice value needs no privilege.
+    unsafe {
+        let thread = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, thread, BACKGROUND_NICE);
+    }
+}
+
 /// Run `future` to its end on the threads of background work. `block_on` drives it on the
 /// calling thread, not on one of the runtime's own, so that thread is marked as background too:
 /// its reads and writes must not go before the page's.
 fn drive<T>(work: &tokio::runtime::Runtime, future: impl std::future::Future<Output = T>) -> T {
-    ar_db::mark_background_thread();
+    start_background_thread();
     work.block_on(future)
 }
 
@@ -1668,5 +1686,30 @@ mod thread_tests {
         assert_eq!(spawned, (true, "ar-work".to_string()));
         assert!(blocking);
         assert_eq!(on_page, (false, "ar-page".to_string()));
+    }
+
+    /// The nice value of the calling thread.
+    #[cfg(target_os = "linux")]
+    fn nice() -> i32 {
+        // SAFETY: getpriority of the calling thread only reads.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::syscall(libc::SYS_gettid) as libc::id_t) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_threads_run_at_a_lower_priority_than_the_page() {
+        let (page_runtime, work) = runtimes().unwrap();
+        let page = page_runtime.handle().clone();
+        let (background, on_page) = std::thread::spawn(move || {
+            drive(&work, async move {
+                let background = tokio::spawn(async { nice() }).await.unwrap();
+                let on_page = page.spawn(async { nice() }).await.unwrap();
+                (background, on_page)
+            })
+        })
+        .join()
+        .unwrap();
+        drop(page_runtime);
+        assert!(background >= on_page + super::BACKGROUND_NICE.min(19 - on_page), "{background} {on_page}");
     }
 }

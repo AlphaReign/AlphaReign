@@ -54,6 +54,7 @@ dependencies = [
  "ar-usenet",
  "async-trait",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
