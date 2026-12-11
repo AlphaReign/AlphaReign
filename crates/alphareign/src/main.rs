@@ -887,14 +887,23 @@ impl JobHandler for ImportDownload {
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
+                // Not proven yet: a Usenet download that went on after a restart can end with no
+                // video file through a fault of AlphaReign. Until the folder listing in the log
+                // shows whose fault it is, such a release is kept off for a while only.
+                let blame = if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
+                    ar_indexers::Blame::Moment
+                } else {
+                    ar_indexers::Blame::Release
+                };
                 if torrent {
                     self.torrents.remove(id).await;
                     self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 } else {
+                    self.usenet.log_folder(id, &reason);
                     self.usenet.remove_folder(id);
                     self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 }
-                self.indexers.download_failed(id, &reason, ar_indexers::Blame::Release).map_err(|e| e.to_string())?;
+                self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "unusable", "reason": reason}))
             }
             // Another release filled the item, or its request went: the download is let go, and
@@ -948,8 +957,9 @@ impl JobHandler for RefreshSeries {
                 }
             }
         }
-        // Series that AniDB alone knows are read from AniDB again, a few at each run.
-        if self.anidb.is_configured() {
+        // Series that AniDB alone knows are read from AniDB again, a few at each run. That goes
+        // with adding titles from AniDB, not with hashing files.
+        if self.anidb.why_no_titles().is_none() {
             for (title_id, aid) in self.catalog.anidb_series_due().map_err(|e| e.to_string())? {
                 match ar_sources::anidb_series::refresh(&self.catalog, &self.anidb, title_id, aid).await {
                     Ok(added) => {

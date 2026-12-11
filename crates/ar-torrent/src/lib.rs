@@ -54,6 +54,9 @@ pub enum Outcome {
     },
 }
 
+/// How often the bytes of a running torrent are written to the database.
+pub const PROGRESS_WRITE_SECS: u64 = 20;
+
 /// How long a failed start of the torrent downloader is remembered before it is tried again.
 const START_RETRY_SECS: i64 = 60;
 
@@ -71,6 +74,9 @@ pub struct Torrents {
     start_error: Arc<Mutex<Option<(String, i64)>>>,
     cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     speeds: Arc<Mutex<HashMap<i64, u64>>>,
+    /// The bytes each running torrent has, kept here every second for the page; the database
+    /// gets them every `PROGRESS_WRITE_SECS` and when the torrent is done.
+    live: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
 }
 
@@ -120,6 +126,7 @@ impl Torrents {
             start_error: Arc::default(),
             cancels: Arc::default(),
             speeds: Arc::default(),
+            live: Arc::default(),
             events,
         }
     }
@@ -157,6 +164,11 @@ impl Torrents {
     /// Bytes per second of a running download, when it runs.
     pub fn speed_of(&self, id: i64) -> Option<u64> {
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
+    }
+
+    /// The bytes a running torrent has this second; the database has them as of the last write.
+    pub fn progress_of(&self, id: i64) -> Option<u64> {
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).get(&id).copied()
     }
 
     /// Why the torrent downloader cannot start, while that is so. `None` when it runs, or when
@@ -375,6 +387,7 @@ impl Torrents {
         let result = self.run_inner(id, &name, &url, cancel).await;
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
 
         match result {
             Ok(Outcome::Ready { folder }) => {
@@ -480,6 +493,7 @@ impl Torrents {
         let mut last_done = 0u64;
         let mut last_progress_at = now();
         let mut checked_space = false;
+        let mut seconds = 0u64;
         let mut paused = false;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -528,10 +542,16 @@ impl Torrents {
             }
             last_done = done;
             self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, speed);
-            self.db.write().execute(
-                "UPDATE download SET done_bytes = ?1, total_bytes = max(?2, 1) WHERE id = ?3",
-                params![done.min(i64::MAX as u64) as i64, stats.total_bytes.min(i64::MAX as u64) as i64, id],
-            )?;
+            self.live.lock().unwrap_or_else(|p| p.into_inner()).insert(id, done);
+            seconds += 1;
+            // Once a second only in memory; the database gets it now and then, and at the end.
+            // Written every second, it held the database writer for seconds on a busy disk.
+            if seconds == 1 || seconds.is_multiple_of(PROGRESS_WRITE_SECS) || stats.finished {
+                self.db.write().execute(
+                    "UPDATE download SET done_bytes = ?1, total_bytes = max(?2, 1) WHERE id = ?3",
+                    params![done.min(i64::MAX as u64) as i64, stats.total_bytes.min(i64::MAX as u64) as i64, id],
+                )?;
+            }
             let _ = self.events.send(json!({"id": id, "doneBytes": done, "speed": speed}));
             if stats.finished {
                 return Ok(Outcome::Ready { folder });

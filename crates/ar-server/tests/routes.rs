@@ -1,0 +1,193 @@
+//! The HTTP routes, called the way the page calls them: a real server on a free port, a made-up
+//! TMDB, and a person signed in with a session cookie.
+
+use std::net::SocketAddr;
+
+use ar_catalog::Tmdb;
+use ar_db::{Db, Settings};
+use ar_jobs::Jobs;
+use ar_server::AppState;
+use axum::extract::Query;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+type Params = Query<std::collections::HashMap<String, String>>;
+
+/// Twenty made-up movies a page, ids counted from 1 on page 1, 21 on page 2, and so on.
+fn movie_page(q: &Params) -> Json<Value> {
+    let page: i64 = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+    let first = (page - 1) * 20 + 1;
+    let results: Vec<Value> = (first..first + 20)
+        .map(|id| json!({"id": id, "title": format!("Made Up Film {id}"), "release_date": "2020-01-01"}))
+        .collect();
+    Json(json!({"page": page, "total_pages": 3, "results": results}))
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    format!("http://{address}")
+}
+
+struct Server {
+    db: Db,
+    base: String,
+    http: reqwest::Client,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let db = Db::open_temp().unwrap();
+        let data_dir = db.path().parent().unwrap().to_path_buf();
+        let settings = Settings::load(db.clone()).unwrap();
+        settings.set("metadata.tmdb_api_key", json!("made-up-key")).unwrap();
+        let tmdb_url = serve(
+            Router::new()
+                .route("/3/trending/movie/week", get(|q: Params| async move { movie_page(&q) }))
+                .route("/3/search/movie", get(|q: Params| async move { movie_page(&q) })),
+        )
+        .await;
+        let jobs = Jobs::new(db.clone(), 1);
+        let mut state =
+            AppState::new(db.clone(), settings.clone(), jobs, data_dir.clone(), None, data_dir.join("media"));
+        let tmdb =
+            Tmdb::with_bases(settings, data_dir.join("cache"), &format!("{tmdb_url}/3"), &format!("{tmdb_url}/img"));
+        state.catalog = state.catalog.clone().with_tmdb(tmdb);
+        let base = serve(ar_server::router(state)).await;
+        Self { db, base, http: reqwest::Client::new() }
+    }
+
+    /// Make the first account, which is the admin, and return its session cookie.
+    async fn admin(&self) -> String {
+        let answer = self
+            .http
+            .post(format!("{}/api/v1/setup", self.base))
+            .json(&json!({"username": "admin", "password": "a made-up password"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        cookie_of(&answer)
+    }
+
+    /// Another person, signed in.
+    async fn person(&self, name: &str) -> String {
+        ar_server::auth::create_user(&self.db, name, "another made-up password", "user").unwrap();
+        let answer = self
+            .http
+            .post(format!("{}/api/v1/auth/login", self.base))
+            .json(&json!({"username": name, "password": "another made-up password"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        cookie_of(&answer)
+    }
+
+    async fn get(&self, cookie: &str, path: &str) -> Value {
+        let answer =
+            self.http.get(format!("{}/api/v1{path}", self.base)).header("cookie", cookie).send().await.unwrap();
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        answer.json().await.unwrap()
+    }
+
+    async fn put(&self, cookie: &str, path: &str, body: Value) -> Value {
+        let answer = self
+            .http
+            .put(format!("{}/api/v1{path}", self.base))
+            .header("cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        answer.json().await.unwrap()
+    }
+
+    /// Put made-up movies with these TMDB ids in the catalogue.
+    fn own(&self, tmdb_ids: &[i64]) {
+        let conn = self.db.write();
+        for id in tmdb_ids {
+            conn.execute(
+                "INSERT INTO title (kind, name, sort_name, added_at) VALUES ('movie', ?1, ?1, 1)",
+                [format!("Made Up Film {id}")],
+            )
+            .unwrap();
+            let title = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO external_id (title_id, source, value) VALUES (?1, 'tmdb_movie', ?2)",
+                ar_db::rusqlite::params![title, id.to_string()],
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn cookie_of(answer: &reqwest::Response) -> String {
+    answer
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .find(|v| v.starts_with(ar_server::auth::SESSION_COOKIE))
+        .expect("a session cookie")
+}
+
+fn owned_count(page: &Value) -> usize {
+    page["results"].as_array().unwrap().iter().filter(|card| !card["titleId"].is_null()).count()
+}
+
+#[tokio::test]
+async fn a_typed_search_shows_titles_already_in_the_library_and_the_lists_hide_them() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    server.own(&[2, 5, 7]);
+
+    // A typed search shows every title, the owned ones with their title, whatever the switch says.
+    for owned in ["", "&owned=hide", "&owned=show"] {
+        let page = server.get(&admin, &format!("/search?kind=movie&q=made+up&page=1{owned}")).await;
+        assert_eq!(page["results"].as_array().unwrap().len(), 20, "{owned}");
+        assert_eq!(owned_count(&page), 3, "{owned}");
+    }
+
+    // A list to browse hides them by default and fills the page from the next one.
+    let page = server.get(&admin, "/search?kind=movie&list=trending&page=1").await;
+    assert_eq!(owned_count(&page), 0);
+    assert_eq!(page["hidden"], 3);
+    assert_eq!(page["results"].as_array().unwrap().len(), 37);
+    assert_eq!(page["page"], 2);
+
+    // A title added during this visit stays, so its card does not vanish when the list loads again.
+    let page = server.get(&admin, "/search?kind=movie&list=trending&page=1&keep=5").await;
+    assert_eq!((owned_count(&page), page["hidden"].as_i64()), (1, Some(2)));
+
+    // With the switch on, they show.
+    let page = server.get(&admin, "/search?kind=movie&list=trending&page=1&owned=show").await;
+    assert_eq!((owned_count(&page), page["results"].as_array().unwrap().len()), (3, 20));
+}
+
+#[tokio::test]
+async fn the_choice_to_show_owned_titles_is_kept_for_each_person() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let other = server.person("someone").await;
+
+    let saved = server.put(&admin, "/auth/preferences", json!({"discoverShowOwned": true})).await;
+    assert_eq!(saved["preferences"]["discoverShowOwned"], true);
+    assert_eq!(server.get(&admin, "/auth/preferences").await["preferences"]["discoverShowOwned"], true);
+    // Another person keeps the default: nothing saved.
+    assert!(server.get(&other, "/auth/preferences").await["preferences"]["discoverShowOwned"].is_null());
+
+    // Saving another choice leaves this one as it was.
+    server.put(&admin, "/auth/preferences", json!({"theme": "dark"})).await;
+    let saved = server.get(&admin, "/auth/preferences").await;
+    assert_eq!(
+        (saved["preferences"]["discoverShowOwned"].clone(), saved["preferences"]["theme"].clone()),
+        (json!(true), json!("dark"))
+    );
+}

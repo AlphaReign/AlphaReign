@@ -9,10 +9,13 @@ import { MediaCard, MediaGrid } from '@/components/media'
 import { EmptyState, PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { LibrarySelect } from '@/components/library-select'
 import { RequestButton } from '@/components/request-button'
 import { useLibraryChoice } from '@/hooks/use-library-choice'
+import { useSavePreferences } from '@/hooks/use-preferences'
 import { ApiError, api, type BrowseList, type BrowseSort, type MediaKind, type SearchPage, type SearchResult } from '@/lib/api'
+import { keepParam } from '@/lib/discover-card'
 import { selectClass } from '@/lib/styles'
 
 /** An artist is opened, not requested: the albums are asked for one by one on the artist's page. */
@@ -31,7 +34,7 @@ function ArtistButton({ result }: { result: SearchResult }) {
   if (result.titleId) {
     return (
       <Button variant="secondary" size="sm" className="w-full" render={<Link to={`/titles/${result.titleId}`} />}>
-        <CheckIcon /> Open artist
+        <CheckIcon /> View
       </Button>
     )
   }
@@ -103,12 +106,27 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
   // The genres differ between movies and series, so a choice does not carry over.
   useEffect(() => setGenre(null), [kind])
   const genres = useQuery({ queryKey: ['genres', kind], queryFn: () => api.genres(kind), enabled: browsing, staleTime: Infinity, retry: false })
+  // Titles already in a library are left out of the lists unless the person asked to see them.
+  // The choice is kept with the account, so it follows them to another browser.
+  const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
+  const savePreferences = useSavePreferences()
+  const [showOwnedNow, setShowOwnedNow] = useState<boolean | null>(null)
+  const showOwned = showOwnedNow ?? preferences.data?.preferences.discoverShowOwned ?? false
+  const setShowOwned = (show: boolean) => {
+    setShowOwnedNow(show)
+    savePreferences.mutate({ discoverShowOwned: show })
+  }
+  // Titles added during this visit stay in the list when it loads again, so a card does not
+  // vanish under the hand. A new list starts afresh.
+  const kept = useRef(new Set<number>())
+  useEffect(() => kept.current.clear(), [kind, list, genre, sort, showOwned])
   const browse = useInfiniteQuery({
-    queryKey: ['search', 'browse', kind, list, genre, sort],
-    queryFn: ({ pageParam }) => api.browse(kind, list, pageParam, genre, sort),
+    queryKey: ['search', 'browse', kind, list, genre, sort, showOwned],
+    queryFn: ({ pageParam }) => api.browse(kind, list, pageParam, genre, sort, showOwned, keepParam(kept.current)),
     initialPageParam: 1,
     getNextPageParam: nextPage,
-    enabled: browsing,
+    // Wait for the saved choice, so the list is not read twice.
+    enabled: browsing && !preferences.isPending,
     placeholderData: keepPreviousData,
     retry: false,
     staleTime: 10 * 60 * 1000,
@@ -122,6 +140,8 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
     const key = `${result.kind}-${result.tmdbId ?? result.mbid}`
     return seen.has(key) ? false : (seen.add(key), true)
   })
+
+  const hidden = browsing ? (browse.data?.pages.reduce((sum, page) => sum + (page.hidden ?? 0), 0) ?? 0) : 0
 
   // The next page loads by itself when the end of the list comes near. The button stays for
   // a browser that does not tell when that is, and for the keyboard.
@@ -226,7 +246,16 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
             </select>
           )}
           {browse.isFetching && !browse.isFetchingNextPage && <Loader2Icon className="ml-2 size-4 animate-spin text-muted-foreground" />}
+          <label className="ml-auto flex items-center gap-2 text-sm text-muted-foreground">
+            <Switch checked={showOwned} onCheckedChange={setShowOwned} />
+            Show titles already in the library
+          </label>
         </div>
+      )}
+      {browsing && !showOwned && hidden > 0 && (
+        <p className="-mt-4 mb-6 text-xs text-muted-foreground">
+          {hidden === 1 ? '1 title already in your library is hidden.' : `${hidden} titles already in your library are hidden.`}
+        </p>
       )}
       {!failure && query.length <= 1 && kind === 'music' && (
         <EmptyState icon={SparklesIcon} title="Start typing to search">
@@ -237,7 +266,9 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
         <EmptyState icon={SparklesIcon} title="Nothing to recommend yet">
           {(browse.data.pages[0]?.basedOn ?? 0) === 0
             ? `This list is made from the ${LABEL[kind].toLowerCase()} you watched or requested. Watch or request a few and come back.`
-            : 'Everything TMDB recommends for what you watched is in the library already.'}
+            : showOwned
+              ? 'TMDB recommends nothing new for what you watched.'
+              : 'Everything TMDB recommends for what you watched is in the library already.'}
         </EmptyState>
       )}
       {search.data && query.length > 1 && shown?.length === 0 && (
@@ -256,7 +287,13 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
               state={result.state}
               to={result.titleId ? `/titles/${result.titleId}` : result.tmdbId ? `/discover/${result.kind}/${result.tmdbId}` : undefined}
               detail={result.kind === 'music' ? (result.overview ?? undefined) : undefined}
-              action={result.kind === 'music' ? <ArtistButton result={result} /> : <RequestButton result={result} isAdmin={isAdmin} />}
+              action={
+                result.kind === 'music' ? (
+                  <ArtistButton result={result} />
+                ) : (
+                  <RequestButton result={result} isAdmin={isAdmin} onAdded={(tmdbId) => kept.current.add(tmdbId)} />
+                )
+              }
             />
           ))}
         </MediaGrid>

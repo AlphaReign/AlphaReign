@@ -149,15 +149,117 @@ impl WantedEpisode<'_> {
 /// "Doctor Who 2005" is "Doctor Who" when 2005 is its year, and a release that writes two
 /// names of the series one after the other, as in "Tempal: Item no Chikara (Overgeared)",
 /// is the series too.
-fn same_series(got: &str, names: &[&str], year: Option<i64>) -> bool {
-    let plain: Vec<String> = names.iter().map(|name| normalize_title(name)).filter(|name| !name.is_empty()).collect();
-    plain.iter().any(|name| got == name || year.is_some_and(|year| *got == format!("{name}{year}")))
-        || plain
+fn same_series(title: &str, names: &[&str], year: Option<i64>) -> bool {
+    let plain: Vec<String> = names
+        .iter()
+        .flat_map(|name| [normalize_title(name), plain_name(name)])
+        .filter(|name| !name.is_empty())
+        .collect();
+    // A year in the name may be the first one of the series or that of a later season.
+    let this_year = time_year();
+    let a_year_of_it = |got_year: i64| year.is_some_and(|first| (first..=this_year + 1).contains(&got_year));
+    let matches = |got: &str| {
+        plain.iter().any(|name| {
+            got == name
+                || got.strip_prefix(name.as_str()).is_some_and(|rest| rest.parse::<i64>().is_ok_and(a_year_of_it))
+        }) || plain
             .iter()
             .any(|first| got.strip_prefix(first.as_str()).is_some_and(|rest| plain.iter().any(|second| rest == second)))
+    };
+    name_parts(title).iter().any(|part| matches(&normalize_title(part)) || matches(&plain_name(part)))
+}
+
+/// The part of a release name before the first bar: what follows are other names of it.
+fn before_bar(name: &str) -> &str {
+    name.split(['|', '｜']).next().unwrap_or(name).trim()
+}
+
+/// The ways a release writes the series' name: as it is, each name of "A / B / C", the name
+/// outside brackets and the one inside: "Kusuriya (The Diaries)".
+fn name_parts(title: &str) -> Vec<String> {
+    let mut parts = vec![title.to_string()];
+    parts.extend(title.split(" / ").flat_map(|piece| piece.split('／')).map(str::to_string));
+    if let (Some(open), Some(close)) = (title.find('('), title.rfind(')'))
+        && open < close
+    {
+        parts.push(title[..open].to_string());
+        parts.push(title[open + 1..close].to_string());
+    }
+    parts.retain(|part| !part.trim().is_empty());
+    parts
+}
+
+/// A name without what releases add to it: a release group in front ("SubsPlease Name"), "The"
+/// at the start of each name, a season word at the end ("2nd", "3rd Season", "S2", "Season 2")
+/// and an episode number left at the end ("Name 04 S01" reads as "Name 04").
+fn plain_name(name: &str) -> String {
+    let mut text = name.trim().to_string();
+    for group in ar_parser::LEADING_GROUPS {
+        let plain = group.replace('-', " ");
+        for form in [*group, plain.as_str()] {
+            if text.len() > form.len() + 1
+                && text.is_char_boundary(form.len())
+                && text[..form.len()].eq_ignore_ascii_case(form)
+                && text[form.len()..].starts_with(' ')
+            {
+                text = text[form.len()..].trim().to_string();
+            }
+        }
+    }
+    let words: Vec<String> = normalize_words(&text);
+    let mut end = words.len();
+    loop {
+        let before = end;
+        if end > 1 && words[end - 1] == "season" && end > 2 && is_season_number(&words[end - 2]) {
+            end -= 2;
+        } else if end > 1 && (is_season_number(&words[end - 1]) || is_season_marker(&words[end - 1])) {
+            end -= 1;
+        } else if end > 2 && words[end - 2] == "season" && words[end - 1].chars().all(|c| c.is_ascii_digit()) {
+            end -= 2;
+        }
+        if end == before {
+            break;
+        }
+    }
+    words[..end].iter().filter(|w| !matches!(w.as_str(), "the" | "a" | "an")).cloned().collect::<Vec<_>>().concat()
+}
+
+/// The words of a name, in lower case.
+fn normalize_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .replace('&', " and ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// "2nd", "3rd", "4th", or a bare number left at the end of a name ("04").
+fn is_season_number(word: &str) -> bool {
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let suffix = &word[digits.len()..];
+    !digits.is_empty()
+        && digits.len() <= 4
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && matches!(suffix, "" | "st" | "nd" | "rd" | "th")
+        && !digits.parse::<u32>().is_ok_and(|n| (1900..=2100).contains(&n))
+}
+
+/// "s2", "s01".
+fn is_season_marker(word: &str) -> bool {
+    word.len() >= 2 && word.len() <= 3 && word.starts_with('s') && word[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// This year, for "a year of the series".
+fn time_year() -> i64 {
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    1970 + (days as f64 / 365.2425) as i64
 }
 
 pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpisode) -> Verdict {
+    // "Name - 56 (WEB 1080p) | Other Name S3 | Third Name S3": what follows a bar are other
+    // names of the same release, and their season words misled the reader. The first part says it.
+    let release_title = before_bar(release_title);
     let Some(parsed) = parse_episode(release_title) else {
         if wanted.absolute.is_some() {
             return evaluate_anime_episode(release_title, size_bytes, wanted);
@@ -178,8 +280,7 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
     let reject = |reason: String| Verdict { parsed: Some(release.clone()), score: 0, rejected: Some(reason) };
 
     // "Doctor Who 2005" and "Doctor Who" are the same series when 2005 is its year.
-    let got = normalize_title(&release.title);
-    let matches_name = same_series(&got, wanted.names, wanted.year);
+    let matches_name = same_series(&release.title, wanted.names, wanted.year);
     if !matches_name {
         return reject(format!("The name “{}” is a different series", release.title));
     }
@@ -253,8 +354,7 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
     let Some(parsed) = parse_anime_posted(release_title) else {
         return reject("The release name names no episode".into());
     };
-    let got = normalize_title(&parsed.title);
-    let matches_name = same_series(&got, wanted.names, wanted.year);
+    let matches_name = same_series(&parsed.title, wanted.names, wanted.year);
     if !matches_name {
         return reject(format!("The name “{}” is a different series", parsed.title));
     }
@@ -691,5 +791,51 @@ mod tests {
         }
         // The episode, but not allowed: it stays with the releases of the episode.
         assert!(!is_another_episode(&why("Made.Up.Show.S03E08.720p.WEB-DL.x264-GRP")));
+    }
+
+    #[test]
+    fn a_release_that_writes_the_series_name_the_way_anime_groups_do_is_the_series() {
+        let qualities = vec!["WEB-1080p".to_string(), "HDTV-1080p".to_string(), "HDTV-720p".to_string()];
+        let names = ["The Herbal Notes", "Yakusou no Techou", "Yakusou no Techou 2nd Season"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: Some(2023),
+            qualities: &qualities,
+            season: 1,
+            episode: 56,
+            runtime_minutes: None,
+            absolute: Some(56),
+            alt: Some((3, 8)),
+            air_date: None,
+        };
+        let why = |name: &str| evaluate_episode(name, 500 * 1024 * 1024, &wanted).rejected.unwrap_or_default();
+        for same in [
+            "[GroupA] Yakusou no Techou (The Herbal Notes) - S03E08 [1080p]",
+            "[GroupB] Yakusou no Techou  - 56 (WEB 1080p) (Sub. Español) | The Herbal Notes S3 | Las notas herbales S3",
+            "[Half-Baked] The Herbal Notes S3  - 02 [WEB 1080p HEVC AAC] | Yakusou no Techou - 50 | The Herbal Notes - S03E02",
+            "[Erai-raws] Yakusou no Techou 3rd Season S3  - 01v2 [1080p CR WEB-DL AVC AAC][MultiSub][D44A75C4]",
+            "[Erai-raws] Yakusou no Techou 2nd S01 [1080p CR WEB-DL AVC AAC][MultiSub][6BCD2C5A]",
+            "SubsPlease Yakusou no Techou - 55 1080p D6933964",
+            "[GroupC&GroupD] 药草的手帐 / 药草手帐 / Yakusou no Techou  - 01 [WebRip 1080p HEVC-10bit AAC]",
+            "[Ohys-Raws] Yakusou no Techou  - 08 (NTV 1280x720 x264 AAC).mp4",
+            "[NanakoRaws] Yakusou no Techou 04 S01 (AT-X 1920x1080 x265 AAC).mkv",
+            "The Herbal Notes (2025) (S2) - 08 [1080p WEB]",
+        ] {
+            assert!(!why(same).contains("different series"), "{same}: {}", why(same));
+        }
+        // These are other series, and stay so.
+        for other in [
+            "[ASW] Cursed Arts - 55 [1080p HEVC]",
+            "Golden.Frontier.S05E06.1080p.WEB-DL.x264-GRP",
+            "[Erai-raws] Boxing Life - 55 [1080p]",
+        ] {
+            assert!(why(other).contains("different series"), "{other}: {}", why(other));
+        }
+        // The episode itself, named with the other names behind a bar, is taken.
+        assert_eq!(
+            why("[GroupB] Yakusou no Techou - 56 (WEB 1080p) | The Herbal Notes S3 | Las notas herbales S3"),
+            ""
+        );
+        assert_eq!(why("[GroupA] Yakusou no Techou (The Herbal Notes) - S03E08 [1080p]"), "");
     }
 }

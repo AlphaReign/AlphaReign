@@ -199,3 +199,66 @@ async fn a_cut_off_download_goes_on_and_fetches_only_what_it_lacks() {
     .unwrap();
     assert!(!can_resume(&nzb.files, &dir));
 }
+
+/// The files in `dir` and their bytes, leaving out the note of a download that goes on.
+fn contents(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+        .filter(|(name, _)| !name.starts_with(".alphareign-progress"))
+        .collect();
+    all.sort();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_stopped_halfway_and_started_again_ends_with_the_same_files_as_one_in_one_go() {
+    use ar_usenet::fetch::{can_resume, fetch_resumable};
+
+    let mut fake = FakeServer { body_delay: std::time::Duration::from_millis(15), ..FakeServer::default() };
+    let video = fake.post("Made.Up.Film.2020.mkv", &data(300_000, 11), 10_000);
+    let hidden = fake.post("a1b2c3d4e5", &data(120_000, 12), 10_000);
+    let note = fake.post("Made.Up.Film.2020.nfo", &data(700, 13), 10_000);
+    // A file the NZB does not name: only the yEnc header of its articles does.
+    let unnamed = hidden.nzb_entry.replace("&quot;a1b2c3d4e5&quot;", "");
+    let (fake, addr) = fake.start().await;
+    let nzb = nzb::parse(&nzb_document(&[&video.nzb_entry, &unnamed, &note.nzb_entry], None)).unwrap();
+    assert!(nzb.files[1].name.starts_with("file-"), "{}", nzb.files[1].name);
+    let servers = [server(addr, 0)];
+
+    // In one go.
+    let whole = folder("one-go");
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch_resumable(&nzb.files, &servers, &whole, &AtomicU64::new(0), cancel).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    let expected = contents(&whole);
+    assert_eq!(expected.len(), 3);
+    assert!(expected.iter().any(|(name, bytes)| name == "a1b2c3d4e5" && *bytes == hidden.data));
+
+    // Stopped halfway, as a restart of AlphaReign stops it, then started again.
+    let cut = folder("cut-off");
+    let before = fake.bodies_served.load(Ordering::SeqCst);
+    let (stop, cancel) = watch::channel(false);
+    let files = nzb.files.clone();
+    let dir = cut.clone();
+    let running =
+        tokio::spawn(async move { fetch_resumable(&files, &servers, &dir, &AtomicU64::new(0), cancel).await });
+    while fake.bodies_served.load(Ordering::SeqCst) - before < 22 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    stop.send(true).unwrap();
+    assert!(matches!(running.await.unwrap(), Err(UsenetError::Cancelled)));
+    assert!(can_resume(&nzb.files, &cut), "the cut-off run left a note to go on from");
+    let served_before_restart = fake.bodies_served.load(Ordering::SeqCst) - before;
+
+    let (_stop, cancel) = watch::channel(false);
+    let report = fetch_resumable(&nzb.files, &[server(addr, 0)], &cut, &AtomicU64::new(0), cancel).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(contents(&cut), expected, "the same files, names and bytes as in one go");
+    // The second run did not fetch everything again.
+    let total = fake.bodies_served.load(Ordering::SeqCst) - before;
+    assert!(total < 2 * 44 && served_before_restart >= 22, "{served_before_restart} then {total} in all");
+    let _ = std::fs::remove_dir_all(whole);
+    let _ = std::fs::remove_dir_all(cut);
+}

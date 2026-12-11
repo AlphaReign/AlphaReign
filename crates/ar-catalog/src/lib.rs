@@ -1189,6 +1189,22 @@ impl Catalog {
         Ok(rows)
     }
 
+    /// The state a list shows for a title: the same as in `titles`, read for one title only.
+    pub fn title_state(&self, id: i64) -> CatalogResult<Option<String>> {
+        Ok(self
+            .db
+            .read()?
+            .query_row(
+                "SELECT i.state FROM item i WHERE i.title_id = ?1
+             ORDER BY CASE i.state WHEN 'downloading' THEN 0 WHEN 'wanted' THEN 1 WHEN 'on_disk' THEN 2
+                                   WHEN 'watched' THEN 3 WHEN 'unavailable' THEN 4 WHEN 'deleted' THEN 5 ELSE 6 END
+             LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The catalogue title for an id at a metadata source, if there is one.
     pub fn title_id_for(&self, source: &str, value: &str) -> CatalogResult<Option<i64>> {
         Ok(self

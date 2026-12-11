@@ -192,6 +192,51 @@ pub fn restore_names(folder: &Path) -> usize {
     renamed
 }
 
+/// Give the volumes of each RAR set `x.partN.rar` numbers of one width, the width of the set's
+/// first volume. Some posts number volume 10 and up with an extra 0 (`part09`, then `part010`);
+/// unrar and 7-Zip count the next names themselves (`part10`) and stop with "Missing volume".
+/// No file is overwritten. Run after [`restore_names`] and before unpacking. Returns how many
+/// files were renamed.
+pub fn even_volume_numbers(folder: &Path) -> usize {
+    // The volumes of each set, by the set's name in small letters: (path, where the number starts, number).
+    let mut sets: std::collections::HashMap<String, Vec<(PathBuf, usize, String)>> = std::collections::HashMap::new();
+    for path in files_in(folder) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        // Only ASCII is lowered, so places in `lower` are places in `name`.
+        let lower = name.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".rar") else { continue };
+        let Some(at) = stem.rfind(".part") else { continue };
+        let digits = &stem[at + 5..];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        sets.entry(stem[..at].to_string()).or_default().push((path.clone(), at + 5, digits.to_string()));
+    }
+    let mut renamed = 0;
+    for volumes in sets.values() {
+        let Some(width) = volumes.iter().find(|(_, _, n)| n.parse::<u64>() == Ok(1)).map(|(_, _, n)| n.len()) else {
+            continue;
+        };
+        for (path, start, digits) in volumes {
+            let Ok(number) = digits.parse::<u64>() else { continue };
+            let even = format!("{number:0width$}");
+            if &even == digits {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let target = folder.join(format!("{}{even}{}", &name[..*start], &name[start + digits.len()..]));
+            if target.exists() {
+                continue;
+            }
+            if std::fs::rename(path, &target).is_ok() {
+                tracing::debug!(from = name, to = %target.display(), "a volume got the number width of its set");
+                renamed += 1;
+            }
+        }
+    }
+    renamed
+}
+
 /// True for the name of the first part of a RAR archive: `x.rar`, `x.part1.rar`, `x.part001.rar`.
 pub fn is_first_rar_volume(name: &str) -> bool {
     let name = name.to_lowercase();
@@ -273,6 +318,43 @@ async fn unpack_once(folder: &Path, password: Option<&str>) -> Result<usize, Str
     Ok(sets.len())
 }
 
+/// The names and sizes of what `folder` holds, and one level down, for the log. At most 80 entries.
+pub fn folder_listing(folder: &Path) -> String {
+    let mut lines = Vec::new();
+    let mut add = |path: &Path, prefix: &str| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => lines.push(format!("{prefix}{name}/")),
+            Ok(meta) => lines.push(format!("{prefix}{name} ({} bytes)", meta.len())),
+            Err(_) => lines.push(format!("{prefix}{name} (unreadable)")),
+        }
+    };
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> =
+            std::fs::read_dir(dir).map(|e| e.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        all.sort();
+        all
+    };
+    for path in entries(folder) {
+        add(&path, "");
+        if path.is_dir() {
+            let dir = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            for inner in entries(&path) {
+                add(&inner, &format!("{dir}/"));
+            }
+        }
+    }
+    let total = lines.len();
+    if total == 0 {
+        return "nothing".into();
+    }
+    if total > 80 {
+        lines.truncate(80);
+        lines.push(format!("and {} more", total - 80));
+    }
+    lines.join(", ")
+}
+
 /// Remove par2 files once they are no longer needed.
 pub fn remove_par2(folder: &Path) {
     for path in files_in(folder) {
@@ -322,6 +404,61 @@ mod tests {
         assert!(is_archive_volume(&dir.join("old.r01")) && is_archive_volume(&dir.join("m.part10.rar")));
         assert!(!is_archive_volume(&dir.join("movie.mkv")));
         assert!(!is_archive_volume(&dir.join("readme.rtf")));
+    }
+
+    #[test]
+    fn volumes_numbered_with_an_extra_zero_get_the_width_of_their_set() {
+        let dir = folder_with(&[
+            "Movie.Name.2020-GRP.part01.rar",
+            "Movie.Name.2020-GRP.part02.rar",
+            "Movie.Name.2020-GRP.part09.rar",
+            "Movie.Name.2020-GRP.part010.rar",
+            "Movie.Name.2020-GRP.part011.rar",
+            "Movie.Name.2020-GRP.part0100.rar",
+            "Other.Film-GRP.part001.rar",
+            "Other.Film-GRP.part010.rar",
+            "Other.Film-GRP.part100.rar",
+            "Movie.Name.2020-GRP.vol-01.par2",
+        ]);
+        assert_eq!(even_volume_numbers(&dir), 3);
+        assert_eq!(
+            names(files_in(&dir)),
+            [
+                "Movie.Name.2020-GRP.part01.rar",
+                "Movie.Name.2020-GRP.part02.rar",
+                "Movie.Name.2020-GRP.part09.rar",
+                "Movie.Name.2020-GRP.part10.rar",
+                "Movie.Name.2020-GRP.part100.rar",
+                "Movie.Name.2020-GRP.part11.rar",
+                "Movie.Name.2020-GRP.vol-01.par2",
+                "Other.Film-GRP.part001.rar",
+                "Other.Film-GRP.part010.rar",
+                "Other.Film-GRP.part100.rar",
+            ]
+        );
+        assert_eq!(names(archives(&dir)), ["Movie.Name.2020-GRP.part01.rar", "Other.Film-GRP.part001.rar"]);
+        // Run again, nothing is left to do; a name that is taken is never overwritten.
+        assert_eq!(even_volume_numbers(&dir), 0);
+        let taken = folder_with(&["a.part01.rar", "a.part010.rar", "a.part10.rar"]);
+        assert_eq!(even_volume_numbers(&taken), 0);
+        assert!(taken.join("a.part010.rar").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(taken);
+    }
+
+    #[test]
+    fn the_folder_listing_names_files_and_one_level_down() {
+        let dir = folder_with(&["Made.Up.Film.nfo", "Made.Up.Film.part01.rar"]);
+        std::fs::create_dir_all(dir.join("BDMV/STREAM")).unwrap();
+        std::fs::write(dir.join("BDMV/index.bdmv"), b"abc").unwrap();
+        assert_eq!(
+            folder_listing(&dir),
+            "BDMV/, BDMV/STREAM/, BDMV/index.bdmv (3 bytes), Made.Up.Film.nfo (10 bytes), Made.Up.Film.part01.rar (11 bytes)"
+        );
+        let empty = folder_with(&[]);
+        assert_eq!(folder_listing(&empty), "nothing");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(empty);
     }
 
     #[test]

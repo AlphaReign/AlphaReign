@@ -186,3 +186,5 @@ To try it without real accounts, `cargo run -p ar-usenet --example fake_stack --
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 AlphaReign uses the TMDB API but is not endorsed or certified by TMDB. Anime data comes from AniDB, and music data from MusicBrainz.
+
+The Docker image includes 7-Zip with its RAR decoder (`7zip-rar` from Debian non-free; non-free only because its licence forbids building a RAR compressor with it). Outside Docker, AlphaReign unpacks with the 7-Zip or unrar it finds: the official 7-Zip builds read RAR; on Debian or Ubuntu install `7zip-rar` or `unrar`.

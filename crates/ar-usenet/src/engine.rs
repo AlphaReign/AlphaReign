@@ -124,6 +124,12 @@ pub struct Usenet {
     http: reqwest::Client,
     cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     speeds: Arc<Mutex<HashMap<i64, u64>>>,
+    /// The bytes each running download has, kept here every second for the page. The database
+    /// gets them every `PROGRESS_WRITE_SECS` and when a download changes step.
+    live: Arc<Mutex<HashMap<i64, u64>>>,
+    /// Downloads that went on from a run cut off by a stop of AlphaReign. A fault found after
+    /// such a download may be AlphaReign's and not the release's.
+    resumed: Arc<Mutex<std::collections::HashSet<i64>>>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
@@ -166,6 +172,8 @@ impl Usenet {
             http,
             cancels: Arc::default(),
             speeds: Arc::default(),
+            live: Arc::default(),
+            resumed: Arc::default(),
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
@@ -393,6 +401,7 @@ impl Usenet {
              LIMIT ?1",
         )?;
         let speeds = self.speeds.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let rows = stmt
             .query_map([limit], |r| {
                 let id: i64 = r.get(0)?;
@@ -405,7 +414,8 @@ impl Usenet {
                     name: r.get(5)?,
                     state: r.get(6)?,
                     total_bytes: r.get(7)?,
-                    done_bytes: r.get(8)?,
+                    // A running download's bytes of this second, else the last written ones.
+                    done_bytes: live.get(&id).map_or(r.get(8)?, |done| (*done).min(i64::MAX as u64) as i64),
                     error: r.get(9)?,
                     created_at: r.get(10)?,
                     started_at: r.get(11)?,
@@ -535,6 +545,19 @@ impl Usenet {
     }
 
     /// Delete a download's folder. Only ever a folder directly under the downloads root.
+    /// Whether this download went on from a run that a stop of AlphaReign cut off.
+    pub fn was_resumed(&self, id: i64) -> bool {
+        self.resumed.lock().unwrap_or_else(|p| p.into_inner()).contains(&id)
+    }
+
+    /// Write what the download's folder holds to the log, so a failure can be read afterwards.
+    /// Called before the folder is removed.
+    pub fn log_folder(&self, id: i64, why: &str) {
+        if let Ok(Some(folder)) = self.folder_of(id) {
+            tracing::warn!(download = id, why, files = %post::folder_listing(&folder), "what the download folder held");
+        }
+    }
+
     pub fn remove_folder(&self, id: i64) {
         if let Ok(Some(folder)) = self.folder_of(id)
             && folder.parent() == Some(self.downloads_root().as_path())
@@ -584,6 +607,7 @@ impl Usenet {
         let result = self.run_inner(id, &name, url.as_deref(), cancel).await;
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
 
         match result {
             Ok(folder) => {
@@ -612,6 +636,9 @@ impl Usenet {
                         | UsenetError::BadArticle(_)
                         | UsenetError::Invalid(_)
                 );
+                if matches!(error, UsenetError::Unpack(_)) {
+                    self.log_folder(id, &reason);
+                }
                 self.remove_folder(id);
                 self.set_state(id, "failed", Some(&reason))?;
                 Ok(Outcome::Failed { reason, lasting })
@@ -663,15 +690,16 @@ impl Usenet {
             return Err(UsenetError::NoSpace { needed: total.saturating_mul(2).saturating_add(reserve), free });
         }
 
-        // Recovery volumes are only needed when something is damaged, so they wait.
-        let (recovery, main): (Vec<NzbFile>, Vec<NzbFile>) =
-            nzb.files.into_iter().partition(|f| f.is_par2() && f.name.to_lowercase().contains(".vol"));
+        let (recovery, main) = split_recovery(nzb.files);
 
         let progress = Arc::new(AtomicU64::new(0));
         crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
         let ticker = tokio::spawn(self.clone().report_progress(id, progress.clone()));
         // A folder with no usable note of an earlier run is emptied, so nothing old gets mixed in.
-        if !crate::fetch::can_resume(&main, &folder) {
+        if crate::fetch::can_resume(&main, &folder) {
+            self.resumed.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        } else {
+            self.resumed.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder)?;
         }
@@ -777,10 +805,14 @@ impl Usenet {
         }
         if !post::archives(folder).is_empty() {
             self.set_state(id, "unpacking", None)?;
+            let evened = post::even_volume_numbers(folder);
+            if evened > 0 {
+                tracing::info!(download = id, evened, "archive volumes got the number width of their set");
+            }
             if let Err(first) = post::unpack(folder, password).await {
                 // Every article passed its own check and the archive is still bad: the post itself
                 // has a fault. Its recovery volumes can mend that, so repair once and unpack again.
-                if repaired || recovery.is_empty() || post::main_par2(folder).is_none() {
+                if repaired || recovery.is_empty() {
                     return Err(UsenetError::Unpack(first));
                 }
                 tracing::warn!(download = id, error = %first, "unpacking failed; repairing with par2 and trying again");
@@ -789,6 +821,12 @@ impl Usenet {
                     let _slot = self.fetch_slot.lock().await;
                     fetch(recovery, servers, folder, progress, cancel.clone()).await?;
                 }
+                // The recovery volumes can be the first par2 files the folder has: they know the
+                // real names, and the repair goes by the names the set gives.
+                post::restore_names(folder);
+                if post::main_par2(folder).is_none() {
+                    return Err(UsenetError::Unpack(first));
+                }
                 post::repair(folder)
                     .await
                     .map_err(|e| UsenetError::Unpack(format!("{first}; the repair that followed also failed: {e}")))?;
@@ -796,6 +834,7 @@ impl Usenet {
                     return Err(UsenetError::Cancelled);
                 }
                 self.set_state(id, "unpacking", None)?;
+                post::even_volume_numbers(folder);
                 post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
             }
         }
@@ -820,29 +859,60 @@ impl Usenet {
         let mut last = 0u64;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.tick().await;
+        let mut seconds = 0u64;
         loop {
             tick.tick().await;
+            seconds += 1;
             // The pause switch and the speed limit apply at once, also to a download under way.
             crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
             let done = progress.load(Ordering::Relaxed);
             let speed = done.saturating_sub(last);
             last = done;
             self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, speed);
-            let written = self.db.write().execute(
-                "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
-                params![done.min(i64::MAX as u64) as i64, id],
-            );
-            if written.is_err() {
-                break;
+            self.live.lock().unwrap_or_else(|p| p.into_inner()).insert(id, done);
+            // Once a second only in memory: written every second, on a disk busy with the
+            // downloads themselves, this one-line update held the database writer for seconds.
+            if progress_write_due(seconds) {
+                let written = self.db.write().execute(
+                    "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
+                    params![done.min(i64::MAX as u64) as i64, id],
+                );
+                if written.is_err() {
+                    break;
+                }
             }
             let _ = self.events.send(json!({"id": id, "doneBytes": done, "speed": speed}));
         }
     }
 }
 
+/// How often the bytes of a running download are written to the database. In between they are
+/// kept in memory, where the page reads them.
+pub const PROGRESS_WRITE_SECS: u64 = 20;
+
+/// Whether the progress of a running download is written to the database after `seconds`.
+pub fn progress_write_due(seconds: u64) -> bool {
+    seconds.is_multiple_of(PROGRESS_WRITE_SECS)
+}
+
 /// Whether `hour` is in the hours from `from` up to and with `to`. An end before the start runs through midnight.
 fn in_hours(hour: i64, from: i64, to: i64) -> bool {
     if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
+}
+
+/// Split a post into what is fetched first and the recovery volumes, which wait until something is
+/// damaged. A post whose par2 files are all recovery volumes (`x.vol-01.par2`, with no plain
+/// `x.par2`) gets its smallest one fetched first: each volume holds the index too, and without
+/// it hidden names cannot be put right nor a missing file be seen.
+fn split_recovery(files: Vec<NzbFile>) -> (Vec<NzbFile>, Vec<NzbFile>) {
+    let (mut recovery, mut main): (Vec<NzbFile>, Vec<NzbFile>) =
+        files.into_iter().partition(|f| f.is_par2() && f.name.to_lowercase().contains(".vol"));
+    if !main.iter().any(NzbFile::is_par2)
+        && let Some(smallest) = (0..recovery.len()).min_by_key(|&i| recovery[i].bytes())
+    {
+        main.push(recovery.remove(smallest));
+    }
+    (recovery, main)
 }
 
 /// "a.part02.rar", "a.part02.rar and a.part03.rar", or the first two and how many more.
@@ -863,5 +933,83 @@ mod hour_tests {
     fn slow_hours_can_run_through_the_night() {
         assert!(in_hours(19, 18, 23) && in_hours(23, 18, 23) && !in_hours(17, 18, 23));
         assert!(in_hours(23, 22, 6) && in_hours(3, 22, 6) && in_hours(6, 22, 6) && !in_hours(12, 22, 6));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_written_now_and_then_and_shown_as_it_is() {
+        // Written once in twenty seconds, not every second.
+        let written = (1..=60).filter(|s| progress_write_due(*s)).count();
+        assert_eq!(written, 3);
+
+        let db = Db::open_temp().unwrap();
+        let data_dir = db.path().parent().unwrap().to_path_buf();
+        let settings = Settings::load(db.clone()).unwrap();
+        let usenet = Usenet::new(db.clone(), settings, &data_dir);
+        let id = {
+            let conn = db.write();
+            conn.execute_batch(
+                "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'movie', 'Made Up Film', 'made up film', 1);
+                 INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'downloading', 1);
+                 INSERT INTO download (item_id, protocol, name, state, total_bytes, done_bytes, created_at)
+                   VALUES (1, 'usenet', 'Made.Up.Film', 'downloading', 1000, 100, 1);",
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        assert_eq!(usenet.downloads(10).unwrap()[0].done_bytes, 100);
+        // The figure of this second, kept in memory, is what the page sees.
+        usenet.live.lock().unwrap().insert(id, 640);
+        assert_eq!(usenet.downloads(10).unwrap()[0].done_bytes, 640);
+        let stored: i64 = db.read().unwrap().query_row("SELECT done_bytes FROM download", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 100, "nothing was written for it");
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::nzb::Segment;
+
+    fn file(name: &str, bytes: u64) -> NzbFile {
+        NzbFile {
+            subject: format!("\"{name}\" yEnc (1/1)"),
+            name: name.to_string(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![Segment { number: 1, bytes, message_id: format!("{name}@test") }],
+        }
+    }
+
+    fn names(files: &[NzbFile]) -> Vec<&str> {
+        files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_post_with_only_recovery_volumes_gets_the_smallest_fetched_first() {
+        let (recovery, main) = split_recovery(vec![
+            file("Movie.Name.2020-GRP.part01.rar", 1000),
+            file("Movie.Name.2020-GRP.part010.rar", 1000),
+            file("Movie.Name.2020-GRP.vol-02.par2", 300),
+            file("Movie.Name.2020-GRP.vol-01.par2", 100),
+            file("Movie.Name.2020-GRP.vol-04.par2", 600),
+        ]);
+        assert_eq!(
+            names(&main),
+            ["Movie.Name.2020-GRP.part01.rar", "Movie.Name.2020-GRP.part010.rar", "Movie.Name.2020-GRP.vol-01.par2"]
+        );
+        assert_eq!(names(&recovery), ["Movie.Name.2020-GRP.vol-02.par2", "Movie.Name.2020-GRP.vol-04.par2"]);
+
+        // With a plain index, every volume waits.
+        let (recovery, main) = split_recovery(vec![
+            file("Movie.Name.2020-GRP.part01.rar", 1000),
+            file("Movie.Name.2020-GRP.par2", 50),
+            file("Movie.Name.2020-GRP.vol00+01.par2", 100),
+        ]);
+        assert_eq!(names(&main), ["Movie.Name.2020-GRP.part01.rar", "Movie.Name.2020-GRP.par2"]);
+        assert_eq!(names(&recovery), ["Movie.Name.2020-GRP.vol00+01.par2"]);
     }
 }

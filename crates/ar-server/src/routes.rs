@@ -126,7 +126,8 @@ async fn me(user: User) -> Json<Value> {
     Json(json!({"user": user}))
 }
 
-/// What the signed-in person chose for themself: light or dark, and the colour scheme.
+/// What the signed-in person chose for themself: light or dark, the colour scheme, and whether
+/// Discover shows titles already in a library.
 async fn preferences(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
     let raw: String =
         state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
@@ -139,6 +140,8 @@ async fn preferences(State(state): State<AppState>, user: User) -> ApiResult<Jso
 struct PreferencesBody {
     theme: Option<String>,
     color_scheme: Option<String>,
+    /// Discover shows titles already in a library in the lists to browse.
+    discover_show_owned: Option<bool>,
 }
 
 async fn set_preferences(
@@ -167,6 +170,9 @@ async fn set_preferences(
     }
     if let Some(scheme) = body.color_scheme {
         saved["colorScheme"] = json!(scheme);
+    }
+    if let Some(show) = body.discover_show_owned {
+        saved["discoverShowOwned"] = json!(show);
     }
     state.db.write().execute(
         "UPDATE user SET preferences = ?1 WHERE id = ?2",
@@ -470,7 +476,16 @@ async fn list_folders(_admin: Admin, Query(query): Query<FolderQuery>) -> ApiRes
 /// Sign in to AniDB with what is saved in the settings.
 async fn test_anidb(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     match state.anidb.test().await {
-        Ok(message) => Ok(Json(json!({"ok": true, "message": message}))),
+        Ok(message) => {
+            // Which of the two uses of AniDB are on.
+            let on_off = |on: bool| if on { "on" } else { "off" };
+            let switches = format!(
+                " Adding titles from AniDB is {}; hashing anime files is {}.",
+                on_off(state.settings.get_bool("anidb.add_titles")),
+                on_off(state.settings.get_bool("anidb.enabled"))
+            );
+            Ok(Json(json!({"ok": true, "message": format!("{message}{switches}")})))
+        }
         Err(error) => {
             let mut message = error.to_string();
             if let Some(first) = message.get_mut(..1) {

@@ -7,15 +7,25 @@ import { Button } from '@/components/ui/button'
 import { api, type AnidbResult } from '@/lib/api'
 
 function Row({ result, isAdmin }: { result: AnidbResult; isAdmin: boolean }) {
-  const [asked, setAsked] = useState(false)
+  const [job, setJob] = useState<number | null>(null)
   const add = useMutation({
     mutationFn: (request: boolean) => api.addAnidb(result.aid, { request }),
-    onSuccess: ({ library }) => {
-      setAsked(true)
-      toast.success(`${result.english ?? result.name} is being added to ${library}. You are told when it is there; it can take a minute.`)
+    onSuccess: ({ jobId, library }) => {
+      setJob(jobId)
+      toast.success(`${result.english ?? result.name} is being added to ${library}. It can take a minute.`)
     },
     onError: (error) => toast.error(error.message),
   })
+  // The row follows the add until it is done or refused, so "Being added" never stays when it failed.
+  const progress = useQuery({
+    queryKey: ['anidb-added', job],
+    queryFn: () => api.anidbAdded(job as number),
+    enabled: job !== null,
+    refetchInterval: (query) => (query.state.data?.state === 'adding' || query.state.data === undefined ? 2000 : false),
+    retry: false,
+  })
+  const outcome = job === null ? undefined : progress.data
+  const titleId = result.titleId ?? (outcome?.state === 'added' ? outcome.titleId : null)
   return (
     <li className="flex flex-wrap items-center justify-between gap-3 py-3">
       <div className="min-w-0">
@@ -26,19 +36,27 @@ function Row({ result, isAdmin }: { result: AnidbResult; isAdmin: boolean }) {
             AniDB {result.aid}
           </a>
         </p>
+        {outcome?.state === 'failed' && <p className="mt-1 text-xs text-destructive">Not added: {outcome.reason}</p>}
+        {progress.isError && <p className="mt-1 text-xs text-destructive">How the add went is not known: {progress.error.message}</p>}
       </div>
-      {result.titleId ? (
-        <Button variant="outline" size="sm" render={<Link to={`/titles/${result.titleId}`} />}>
-          In the library
+      {titleId ? (
+        <Button variant="outline" size="sm" render={<Link to={`/titles/${titleId}`} />}>
+          {result.titleId ? (
+            'In the library'
+          ) : (
+            <>
+              <CheckIcon /> Added, open
+            </>
+          )}
         </Button>
-      ) : asked ? (
+      ) : job !== null && outcome?.state !== 'failed' && !progress.isError ? (
         <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
-          <CheckIcon className="size-4" /> Being added
+          <Loader2Icon className="size-4 animate-spin" /> Being added
         </span>
       ) : (
         <div className="flex gap-2">
           <Button size="sm" disabled={add.isPending} onClick={() => add.mutate(true)}>
-            {add.isPending ? <Loader2Icon className="animate-spin" /> : <PlusIcon />} Request
+            {add.isPending ? <Loader2Icon className="animate-spin" /> : <PlusIcon />} {job === null ? 'Request' : 'Try again'}
           </Button>
           {isAdmin && (
             <Button size="sm" variant="outline" disabled={add.isPending} onClick={() => add.mutate(false)}>

@@ -237,8 +237,9 @@ function TitleRetention({ title, isAdmin, request }: { title: TitleDetail; isAdm
 
 /**
  * The library a title is in. An admin can move it, with its files, to another library that holds its
- * kind. Shown on the page itself, not inside the title's settings, so it is there however the page
- * was reached: from a list, a bookmark or a new tab.
+ * kind. It is the first block of the title's settings: hidden until they are opened, as William
+ * asked, and open by itself right after a title was added. It shows once the libraries are loaded,
+ * also for a title in no library yet.
  */
 function TitleLibrary({ title }: { title: TitleDetail }) {
   const queryClient = useQueryClient()
@@ -307,7 +308,6 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
   })
   return (
     <div className="mt-8 grid gap-3">
-      {isAdmin && <TitleLibrary title={title} />}
       <div>
         <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
           <SlidersHorizontalIcon /> Settings for this title{count > 0 ? ` (${count})` : ''}
@@ -327,6 +327,7 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
       </div>
       {open && (
         <>
+          {isAdmin && <TitleLibrary title={title} />}
           {request && (
             <div className="grid gap-2 rounded-xl border border-border/60 p-4">
               <div>

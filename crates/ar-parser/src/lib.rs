@@ -8,7 +8,7 @@ pub mod anime;
 pub mod language;
 pub mod quality;
 
-pub use anime::{ParsedAnime, parse_anime, parse_anime_posted};
+pub use anime::{LEADING_GROUPS, ParsedAnime, parse_anime, parse_anime_posted};
 pub mod xml;
 
 use std::sync::LazyLock;
@@ -296,7 +296,7 @@ pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
             None => vec![first],
         };
         (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
-    } else if let Some(c) = CROSS.captures(name) {
+    } else if let Some(c) = CROSS.captures(name).filter(|c| !is_picture_size(&c[1])) {
         let episodes: Vec<u32> = NUMBER.find_iter(c.get(2)?.as_str()).filter_map(|n| n.as_str().parse().ok()).collect();
         (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
     } else if let Some(c) = DAILY.captures(name) {
@@ -366,6 +366,12 @@ fn clean_title(raw: &str) -> String {
 /// A title reduced to what must match: lower case letters and digits, no articles
 /// or punctuation, `&` as `and`. "The Lord of the Rings: The Two Towers" and
 /// "lord.of.the.rings.the.two.towers" compare equal.
+/// "1280" in "1280x720" is a picture size, not a season. A season of three or four digits is a
+/// year, as some shows number their seasons.
+fn is_picture_size(season: &str) -> bool {
+    season.len() >= 3 && !season.parse::<u32>().is_ok_and(|year| (1900..=2100).contains(&year))
+}
+
 pub fn normalize_title(title: &str) -> String {
     let lower = title.to_lowercase().replace('&', " and ");
     let words: Vec<String> =

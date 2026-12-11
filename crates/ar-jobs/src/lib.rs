@@ -47,6 +47,15 @@ pub struct JobEvent {
     pub state: &'static str,
 }
 
+/// Where one job is: its kind, state, and the result or error it ended with.
+#[derive(Debug, Clone)]
+pub struct JobOutcome {
+    pub kind: String,
+    pub state: String,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobRow {
@@ -131,6 +140,23 @@ impl Jobs {
         self.emit(id, kind, "queued");
         self.wake.notify_one();
         Ok(id)
+    }
+
+    /// One job, or `None` when there is no such job.
+    pub fn get(&self, id: i64) -> DbResult<Option<JobOutcome>> {
+        Ok(self
+            .db
+            .read()?
+            .query_row("SELECT kind, state, result, error FROM job WHERE id = ?1", [id], |r| {
+                let result: Option<String> = r.get(2)?;
+                Ok(JobOutcome {
+                    kind: r.get(0)?,
+                    state: r.get(1)?,
+                    result: result.and_then(|raw| serde_json::from_str(&raw).ok()),
+                    error: r.get(3)?,
+                })
+            })
+            .optional()?)
     }
 
     /// Run `kind` every `interval_secs`. Calling it again changes the interval.

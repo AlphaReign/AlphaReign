@@ -19,6 +19,8 @@ const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "t
 const MIN_MOVIE_BYTES: u64 = 50 * 1024 * 1024;
 /// The same for an episode, which can be short and small.
 const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
+/// The reason a download is refused when it holds no video file.
+pub const NO_VIDEO_FILE: &str = "The download has no video file.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
@@ -659,7 +661,7 @@ pub fn find_video_file(folder: &Path, min_bytes: u64) -> ImportResult<PathBuf> {
         .collect();
     videos.sort_by_key(|video| std::cmp::Reverse(video.0));
     let Some((size, largest)) = videos.into_iter().next() else {
-        return Err(ImportError::Unusable("The download has no video file.".into()));
+        return Err(ImportError::Unusable(NO_VIDEO_FILE.into()));
     };
     let name = largest.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if size < min_bytes || name.contains("sample") {

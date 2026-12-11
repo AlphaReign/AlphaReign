@@ -18,6 +18,8 @@ pub struct FakeServer {
     pub login: Option<(String, String)>,
     pub bodies_served: AtomicUsize,
     pub connections_opened: AtomicUsize,
+    /// A wait before each article, so a test can stop a download halfway.
+    pub body_delay: std::time::Duration,
 }
 
 /// One file of a post: its name, its bytes, and the NZB `<file>` element that describes it.
@@ -98,6 +100,9 @@ impl FakeServer {
                 }
                 "BODY" if !signed_in => write.write_all(b"480 sign in first\r\n").await?,
                 "BODY" => {
+                    if !self.body_delay.is_zero() {
+                        tokio::time::sleep(self.body_delay).await;
+                    }
                     let id = argument.trim().trim_matches(|c| c == '<' || c == '>');
                     match self.articles.get(id) {
                         Some(body) => {

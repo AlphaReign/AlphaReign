@@ -181,12 +181,34 @@ impl AniDb {
         Self { settings, server, state: Arc::default() }
     }
 
-    /// True when AniDB is switched on and the account and client are filled in.
+    /// The same, asking the AniDB server at this address. For tests.
+    pub fn with_server(settings: Settings, server: &str) -> Self {
+        Self { settings, server: server.to_string(), state: Arc::default() }
+    }
+
+    /// True when anime files are to be hashed and asked about ("anidb.enabled") and the account
+    /// and client are filled in.
     pub fn is_configured(&self) -> bool {
-        self.settings.get_bool("anidb.enabled")
-            && ["anidb.username", "anidb.password", "anidb.client"]
-                .iter()
-                .all(|key| !self.settings.get_text(key).is_empty())
+        self.settings.get_bool("anidb.enabled") && self.has_account()
+    }
+
+    /// True when the AniDB user name, password and client name are filled in.
+    pub fn has_account(&self) -> bool {
+        ["anidb.username", "anidb.password", "anidb.client"]
+            .iter()
+            .all(|key| !self.settings.get_text(key).trim().is_empty())
+    }
+
+    /// Why titles cannot be added and updated from AniDB now, or `None` when they can. Separate
+    /// from hashing files: a person may add anime from AniDB without hashing anything.
+    pub fn why_no_titles(&self) -> Option<String> {
+        if !self.has_account() {
+            Some("AniDB is not filled in: add the user name, password and client name under Settings, Anime".into())
+        } else if !self.settings.get_bool("anidb.add_titles") {
+            Some("“Add and update titles from AniDB” is off under Settings, Anime".into())
+        } else {
+            None
+        }
     }
 
     /// Send one command and wait for its answer. Keeps the pace, and encrypts once a key is set.
