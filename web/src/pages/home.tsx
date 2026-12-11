@@ -1,3 +1,4 @@
+import { ContinueWatching } from '@/components/continue-watching'
 import { SavedShelf } from '@/components/save-for-later'
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2Icon, CircleDashedIcon, ClockIcon, CompassIcon, DatabaseIcon, HardDriveIcon, TagIcon } from 'lucide-react'
@@ -92,6 +93,7 @@ export function HomePage({ user }: { user: User }) {
   return (
     <>
       <PageHeader title={`Welcome, ${user.displayName ?? user.username}`} />
+      <ContinueWatching />
       <PendingRequests isAdmin={user.role === 'admin'} />
       {user.role === 'admin' && <ProblemsCard />}
 

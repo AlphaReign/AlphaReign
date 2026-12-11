@@ -164,7 +164,42 @@ async fn set_position(
 }
 
 async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"items": state.streaming.in_progress(user.id, 30)?})))
+    let positions = state.streaming.in_progress(user.id, 30)?;
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let conn = state.db.read()?;
+    let mut items = Vec::new();
+    for p in positions {
+        // With the title, for the row of posters; items the user may no longer see are left out.
+        let row = conn.query_row(
+            "SELECT t.id, t.name, t.poster_path, t.backdrop_path, t.library_id, i.name, i.season_number, i.episode_number
+               FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+            [p.item_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        );
+        let Ok((title_id, name, poster, backdrop, library, item_name, season, episode)) = row else { continue };
+        if let (Some(allowed), Some(library)) = (&allowed, library)
+            && !allowed.contains(&library)
+        {
+            continue;
+        }
+        items.push(json!({
+            "itemId": p.item_id, "position": p.position, "duration": p.duration, "updatedAt": p.updated_at,
+            "titleId": title_id, "titleName": name, "posterPath": poster, "backdropPath": backdrop,
+            "itemName": item_name, "seasonNumber": season, "episodeNumber": episode,
+        }));
+    }
+    Ok(Json(json!({"items": items})))
 }
 
 async fn capabilities(State(state): State<AppState>, _admin: Admin) -> Json<Value> {

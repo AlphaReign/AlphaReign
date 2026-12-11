@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2Icon } from 'lucide-react'
 import { ThemeProvider } from 'next-themes'
-import { useEffect } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from '@/components/app-shell'
 import { AuthCard } from '@/components/auth-card'
@@ -24,6 +24,9 @@ import { CalendarPage } from '@/pages/calendar'
 import { TitlePage } from '@/pages/title'
 import { SettingsPage } from '@/pages/settings'
 import { WelcomePage } from '@/pages/welcome'
+
+// The player and hls.js load only when someone presses Play.
+const WatchPage = lazy(() => import('@/pages/watch').then((m) => ({ default: m.WatchPage })))
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -107,6 +110,14 @@ function Gate() {
   return (
     <Routes>
       {admin && <Route path="welcome" element={<WelcomePage user={user} />} />}
+      <Route
+        path="watch/:itemId"
+        element={
+          <Suspense fallback={<Loader2Icon className="m-auto mt-24 size-8 animate-spin" />}>
+            <WatchPage />
+          </Suspense>
+        }
+      />
       <Route element={<AppShell user={user} instanceName={instanceName} />}>
         <Route index element={admin ? <FirstRun user={user} /> : <HomePage user={user} />} />
         <Route path="discover" element={<DiscoverPage isAdmin={admin} />} />

@@ -1,5 +1,7 @@
 // Typed client for the AlphaReign API. Every error has the shape {error: {code, message}}.
 
+import { serverBase } from './server'
+
 export class ApiError extends Error {
   status: number
   code: string
@@ -11,7 +13,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, {
+  const response = await fetch(`${serverBase()}/api/v1${path}`, {
     method,
     credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
@@ -875,6 +877,80 @@ export function imageUrl(path: string | null, size: 'w185' | 'w342' | 'w500' | '
   return path ? `/api/v1/images/tmdb/${size}${path}` : undefined
 }
 
+export interface PlayProfile {
+  containers: string[]
+  video: { codec: string; bitDepth?: number[]; hdr?: string[]; maxWidth?: number; maxHeight?: number }[]
+  audio: { codec: string; maxChannels?: number; atmos?: boolean }[]
+  subtitles: { text: string[]; styled: string[]; image: string[] }
+  maxBitrate: number
+}
+
+export interface PlayStart {
+  itemId: number
+  mediaFileId?: number
+  audioTrack?: number
+  subtitleTrack?: number
+  start?: number
+  quality?: string
+  profile: PlayProfile
+}
+
+export interface StreamPlan {
+  action: 'copy' | 'convert' | 'client' | 'burn'
+  index: number
+  codec: string
+  from?: string
+  channels?: number
+  atmos?: boolean
+  height?: number
+  bitrate?: number
+  toneMap?: boolean
+}
+
+export interface PlayTrack {
+  index: number
+  language: string | null
+  title: string | null
+  codec: string
+  channels?: number
+  default: boolean
+  forced: boolean
+  atmos?: boolean
+}
+
+export interface PlaySession {
+  contract: number
+  sessionId: string
+  method: 'direct' | 'remux' | 'transcode'
+  reasons: string[]
+  video: StreamPlan | null
+  audio: StreamPlan | null
+  subtitle?: StreamPlan | null
+  duration: number
+  start: number
+  urls: { hls: string | null; file: string | null; subtitle: string | null }
+  tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
+}
+
+export interface ContinueItem {
+  itemId: number
+  position: number
+  duration: number | null
+  titleId: number
+  titleName: string
+  posterPath: string | null
+  itemName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+}
+
+export interface PlayPosition {
+  itemId: number
+  position: number
+  duration: number | null
+  updatedAt: number
+}
+
 export const api = {
   search: (kind: MediaKind, q: string, page = 1) => request<SearchPage>('GET', `/search?kind=${kind}&q=${encodeURIComponent(q)}&page=${page}`),
   /** A list to browse when nothing is searched for. With a genre, every title of that genre in the order of `sort`. */
@@ -982,6 +1058,13 @@ export const api = {
   /** Take back the open requests on a title: every one for an admin, else the caller's own. */
   cancelTitleRequests: (titleId: number) => request<{ cancelled: number }>('DELETE', `/titles/${titleId}/requests`),
   playLinks: (titleId: number) => request<{ links: { server: string; kind: MediaServerKind; url: string }[] }>('GET', `/titles/${titleId}/play`),
+  /** Start watching an item in AlphaReign (contract draft 1, docs/streaming/api.md). */
+  playStart: (body: PlayStart) => request<PlaySession>('POST', '/play/sessions', body),
+  playProgress: (sessionId: string, body: { position: number; state: string; stalls?: number; stallMs?: number }) =>
+    request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
+  playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
+  playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
+  continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),
   setRequestScope: (id: number, scope: RequestScope) => request<{ request: MediaRequest }>('PUT', `/requests/${id}/scope`, scope),
