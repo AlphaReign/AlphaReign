@@ -153,28 +153,27 @@ function Season({
           {onDisk} of {episodes.length} on disk
         </span>
       </button>
+      {/* The season's actions show also while it is folded: it can be searched, emptied or marked without opening it. */}
+      <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
+        {isAdmin && !split && <BulkActions titleId={titleId} season={number} {...counts(episodes)} what={number === 0 ? 'the specials' : `season ${number}`} />}
+        {airedIds.length > 0 && (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={marking}
+            title={
+              allWatched
+                ? 'Take the watched mark off every episode of this season'
+                : 'Mark every aired episode of this season as watched by you. Watched episodes are not fetched.'
+            }
+            onClick={() => mark(airedIds, !allWatched)}
+          >
+            {allWatched ? <EyeOffIcon /> : <EyeIcon />} {allWatched ? 'Mark none as watched' : 'Mark all as watched'}
+          </Button>
+        )}
+      </div>
       {expanded && (
         <ul id={id} className="pb-3">
-          <li className="flex flex-wrap items-center gap-2 px-2 pb-2">
-            {isAdmin && !split && (
-              <BulkActions titleId={titleId} season={number} {...counts(episodes)} what={number === 0 ? 'the specials' : `season ${number}`} />
-            )}
-            {airedIds.length > 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={marking}
-                title={
-                  allWatched
-                    ? 'Take the watched mark off every episode of this season'
-                    : 'Mark every aired episode of this season as watched by you. Watched episodes are not fetched.'
-                }
-                onClick={() => mark(airedIds, !allWatched)}
-              >
-                {allWatched ? <EyeOffIcon /> : <EyeIcon />} {allWatched ? 'Mark none as watched' : 'Mark all as watched'}
-              </Button>
-            )}
-          </li>
           {episodes.map((episode) => {
             const aired = episode.airDate !== null && episode.airDate <= today()
             const label = episode.name ?? `Episode ${episode.episodeNumber}`
