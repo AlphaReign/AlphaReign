@@ -289,6 +289,11 @@ function TitleQuality({ title }: { title: TitleDetail }) {
 function TitleLibrary({ title }: { title: TitleDetail }) {
   const queryClient = useQueryClient()
   const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, staleTime: 60_000 })
+  // A title with a quality profile of its own keeps it in the other library.
+  const profiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000 })
+  const ownProfile = title.ownQualityProfileId
+    ? (profiles.data?.qualityProfiles.find((profile) => profile.id === title.ownQualityProfileId)?.name ?? 'a profile of its own')
+    : null
   const all = libraries.data?.libraries ?? []
   const current = all.find((library) => library.id === title.libraryId)
   // A series can be in a series library or an anime library.
@@ -312,8 +317,9 @@ function TitleLibrary({ title }: { title: TitleDetail }) {
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium">Library: {current?.name ?? 'none yet'}</p>
         <p className="text-xs text-muted-foreground">
-          Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s quality, preferences and choice
-          to keep files.
+          {ownProfile
+            ? `Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s preferences and choice to keep files. It keeps its own quality profile, ${ownProfile}.`
+            : 'Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s quality, preferences and choice to keep files.'}
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
