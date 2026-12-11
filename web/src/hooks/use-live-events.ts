@@ -21,6 +21,28 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   resync: [['jobs'], ['settings'], ['system-status'], ['titles'], ['title'], ['home'], ['requests'], ['libraries']],
 }
 
+/** How long refreshes asked for by events are gathered before they run. */
+const GATHER_MS = 1500
+
+/**
+ * Refreshes asked for by events are gathered, and each query is refreshed once per round: a
+ * busy download line sends several changes a second, and refreshing at each one kept the page
+ * asking the server, and drawing its lists, over and over.
+ */
+const waiting = new Map<string, string[]>()
+let round: ReturnType<typeof setTimeout> | null = null
+
+export function refreshSoon(queryClient: QueryClient, queryKey: string[]) {
+  waiting.set(JSON.stringify(queryKey), queryKey)
+  if (round !== null) return
+  round = setTimeout(() => {
+    round = null
+    const keys = [...waiting.values()]
+    waiting.clear()
+    for (const key of keys) void queryClient.invalidateQueries({ queryKey: key })
+  }, GATHER_MS)
+}
+
 function handle(queryClient: QueryClient, data: string) {
   try {
     const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number } }
@@ -33,9 +55,7 @@ function handle(queryClient: QueryClient, data: string) {
       )
       return
     }
-    for (const queryKey of QUERIES_BY_EVENT[event.type] ?? []) {
-      void queryClient.invalidateQueries({ queryKey })
-    }
+    for (const queryKey of QUERIES_BY_EVENT[event.type] ?? []) refreshSoon(queryClient, queryKey)
   } catch {
     // A message that is not JSON carries nothing we can use.
   }
