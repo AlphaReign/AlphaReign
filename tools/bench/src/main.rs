@@ -26,8 +26,18 @@ const JF_NAME: &str = "ar-bench-jellyfin";
 const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 /// The test files: name, audio made for it, container.
-const FILES: &[(&str, &str, &str)] =
-    &[("Bench Remux (2026)", "aac", "mkv"), ("Bench Dts (2026)", "dts", "mkv"), ("Bench Direct (2026)", "aac", "mp4")];
+const FILES: &[(&str, &str, &str)] = &[
+    ("Bench Remux (2026)", "aac", "mkv"),
+    ("Bench Dts (2026)", "dts", "mkv"),
+    ("Bench Direct (2026)", "aac", "mp4"),
+    // Twenty minutes: long enough to show throttling and seeks beyond what is made.
+    ("Bench Long (2026)", "aac", "mkv"),
+];
+
+/// Seconds of a test file.
+fn seconds(name: &str) -> u32 {
+    if name.contains("Long") { 1200 } else { 180 }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -66,13 +76,17 @@ fn ffmpeg(args: &[&str]) -> Result<()> {
 fn media(dir: &Path) -> Result<()> {
     let movies = dir.join("media").join("Movies");
     std::fs::create_dir_all(&movies)?;
-    let video = dir.join("video.mkv");
-    if !video.exists() {
+    for length in [180u32, 1200] {
+        let video = dir.join(format!("video-{length}.mkv"));
+        if video.exists() {
+            continue;
+        }
+        let source = format!("testsrc2=size=1920x1080:rate=24000/1001:duration={length},noise=alls=10:allf=t");
         ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=1920x1080:rate=24000/1001:duration=180,noise=alls=10:allf=t",
+            &source,
             "-c:v",
             "libx264",
             "-preset",
@@ -99,14 +113,16 @@ fn media(dir: &Path) -> Result<()> {
         if out.exists() {
             continue;
         }
-        let tone = "sine=frequency=440:sample_rate=48000:duration=180";
+        let length = seconds(name);
+        let video = dir.join(format!("video-{length}.mkv"));
+        let tone = format!("sine=frequency=440:sample_rate=48000:duration={length}");
         let mut a: Vec<&str> = vec![
             "-i",
             video.to_str().context("path")?,
             "-f",
             "lavfi",
             "-i",
-            tone,
+            &tone,
             "-map",
             "0:v",
             "-map",
@@ -126,7 +142,9 @@ fn media(dir: &Path) -> Result<()> {
         ffmpeg(&a)?;
         println!("made {}", out.display());
     }
-    std::fs::remove_file(&video).ok();
+    for length in [180u32, 1200] {
+        std::fs::remove_file(dir.join(format!("video-{length}.mkv"))).ok();
+    }
     Ok(())
 }
 
@@ -416,7 +434,7 @@ async fn run(dir: &Path, target: &str, runs: usize, hlsjs: String) -> Result<()>
                 "base": server["base"], "auth": server["auth"], "userId": server["userId"],
                 "itemId": item, "deviceId": format!("bench-{n}-{}", name.len()),
                 "profile": ar_profile, "jellyfinProfile": jf_profile,
-                "playSeconds": 4, "seeks": [90, 30, 150, 60], "afterSeekSeconds": 3, "limitSeconds": 60,
+                "playSeconds": 4, "seeks": if seconds(&name) > 600 { json!([600, 120, 1100, 300]) } else { json!([90, 30, 150, 60]) }, "afterSeekSeconds": 3, "limitSeconds": 60,
             });
             *shared.result.lock().unwrap() = None;
             let profile_dir = dir.join(format!("chrome-{n}"));
