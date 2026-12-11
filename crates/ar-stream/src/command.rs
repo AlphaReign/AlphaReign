@@ -144,9 +144,12 @@ pub enum Map {
         op: VideoOp,
         source: Box<Stream>,
     },
+    /// `default` marks the track players pick first (the Atmos track, say); the others are
+    /// marked not default.
     Audio {
         index: u32,
         op: AudioOp,
+        default: bool,
     },
     /// Copy a subtitle stream (files only); `mov_text` turns text into MP4's own format.
     Subtitle {
@@ -264,8 +267,9 @@ pub fn args(job: &Job) -> Vec<String> {
                 a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
             }
             Map::Video { index, op: VideoOp::Encode(e), source } => video_encode(&mut a, *index, e, source, hw_frames),
-            Map::Audio { index, op } => {
+            Map::Audio { index, op, default } => {
                 a.extend(["-map".into(), format!("0:{index}")]);
+                a.extend([format!("-disposition:a:{audio_out}"), if *default { "default".into() } else { "0".into() }]);
                 match op {
                     AudioOp::Copy => a.extend([format!("-c:a:{audio_out}"), "copy".into()]),
                     AudioOp::Encode { codec, channels, bitrate } => a.extend([
@@ -626,15 +630,15 @@ mod tests {
             start: None,
             maps: vec![
                 Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(hdr_4k()) },
-                Map::Audio { index: 1, op: AudioOp::Copy },
-                Map::Audio { index: 2, op: AudioOp::Encode { codec: "eac3".into(), channels: 6, bitrate: 1024 } },
+                Map::Audio { index: 2, op: AudioOp::Copy, default: true },
+                Map::Audio { index: 1, op: AudioOp::Encode { codec: "eac3".into(), channels: 6, bitrate: 1024 }, default: false },
                 Map::Subtitle { index: 3, mov_text: false },
                 Map::Attachments,
             ],
             output: Output::File { path: PathBuf::from("out.mkv"), container: Container::Mkv },
         };
         let a = joined(&job);
-        assert!(a.contains("-c:a:0 copy -map 0:2 -c:a:1 eac3 -ac:a:1 6 -b:a:1 1024k"), "{a}");
+        assert!(a.contains("-map 0:2 -disposition:a:0 default -c:a:0 copy -map 0:1 -disposition:a:1 0 -c:a:1 eac3 -ac:a:1 6 -b:a:1 1024k"), "{a}");
         assert!(a.contains("-map 0:t? -c:t copy -f matroska -y out.mkv"), "{a}");
         assert!(!a.contains("-copyts"), "{a}");
     }

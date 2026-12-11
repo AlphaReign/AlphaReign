@@ -471,7 +471,7 @@ impl Streaming {
                     },
                     None => AudioOp::Copy,
                 };
-                let map = Map::Audio { index: a.index, op };
+                let map = Map::Audio { index: a.index, op, default: true };
                 let key = format!("{base}-a{:x}", fingerprint(&map));
                 audio.push(self.rendition(key, spec(map, None)));
             }
@@ -552,7 +552,7 @@ impl Streaming {
         let entries: Vec<AudioEntry> = audio
             .iter()
             .filter_map(|r| {
-                let Map::Audio { index, op } = r.spec().map else { return None };
+                let Map::Audio { index, op, .. } = r.spec().map else { return None };
                 let stream = facts.audio().find(|a| a.index == index)?;
                 let (codec, channels) = match &op {
                     AudioOp::Encode { codec, channels, .. } => (codec.clone(), Some(*channels)),

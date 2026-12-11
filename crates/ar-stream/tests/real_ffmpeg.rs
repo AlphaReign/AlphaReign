@@ -150,7 +150,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
         );
     }
     // Sound is cut on the same grid.
-    let sound = rendition("sound", &grid, Map::Audio { index: 1, op: AudioOp::Copy });
+    let sound = rendition("sound", &grid, Map::Audio { index: 1, op: AudioOp::Copy, default: true });
     sound.segment(4).await.unwrap();
     assert!(std::fs::metadata(sound.segment_path(4)).unwrap().len() > 0);
 
