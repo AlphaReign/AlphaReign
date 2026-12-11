@@ -244,6 +244,15 @@ mod tests {
         assert_eq!(parse_anime_posted("Apollo.13.1995.1080p.BluRay.x264-GRP"), None);
         assert_eq!(parse_anime_posted("Some.Show.Part.2.The.Return"), None);
         assert_eq!(parse_anime_posted("no numbers here"), None);
+        // A number in the title stays in the title.
+        assert_eq!(read("Kaiju.No.8.05.1080p.WEB.H264-GRP").0, "Kaiju No 8");
+        assert_eq!(read("86.Eighty.Six.05.1080p.WEB-GRP").0, "86 Eighty Six");
+        assert_eq!(read("Steins.Gate.0.05.1080p.BD-GRP").0, "Steins Gate 0");
+        // A season and episode marker is for the episode reader, not this one.
+        assert_eq!(parse_anime_posted("Mob.Psycho.100.S03E01.1080p.WEB.H264-GRP"), None);
+        // A long-running series past episode 1000 is read; a year never is.
+        assert_eq!(read("One.Piece.1120.1080p.WEB.H264-GRP").2, vec![1120]);
+        assert_eq!(parse_anime_posted("Blade.Runner.2049.2017.1080p.BluRay.x264-GRP"), None);
     }
 
     #[test]
