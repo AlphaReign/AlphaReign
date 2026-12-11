@@ -46,3 +46,10 @@ Remux on the Mac: first picture 253 to 278 ms against Jellyfin's 341 to 343 ms; 
 made already; 158 MB written against 927 MB after 4 s of a 20-minute film; no stalls on either. Not
 yet "smoother than Jellyfin" by the table above: transcodes and the NAS are where Jellyfin's
 complaints are, and both are still to be measured.
+
+## Third run (2026-12-11, `measurements.md` section 10)
+
+Like for like in Docker: transcode start 559 ms against Jellyfin's 1067 ms; remux start 239 ms
+against 316 ms; transcode seek median 586 ms against 49 ms (Jellyfin had encoded ahead), worst
+1026 ms against 3329 ms; no stalls on either. Faster to start everything; behind on seeks into a
+transcode that Jellyfin has already made. That is the next thing to close.

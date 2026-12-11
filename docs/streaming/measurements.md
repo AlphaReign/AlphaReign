@@ -178,9 +178,61 @@ What this shows, and what it does not:
 
 ## Still to measure
 
-- Transcodes (phase 3): first picture, seek, stalls, CPU, several at once; Jellyfin in software on the
-  same files.
 - The same runs on the NAS (only with the owner's permission), and in Docker on this Mac with a CPU
   limit as a stand-in.
 - Seeks into a long film before it is prepared, on a disk slow enough to show the difference.
 - Real-world shaped files: Dolby Vision, PGS and ASS subtitles, several audio tracks.
+
+## 10. Third run: like for like in Docker, and transcodes (2026-12-11)
+
+Three servers on this Mac, same generated files, same player (hls.js 1.7.5, headless Chrome 158), a new
+browser and an empty stream cache for every run, three runs each:
+
+- AlphaReign native (VideoToolbox for converting), port 8383;
+- AlphaReign in its Docker image (jellyfin-ffmpeg 8.1.3, software, as Jellyfin), port 8384;
+- Jellyfin 12.4 in Docker (jellyfin-ffmpeg 8.1.3, software), tone mapping switched on.
+
+New file "Hdr": 3 minutes of HEVC 10-bit HDR10 1080p with AAC. The browser asks for H.264 only, so
+both servers convert it to H.264 1080p SDR with tone mapping.
+
+| File | Server | First picture, median (range) | Seek to picture, median (worst) | Seek to playing, median (worst) | Stalls |
+|---|---|---|---|---|---|
+| Remux | AlphaReign native | 262 ms (252-266) | 13 ms (43) | 261 ms (286) | 0 |
+| Remux | AlphaReign Docker | 239 ms (237-242) | 17 ms (50) | 261 ms (295) | 0 |
+| Remux | Jellyfin | 316 ms (312-346) | 16 ms (224) | 262 ms (476) | 0 |
+| Dts | AlphaReign native | 202 ms (198-209) | 12 ms (40) | 259 ms (287) | 0 |
+| Dts | AlphaReign Docker | 238 ms (234-240) | 16 ms (50) | 261 ms (289) | 0 |
+| Dts | Jellyfin | 332 ms (321-1128) | 10 ms (215) | 260 ms (463) | 0 |
+| Direct | AlphaReign Docker | 135 ms (128-168) | 22 ms (37) | 266 ms (272) | 0 |
+| Direct | Jellyfin | 149 ms (141-174) | 21 ms (38) | 269 ms (282) | 0 |
+| Long remux | AlphaReign Docker | 243 ms (240-245) | 98 ms (118) | 345 ms (364) | 0 |
+| Long remux | Jellyfin | 320 ms (319-345) | 61 ms (72) | 311 ms (326) | 0 |
+| **Hdr transcode** | AlphaReign native (VideoToolbox) | 539 ms (539-545) | 870 ms (935) | 1115 ms (1189) | 0 |
+| **Hdr transcode** | AlphaReign Docker (software) | **559 ms** (558-569) | 586 ms (779) | 837 ms (1026) | 0 |
+| **Hdr transcode** | Jellyfin (software) | 1067 ms (1052-3385) | **49 ms** (2733) | **297 ms** (3329) | 0 |
+
+Written to disk after 4 s of playing: the same for the 3-minute remuxes (about 140 MB: both make
+the whole file within seconds); 156 MB against 927 MB on the 20-minute file; 47 MB against 50 MB on
+the transcode. Processor at 4 s of a transcode: 948 % against 842 % of a core (both encode ahead as
+fast as they can at the start).
+
+What this shows:
+
+- **Starting a transcode: twice as fast as Jellyfin** (559 against 1067 ms in Docker, like for like).
+  Two changes made it: a one-second first segment, and handing a segment on the moment its last
+  fragment is read (before, a segment waited until the next one was written, which doubled the wait).
+- **Starting a remux: about 25 % faster** (239 against 316 ms in Docker; 202 to 262 ms native).
+- **Seeking in a transcode: Jellyfin is faster in the usual case, we are faster in the worst case.**
+  Jellyfin encodes ahead at full speed without throttling, so most seek targets in a three-minute
+  file are already made (49 ms); when they are not, it waits up to 2.7 s. AlphaReign restarts ffmpeg
+  at the target and has the first three-second segment in about 0.6 s, every time, but does not yet
+  keep making what lies behind the old position. Next: keep the old run going when a seek jumps
+  backwards inside what will be needed, and prepare further ahead while the machine is idle.
+- **VideoToolbox** starts as fast as software for the first picture but its seeks are slower here
+  (870 ms): the encoder's own start-up (about 170 ms measured before) and its rate control waiting
+  for the forced keyframe. To look into; on the NAS, Quick Sync is the path that matters.
+- Before these fixes the hardware run failed on every VideoToolbox transcode and fell back to
+  software (colour flags on GPU frames); the fallback worked, which is how it was noticed.
+
+Not yet measured: several streams at once, HDR kept as HDR on an HDR client, subtitles burned in,
+Quick Sync and VAAPI (they need the NAS or another Intel machine).
