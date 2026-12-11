@@ -46,7 +46,7 @@ calls `facts::load(&db, id)` and `MediaFacts::quality()`; no second reader is ne
 The branch can merge as it is at any commit whose tests pass; nothing in it changes what main does
 today unless it is switched on:
 
-- Migration 0048: `media_facts`, `play_position`, `user_library`, `user.all_libraries` (default 1:
+- Migration 0052: `media_facts`, `play_position`, `user_library`, `user.all_libraries` (default 1:
   every user sees every library, as now), `user.remote_max_mbps`. The number is renumbered above
   main's newest at each merge.
 - `streaming.enabled` defaults to off until 0.2.0: the play routes refuse, and the Play buttons are
@@ -57,4 +57,4 @@ today unless it is switched on:
   independent of the switch; they also give the convert job hardware encoders.
 
 Ready: the release agent can merge `streaming` as it is (the commit is named in the report to iris),
-renumbering migration 0048 if main has a 0048 by then.
+renumbering migration 0052 if main has a 0052 by then.
