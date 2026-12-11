@@ -49,6 +49,7 @@ dependencies = [
  "ar-mediaservers",
  "ar-server",
  "ar-sources",
+ "ar-stream",
  "ar-subtitles",
  "ar-torrent",
  "ar-usenet",
@@ -300,6 +301,7 @@ dependencies = [
  "ar-lifecycle",
  "ar-mediaservers",
  "ar-sources",
+ "ar-stream",
  "ar-subtitles",
  "ar-torrent",
  "ar-usenet",
@@ -320,6 +322,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
 ]
@@ -1668,6 +1671,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
 
 [[package]]
 name = "httparse"
@@ -4290,8 +4299,14 @@ dependencies = [
  "bitflags",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
+ "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "tokio",

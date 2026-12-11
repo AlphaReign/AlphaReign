@@ -50,6 +50,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::user_routes::routes())
         .merge(crate::notify::routes())
         .merge(crate::notice_routes::routes())
+        .merge(crate::stream_routes::routes())
 }
 
 async fn health() -> Json<Value> {
@@ -335,13 +336,11 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "",
         );
     }
-    if !tool(&["ffprobe"]) {
-        add(
-            "warning",
-            "ffprobe is not installed, so AlphaReign cannot read what is in a video file.".into(),
-            "Install ffmpeg on this computer.",
-            "",
-        );
+    // What ffmpeg can do, as tested at start.
+    if let Some(caps) = state.streaming.capabilities() {
+        for (level, message, fix) in caps.health() {
+            add(level, message, fix, "streaming");
+        }
     }
     if libraries.iter().any(|library| library.convert.is_some()) && !tool(&["ffmpeg"]) {
         add(

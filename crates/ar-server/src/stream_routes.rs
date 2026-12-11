@@ -1,0 +1,309 @@
+//! Watching in AlphaReign: `/api/v1/play/...` to start, report on and end a session, and
+//! `/stream/{token}/...` for the playlists, segments and the file itself. The contract is in
+//! docs/streaming/api.md.
+//!
+//! The media routes sit outside the compression layer (video does not compress, and a gzip
+//! stream breaks byte ranges) and outside the slow-request log (a segment request may wait for
+//! ffmpeg on purpose).
+
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::AppState;
+use crate::auth::{Admin, User};
+use crate::error::{ApiError, ApiResult};
+
+impl From<ar_stream::Error> for ApiError {
+    fn from(e: ar_stream::Error) -> Self {
+        use ar_stream::Error as E;
+        match e {
+            E::Db(inner) => inner.into(),
+            E::NotFound => Self::not_found("That item has no file to play."),
+            E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
+            E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
+            E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
+            E::Tool(why) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg_missing", why),
+            other => {
+                tracing::warn!(error = %other, "a stream failed");
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "stream_failed", other.to_string())
+            }
+        }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/play/sessions", post(start).get(list))
+        .route("/play/sessions/{id}", axum::routing::delete(end))
+        .route("/play/sessions/{id}/progress", post(progress))
+        .route("/play/positions/{item_id}", get(position).put(set_position))
+        .route("/play/continue", get(continue_watching))
+        .route("/play/capabilities", get(capabilities).post(test_again))
+        .route("/play/files/{id}/facts", get(file_facts).post(read_file_facts))
+}
+
+/// The media routes, to be merged outside the compression layer.
+pub fn media() -> Router<AppState> {
+    Router::new()
+        .route("/stream/{token}/file", get(file))
+        .route("/stream/{token}/master.m3u8", get(master))
+        .route("/stream/{token}/v/index.m3u8", get(video_playlist))
+        .route("/stream/{token}/v/init.mp4", get(video_init))
+        .route("/stream/{token}/v/{segment}", get(video_segment))
+        .route("/stream/{token}/a/{track}/index.m3u8", get(audio_playlist))
+        .route("/stream/{token}/a/{track}/init.mp4", get(audio_init))
+        .route("/stream/{token}/a/{track}/{segment}", get(audio_segment))
+}
+
+async fn start(
+    State(state): State<AppState>,
+    user: User,
+    Json(body): Json<ar_stream::StartRequest>,
+) -> ApiResult<Json<Value>> {
+    let started = state.streaming.start(user.id, body).await?;
+    state.publish("playback", json!({"sessionId": started.session_id, "state": "started"}));
+    Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
+}
+
+async fn list(State(state): State<AppState>, user: User) -> Json<Value> {
+    let all = state.streaming.sessions();
+    let mine: Vec<_> = all.into_iter().filter(|s| user.is_admin() || s.user_id == user.id).collect();
+    Json(json!({"sessions": mine}))
+}
+
+fn owned(state: &AppState, user: &User, id: &str) -> ApiResult<std::sync::Arc<ar_stream::session::Session>> {
+    let session = state.streaming.by_id(id).ok_or_else(|| ApiError::not_found("That session has ended."))?;
+    if session.user_id != user.id && !user.is_admin() {
+        return Err(ApiError::not_found("That session has ended."));
+    }
+    Ok(session)
+}
+
+async fn end(State(state): State<AppState>, user: User, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    owned(&state, &user, &id)?;
+    state.streaming.end(&id);
+    state.publish("playback", json!({"sessionId": id, "state": "ended"}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    position: f64,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    stalls: Option<u32>,
+    #[serde(default)]
+    stall_ms: Option<u64>,
+}
+
+async fn progress(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Json(body): Json<Progress>,
+) -> ApiResult<Json<Value>> {
+    let session = owned(&state, &user, &id)?;
+    if !body.position.is_finite() || body.position < 0.0 {
+        return Err(ApiError::bad_request("The position must be a number of seconds."));
+    }
+    let watched = state.streaming.progress(&session, body.position)?;
+    if watched {
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        if let Err(e) = state.lifecycle.record_watched(session.user_id, session.item_id, now, None) {
+            tracing::warn!(error = %e, item = session.item_id, "could not mark an item watched after playing it");
+        }
+        state.publish("titles", json!({}));
+    }
+    if body.stalls.unwrap_or(0) > 0 {
+        tracing::debug!(session = %id, stalls = body.stalls, stall_ms = body.stall_ms, state = ?body.state, "playback stalled");
+    }
+    Ok(Json(json!({"watched": watched})))
+}
+
+async fn position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"position": state.streaming.position(user.id, item_id)?})))
+}
+
+#[derive(Deserialize)]
+struct SetPosition {
+    position: f64,
+    duration: Option<f64>,
+}
+
+async fn set_position(
+    State(state): State<AppState>,
+    user: User,
+    Path(item_id): Path<i64>,
+    Json(body): Json<SetPosition>,
+) -> ApiResult<StatusCode> {
+    if !body.position.is_finite() || body.position < 0.0 {
+        return Err(ApiError::bad_request("The position must be a number of seconds."));
+    }
+    state.streaming.save_position(user.id, item_id, body.position, body.duration)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"items": state.streaming.in_progress(user.id, 30)?})))
+}
+
+async fn capabilities(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
+    Json(json!({"capabilities": state.streaming.capabilities(), "ffmpeg": state.streaming.ffmpeg()}))
+}
+
+async fn test_again(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
+    Json(json!({"capabilities": state.streaming.detect_capabilities().await}))
+}
+
+async fn file_facts(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let stored =
+        ar_stream::facts::load(&state.db, id)?.ok_or_else(|| ApiError::not_found("That file was not read yet."))?;
+    Ok(Json(json!({
+        "facts": stored.facts,
+        "keyframes": stored.keyframes.len(),
+        "keyframesFrom": stored.keyframes_from,
+        "error": stored.error,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ReadFacts {
+    #[serde(default)]
+    packets: bool,
+}
+
+async fn read_file_facts(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(q): Query<ReadFacts>,
+) -> ApiResult<Json<Value>> {
+    let stored = state.streaming.read_facts(id, q.packets).await?;
+    Ok(Json(
+        json!({"keyframes": stored.keyframes.len(), "keyframesFrom": stored.keyframes_from, "error": stored.error}),
+    ))
+}
+
+// ----- media ---------------------------------------------------------------------------------
+
+fn session(state: &AppState, token: &str) -> Result<std::sync::Arc<ar_stream::session::Session>, StatusCode> {
+    state.streaming.by_token(token).ok_or(StatusCode::NOT_FOUND)
+}
+
+fn playlist(text: String) -> Response {
+    ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "no-cache")], text)
+        .into_response()
+}
+
+async fn send_file(path: std::path::PathBuf, kind: &'static str) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "private, max-age=3600")], Body::from(bytes))
+                .into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn failed(e: ar_stream::Error) -> Response {
+    ApiError::from(e).into_response()
+}
+
+/// The original file, with byte ranges, for direct play.
+async fn file(State(state): State<AppState>, Path(token): Path<String>, request: Request) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    match tower_http::services::ServeFile::new(&s.path).oneshot(request).await {
+        Ok(response) => {
+            let mut response = response.map(Body::new);
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            response
+        }
+        Err(e) => match e {},
+    }
+}
+
+async fn master(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    match tokio::fs::read_to_string(s.dir.join("master.m3u8")).await {
+        Ok(text) => playlist(text),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn video_playlist(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    match session(&state, &token) {
+        Ok(s) if s.video.is_some() => playlist(ar_stream::plan::media_playlist(&s.grid)),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+async fn audio_playlist(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    match session(&state, &token) {
+        Ok(s) if s.rendition_for(false, track).is_some() => playlist(ar_stream::plan::media_playlist(&s.grid)),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+async fn init_of(state: &AppState, token: &str, video: bool, track: u32) -> Response {
+    let s = match session(state, token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
+    match s.init(&r).await {
+        Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }).await,
+        Err(e) => failed(e),
+    }
+}
+
+async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name: &str) -> Response {
+    let s = match session(state, token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let Some(n) = name.strip_suffix(".m4s").and_then(|n| n.parse::<usize>().ok()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
+    match s.segment(&r, n).await {
+        Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }).await,
+        Err(e) => failed(e),
+    }
+}
+
+async fn video_init(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    init_of(&state, &token, true, 0).await
+}
+
+async fn video_segment(State(state): State<AppState>, Path((token, name)): Path<(String, String)>) -> Response {
+    segment_of(&state, &token, true, 0, &name).await
+}
+
+async fn audio_init(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    init_of(&state, &token, false, track).await
+}
+
+async fn audio_segment(
+    State(state): State<AppState>,
+    Path((token, track, name)): Path<(String, u32, String)>,
+) -> Response {
+    segment_of(&state, &token, false, track, &name).await
+}

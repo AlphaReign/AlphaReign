@@ -245,7 +245,7 @@ function SubtitlesTest() {
   )
 }
 
-type Tab = 'general' | 'libraries' | 'quality' | 'storage' | 'downloads' | 'subtitles' | 'anime' | 'connections' | 'import' | 'users'
+type Tab = 'general' | 'libraries' | 'quality' | 'storage' | 'downloads' | 'subtitles' | 'streaming' | 'anime' | 'connections' | 'import' | 'users'
 
 const TABS: { value: Tab; label: string }[] = [
   { value: 'general', label: 'General' },
@@ -254,6 +254,7 @@ const TABS: { value: Tab; label: string }[] = [
   { value: 'storage', label: 'Storage' },
   { value: 'downloads', label: 'Downloads' },
   { value: 'subtitles', label: 'Subtitles' },
+  { value: 'streaming', label: 'Streaming' },
   { value: 'anime', label: 'Anime' },
   { value: 'connections', label: 'Connections' },
   { value: 'import', label: 'Import' },
@@ -270,6 +271,7 @@ const GROUP_TAB: Record<string, Tab> = {
   Music: 'libraries',
   Quality: 'quality',
   Subtitles: 'subtitles',
+  Streaming: 'streaming',
   AniDB: 'anime',
   Requests: 'users',
 }

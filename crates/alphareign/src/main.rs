@@ -998,6 +998,32 @@ impl JobHandler for UpgradeSearch {
 }
 
 /// Converts videos in the libraries that ask for it, one file at a time.
+/// Reads what is in media files and where their keyframes are, for streaming. With a file id, that
+/// file; otherwise the files not read yet, a few at a time.
+struct ReadFacts(ar_stream::Streaming);
+
+#[async_trait]
+impl JobHandler for ReadFacts {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let files = match payload["mediaFileId"].as_i64() {
+            Some(id) => vec![id],
+            None => self.0.files_to_read(50).map_err(|e| e.to_string())?,
+        };
+        let mut read = 0;
+        let mut failed = Vec::new();
+        for id in files {
+            match self.0.read_facts(id, true).await {
+                Ok(stored) if stored.error.is_none() => read += 1,
+                Ok(stored) => failed.push(json!({"mediaFileId": id, "error": stored.error})),
+                // ffprobe is missing: the next file would fail the same way.
+                Err(ar_stream::Error::Tool(why)) => return Err(why),
+                Err(e) => failed.push(json!({"mediaFileId": id, "error": e.to_string()})),
+            }
+        }
+        Ok(json!({"read": read, "failed": failed}))
+    }
+}
+
 struct ConvertFiles(ar_import::Importer);
 
 #[async_trait]
@@ -1639,6 +1665,26 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
             db: state.db.clone(),
         },
     );
+    // Streaming: facts and keyframes of new files in the background, ffmpeg tested at start,
+    // pieces of an earlier run removed, and sessions nobody uses ended.
+    jobs.register(ar_stream::JOB_READ_FACTS, ReadFacts(state.streaming.clone()));
+    jobs.schedule(ar_stream::JOB_READ_FACTS, 600)?;
+    state.streaming.clear_cache();
+    tokio::spawn({
+        let streaming = state.streaming.clone();
+        async move {
+            streaming.detect_capabilities().await;
+        }
+    });
+    tokio::spawn({
+        let streaming = state.streaming.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                streaming.end_idle();
+            }
+        }
+    });
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
     let server = page.spawn(ar_server::serve(state, addr, shutdown));
 

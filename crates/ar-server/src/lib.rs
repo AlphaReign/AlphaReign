@@ -14,6 +14,7 @@ mod notice_routes;
 pub mod notify;
 mod request_routes;
 mod routes;
+pub mod stream_routes;
 mod user_routes;
 mod web;
 
@@ -57,6 +58,8 @@ pub struct AppState {
     pub media_servers: MediaServers,
     /// Saved Sonarr, Radarr and Shoko connections to import from.
     pub import_sources: ar_sources::Connections,
+    /// Watching in AlphaReign: sessions, file facts, ffmpeg.
+    pub streaming: ar_stream::Streaming,
     pub data_dir: Arc<PathBuf>,
     pub started: Instant,
     /// Wrong sign-ins, counted to slow down guessing.
@@ -100,6 +103,12 @@ impl AppState {
         }
         let media_servers = MediaServers::new(db.clone(), lifecycle.clone());
         let import_sources = ar_sources::Connections::new(db.clone());
+        let streaming = ar_stream::Streaming::new(
+            db.clone(),
+            settings.clone(),
+            data_dir.clone(),
+            file_resolver(db.clone(), catalog.clone()),
+        );
         Self {
             db,
             settings,
@@ -114,6 +123,7 @@ impl AppState {
             anidb_titles: ar_anidb::titles::TitleIndex::new(&data_dir.join("cache")),
             media_servers,
             import_sources,
+            streaming,
             data_dir: Arc::new(data_dir),
             started: Instant::now(),
             login_guard: Default::default(),
@@ -142,6 +152,27 @@ impl AppState {
     pub fn publish(&self, kind: &str, data: Value) {
         let _ = self.events.send(json!({"type": kind, "data": data}));
     }
+}
+
+/// Where a media file is on disk, and its item: for streaming.
+fn file_resolver(db: Db, catalog: Catalog) -> ar_stream::Resolver {
+    Arc::new(move |media_file_id| {
+        use ar_db::rusqlite::OptionalExtension;
+        let row: Option<(i64, String, i64)> = db
+            .read()
+            .ok()?
+            .query_row(
+                "SELECT library_id, path, item_id FROM media_file WHERE id = ?1 AND deleted_at IS NULL",
+                [media_file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let row = row?;
+        let library = catalog.library(row.0).ok()?;
+        Some((catalog.library_path(&library).join(row.1), row.2))
+    })
 }
 
 /// A request that takes longer than this is noted in the log.
@@ -178,6 +209,8 @@ pub fn router(state: AppState) -> Router {
             TraceLayer::new_for_http()
                 .on_failure(tower_http::trace::DefaultOnFailure::new().level(tracing::Level::WARN)),
         )
+        // Video does not compress, and a segment may wait for ffmpeg on purpose: outside both layers.
+        .merge(stream_routes::media())
         .with_state(state)
 }
 
