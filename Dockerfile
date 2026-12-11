@@ -23,8 +23,20 @@ FROM debian:stable-slim
 # 7-Zip unpacks the archives Usenet posts come in. Repair with par2 is built into AlphaReign.
 # Its RAR decoder comes from Debian non-free (7zip-rar): non-free only because the unRAR terms
 # forbid using it to build a RAR compressor. Without it a compressed RAR fails "Unsupported Method".
+# ffmpeg is jellyfin-ffmpeg (GPL-3), from Jellyfin's own Debian repository: it has what streaming
+# needs and Debian's ffmpeg lacks (Intel Quick Sync and its driver, VAAPI, NVENC, libass for
+# subtitles drawn into the picture, zimg and its fast tone mapping for HDR). It is linked into
+# /usr/local/bin, where AlphaReign finds it.
 RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends 7zip 7zip-rar ca-certificates ffmpeg \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key -o /etc/apt/keyrings/jellyfin.asc \
+    && printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: %s\nComponents: main\nSigned-By: /etc/apt/keyrings/jellyfin.asc\n' \
+       "$(. /etc/os-release && echo $VERSION_CODENAME)" > /etc/apt/sources.list.d/jellyfin.sources \
+    && apt-get update && apt-get install -y --no-install-recommends 7zip 7zip-rar jellyfin-ffmpeg8 \
+    && apt-get purge -y curl && apt-get autoremove -y \
+    && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg \
+    && ln -s /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 1000 --create-home alphareign \
     && mkdir -p /data /media && chown alphareign:alphareign /data /media
