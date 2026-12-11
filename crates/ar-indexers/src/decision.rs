@@ -542,6 +542,13 @@ mod tests {
         assert_eq!(ok("[Group] Kusuriya no Hitorigoto S2 - 07 [1080p WEB]"), None);
         assert_eq!(ok("[Group] Kusuriya no Hitorigoto - 31 [1080p WEB]"), None);
         assert_eq!(ok("The.Apothecary.Diaries.S01E31.1080p.WEB-DL.x264-GRP"), None);
+        // A release that writes the other name and its season word after the details.
+        assert_eq!(
+            ok(
+                "[Group] The Apothecary Diaries S02E07 1080p CR WEBRip Dual-Audio DDP 2.0 x265 | Kusuriya no Hitorigoto 2nd Season"
+            ),
+            None
+        );
         // Another episode of that season, and a pack of it, are not taken this way.
         assert!(ok("The.Apothecary.Diaries.S02E08.1080p.WEB-DL.x264-GRP").is_some());
         assert!(ok("The.Apothecary.Diaries.S02.1080p.WEB-DL.x264-GRP").is_some());

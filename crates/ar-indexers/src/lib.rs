@@ -288,6 +288,37 @@ fn words_to_search<'a>(names: &[&'a str], most: usize) -> Vec<&'a str> {
     chosen.into_iter().map(|(name, _)| name).collect()
 }
 
+/// How one search of a site names what is wanted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SiteAsk<'a> {
+    /// The name and the episode's number counted from the first episode: "Title 55".
+    Count(&'a str, i64),
+    /// The name with a season and an episode: "Title S03E07".
+    Numbered(&'a str, i64, i64),
+}
+
+/// The searches an episode costs a site that looks for words, in the order they are made.
+///
+/// A release is named in one of several ways, and a site finds only the words it is given:
+/// "Title 55" does not find "Title S03E07". So each name that differs is asked in each way the
+/// episode is written: by its count in an anime library, and by the season and episode of the
+/// other ordering of the series when there is one, else of the catalogue's own.
+fn site_asks_for_episode<'a>(names: &[&'a str], episode: &decision::WantedEpisode, anime: bool) -> Vec<SiteAsk<'a>> {
+    let mut chosen = words_to_search(names, 3);
+    if chosen.is_empty() {
+        chosen.extend(names.first().copied());
+    }
+    let (season, number) = episode.alt.unwrap_or((episode.season, episode.episode));
+    let mut asks = Vec::new();
+    for name in chosen {
+        if let Some(count) = episode.absolute.filter(|_| anime) {
+            asks.push(SiteAsk::Count(name, count));
+        }
+        asks.push(SiteAsk::Numbered(name, season, number));
+    }
+    asks
+}
+
 /// A name with only its letters and digits, in lower case: how a title and a release are compared loosely.
 fn loose(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -1124,13 +1155,16 @@ impl Indexers {
             // How many calls this search costs the indexer: one for each name or way it is asked.
             let calls = match (&wanted, indexer.kind.as_str()) {
                 (Target::Album(_), _) => 1,
+                (Target::Episode(e), "definition") => {
+                    site_asks_for_episode(&names, e, library.kind == "anime").len().max(1) as i64
+                }
                 (_, "definition") => names.len().clamp(1, 3) as i64,
                 (Target::Episode(e), "nyaa") => {
                     words_to_search(&names, 3).len().max(1) as i64
                         * (1 + i64::from(e.alt.is_some()) + i64::from(e.absolute.is_some()))
                 }
                 (_, "nyaa") => names.len().clamp(1, 4) as i64,
-                (Target::Episode(e), _) if e.absolute.is_some() => 1 + names.len().min(4) as i64,
+                (Target::Episode(e), _) if e.absolute.is_some() => 1 + words_to_search(&names, 4).len() as i64,
                 _ => 1,
             };
             if indexer.daily_limit.is_some_and(|limit| indexer.calls_today + calls > limit) {
@@ -1225,9 +1259,10 @@ impl Indexers {
                         }
                         // Anime is posted under "Title - 30": ask by name and count as well.
                         if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
-                            // The name in the catalogue and up to three other names: anime is mostly
-                            // posted under its Japanese name in Latin letters.
-                            for name in names.iter().take(4) {
+                            // The name in the catalogue and up to three other names that differ and
+                            // are in Latin letters: anime is mostly posted under its Japanese name
+                            // written that way, and a name in another script finds nothing.
+                            for name in words_to_search(&names, 4) {
                                 let query = format!("{name} {number:02}");
                                 if let Ok(more) = newznab::search_by_name(
                                     &self.http,
@@ -1293,7 +1328,8 @@ impl Indexers {
         Ok((found, asked))
     }
 
-    /// Search a site through its definition, by each name of the title, up to three.
+    /// Search a site through its definition: a movie by each name of the title, up to three; an
+    /// episode by each name that differs, in each way the episode is written.
     async fn search_site(
         &self,
         indexer: &Indexer,
@@ -1304,48 +1340,60 @@ impl Indexers {
     ) -> IndexerResult<Vec<newznab::FoundRelease>> {
         let definition = self.definition_of(indexer)?;
         let id = |source: &str| title.external_ids.get(source).cloned();
+        let tv = |keywords: String, numbered: Option<(i64, i64)>| ar_cardigann::Query {
+            keywords,
+            season: numbered.map(|(season, _)| season),
+            episode: numbered.map(|(_, episode)| episode),
+            kind: "tv".into(),
+            imdb_id: numbered.and_then(|_| id("imdb")),
+            tvdb_id: numbered.and_then(|_| id("tvdb")),
+            ..Default::default()
+        };
         let mut queries: Vec<ar_cardigann::Query> = Vec::new();
-        for name in names.iter().take(3) {
-            queries.push(match wanted {
-                Target::Movie(m) => ar_cardigann::Query {
-                    keywords: name.to_string(),
-                    year: m.year,
-                    kind: "movie".into(),
-                    imdb_id: id("imdb"),
-                    tmdb_id: id("tmdb_movie"),
-                    ..Default::default()
-                },
-                // An anime site is asked by the number from the first episode, as its releases are named.
-                Target::Episode(e) => match e.absolute.filter(|_| anime) {
-                    Some(number) => ar_cardigann::Query {
-                        keywords: format!("{name} {number:02}"),
-                        kind: "tv".into(),
-                        ..Default::default()
-                    },
-                    None => ar_cardigann::Query {
+        match wanted {
+            Target::Movie(m) => {
+                for name in names.iter().take(3) {
+                    queries.push(ar_cardigann::Query {
                         keywords: name.to_string(),
-                        season: Some(e.season),
-                        episode: Some(e.episode),
-                        kind: "tv".into(),
+                        year: m.year,
+                        kind: "movie".into(),
                         imdb_id: id("imdb"),
-                        tvdb_id: id("tvdb"),
+                        tmdb_id: id("tmdb_movie"),
                         ..Default::default()
-                    },
-                },
-                Target::Album(a) => ar_cardigann::Query {
-                    keywords: format!("{} {}", a.artist, a.album),
-                    artist: Some(a.artist.to_string()),
-                    album: Some(a.album.to_string()),
-                    kind: "music".into(),
-                    ..Default::default()
-                },
-            });
-            if matches!(wanted, Target::Album(_)) {
+                    });
+                }
+            }
+            // Each name that differs, in each way the episode is written.
+            Target::Episode(e) => {
+                for ask in site_asks_for_episode(names, e, anime) {
+                    queries.push(match ask {
+                        SiteAsk::Count(name, count) => tv(format!("{name} {count:02}"), None),
+                        SiteAsk::Numbered(name, season, episode) => tv(name.to_string(), Some((season, episode))),
+                    });
+                }
+            }
+            Target::Album(a) => queries.push(ar_cardigann::Query {
+                keywords: format!("{} {}", a.artist, a.album),
+                artist: Some(a.artist.to_string()),
+                album: Some(a.album.to_string()),
+                kind: "music".into(),
+                ..Default::default()
+            }),
+        }
+        // Nothing for the exact episode: the title alone brings its newest releases however they
+        // are numbered. Each is judged as any other.
+        let wider: Vec<ar_cardigann::Query> = match wanted {
+            Target::Episode(_) => {
+                words_to_search(names, 2).into_iter().map(|name| tv(name.to_string(), None)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut found: Vec<newznab::FoundRelease> = Vec::new();
+        let exact = queries.len();
+        for (index, query) in queries.iter().chain(&wider).enumerate() {
+            if index >= exact && !found.is_empty() {
                 break;
             }
-        }
-        let mut found: Vec<newznab::FoundRelease> = Vec::new();
-        for (index, query) in queries.iter().enumerate() {
             if index > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(definition.request_delay.clamp(1.0, 10.0))).await;
             }
@@ -2114,7 +2162,55 @@ mod name_tests {
 
 #[cfg(test)]
 mod seeder_tests {
-    use super::seeder_bonus;
+    use super::{SiteAsk, decision, seeder_bonus, site_asks_for_episode};
+
+    #[test]
+    fn a_site_is_asked_for_an_episode_in_each_way_it_is_written() {
+        // One long season in the catalogue, three seasons in the other ordering: a release is
+        // named "Title - 55" or "Title S03E07", and a site finds only the words it is given.
+        let qualities: Vec<String> = Vec::new();
+        let names = [
+            "The Apothecary Diaries",
+            "薬屋のひとりごと",
+            "Apothecary's Soliloquy",
+            "Kusuriya no Hitorigoto",
+            "Kusuriya no Hitorigoto 2nd Season",
+            "Les Carnets de l'apothicaire",
+        ];
+        let episode = |alt, absolute| decision::WantedEpisode {
+            names: &names,
+            year: Some(2023),
+            qualities: &qualities,
+            season: 1,
+            episode: 55,
+            runtime_minutes: None,
+            absolute,
+            alt,
+            air_date: None,
+        };
+        let asks = site_asks_for_episode(&names, &episode(Some((3, 7)), Some(55)), true);
+        assert_eq!(
+            asks,
+            vec![
+                SiteAsk::Count("The Apothecary Diaries", 55),
+                SiteAsk::Numbered("The Apothecary Diaries", 3, 7),
+                SiteAsk::Count("Apothecary's Soliloquy", 55),
+                SiteAsk::Numbered("Apothecary's Soliloquy", 3, 7),
+                SiteAsk::Count("Kusuriya no Hitorigoto", 55),
+                SiteAsk::Numbered("Kusuriya no Hitorigoto", 3, 7),
+            ]
+        );
+        // No other ordering: the catalogue's own season and episode.
+        let asks = site_asks_for_episode(&names, &episode(None, Some(55)), true);
+        assert_eq!(asks[1], SiteAsk::Numbered("The Apothecary Diaries", 1, 55));
+        // Outside an anime library the count is not asked.
+        let asks = site_asks_for_episode(&names, &episode(Some((3, 7)), Some(55)), false);
+        assert_eq!(asks.len(), 3);
+        assert!(asks.iter().all(|ask| matches!(ask, SiteAsk::Numbered(_, 3, 7))));
+        // A title with only a name in another script is still asked by it.
+        let only = ["薬屋のひとりごと"];
+        assert_eq!(site_asks_for_episode(&only, &episode(None, None), false).len(), 1);
+    }
 
     #[test]
     fn more_seeders_gain_more_but_never_as_much_as_a_proper() {
