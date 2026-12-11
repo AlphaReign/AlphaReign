@@ -12,7 +12,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => performance.now();
 
 async function start(c) {
-  if (c.target === 'alphareign') {
+  if (c.target.startsWith('alphareign')) {
     const r = await fetch(c.base + '/api/v1/play/sessions', {
       method: 'POST',
       headers: { 'X-Api-Key': c.auth, 'Content-Type': 'application/json' },

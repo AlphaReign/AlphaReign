@@ -32,6 +32,8 @@ const FILES: &[(&str, &str, &str)] = &[
     ("Bench Direct (2026)", "aac", "mp4"),
     // Twenty minutes: long enough to show throttling and seeks beyond what is made.
     ("Bench Long (2026)", "aac", "mkv"),
+    // HEVC 10-bit HDR10: a browser that asks for H.264 makes both servers convert it and tone-map.
+    ("Bench Hdr (2026)", "aac", "mkv"),
 ];
 
 /// Seconds of a test file.
@@ -50,6 +52,9 @@ async fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("media") => media(&dir(2)?),
         Some("alphareign-up") => alphareign_up(&dir(2)?, Path::new(args.get(3).context("give the binary")?)).await,
+        Some("alphareign-docker-up") => {
+            alphareign_docker_up(&dir(2)?, args.get(3).map_or("alphareign:streaming", String::as_str)).await
+        }
         Some("jellyfin-up") => jellyfin_up(&dir(2)?).await,
         Some("run") => {
             let target = args.get(3).context("give the target")?.clone();
@@ -106,6 +111,30 @@ fn media(dir: &Path) -> Result<()> {
             video.to_str().context("path")?,
         ])?;
     }
+    let hdr = dir.join("video-hdr.mkv");
+    if !hdr.exists() {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=24000/1001:duration=180,noise=alls=10:allf=t,format=yuv420p10le",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "8M",
+            "-x265-params",
+            "log-level=error:keyint=96:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            hdr.to_str().context("path")?,
+        ])?;
+    }
     for (name, audio, container) in FILES {
         let folder = movies.join(name);
         std::fs::create_dir_all(&folder)?;
@@ -114,7 +143,8 @@ fn media(dir: &Path) -> Result<()> {
             continue;
         }
         let length = seconds(name);
-        let video = dir.join(format!("video-{length}.mkv"));
+        let video =
+            if name.contains("Hdr") { dir.join("video-hdr.mkv") } else { dir.join(format!("video-{length}.mkv")) };
         let tone = format!("sine=frequency=440:sample_rate=48000:duration={length}");
         let mut a: Vec<&str> = vec![
             "-i",
@@ -142,6 +172,7 @@ fn media(dir: &Path) -> Result<()> {
         ffmpeg(&a)?;
         println!("made {}", out.display());
     }
+    std::fs::remove_file(dir.join("video-hdr.mkv")).ok();
     for length in [180u32, 1200] {
         std::fs::remove_file(dir.join(format!("video-{length}.mkv"))).ok();
     }
@@ -168,79 +199,155 @@ async fn wait_for(url: &str) -> Result<()> {
     bail!("{url} did not answer")
 }
 
+const AR_KEY: &str = "benchbenchbenchbenchbenchbench01";
+const AR_DOCKER_PORT: u16 = 8384;
+const AR_DOCKER_NAME: &str = "ar-bench-alphareign";
+
 async fn alphareign_up(dir: &Path, binary: &Path) -> Result<()> {
     let ar = dir.join("ar");
     std::fs::create_dir_all(&ar)?;
-    let key = "benchbenchbenchbenchbenchbench01";
     let config = ar.join("alphareign.yaml");
     std::fs::write(
         &config,
         format!(
-            "data_dir: {data}\nmedia_dir: {media}\nhost: 127.0.0.1\nport: {AR_PORT}\nlog_level: info\nadmin_username: bench\nadmin_password: bench-password-1\nsettings:\n  general.api_key: {key}\nlibraries:\n  - name: Movies\n    kind: movie\n",
+            "data_dir: {data}\nmedia_dir: {media}\nhost: 127.0.0.1\nport: {AR_PORT}\nlog_level: info\nadmin_username: bench\nadmin_password: bench-password-1\nsettings:\n  general.api_key: {AR_KEY}\nlibraries:\n  - name: Movies\n    kind: movie\n",
             data = ar.join("data").display(),
             media = dir.join("media").display(),
         ),
     )?;
-    let log = std::fs::File::create(ar.join("log.txt"))?;
-    let child = Command::new(binary)
-        .args(["--config", config.to_str().context("path")?])
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .context("start AlphaReign")?;
-    std::fs::write(ar.join("pid"), child.id().to_string())?;
+    let start = || -> Result<()> {
+        let log = std::fs::File::create(ar.join("log.txt"))?;
+        let child = Command::new(binary)
+            .args(["--config", config.to_str().context("path")?])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .context("start AlphaReign")?;
+        std::fs::write(ar.join("pid"), child.id().to_string())?;
+        Ok(())
+    };
+    let stop = || {
+        if let Ok(pid) = std::fs::read_to_string(ar.join("pid")) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    };
     let base = format!("http://127.0.0.1:{AR_PORT}");
+    register(dir, &ar.join("data"), &base, "alphareign", start, stop).await
+}
+
+/// The same program in the Docker image, with the same files: like for like with Jellyfin.
+async fn alphareign_docker_up(dir: &Path, image: &str) -> Result<()> {
+    let ard = dir.join("ard");
+    std::fs::create_dir_all(ard.join("data"))?;
+    let config = ard.join("alphareign.yaml");
+    std::fs::write(&config, "libraries:\n  - name: Movies\n    kind: movie\n")?;
+    let uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?.trim().to_string();
+    let gid = String::from_utf8(Command::new("id").arg("-g").output()?.stdout)?.trim().to_string();
+    let start = || -> Result<()> {
+        let status = Command::new("docker")
+            .args(["run", "-d", "--name", AR_DOCKER_NAME, "-p", &format!("127.0.0.1:{AR_DOCKER_PORT}:8282")])
+            .args(["--user", &format!("{uid}:{gid}")])
+            .args(["-v", &format!("{}:/data", ard.join("data").display())])
+            .args(["-v", &format!("{}:/media", dir.join("media").display())])
+            .args(["-v", &format!("{}:/config.yaml:ro", config.display())])
+            .args([
+                "-e",
+                "AR_CONFIG=/config.yaml",
+                "-e",
+                "AR_ADMIN_USERNAME=bench",
+                "-e",
+                "AR_ADMIN_PASSWORD=bench-password-1",
+            ])
+            .args(["-e", &format!("AR_GENERAL_API_KEY={AR_KEY}")])
+            .arg(image)
+            .stdout(Stdio::null())
+            .status()?;
+        if !status.success() {
+            bail!("docker run failed");
+        }
+        Ok(())
+    };
+    let stop = || {
+        let _ = Command::new("docker").args(["rm", "-f", AR_DOCKER_NAME]).stdout(Stdio::null()).status();
+    };
+    stop();
+    let base = format!("http://127.0.0.1:{AR_DOCKER_PORT}");
+    register(dir, &ard.join("data"), &base, "alphareign-docker", start, stop).await
+}
+
+/// Start the server so it makes its database, stop it, put the test files in the catalogue (no
+/// metadata source is needed for them), start it again, and have it read the files.
+async fn register(
+    dir: &Path,
+    data: &Path,
+    base: &str,
+    name: &str,
+    start: impl Fn() -> Result<()>,
+    stop: impl Fn(),
+) -> Result<()> {
+    start()?;
     wait_for(&format!("{base}/api/v1/health")).await?;
-    // The test files go straight into the catalogue: no metadata source is needed for them.
-    let db = rusqlite::Connection::open(ar.join("data").join("alphareign.db"))?;
-    db.busy_timeout(Duration::from_secs(10))?;
-    let library: i64 = db.query_row("SELECT id FROM library WHERE folder = 'Movies'", [], |r| r.get(0))?;
-    let now = 1_765_000_000i64;
+    stop();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut ids = Vec::new();
+    {
+        let db = rusqlite::Connection::open(data.join("alphareign.db"))?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        let library: i64 = db.query_row("SELECT id FROM library WHERE folder = 'Movies'", [], |r| r.get(0))?;
+        let now = 1_765_000_000i64;
+        for (title, path) in files(dir) {
+            let existing: Option<i64> = db
+                .query_row(
+                    "SELECT i.id FROM item i JOIN title t ON t.id = i.title_id WHERE t.name = ?1",
+                    [&title],
+                    |r| r.get(0),
+                )
+                .ok();
+            let item = match existing {
+                Some(item) => item,
+                None => {
+                    db.execute(
+                        "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('movie', ?1, ?2, ?2, 2026, ?3)",
+                        rusqlite::params![library, title, now],
+                    )?;
+                    let t = db.last_insert_rowid();
+                    db.execute(
+                        "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'on_disk', ?2)",
+                        rusqlite::params![t, now],
+                    )?;
+                    let item = db.last_insert_rowid();
+                    let relative = path.strip_prefix(dir.join("media").join("Movies"))?.to_string_lossy().into_owned();
+                    let size = std::fs::metadata(&path)?.len() as i64;
+                    db.execute(
+                        "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![item, library, relative, size, now],
+                    )?;
+                    item
+                }
+            };
+            let file: i64 = db.query_row("SELECT id FROM media_file WHERE item_id = ?1", [item], |r| r.get(0))?;
+            ids.push((title, item, file));
+        }
+    }
+    start()?;
+    wait_for(&format!("{base}/api/v1/health")).await?;
     let client = reqwest::Client::new();
     let mut items = serde_json::Map::new();
-    for (name, path) in files(dir) {
-        let existing: Option<i64> = db
-            .query_row("SELECT i.id FROM item i JOIN title t ON t.id = i.title_id WHERE t.name = ?1", [&name], |r| {
-                r.get(0)
-            })
-            .ok();
-        let item = match existing {
-            Some(item) => item,
-            None => {
-                db.execute(
-                    "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('movie', ?1, ?2, ?2, 2026, ?3)",
-                    rusqlite::params![library, name, now],
-                )?;
-                let title = db.last_insert_rowid();
-                db.execute(
-                    "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'on_disk', ?2)",
-                    rusqlite::params![title, now],
-                )?;
-                let item = db.last_insert_rowid();
-                let relative = path.strip_prefix(dir.join("media").join("Movies"))?.to_string_lossy().into_owned();
-                let size = std::fs::metadata(&path)?.len() as i64;
-                db.execute(
-                    "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![item, library, relative, size, now],
-                )?;
-                item
-            }
-        };
-        let file: i64 = db.query_row("SELECT id FROM media_file WHERE item_id = ?1", [item], |r| r.get(0))?;
+    for (title, item, file) in ids {
         let read: Value = client
             .post(format!("{base}/api/v1/play/files/{file}/facts"))
-            .header("X-Api-Key", key)
+            .header("X-Api-Key", AR_KEY)
             .send()
             .await?
             .json()
             .await?;
-        println!("{name}: item {item}, file {file}, {read}");
-        items.insert(name, json!(item));
+        println!("{title}: item {item}, file {file}, {read}");
+        items.insert(title, json!(item));
     }
     std::fs::write(
-        dir.join("alphareign.json"),
-        serde_json::to_vec_pretty(&json!({"base": base, "auth": key, "items": items}))?,
+        dir.join(format!("{name}.json")),
+        serde_json::to_vec_pretty(&json!({"base": base, "auth": AR_KEY, "items": items}))?,
     )?;
     Ok(())
 }
@@ -294,6 +401,21 @@ async fn jellyfin_up(dir: &Path) -> Result<()> {
     let token = login["AccessToken"].as_str().context("no token")?.to_string();
     let user = login["User"]["Id"].as_str().context("no user")?.to_string();
     let auth = format!(r#"{JF_CLIENT}, Token="{token}""#);
+    // Tone mapping is off in Jellyfin by default; on, its pictures are right, as ours are.
+    let mut encoding: Value = client
+        .get(format!("{base}/System/Configuration/encoding"))
+        .header("Authorization", &auth)
+        .send()
+        .await?
+        .json()
+        .await?;
+    encoding["EnableTonemapping"] = json!(true);
+    client
+        .post(format!("{base}/System/Configuration/encoding"))
+        .header("Authorization", &auth)
+        .json(&encoding)
+        .send()
+        .await?;
     let folders: Value = client
         .get(format!("{base}/Library/VirtualFolders"))
         .header("Authorization", &auth)
@@ -348,7 +470,7 @@ async fn jellyfin_up(dir: &Path) -> Result<()> {
 }
 
 fn down(dir: &Path) -> Result<()> {
-    let _ = Command::new("docker").args(["rm", "-f", JF_NAME]).status();
+    let _ = Command::new("docker").args(["rm", "-f", JF_NAME, AR_DOCKER_NAME]).status();
     if let Ok(pid) = std::fs::read_to_string(dir.join("ar").join("pid")) {
         let _ = Command::new("kill").arg(pid.trim()).status();
     }
@@ -387,6 +509,8 @@ impl Shared {
         json!({
             "alphareign": size(&self.dir.join("ar").join("data").join("cache").join("stream")),
             "jellyfin": size(&self.dir.join("jf").join("cache").join("transcodes")),
+            "alphareign-docker": size(&self.dir.join("ard").join("data").join("cache").join("stream")),
+            "cpu": docker_cpu(),
         })
     }
 }
@@ -500,8 +624,9 @@ fn report(dir: &Path) -> Result<()> {
         let errors: usize = runs.iter().map(|r| r["errors"].as_array().map_or(0, |e| e.len())).sum();
         let method = runs.iter().find_map(|r| r["method"].as_str()).unwrap_or("?");
         let disk = median(runs.iter().filter_map(|r| num(&r["disk"][target.as_str()])).map(|b| b / 1e6).collect());
+        let cpu = median(runs.iter().filter_map(|r| num(&r["disk"]["cpu"][target.as_str()])).collect());
         println!(
-            "| {file} | {target} | {method} | {} | {:.0} ({:.0}-{:.0}) | {:.0} ({:.0}) | {:.0} ({:.0}) | {:.0} | {stalls} | {errors} |",
+            "| {file} | {target} | {method} | {} | {:.0} ({:.0}-{:.0}) | {:.0} ({:.0}) | {:.0} ({:.0}) | {:.0} | {:.0} | {stalls} | {errors} |",
             runs.len(),
             first.0,
             first.1,
@@ -510,8 +635,27 @@ fn report(dir: &Path) -> Result<()> {
             frame.2,
             playing.0,
             playing.2,
-            disk.0
+            disk.0,
+            cpu.0
         );
     }
     Ok(())
+}
+
+/// Processor use of each server container now, in percent of one core.
+fn docker_cpu() -> Value {
+    let out = Command::new("docker")
+        .args(["stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}}", JF_NAME, AR_DOCKER_NAME])
+        .stderr(Stdio::null())
+        .output();
+    let mut map = serde_json::Map::new();
+    if let Ok(out) = out {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((name, cpu)) = line.split_once(' ') {
+                let target = if name == JF_NAME { "jellyfin" } else { "alphareign-docker" };
+                map.insert(target.into(), json!(cpu.trim_end_matches('%').parse::<f64>().unwrap_or(0.0)));
+            }
+        }
+    }
+    Value::Object(map)
 }
