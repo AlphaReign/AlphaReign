@@ -319,6 +319,12 @@ fn site_asks_for_episode<'a>(names: &[&'a str], episode: &decision::WantedEpisod
     asks
 }
 
+/// The most searches an episode can cost a site: the exact asks, then the title alone under up
+/// to two names when they find nothing. A daily limit is checked against this.
+fn most_site_calls_for_episode(names: &[&str], episode: &decision::WantedEpisode, anime: bool) -> i64 {
+    (site_asks_for_episode(names, episode, anime).len() + words_to_search(names, 2).len()).max(1) as i64
+}
+
 /// A name with only its letters and digits, in lower case: how a title and a release are compared loosely.
 fn loose(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -1155,9 +1161,7 @@ impl Indexers {
             // How many calls this search costs the indexer: one for each name or way it is asked.
             let calls = match (&wanted, indexer.kind.as_str()) {
                 (Target::Album(_), _) => 1,
-                (Target::Episode(e), "definition") => {
-                    site_asks_for_episode(&names, e, library.kind == "anime").len().max(1) as i64
-                }
+                (Target::Episode(e), "definition") => most_site_calls_for_episode(&names, e, library.kind == "anime"),
                 (_, "definition") => names.len().clamp(1, 3) as i64,
                 (Target::Episode(e), "nyaa") => {
                     words_to_search(&names, 3).len().max(1) as i64
@@ -1173,8 +1177,15 @@ impl Indexers {
             }
             asked += 1;
             let started = std::time::Instant::now();
+            // What the search really cost, when it is known: a site stops early once it has found something.
+            let mut calls_made = calls;
             let result = if indexer.kind == "definition" {
-                self.search_site(&indexer, &wanted, &names, &title, library.kind == "anime").await
+                self.search_site(&indexer, &wanted, &names, &title, library.kind == "anime").await.map(
+                    |(list, made)| {
+                        calls_made = made;
+                        list
+                    },
+                )
             } else if indexer.kind == "nyaa" {
                 // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
                 let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
@@ -1308,7 +1319,7 @@ impl Indexers {
             };
             self.note_query(
                 &indexer,
-                calls,
+                calls_made,
                 result.is_ok(),
                 result.as_ref().map_or(0, Vec::len),
                 started.elapsed().as_millis(),
@@ -1337,7 +1348,7 @@ impl Indexers {
         names: &[&str],
         title: &ar_catalog::TitleDetail,
         anime: bool,
-    ) -> IndexerResult<Vec<newznab::FoundRelease>> {
+    ) -> IndexerResult<(Vec<newznab::FoundRelease>, i64)> {
         let definition = self.definition_of(indexer)?;
         let id = |source: &str| title.external_ids.get(source).cloned();
         let tv = |keywords: String, numbered: Option<(i64, i64)>| ar_cardigann::Query {
@@ -1390,10 +1401,12 @@ impl Indexers {
         };
         let mut found: Vec<newznab::FoundRelease> = Vec::new();
         let exact = queries.len();
+        let mut made = 0;
         for (index, query) in queries.iter().chain(&wider).enumerate() {
             if index >= exact && !found.is_empty() {
                 break;
             }
+            made += 1;
             if index > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(definition.request_delay.clamp(1.0, 10.0))).await;
             }
@@ -1416,7 +1429,7 @@ impl Indexers {
                 }
             }
         }
-        Ok(found)
+        Ok((found, made))
     }
 
     fn store(
@@ -2162,7 +2175,7 @@ mod name_tests {
 
 #[cfg(test)]
 mod seeder_tests {
-    use super::{SiteAsk, decision, seeder_bonus, site_asks_for_episode};
+    use super::{SiteAsk, decision, most_site_calls_for_episode, seeder_bonus, site_asks_for_episode};
 
     #[test]
     fn a_site_is_asked_for_an_episode_in_each_way_it_is_written() {
@@ -2210,6 +2223,11 @@ mod seeder_tests {
         // A title with only a name in another script is still asked by it.
         let only = ["薬屋のひとりごと"];
         assert_eq!(site_asks_for_episode(&only, &episode(None, None), false).len(), 1);
+
+        // The daily limit counts the most a search can cost: six exact asks, and the title alone
+        // under two names when they find nothing.
+        assert_eq!(most_site_calls_for_episode(&names, &episode(Some((3, 7)), Some(55)), true), 8);
+        assert_eq!(most_site_calls_for_episode(&only, &episode(None, None), false), 1);
     }
 
     #[test]
