@@ -46,6 +46,96 @@ static SEASON_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)[ _.]+(?:S(?P<a>\d{1,2})|(?P<b>\d)(?:st|nd|rd|th)[ _.]Season|Season[ _.](?P<c>\d{1,2}))$")
 });
 
+// Title.With.Dots.55.1080p.HASH and Title.55.p.HEVC-GRP: how Usenet indexers rewrite an anime
+// name, with dots for spaces and the brackets gone. With no dash and no bracket to go by, the
+// number must be followed by a technical detail, or by the group and nothing else.
+static DOTTED: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"(?i)^(?P<title>[^\s\[\]\(\)]+?)\.(?:(?P<word>ep|episode)\.?)?(?P<ep>\d{1,4})(?:v(?P<ver>\d))?",
+        r"(?:\.(?:\d{3,4}p|p|WEBp|BDp|WEB|WEBRip|WEB-DL|BD|BDRip|BluRay|DVD|DVDRip|HDTV|x26[45]|h26[45]|HEVC|AVC|AAC|FLAC|DDP|DUAL|MULTI|10bit|[0-9A-F]{8})(?:[.\-]|$)",
+        r"|-(?P<group>[A-Za-z0-9]+)$)",
+    ))
+});
+// Groups whose name an indexer leaves in front of the title, with no brackets around it.
+const LEADING_GROUPS: &[&str] = &[
+    "SubsPlease",
+    "Erai-raws",
+    "HorribleSubs",
+    "ASW",
+    "Judas",
+    "EMBER",
+    "Yameii",
+    "ToonsHub",
+    "YuiSubs",
+    "Anime Time",
+    "DKB",
+    "Tsundere-Raws",
+    "New-raws",
+    "Ohys-Raws",
+    "Commie",
+    "GJM",
+    "Kawaiika-Raws",
+    "LostYears",
+    "MTBB",
+    "SSA",
+];
+
+/// Read an anime name as an indexer posts it, which may be the dotted form of a Usenet indexer:
+/// `SubsPlease.Sousou.no.Frieren.12.1080p.ABCD1234`. For names that are known to come from an
+/// indexer; a file's name is read with [`parse_anime`].
+pub fn parse_anime_posted(name: &str) -> Option<ParsedAnime> {
+    if let Some(parsed) = parse_anime(name) {
+        return Some(parsed);
+    }
+    let name = EXTENSION.replace(name.trim(), "");
+    let name = name.as_ref();
+    let found = DOTTED.captures(name)?;
+    let episode: u32 = found.name("ep")?.as_str().parse().ok()?;
+    // A year after the name is a movie or a series by its year, not episode 1995.
+    if (1900..=2100).contains(&episode) && found.name("word").is_none() {
+        return None;
+    }
+    let mut title = found.name("title")?.as_str().replace(['.', '_'], " ").trim().to_string();
+    let mut group = found.name("group").map(|m| m.as_str().to_string());
+    for known in LEADING_GROUPS {
+        let plain = known.replace('-', " ");
+        for form in [*known, plain.as_str()] {
+            if title.len() > form.len() + 1
+                && title.is_char_boundary(form.len())
+                && title[..form.len()].eq_ignore_ascii_case(form)
+                && title[form.len()..].starts_with(' ')
+            {
+                group.get_or_insert_with(|| (*known).to_string());
+                title = title[form.len()..].trim().to_string();
+            }
+        }
+    }
+    let mut season = None;
+    if let Some(tail) = SEASON_TAIL.captures(&title) {
+        season = ["a", "b", "c"].iter().find_map(|key| tail.name(key)).and_then(|m| m.as_str().parse().ok());
+        title = title[..tail.get(0)?.start()].trim().to_string();
+    }
+    if !title.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    // The group is what the name ends with, when the number was followed by details.
+    if group.is_none() {
+        group = name
+            .rsplit_once('-')
+            .map(|(_, last)| last)
+            .filter(|g| !g.is_empty() && !g.contains('.'))
+            .map(str::to_string);
+    }
+    Some(ParsedAnime {
+        title,
+        season,
+        episodes: vec![episode],
+        group,
+        version: found.name("ver").and_then(|m| m.as_str().parse().ok()).unwrap_or(1),
+        quality: parse_quality(name),
+    })
+}
+
 /// Read an anime release name. `None` when it does not look like one. A name with a season
 /// and episode marker such as S01E02 is for [`crate::parse_episode`], not for this.
 pub fn parse_anime(name: &str) -> Option<ParsedAnime> {
@@ -119,6 +209,41 @@ mod tests {
 
         let p = parsed("[Group] Show Title 08 [1080p].mkv");
         assert_eq!((p.title.as_str(), p.episodes), ("Show Title", vec![8]));
+    }
+
+    #[test]
+    fn the_dotted_names_of_usenet_indexers_are_read() {
+        let read = |name: &str| {
+            let p = parse_anime_posted(name).unwrap_or_else(|| panic!("{name} was not read"));
+            (p.title, p.season, p.episodes, p.group)
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            read("SubsPlease.Kusuriya.no.Hitorigoto.55.1080p.D6933964"),
+            ("Kusuriya no Hitorigoto".to_string(), None, vec![55], some("SubsPlease"))
+        );
+        assert_eq!(
+            read("Kusuriya.no.Hitorigoto.55.p.HEVC-ASW"),
+            ("Kusuriya no Hitorigoto".to_string(), None, vec![55], some("ASW"))
+        );
+        assert_eq!(
+            read("Re.Zero.kara.Hajimeru.Isekai.Seikatsu.55.WEBp.x265.DDP.DUAL"),
+            ("Re Zero kara Hajimeru Isekai Seikatsu".to_string(), None, vec![55], None)
+        );
+        assert_eq!(
+            read("Cardcaptor.Sakura.55.BDp.DUAL.FLAC.AAC-KINOMOTO"),
+            ("Cardcaptor Sakura".to_string(), None, vec![55], some("KINOMOTO"))
+        );
+        assert_eq!(read("Slam.Dunk.55-AE"), ("Slam Dunk".to_string(), None, vec![55], some("AE")));
+        assert_eq!(read("Dr.Slump.Ep.55.1080p.WEB-GRP").0, "Dr Slump");
+        assert_eq!(read("Mushoku.Tensei.S2.05.1080p.WEB-GRP").1, Some(2));
+        // The usual forms are read as before.
+        assert_eq!(read("[SubsPlease] Sousou no Frieren - 12 (1080p) [ABCD1234].mkv").2, vec![12]);
+        // A year is not an episode, and a number with no detail after it is not one either.
+        assert_eq!(parse_anime_posted("Heat.1995.1080p.BluRay.x264-GRP"), None);
+        assert_eq!(parse_anime_posted("Apollo.13.1995.1080p.BluRay.x264-GRP"), None);
+        assert_eq!(parse_anime_posted("Some.Show.Part.2.The.Return"), None);
+        assert_eq!(parse_anime_posted("no numbers here"), None);
     }
 
     #[test]

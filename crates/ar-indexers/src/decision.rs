@@ -1,6 +1,6 @@
 //! Decides whether a release may be grabbed for a movie, and how good it is.
 
-use ar_parser::{ParsedRelease, normalize_title, parse_anime, parse_episode, parse_movie};
+use ar_parser::{ParsedRelease, normalize_title, parse_anime, parse_anime_posted, parse_episode, parse_movie};
 
 /// Smaller than this is a sample, a fake or a broken post.
 const MIN_MOVIE_BYTES: i64 = 50 * 1024 * 1024;
@@ -211,7 +211,8 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
 /// episode, or by a season word and the number in that season.
 fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpisode) -> Verdict {
     let reject = |reason: String| Verdict { parsed: None, score: 0, rejected: Some(reason) };
-    let Some(parsed) = parse_anime(release_title) else {
+    // A Usenet indexer posts the name with dots and without its brackets.
+    let Some(parsed) = parse_anime_posted(release_title) else {
         return reject("The release name names no episode".into());
     };
     let got = normalize_title(&parsed.title);
@@ -541,6 +542,11 @@ mod tests {
         assert_eq!(ok("The.Apothecary.Diaries.S02E07.1080p.WEB-DL.x264-GRP"), None);
         assert_eq!(ok("[Group] Kusuriya no Hitorigoto S2 - 07 [1080p WEB]"), None);
         assert_eq!(ok("[Group] Kusuriya no Hitorigoto - 31 [1080p WEB]"), None);
+        // As a Usenet indexer rewrites it: dots, no brackets, the group in front or at the end.
+        assert_eq!(ok("SubsPlease.Kusuriya.no.Hitorigoto.31.1080p.D6933964"), None);
+        assert_eq!(ok("Kusuriya.no.Hitorigoto.31.1080p.WEB.HEVC-ASW"), None);
+        assert!(ok("SubsPlease.Chiikawa.31.1080p.230F37D2").unwrap().contains("different series"));
+        assert!(ok("Kusuriya.no.Hitorigoto.32.1080p.WEB.HEVC-ASW").unwrap().contains("not episode 31"));
         assert_eq!(ok("The.Apothecary.Diaries.S01E31.1080p.WEB-DL.x264-GRP"), None);
         // A release that writes the other name and its season word after the details.
         assert_eq!(

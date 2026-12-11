@@ -8,7 +8,7 @@ pub mod anime;
 pub mod language;
 pub mod quality;
 
-pub use anime::{ParsedAnime, parse_anime};
+pub use anime::{ParsedAnime, parse_anime, parse_anime_posted};
 pub mod xml;
 
 use std::sync::LazyLock;
