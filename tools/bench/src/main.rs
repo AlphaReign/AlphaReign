@@ -210,7 +210,7 @@ async fn alphareign_up(dir: &Path, binary: &Path) -> Result<()> {
     std::fs::write(
         &config,
         format!(
-            "data_dir: {data}\nmedia_dir: {media}\nhost: 127.0.0.1\nport: {AR_PORT}\nlog_level: info\nadmin_username: bench\nadmin_password: bench-password-1\nsettings:\n  general.api_key: {AR_KEY}\nlibraries:\n  - name: Movies\n    kind: movie\n",
+            "data_dir: {data}\nmedia_dir: {media}\nhost: 127.0.0.1\nport: {AR_PORT}\nlog_level: info\nadmin_username: bench\nadmin_password: bench-password-1\nsettings:\n  general.api_key: {AR_KEY}\n  streaming.enabled: true\nlibraries:\n  - name: Movies\n    kind: movie\n",
             data = ar.join("data").display(),
             media = dir.join("media").display(),
         ),
@@ -259,7 +259,7 @@ async fn alphareign_docker_up(dir: &Path, image: &str) -> Result<()> {
                 "-e",
                 "AR_ADMIN_PASSWORD=bench-password-1",
             ])
-            .args(["-e", &format!("AR_GENERAL_API_KEY={AR_KEY}")])
+            .args(["-e", &format!("AR_GENERAL_API_KEY={AR_KEY}"), "-e", "AR_STREAMING_ENABLED=true"])
             .arg(image)
             .stdout(Stdio::null())
             .status()?;
@@ -561,6 +561,13 @@ async fn run(dir: &Path, target: &str, runs: usize, hlsjs: String) -> Result<()>
                 "playSeconds": 4, "seeks": if seconds(&name) > 600 { json!([600, 120, 1100, 300]) } else { json!([90, 30, 150, 60]) }, "afterSeekSeconds": 3, "limitSeconds": 60,
             });
             *shared.result.lock().unwrap() = None;
+            // Every run starts cold: nothing kept from the run before (Jellyfin also ends empty).
+            for cache in [
+                dir.join("ar").join("data").join("cache").join("stream"),
+                dir.join("ard").join("data").join("cache").join("stream"),
+            ] {
+                let _ = std::fs::remove_dir_all(&cache);
+            }
             let profile_dir = dir.join(format!("chrome-{n}"));
             let mut chrome = Command::new(CHROME)
                 .args(["--headless=new", "--disable-web-security", "--no-first-run", "--no-default-browser-check"])
@@ -611,9 +618,9 @@ fn report(dir: &Path) -> Result<()> {
         groups.entry(key).or_default().push(v);
     }
     println!(
-        "| File | Server | Method | Runs | First picture ms (median, min-max) | Seek to picture ms (median, max) | Seek to playing ms (median, max) | Written after 4 s, MB | Stalls | Errors |"
+        "| File | Server | Method | Runs | First picture ms (median, min-max) | Seek to picture ms (median, max) | Seek to playing ms (median, max) | Written after 4 s, MB | CPU at 4 s, % of a core | Stalls | Errors |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
     for ((file, target), runs) in groups {
         let num = |v: &Value| v.as_f64();
         let first = median(runs.iter().filter_map(|r| num(&r["firstFrameMs"])).collect());
