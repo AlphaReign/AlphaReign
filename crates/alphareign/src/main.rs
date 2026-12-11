@@ -482,6 +482,21 @@ impl IdentifyAnime {
 }
 
 /// Fetches the newest site definitions, once the admin has fetched them a first time.
+/// Reads the quality of files on disk whose quality was never recorded, a batch at a time.
+struct FillQualities(ar_import::Importer);
+
+#[async_trait]
+impl JobHandler for FillQualities {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let filled = self.0.fill_unknown_qualities(None, 100).await.map_err(|e| e.to_string())?;
+        Ok(json!({"filled": filled}))
+    }
+
+    fn concurrency(&self) -> usize {
+        1
+    }
+}
+
 struct UpdateDefinitions(ar_indexers::Indexers);
 
 #[async_trait]
@@ -1609,6 +1624,17 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     );
     // Also on a schedule: for the other files of a season pack, and after a failure.
     jobs.schedule(ar_import::convert::JOB_CONVERT, 1800)?;
+    jobs.register(
+        ar_import::JOB_FILL_QUALITIES,
+        FillQualities(ar_import::Importer::new(
+            state.db.clone(),
+            jobs.clone(),
+            state.catalog.clone(),
+            state.lifecycle.clone(),
+        )),
+    );
+    // Every hour, before the search for upgrades needs them: 100 files a run.
+    jobs.schedule(ar_import::JOB_FILL_QUALITIES, 3600)?;
     jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone()));
     jobs.schedule("upgrade_search", 6 * 3600)?;
     jobs.register(

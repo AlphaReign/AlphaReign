@@ -59,6 +59,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (47, include_str!("../migrations/0047_season_search.sql")),
     (48, include_str!("../migrations/0048_blocklist_cleanup_misread_packs.sql")),
     (49, include_str!("../migrations/0049_title_quality_profile.sql")),
+    (50, include_str!("../migrations/0050_media_file_quality_checked.sql")),
 ];
 
 pub fn latest_version() -> i64 {
