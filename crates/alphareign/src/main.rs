@@ -1063,9 +1063,16 @@ fn main() -> Result<()> {
     // Keep the guard alive so buffered log lines are written on exit.
     let _log_guard = init_logging(&config)?;
 
-    // Two sets of threads. The page and its API are answered by the first; jobs, downloads and
-    // the feeds run on the second. A search that keeps the second busy does not make a click
-    // wait, and the database lets what the first asks for go before the second (see ar_db).
+    let (page, work) = runtimes()?;
+    let page_threads = page.handle().clone();
+    drive(&work, run(config, page_threads))
+}
+
+/// Two sets of threads. The page and its API are answered by the first ("ar-page"); jobs,
+/// downloads and the feeds run on the second ("ar-work"). A search that keeps the second busy
+/// does not make a click wait, and the database lets what the first asks for go before the
+/// second (see `ar_db::mark_background_thread`).
+fn runtimes() -> Result<(tokio::runtime::Runtime, tokio::runtime::Runtime)> {
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
     let page = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cores.clamp(2, 8))
@@ -1079,8 +1086,15 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("cannot start the threads of background work")?;
-    let page_threads = page.handle().clone();
-    work.block_on(run(config, page_threads))
+    Ok((page, work))
+}
+
+/// Run `future` to its end on the threads of background work. `block_on` drives it on the
+/// calling thread, not on one of the runtime's own, so that thread is marked as background too:
+/// its reads and writes must not go before the page's.
+fn drive<T>(work: &tokio::runtime::Runtime, future: impl std::future::Future<Output = T>) -> T {
+    ar_db::mark_background_thread();
+    work.block_on(future)
 }
 
 /// The variables AlphaReign reads from the environment it is started in, as text to print or to keep
@@ -1602,5 +1616,35 @@ async fn stop_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::{drive, runtimes};
+
+    #[test]
+    fn background_work_and_the_page_run_on_threads_of_their_own() {
+        let (page_runtime, work) = runtimes().unwrap();
+        let page = page_runtime.handle().clone();
+        let name = || std::thread::current().name().unwrap_or("").to_string();
+        // What `run` does on its own thread, what it spawns and what it hands to the blocking
+        // pool is background work; the page's threads are not.
+        let (own, spawned, blocking, on_page) = std::thread::spawn(move || {
+            drive(&work, async move {
+                let own = ar_db::on_background_thread();
+                let spawned = tokio::spawn(async move { (ar_db::on_background_thread(), name()) }).await.unwrap();
+                let blocking = tokio::task::spawn_blocking(ar_db::on_background_thread).await.unwrap();
+                let on_page = page.spawn(async move { (ar_db::on_background_thread(), name()) }).await.unwrap();
+                (own, spawned, blocking, on_page)
+            })
+        })
+        .join()
+        .unwrap();
+        drop(page_runtime);
+        assert!(own);
+        assert_eq!(spawned, (true, "ar-work".to_string()));
+        assert!(blocking);
+        assert_eq!(on_page, (false, "ar-page".to_string()));
     }
 }

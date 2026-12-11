@@ -58,7 +58,8 @@ pub fn mark_background_thread() {
     BACKGROUND.with(|background| background.set(true));
 }
 
-fn on_background_thread() -> bool {
+/// Whether the calling thread was marked as one that does background work.
+pub fn on_background_thread() -> bool {
     BACKGROUND.with(Cell::get)
 }
 
