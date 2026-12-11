@@ -23,5 +23,7 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // Tests of plain functions run under Node with `npm test`, outside the page build.
+  "exclude": ["src/**/*.test.ts"]
 }

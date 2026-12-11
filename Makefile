@@ -36,7 +36,7 @@ dev-web:
 
 test:
 	cargo test
-	cd web && npx tsc -b
+	cd web && npx tsc -b && npm test
 
 lint:
 	cargo fmt --check

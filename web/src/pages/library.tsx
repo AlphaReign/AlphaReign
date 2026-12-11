@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { ListChecksIcon, LibraryIcon, SearchIcon } from 'lucide-react'
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { LibraryBulkBar } from '@/components/library-bulk'
 import { MediaCard, MediaGrid } from '@/components/media'
 import { EmptyState, PageHeader } from '@/components/page'
@@ -9,8 +9,9 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type Library, type LibraryKind, type TitleSummary } from '@/lib/api'
+import { libraryViewParams, readLibraryView, type LibraryFilter, type LibraryView } from '@/lib/library-view'
 
-type Filter = 'all' | 'on_disk' | 'not_on_disk'
+type Filter = LibraryFilter
 
 const FILTERS: { value: Filter; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -80,17 +81,23 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   }
   const titles = useQuery({ queryKey: ['titles'], queryFn: () => api.titles() })
   const libraryList = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, staleTime: 60_000 })
-  const [filter, setFilter] = useState<Filter>('all')
-  // One library, or null for all of them.
-  const [libraryId, setLibraryId] = useState<number | null>(null)
+  // The library shown, the filter and the words are kept in the address: a view can be
+  // bookmarked, shared, reloaded and opened in a new tab.
+  const [params, setParams] = useSearchParams()
+  const view = readLibraryView(params)
+  const { filter, words } = view
+  const show = (change: Partial<LibraryView>, keepHistory = false) => setParams(libraryViewParams({ ...view, ...change }), { replace: !keepHistory })
+  const setFilter = (next: Filter) => show({ filter: next })
+  const setWords = (next: string) => show({ words: next })
+  // Choosing a library is a step of its own: Back goes to the one before.
+  const setLibraryId = (id: number | null) => show({ library: libraries.find((library) => library.id === id)?.folder ?? null }, true)
   const [split, setSplit] = useState(readSplit)
-  const [words, setWords] = useState('')
   const all = titles.data?.titles ?? []
   const libraries: Library[] = [...(libraryList.data?.libraries ?? [])].sort(
     (a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.name.localeCompare(b.name),
   )
   // A library that was removed meanwhile is not a filter any more.
-  const chosen = libraries.find((library) => library.id === libraryId) ?? null
+  const chosen = libraries.find((library) => library.folder === view.library) ?? null
 
   function changeSplit(next: boolean) {
     setSplit(next)

@@ -22,6 +22,8 @@ jobs:
         working-directory: web
       - run: npx oxlint
         working-directory: web
+      - run: npm test
+        working-directory: web
       - run: npm run build
         working-directory: web
       - uses: actions/upload-artifact@v7
