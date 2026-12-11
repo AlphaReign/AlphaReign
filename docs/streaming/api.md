@@ -77,8 +77,12 @@ Answer:
   client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
   playlist and at `urls.subtitle`) or `burn` (in the picture). Tracks have `atmos` when the file's
   track carries it.
+- `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
+  A client shows Up next near the end and starts it when the episode ends.
+- `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
 - Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
-  `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`.
+  `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
+  converting as much as it can; try a lower quality or later).
 
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
@@ -114,7 +118,10 @@ The event stream sends `playback` events when sessions start and end.
   or `null` when not started or already watched.
 - `PUT /api/v1/play/positions/{itemId}` with `{"position", "duration"}`: for clients that play a file
   some other way.
-- `GET /api/v1/play/continue`: the person's items in progress, newest first.
+- `GET /api/v1/play/continue`: the person's items in progress, newest first. Each has the title's
+  `titleId`, `titleName`, `posterPath`, and `itemName`, `seasonNumber`, `episodeNumber`.
+- `GET /api/v1/play/next-up`: for each series watched lately, the next episode with a file that
+  the person has not watched or started, in the same shape.
 
 ### Admin: **built**
 

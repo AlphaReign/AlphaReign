@@ -34,11 +34,19 @@ const FILES: &[(&str, &str, &str)] = &[
     ("Bench Long (2026)", "aac", "mkv"),
     // HEVC 10-bit HDR10: a browser that asks for H.264 makes both servers convert it and tone-map.
     ("Bench Hdr (2026)", "aac", "mkv"),
+    // The same in 4K (two minutes), for how many 4K conversions a machine holds.
+    ("Bench Hdr4k (2026)", "aac", "mkv"),
 ];
 
 /// Seconds of a test file.
 fn seconds(name: &str) -> u32 {
-    if name.contains("Long") { 1200 } else { 180 }
+    if name.contains("Long") {
+        1200
+    } else if name.contains("4k") {
+        120
+    } else {
+        180
+    }
 }
 
 #[tokio::main]
@@ -63,7 +71,15 @@ async fn main() -> Result<()> {
             run(&dir(2)?, &target, runs, hlsjs).await
         }
         Some("report") => report(&dir(2)?),
+        Some("try") => try_it(&dir(2)?, Path::new(args.get(3).context("give the binary")?)).await,
         Some("fragments") => fragments(&args[2..]).await,
+        Some("load") => {
+            let target = args.get(3).context("give the target")?.clone();
+            let file = args.get(4).context("give the file name")?.clone();
+            let viewers: usize = args.get(5).context("give the number of viewers")?.parse()?;
+            let seconds: f64 = args.get(6).map_or(Ok(60.0), |s| s.parse())?;
+            load(&dir(2)?, &target, &file, viewers, seconds).await
+        }
         Some("down") => down(&dir(2)?),
         _ => bail!("usage: ar-bench media|alphareign-up|jellyfin-up|run|report|down DIR ..."),
     }
@@ -112,29 +128,38 @@ fn media(dir: &Path) -> Result<()> {
             video.to_str().context("path")?,
         ])?;
     }
-    let hdr = dir.join("video-hdr.mkv");
-    if !hdr.exists() {
-        ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=1920x1080:rate=24000/1001:duration=180,noise=alls=10:allf=t,format=yuv420p10le",
-            "-c:v",
-            "libx265",
-            "-preset",
-            "ultrafast",
-            "-b:v",
-            "8M",
-            "-x265-params",
-            "log-level=error:keyint=96:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            hdr.to_str().context("path")?,
-        ])?;
+    for (file, size, length, rate) in
+        [("video-hdr.mkv", "1920x1080", 180, "8M"), ("video-hdr4k.mkv", "3840x2160", 120, "20M")]
+    {
+        let hdr = dir.join(file);
+        if hdr.exists() {
+            continue;
+        }
+        let hdr_source =
+            format!("testsrc2=size={size}:rate=24000/1001:duration={length},noise=alls=10:allf=t,format=yuv420p10le");
+        {
+            ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &hdr_source,
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-b:v",
+                rate,
+                "-x265-params",
+                "log-level=error:keyint=96:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                hdr.to_str().context("path")?,
+            ])?;
+        }
     }
     for (name, audio, container) in FILES {
         let folder = movies.join(name);
@@ -144,8 +169,13 @@ fn media(dir: &Path) -> Result<()> {
             continue;
         }
         let length = seconds(name);
-        let video =
-            if name.contains("Hdr") { dir.join("video-hdr.mkv") } else { dir.join(format!("video-{length}.mkv")) };
+        let video = if name.contains("4k") {
+            dir.join("video-hdr4k.mkv")
+        } else if name.contains("Hdr") {
+            dir.join("video-hdr.mkv")
+        } else {
+            dir.join(format!("video-{length}.mkv"))
+        };
         let tone = format!("sine=frequency=440:sample_rate=48000:duration={length}");
         let mut a: Vec<&str> = vec![
             "-i",
@@ -174,6 +204,7 @@ fn media(dir: &Path) -> Result<()> {
         println!("made {}", out.display());
     }
     std::fs::remove_file(dir.join("video-hdr.mkv")).ok();
+    std::fs::remove_file(dir.join("video-hdr4k.mkv")).ok();
     for length in [180u32, 1200] {
         std::fs::remove_file(dir.join(format!("video-{length}.mkv"))).ok();
     }
@@ -551,14 +582,27 @@ async fn run(dir: &Path, target: &str, runs: usize, hlsjs: String) -> Result<()>
     tokio::spawn(async move { axum::serve(listener, app).await });
     let (ar_profile, jf_profile) = profiles();
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("results.jsonl"))?;
+    // BENCH_FILES picks files by part of their name; BENCH_MAX_BITRATE (bits a second) makes both
+    // servers convert, by the limit a remote viewer would have.
+    let only = std::env::var("BENCH_FILES").unwrap_or_default().to_lowercase();
+    let max_bitrate: u64 = std::env::var("BENCH_MAX_BITRATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut ar_profile = ar_profile;
+    let mut jf_profile = jf_profile;
+    if max_bitrate > 0 {
+        ar_profile["maxBitrate"] = json!(max_bitrate);
+        jf_profile["MaxStreamingBitrate"] = json!(max_bitrate);
+    }
     for n in 0..runs {
         for (name, _) in files(dir) {
+            if !only.is_empty() && !only.split(',').any(|o| name.to_lowercase().contains(o)) {
+                continue;
+            }
             let item = server["items"][&name].clone();
             *shared.config.lock().unwrap() = json!({
                 "target": target, "file": name, "run": n,
                 "base": server["base"], "auth": server["auth"], "userId": server["userId"],
                 "itemId": item, "deviceId": format!("bench-{n}-{}", name.len()),
-                "profile": ar_profile, "jellyfinProfile": jf_profile,
+                "profile": ar_profile, "jellyfinProfile": jf_profile, "maxBitrate": if max_bitrate > 0 { max_bitrate } else { 140_000_000 },
                 "playSeconds": 4, "seeks": if seconds(&name) > 600 { json!([600, 120, 1100, 300]) } else { json!([90, 30, 150, 60]) }, "afterSeekSeconds": 3, "limitSeconds": 60,
             });
             *shared.result.lock().unwrap() = None;
@@ -700,5 +744,391 @@ async fn fragments(args: &[String]) -> Result<()> {
     }
     println!("end at {} ms", started.elapsed().as_millis());
     let _ = child.wait().await;
+    Ok(())
+}
+
+/// An address relative to a playlist's address.
+fn join_url(base: &str, relative: &str) -> String {
+    if relative.starts_with("http://") || relative.starts_with("https://") {
+        return relative.to_string();
+    }
+    let origin_end =
+        base.find("://").map(|i| i + 3).and_then(|i| base[i..].find('/').map(|j| i + j)).unwrap_or(base.len());
+    if relative.starts_with('/') {
+        return format!("{}{relative}", &base[..origin_end]);
+    }
+    let path = base[origin_end..].split('?').next().unwrap_or("");
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    let (rel_path, query) = match relative.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (relative, None),
+    };
+    for piece in rel_path.split('/') {
+        match piece {
+            ".." => {
+                parts.pop();
+            }
+            "." => {}
+            p => parts.push(p),
+        }
+    }
+    let joined = parts.join("/");
+    match query {
+        Some(q) => format!("{}{joined}?{q}", &base[..origin_end]),
+        None => format!("{}{joined}", &base[..origin_end]),
+    }
+}
+
+/// A media playlist: the init segment and each segment with its length.
+async fn media_playlist(client: &reqwest::Client, url: &str) -> Result<(Option<String>, Vec<(String, f64)>)> {
+    let text = client.get(url).send().await?.text().await?;
+    let mut init = None;
+    let mut segments = Vec::new();
+    let mut duration = 0.0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:URI=\"") {
+            init = rest.split('"').next().map(|u| join_url(url, u));
+        } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            duration = rest.trim_end_matches(',').split(',').next().unwrap_or("0").parse().unwrap_or(0.0);
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            segments.push((join_url(url, line.trim()), duration));
+        }
+    }
+    Ok((init, segments))
+}
+
+/// One viewer: starts a session, then fetches segments as a player does (up to 30 s ahead of
+/// what plays), and counts a stall each time a segment comes later than it is needed.
+async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f64) -> Result<Value> {
+    let client = reqwest::Client::new();
+    let base = server["base"].as_str().context("base")?.to_string();
+    let auth = server["auth"].as_str().context("auth")?.to_string();
+    let (ar_profile, jf_profile) = profiles();
+    let started = std::time::Instant::now();
+    let (master, stop): (String, Box<dyn Fn() -> reqwest::RequestBuilder + Send>) = if target.starts_with("alphareign")
+    {
+        let r: Value = client
+            .post(format!("{base}/api/v1/play/sessions"))
+            .header("X-Api-Key", &auth)
+            .json(&json!({"itemId": item, "start": 0, "profile": ar_profile}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let hls = r["urls"]["hls"].as_str().with_context(|| format!("no stream: {r}"))?.to_string();
+        let id = r["sessionId"].as_str().unwrap_or_default().to_string();
+        let (c, b, a) = (client.clone(), base.clone(), auth.clone());
+        (
+            format!("{base}{hls}"),
+            Box::new(move || c.delete(format!("{b}/api/v1/play/sessions/{id}")).header("X-Api-Key", a.clone())),
+        )
+    } else {
+        let device = format!("load-{n}-{}", std::process::id());
+        let header = format!(
+            r#"MediaBrowser Client="ar-bench", Device="load", DeviceId="{device}", Version="1", Token="{auth}""#
+        );
+        let user = server["userId"].as_str().unwrap_or_default();
+        let r: Value = client
+            .post(format!(
+                "{base}/Items/{}/PlaybackInfo?UserId={user}&IsPlayback=true&AutoOpenLiveStream=true",
+                item.as_str().unwrap_or_default()
+            ))
+            .header("Authorization", &header)
+            .json(&json!({"DeviceProfile": jf_profile}))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let url = r["MediaSources"][0]["TranscodingUrl"].as_str().context("no transcoding url")?.to_string();
+        let session = r["PlaySessionId"].as_str().unwrap_or_default().to_string();
+        let (c, b) = (client.clone(), base.clone());
+        (
+            format!("{base}{url}"),
+            Box::new(move || {
+                c.delete(format!("{b}/Videos/ActiveEncodings?deviceId={device}&playSessionId={session}"))
+                    .header("Authorization", header.clone())
+            }),
+        )
+    };
+    // The master playlist: the video playlist, and an audio playlist when sound is separate.
+    let text = client.get(&master).send().await?.text().await?;
+    let video_url = text
+        .lines()
+        .find(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| join_url(&master, l.trim()))
+        .context("no variant")?;
+    let audio_url = text
+        .lines()
+        .find(|l| l.starts_with("#EXT-X-MEDIA:TYPE=AUDIO") && l.contains("DEFAULT=YES"))
+        .and_then(|l| l.split("URI=\"").nth(1))
+        .and_then(|u| u.split('"').next())
+        .map(|u| join_url(&master, u));
+    let (video_init, video) = media_playlist(&client, &video_url).await?;
+    let audio = match &audio_url {
+        Some(u) => Some(media_playlist(&client, u).await?),
+        None => None,
+    };
+    let get = |url: String| {
+        let c = client.clone();
+        async move { c.get(url).send().await?.error_for_status()?.bytes().await.map(|b| b.len()) }
+    };
+    if let Some(init) = video_init {
+        get(init).await?;
+    }
+    if let Some((Some(init), _)) = &audio {
+        get(init.clone()).await?;
+    }
+    let mut first_ms = None;
+    let mut play_start: Option<std::time::Instant> = None;
+    let mut stall = Duration::ZERO;
+    let mut stalls = 0;
+    let mut due = 0.0;
+    for (i, (url, length)) in video.iter().enumerate() {
+        if due >= seconds {
+            break;
+        }
+        // Keep at most 30 s ahead of what plays.
+        if let Some(t0) = play_start {
+            let playing = t0.elapsed().as_secs_f64() - stall.as_secs_f64();
+            if due - playing > 30.0 {
+                tokio::time::sleep(Duration::from_secs_f64(due - playing - 30.0)).await;
+            }
+        }
+        let video_part = get(url.clone());
+        let audio_part = audio.as_ref().and_then(|(_, list)| list.get(i)).map(|(u, _)| get(u.clone()));
+        video_part.await?;
+        if let Some(a) = audio_part {
+            a.await?;
+        }
+        match play_start {
+            None => {
+                first_ms = Some(started.elapsed().as_millis() as u64);
+                play_start = Some(std::time::Instant::now());
+            }
+            Some(t0) => {
+                // This segment was needed when playback reached `due`.
+                let playing = t0.elapsed().as_secs_f64() - stall.as_secs_f64();
+                if playing > due {
+                    stalls += 1;
+                    stall += Duration::from_secs_f64(playing - due);
+                }
+            }
+        }
+        due += length;
+    }
+    let _ = stop().send().await;
+    Ok(json!({"viewer": n, "firstMs": first_ms, "stalls": stalls, "stallMs": stall.as_millis() as u64, "played": due}))
+}
+
+/// `viewers` people start the same file at once and watch `seconds` of it.
+async fn load(dir: &Path, target: &str, file: &str, viewers: usize, seconds: f64) -> Result<()> {
+    let server: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{target}.json")))?)?;
+    let name =
+        FILES.iter().map(|f| f.0).find(|n| n.to_lowercase().contains(&file.to_lowercase())).context("no such file")?;
+    let item = server["items"][name].clone();
+    for cache in [
+        dir.join("ar").join("data").join("cache").join("stream"),
+        dir.join("ard").join("data").join("cache").join("stream"),
+    ] {
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+    let mut tasks = Vec::new();
+    for n in 0..viewers {
+        let (server, target, item) = (server.clone(), target.to_string(), item.clone());
+        tasks.push(tokio::spawn(async move { viewer(&server, &target, &item, n, seconds).await }));
+    }
+    let mut results = Vec::new();
+    for t in tasks {
+        results.push(match t.await? {
+            Ok(v) => v,
+            Err(e) => json!({"error": e.to_string()}),
+        });
+    }
+    let stalled = results.iter().filter(|r| r["stalls"].as_u64().unwrap_or(0) > 0 || r.get("error").is_some()).count();
+    let stall_ms: u64 = results.iter().filter_map(|r| r["stallMs"].as_u64()).sum();
+    let line = json!({"target": target, "file": name, "viewers": viewers, "stalledViewers": stalled, "stallMs": stall_ms, "results": results});
+    println!("{line}");
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("load.jsonl"))?;
+    writeln!(out, "{line}")?;
+    Ok(())
+}
+
+const TRY_PORT: u16 = 8390;
+
+/// For trying the player by hand: a movie (H.264, DTS 5.1, styled ASS subtitles) and two HDR
+/// episodes of a series, a server on port 8390 with its own data folder and watching switched on.
+/// Runs until Ctrl-C, then stops the server. Nothing here is real media.
+async fn try_it(dir: &Path, binary: &Path) -> Result<()> {
+    let media = dir.join("media");
+    let movie = media.join("Movies").join("Try Movie (2026)");
+    let season = media.join("Series").join("Try Series").join("Season 01");
+    std::fs::create_dir_all(&movie)?;
+    std::fs::create_dir_all(&season)?;
+    let ass = dir.join("try.ass");
+    std::fs::write(
+        &ass,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,64,&H0000FFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,60,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:08.00,Default,,0,0,0,,{\\an8}Styled subtitles, drawn by the page\nDialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\\c&H00FF00&}Green, then {\\c&HFF00FF&}pink\n",
+    )?;
+    let movie_file = movie.join("Try Movie (2026).mkv");
+    if !movie_file.exists() {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=24000/1001:duration=60",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=48000:duration=60",
+            "-i",
+            ass.to_str().context("path")?,
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-b:v",
+            "5M",
+            "-g",
+            "72",
+            "-af",
+            "aformat=channel_layouts=5.1",
+            "-c:a",
+            "dca",
+            "-strict",
+            "-2",
+            "-b:a",
+            "1509k",
+            "-c:s",
+            "ass",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "language=eng",
+            movie_file.to_str().context("path")?,
+        ])?;
+    }
+    for episode in [1, 2] {
+        let file = season.join(format!("Try Series - S01E0{episode}.mkv"));
+        if file.exists() {
+            continue;
+        }
+        let source = format!(
+            "testsrc2=size=1920x1080:rate=24000/1001:duration=60,hue=h={}:s=1,format=yuv420p10le",
+            episode * 90
+        );
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &source,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=550:sample_rate=48000:duration=60",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "6M",
+            "-x265-params",
+            "log-level=error:keyint=72:hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            file.to_str().context("path")?,
+        ])?;
+    }
+    let data = dir.join("data");
+    let config = dir.join("alphareign.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "data_dir: {}\nmedia_dir: {}\nhost: 127.0.0.1\nport: {TRY_PORT}\nadmin_username: admin\nadmin_password: try-the-player\nsettings:\n  streaming.enabled: true\nlibraries:\n  - name: Movies\n    kind: movie\n  - name: Series\n    kind: series\n",
+            data.display(),
+            media.display()
+        ),
+    )?;
+    let start = || {
+        Command::new(binary)
+            .args(["--config", config.to_str().unwrap_or_default()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let base = format!("http://127.0.0.1:{TRY_PORT}");
+    // First start makes the database; the files then go into the catalogue directly.
+    let mut server = start().context("start AlphaReign")?;
+    wait_for(&format!("{base}/api/v1/health")).await?;
+    let _ = server.kill();
+    let _ = server.wait();
+    {
+        let db = rusqlite::Connection::open(data.join("alphareign.db"))?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        let library = |folder: &str| -> Result<i64> {
+            Ok(db.query_row("SELECT id FROM library WHERE folder = ?1", [folder], |r| r.get(0))?)
+        };
+        let (movies, series) = (library("Movies")?, library("Series")?);
+        let now = 1_765_000_000i64;
+        let have: i64 = db.query_row("SELECT count(*) FROM title", [], |r| r.get(0))?;
+        if have == 0 {
+            let add_file = |item: i64, library: i64, path: &Path, root: &str| -> Result<()> {
+                let relative = path.strip_prefix(media.join(root))?.to_string_lossy().into_owned();
+                let size = std::fs::metadata(path)?.len() as i64;
+                db.execute(
+                    "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![item, library, relative, size, now],
+                )?;
+                Ok(())
+            };
+            db.execute("INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('movie', ?1, 'Try Movie', 'Try Movie', 2026, ?2)", rusqlite::params![movies, now])?;
+            let t = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'on_disk', ?2)",
+                rusqlite::params![t, now],
+            )?;
+            add_file(db.last_insert_rowid(), movies, &movie_file, "Movies")?;
+            db.execute("INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('series', ?1, 'Try Series', 'Try Series', 2026, ?2)", rusqlite::params![series, now])?;
+            let t = db.last_insert_rowid();
+            for episode in [1, 2] {
+                db.execute(
+                    "INSERT INTO item (title_id, kind, season_number, episode_number, name, air_date, state, state_changed_at) VALUES (?1, 'episode', 1, ?2, ?3, '2026-01-01', 'on_disk', ?4)",
+                    rusqlite::params![t, episode, format!("Episode {episode}"), now],
+                )?;
+                add_file(
+                    db.last_insert_rowid(),
+                    series,
+                    &season.join(format!("Try Series - S01E0{episode}.mkv")),
+                    "Series",
+                )?;
+            }
+        }
+    }
+    let mut server = start().context("start AlphaReign")?;
+    wait_for(&format!("{base}/api/v1/health")).await?;
+    println!(
+        "\nAlphaReign (branch streaming) is at {base}\nSign in as admin with the password try-the-player.\nThe movie is under Library; the series has two episodes (Up next).\nPress Ctrl-C to stop it. Its data stays in {}.\n",
+        dir.display()
+    );
+    tokio::signal::ctrl_c().await?;
+    let _ = server.kill();
+    let _ = server.wait();
+    println!("Stopped.");
     Ok(())
 }

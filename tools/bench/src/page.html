@@ -28,7 +28,7 @@ async function start(c) {
     };
   }
   const auth = `MediaBrowser Client="ar-bench", Device="bench", DeviceId="${c.deviceId}", Version="1", Token="${c.auth}"`;
-  const q = `UserId=${c.userId}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=140000000`;
+  const q = `UserId=${c.userId}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=${c.maxBitrate}`;
   const r = await fetch(`${c.base}/Items/${c.itemId}/PlaybackInfo?${q}`, {
     method: 'POST',
     headers: { Authorization: auth, 'Content-Type': 'application/json' },

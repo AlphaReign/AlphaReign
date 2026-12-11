@@ -20,8 +20,9 @@ The faults listed in the conversion todo are avoided by these parts: 10-bit and 
 squeezed into 8-bit without tone mapping (`ten_bit`, `tone_map`); each audio track has its own map,
 so surround is never replaced by stereo; fonts are mapped; picture subtitles stay in MKV.
 
-Not there yet, for the convert job to add or ask for: a `default` mark per audio map (to make the
-Atmos track the default), and copying the original's metadata (titles, languages) explicitly.
+The `default` mark per audio map is there (`Map::Audio { default: true }` makes that track, say the
+Atmos one, the one players pick first; the others are marked not default). Still to add: copying the
+original's titles and languages explicitly.
 
 ## Files of unknown quality
 
