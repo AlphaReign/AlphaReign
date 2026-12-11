@@ -57,7 +57,8 @@ static DOTTED: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 // Groups whose name an indexer leaves in front of the title, with no brackets around it.
-const LEADING_GROUPS: &[&str] = &[
+pub const LEADING_GROUPS: &[&str] = &[
+    "Half-Baked",
     "SubsPlease",
     "Erai-raws",
     "HorribleSubs",
