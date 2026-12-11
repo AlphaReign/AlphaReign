@@ -44,6 +44,21 @@ fn generous_mb_per_minute(quality: &str) -> i64 {
     if remux { base * 3 } else { base }
 }
 
+/// Kilobytes for each minute of running time below which a release cannot hold an episode of
+/// its quality: far under what even small encodes use. A "season pack" that small per episode
+/// is one episode with a season in its name.
+fn meagre_kb_per_minute(quality: &str) -> i64 {
+    if quality.contains("2160") {
+        6_000
+    } else if quality.contains("1080") {
+        2_500
+    } else if quality.contains("720") {
+        1_500
+    } else {
+        800
+    }
+}
+
 /// True when the release is much larger than its quality and running time call for.
 pub fn is_oversized(quality: &str, size_bytes: i64, runtime_minutes: Option<i64>) -> bool {
     match runtime_minutes {
@@ -430,6 +445,14 @@ pub fn evaluate_season(release_title: &str, size_bytes: i64, wanted: &WantedSeas
         return reject(
             Some(release.clone()),
             format!("At {} MB an episode it is too small to be the season", per_episode / 1_048_576),
+        );
+    }
+    // A real pack is as large as its episodes together. One episode named with a season is not.
+    let minutes = wanted.runtime_minutes.unwrap_or(20).max(1);
+    if size_bytes > 0 && per_episode < meagre_kb_per_minute(release.quality) * 1024 * minutes {
+        return reject(
+            Some(release.clone()),
+            format!("At {} MB it is too small to hold the {held} episodes of a whole season", size_bytes / 1_048_576),
         );
     }
     if wanted.max_episode_bytes > 0 && per_episode > wanted.max_episode_bytes {
@@ -995,6 +1018,12 @@ mod tests {
         assert_eq!(big.rejected.as_deref(), Some("It is 9 GB an episode and the limit is 5 GB"));
         let tiny = evaluate_season("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 50 * 1024 * 1024, &w);
         assert!(tiny.rejected.unwrap_or_default().contains("too small"));
+        // One episode's size for a whole season of 45-minute episodes is no pack.
+        let one = evaluate_season("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 900 * 1024 * 1024, &w);
+        assert_eq!(
+            one.rejected.as_deref(),
+            Some("At 900 MB it is too small to hold the 10 episodes of a whole season")
+        );
     }
 
     #[test]

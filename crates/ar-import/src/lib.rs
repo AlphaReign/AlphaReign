@@ -19,6 +19,9 @@ const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "t
 const MIN_MOVIE_BYTES: u64 = 50 * 1024 * 1024;
 /// The same for an episode, which can be short and small.
 const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
+/// How the reason starts when a release taken as a pack holds no file of its own episode.
+pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
+
 /// The reason a download is refused when it holds no video file.
 pub const NO_VIDEO_FILE: &str = "The download has no video file.";
 
@@ -184,10 +187,23 @@ impl Importer {
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
                 };
-                let plan = self.plan_pack(folder, title_id, &pack)?;
+                let mut plan = self.plan_pack(folder, title_id, &pack)?;
+                // Taken as a pack but holding one video that names no other episode: it is the
+                // episode it was taken for.
+                let videos = video_files(folder, MIN_EPISODE_BYTES);
+                let names_no_episode = |video: &Path| {
+                    video.file_name().is_none_or(|n| episodes_named(&n.to_string_lossy(), anime).is_none())
+                };
+                if !plan.iter().any(|(_, items)| items.contains(&item_id))
+                    && videos.len() == 1
+                    && names_no_episode(&videos[0])
+                {
+                    tracing::warn!(download = download_id, release = %release_name, "a release taken as a pack holds one video; it is imported as the episode");
+                    plan = vec![(videos[0].clone(), vec![item_id])];
+                }
                 if !plan.iter().any(|(_, items)| items.contains(&item_id)) {
                     return Err(ImportError::Unusable(format!(
-                        "The release holds no file for season {season} episode {number}."
+                        "{NO_FILE_FOR_EPISODE} season {season} episode {number}."
                     )));
                 }
                 plan

@@ -318,10 +318,52 @@ pub fn pack_seasons(release_title: &str) -> Option<(PackSeasons, usize)> {
     Some((PackSeasons::All, start(c)))
 }
 
+// An episode number just before a season word: "#05 ", "Ep05 ", "E05 ", " - 05 ", with "v2" allowed.
+static EPISODE_BEFORE_SEASON: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:#\s*|(?:^|[\s._])Ep(?:isode)?\.?\s*|(?:^|[\s._])E|[\s._]-[\s._]*)(\d{1,4})(?:v\d)?[\s._]*$")
+});
+// A bare number of two or three digits just before a season word: "Title 05 S01".
+static BARE_BEFORE_SEASON: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[\s._])(\d{2,3})(?:v\d)?[\s._]*$"));
+// An episode number just after a season word: " - 05", " #05", " Ep05", " - E06", " - Episode 01",
+// or a bare " 05". A tight "-04" is a span of seasons ("S01-04"), not an episode.
+static EPISODE_AFTER_SEASON: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^(?P<sep>\s+-\s+|[\s._]*#\s*|[\s._]+)?(?P<ep>Ep(?:isode)?\.?\s*|E)?(?P<n>\d{1,4})(?:v\d)?(?:$|[\s._\[\]()-])",
+    )
+});
+
+/// The episode number standing right beside a season word without its own "E", and where the
+/// title ends. The season word runs from `start` to `end` in `name`. A year is no episode.
+/// A bare number before the season counts only in a name with a group in brackets in front,
+/// so that a series named with a number ("Made Up Show 100 S01") is still a season.
+fn episode_beside_season(name: &str, start: usize, end: usize, grouped: bool) -> Option<(u32, usize)> {
+    let not_year = |n: &u32| !(1900..=2100).contains(n);
+    let before = &name[..start];
+    if let Some(c) = EPISODE_BEFORE_SEASON.captures(before) {
+        if let Some(episode) = c.get(1)?.as_str().parse().ok().filter(not_year) {
+            return Some((episode, c.get(0)?.start()));
+        }
+    } else if grouped && let Some(c) = BARE_BEFORE_SEASON.captures(before) {
+        // "Mobile Suit Gundam 00 S01": a 0 is part of the name, not an episode.
+        if let Some(episode) = c.get(1)?.as_str().parse::<u32>().ok().filter(|n| *n > 0) {
+            return Some((episode, c.get(0)?.start()));
+        }
+    }
+    let c = EPISODE_AFTER_SEASON.captures(&name[end..])?;
+    let marked = c.name("ep").is_some() || c.name("sep").is_some_and(|m| m.as_str().contains(['#', '-']));
+    if !marked && !grouped {
+        return None;
+    }
+    let episode = c.name("n")?.as_str().parse().ok().filter(not_year)?;
+    Some((episode, start))
+}
+
 /// Parse an episode or season release name. Returns `None` when it names no season.
 pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
     let name = EXTENSION.replace(name.trim(), "");
     let name = WEBSITE_PREFIX.replace(name.as_ref(), "");
+    // A group in brackets in front marks the anime way of naming, where "Title 05 S01" is an episode.
+    let grouped = LEADING_BRACKET.is_match(name.as_ref());
     let name = LEADING_BRACKET.replace(name.as_ref(), "");
     let name = name.as_ref();
     // Where a match starts, after its leading separator.
@@ -372,7 +414,13 @@ pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
         // The season word starts where the match does, after its leading separator.
         let whole = c.get(0)?;
         let start = whole.start() + usize::from(whole.as_str().starts_with([' ', '.', '_', '[', '(', '-']));
-        (start, number.as_str().parse().ok()?, vec![], true)
+        let season = number.as_str().parse().ok()?;
+        // An episode number right beside the season word makes it one episode, not the season:
+        // "Title #05 S01", "Title - 05 S01", "Title 05 S01", "Title S01 - 05", "Title Season 1 05".
+        match episode_beside_season(name, start, number.end(), grouped) {
+            Some((episode, title_end)) => (title_end.min(start), season, vec![episode], false),
+            None => (start, season, vec![], true),
+        }
     };
 
     let before = &name[..token_start];
@@ -631,5 +679,44 @@ mod tests {
         assert_eq!(seasons("[Group] Made Up Anime S2 (BD 1080p)"), Some(PackSeasons::One(2)));
         assert_eq!(seasons("Made Up Show Complete Series 1080p"), Some(PackSeasons::All));
         assert_eq!(seasons("Made.Up.Show.S02E03.1080p"), None);
+    }
+
+    #[test]
+    fn an_episode_number_beside_a_season_word_is_one_episode_and_not_the_season() {
+        let read = |name: &str| {
+            let p = parse_episode(name).unwrap_or_else(|| panic!("{name} was not read"));
+            (p.season, p.episodes, p.full_season)
+        };
+        let one = |season: u32, episode: u32| (season, vec![episode], false);
+        assert_eq!(read("[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)"), one(1, 5));
+        assert_eq!(read("[NanakoRaws] Made Up Show 04 S01 (AT-X 1920x1080 x265 AAC)"), one(1, 4));
+        assert_eq!(read("[Group] Made Up Show - 05 S01 [1080p]"), one(1, 5));
+        assert_eq!(read("[Group] Made Up Show Ep05 S01 [1080p]"), one(1, 5));
+        assert_eq!(read("[Group] Made Up Show 05v2 S01 [1080p]"), one(1, 5));
+        assert_eq!(read("[Group] Made Up Show S01 - 05 [1080p]"), one(1, 5));
+        assert_eq!(read("[Group] Made Up Show S01 #05 [1080p]"), one(1, 5));
+        assert_eq!(read("Made Up Show Season 1 Episode 5 1080p"), one(1, 5));
+        assert_eq!(read("[Group] Made Up Show Season 1 05 [1080p]"), one(1, 5));
+        // The name stops before the episode number.
+        assert_eq!(
+            parse_episode("[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080)").unwrap().release.title,
+            "Made Up Show"
+        );
+        // Whole seasons stay whole seasons.
+        for name in [
+            "Made.Up.Show.S01.1080p.BluRay.x264-GRP",
+            "Made Up Show S02 2160p WEB-DL",
+            "Made.Up.Show.S01.10bit.1080p",
+            "Made Up Show 100 S01 1080p BluRay",
+            "Made.Up.Show.2019.S01.1080p.WEB",
+            "[Group] Made Up Show S2 (BD 1080p)",
+            "Made Up Show Season 2 1080p",
+            "[Group] Made Up Show 00 S01 [1080p]",
+            "[Group] Made Up Show S01-04 (BD 1080p)",
+            "Made Up Show S01 04 (1080p BluRay x265)",
+            "Made Up Show Season 01-07 BluRay 1080p",
+        ] {
+            assert!(read(name).2, "{name} must stay a whole season");
+        }
     }
 }

@@ -776,3 +776,28 @@ async fn an_anime_pack_is_matched_in_the_numbering_releases_use() {
     assert!(path(26).is_some() && path(27).is_some());
     assert_eq!(path(25), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_named_with_its_season_after_it_is_imported_as_that_episode() {
+    let name = "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)";
+    let w = world("Heat", name);
+    make_series(&w);
+    w.db.write().execute("UPDATE title SET name = 'Made Up Show' WHERE id = 1", []).unwrap();
+    w.db.write().execute("UPDATE item SET episode_number = 9 WHERE title_id = 1 AND episode_number = 5", []).unwrap();
+    w.db.write().execute("UPDATE item SET episode_number = 5, name = NULL WHERE id = 1", []).unwrap();
+    file(&w.folder.join(format!("{name}.mkv")), 40 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Made Up Show (2017)/Season 01/Made Up Show (2017) - S01E05 HDTV-1080p.mkv");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_holds_one_video_is_imported_as_its_episode() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    // One video, and its name says no episode.
+    file(&w.folder.join("Dark.S01.1080p.WEB.H264-GRP/video.mkv"), 40 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E01 - Secrets WEB-1080p.mkv");
+    // The other episodes got nothing from it.
+    assert_eq!([2, 3].map(|n| state_of(&w, n)), ["wanted", "not_on_disk"]);
+}

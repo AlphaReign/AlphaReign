@@ -875,6 +875,9 @@ impl JobHandler for ImportDownload {
         .ok_or("the download has no folder")?;
         match self.importer.import_download(id, &folder).await {
             Ok(imported) => {
+                // Episodes that waited for this download and got no file from it (a pack that
+                // turned out to hold less) are searched for on their own now.
+                self.indexers.release_waiting(id, None).map_err(|e| e.to_string())?;
                 if torrent {
                     // The library has its link or copy; the download folder goes on seeding.
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
@@ -887,10 +890,15 @@ impl JobHandler for ImportDownload {
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
+                // A release taken as a pack that holds no file of its episode was read wrong
+                // ("Title #05 S01" read as a whole season): not the release's fault.
+                let misread_pack = reason.starts_with(ar_import::NO_FILE_FOR_EPISODE);
                 // Not proven yet: a Usenet download that went on after a restart can end with no
                 // video file through a fault of AlphaReign. Until the folder listing in the log
                 // shows whose fault it is, such a release is kept off for a while only.
-                let blame = if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
+                let blame = if misread_pack
+                    || (!torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE)
+                {
                     ar_indexers::Blame::Moment
                 } else {
                     ar_indexers::Blame::Release

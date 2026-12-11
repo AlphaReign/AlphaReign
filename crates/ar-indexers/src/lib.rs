@@ -2599,6 +2599,29 @@ impl Indexers {
         Ok(waiting.len())
     }
 
+    /// A download's file list became known. When it was taken as a pack and holds one video or
+    /// none, it is one episode: the other episodes that wait for it are freed at once and
+    /// searched for on their own. Nothing is blocked. Returns how many were freed.
+    pub fn pack_files_known(&self, download_id: i64, videos: usize) -> IndexerResult<usize> {
+        if videos > 1 {
+            return Ok(0);
+        }
+        let waiting: i64 =
+            self.db
+                .read()?
+                .query_row("SELECT count(*) FROM item WHERE pack_download_id = ?1", [download_id], |r| r.get(0))?;
+        if waiting == 0 {
+            return Ok(0);
+        }
+        tracing::warn!(
+            download = download_id,
+            videos,
+            waiting,
+            "a release taken as a season pack holds one episode; the others are searched for on their own"
+        );
+        self.release_waiting(download_id, None)
+    }
+
     /// The same for every unfinished download of `item_id`, which is about to be stopped.
     pub fn release_waiting_for_item(&self, item_id: i64) -> IndexerResult<usize> {
         let downloads: Vec<i64> = {
