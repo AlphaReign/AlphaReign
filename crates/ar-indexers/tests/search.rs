@@ -30,6 +30,8 @@ struct Fake {
     movie_asks: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
     /// How long each answer takes, in milliseconds.
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// How many more releases of the movie the indexer has, all alike.
+    many: Arc<AtomicUsize>,
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -103,6 +105,9 @@ async fn api(
                 item("Heat.1995.1080p.BluRay.x264-BEST", "g1080", 12 * GB),
                 item("Heat.1995.1080p.WEB-DL.x264-WEB", "gweb", 8 * GB),
                 item("Heat.1995.2160p.UHD.BluRay.x265-BIG", "g2160", 60 * GB),
+                (0..fake.many.load(Ordering::SeqCst))
+                    .map(|n| item(&format!("Heat.1995.1080p.WEB-DL.x264-G{n}"), &format!("gmany{n}"), 8 * GB))
+                    .collect::<String>(),
                 item("Heat.2.2027.1080p.BluRay.x264-SEQUEL", "gother", 12 * GB),
                 if fake.dubs.load(Ordering::SeqCst) {
                     item("Heat.1995.FRENCH.1080p.BluRay.REMUX.AVC-DUB", "gdub", 30 * GB)
@@ -1315,4 +1320,15 @@ async fn one_indexer_answers_one_search_at_a_time_with_a_pause_between() {
     assert_eq!(asks.len(), 2);
     let gap = asks[1].duration_since(asks[0]);
     assert!(gap >= std::time::Duration::from_millis(1900), "{gap:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_with_hundreds_of_releases_stores_them_all() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    w.fake.many.store(300, Ordering::SeqCst);
+    w.indexers.search_only(w.item).await.unwrap();
+    assert!(w.db.slow_writes().is_empty(), "{:?}", w.db.slow_writes());
+    let stored: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM release", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 305);
 }

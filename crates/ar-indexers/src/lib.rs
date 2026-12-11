@@ -275,6 +275,25 @@ pub struct SeasonInfo {
     pub release_numbering: bool,
 }
 
+/// A release as judged for an item, ready to be stored.
+struct JudgedRelease {
+    item_id: i64,
+    indexer_id: i64,
+    release: newznab::FoundRelease,
+    quality: Option<&'static str>,
+    group: Option<String>,
+    score: i64,
+    rejected: Option<String>,
+    format_score: i64,
+    formats: String,
+    protocol: &'static str,
+    preferred: String,
+}
+
+/// How many judged releases are stored in one write. Small, so a slow disk holds the writer,
+/// and the page behind it, for a short time only.
+const SAVE_BATCH: usize = 25;
+
 /// The custom formats and the scores the item's quality profile gives them.
 struct Scoring<'a> {
     formats: Vec<formats::Compiled>,
@@ -1414,6 +1433,7 @@ impl Indexers {
                 continue;
             }
             if let Some(feeds) = feeds {
+                let mut judged = Vec::new();
                 for release in feeds.get(&indexer.id).into_iter().flatten() {
                     // Only a release that names the title is worth judging.
                     let release_name = loose(&release.title);
@@ -1423,9 +1443,10 @@ impl Indexers {
                         .any(|name| name.chars().count() >= 3 && release_name.contains(&name))
                     {
                         found += 1;
-                        self.store(item_id, &indexer, release, &wanted, &scoring)?;
+                        judged.push(self.judge(item_id, &indexer, release, &wanted, &scoring)?);
                     }
                 }
+                self.save_judged(&judged)?;
                 asked += 1;
                 continue;
             }
@@ -1495,9 +1516,11 @@ impl Indexers {
                 Ok(releases) => {
                     self.mark_success(&indexer)?;
                     found += releases.len();
-                    for release in releases {
-                        self.store(item_id, &indexer, &release, &wanted, &scoring)?;
-                    }
+                    let judged = releases
+                        .iter()
+                        .map(|release| self.judge(item_id, &indexer, release, &wanted, &scoring))
+                        .collect::<IndexerResult<Vec<_>>>()?;
+                    self.save_judged(&judged)?;
                 }
                 Err(error) => self.mark_failure(&indexer, &error)?,
             }
@@ -1852,14 +1875,16 @@ impl Indexers {
         Ok((found, made))
     }
 
-    fn store(
+    /// Judge a release for an item: what it is, whether it may be taken and how good it is.
+    /// Nothing is written: see [`Self::save_judged`].
+    fn judge(
         &self,
         item_id: i64,
         indexer: &Indexer,
         release: &newznab::FoundRelease,
         wanted: &Target,
         scoring: &Scoring,
-    ) -> IndexerResult<()> {
+    ) -> IndexerResult<JudgedRelease> {
         // (blocked for good, blocked until): only blocks that are in force count.
         let (for_good, until): (i64, Option<i64>) = self.db.read()?.query_row(
             "SELECT count(*) FILTER (WHERE until IS NULL), max(until) FILTER (WHERE until > ?2)
@@ -1996,40 +2021,68 @@ impl Indexers {
         + if whole_season && verdict.rejected.is_none() { preferences::PACK_FIRST } else { 0 }
         // The last word between releases that are equal in everything else: the exact count.
         + release.seeders.unwrap_or(0).clamp(0, 500);
-        // A release seen before keeps its grabbed mark; its verdict is brought up to date.
-        self.db.write().execute(
-            "INSERT INTO release (item_id, indexer_id, protocol, title, guid, download_url, size_bytes, published_at,
-                                  quality, release_group, score, rejected_reason, found_at, format_score, formats, seeders,
-                                  preferred, info_url, freeleech)
-             VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)
-             ON CONFLICT(item_id, guid) DO UPDATE SET
-                 download_url = excluded.download_url, score = excluded.score, seeders = excluded.seeders,
-                 info_url = excluded.info_url, freeleech = excluded.freeleech,
-                 rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
-                 format_score = excluded.format_score, formats = excluded.formats,
-                 release_group = excluded.release_group, preferred = excluded.preferred",
-            params![
-                item_id,
-                indexer.id,
-                release.title,
-                release.guid,
-                release.download_url,
-                release.size_bytes,
-                release.published_at,
-                parsed.map(|p| p.quality).or(music_quality),
-                group,
-                score,
-                verdict.rejected,
-                now(),
-                format_score,
-                serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
-                protocol,
-                release.seeders,
-                serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
-                release.info_url,
-                release.freeleech
-            ],
-        )?;
+        Ok(JudgedRelease {
+            item_id,
+            indexer_id: indexer.id,
+            release: release.clone(),
+            quality: parsed.map(|p| p.quality).or(music_quality),
+            group,
+            score,
+            rejected: verdict.rejected,
+            format_score,
+            formats: serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
+            protocol,
+            preferred: serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
+        })
+    }
+
+    /// Store judged releases, a few in each write, so the writer is taken a few times for a
+    /// search and never for long. A release seen before keeps its grabbed mark; its verdict is
+    /// brought up to date.
+    fn save_judged(&self, judged: &[JudgedRelease]) -> IndexerResult<()> {
+        for batch in judged.chunks(SAVE_BATCH) {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO release (item_id, indexer_id, protocol, title, guid, download_url, size_bytes, published_at,
+                                          quality, release_group, score, rejected_reason, found_at, format_score, formats, seeders,
+                                          preferred, info_url, freeleech)
+                     VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(item_id, guid) DO UPDATE SET
+                         download_url = excluded.download_url, score = excluded.score, seeders = excluded.seeders,
+                         info_url = excluded.info_url, freeleech = excluded.freeleech,
+                         rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
+                         format_score = excluded.format_score, formats = excluded.formats,
+                         release_group = excluded.release_group, preferred = excluded.preferred",
+                )?;
+                for one in batch {
+                    let release = &one.release;
+                    insert.execute(params![
+                        one.item_id,
+                        one.indexer_id,
+                        release.title,
+                        release.guid,
+                        release.download_url,
+                        release.size_bytes,
+                        release.published_at,
+                        one.quality,
+                        one.group,
+                        one.score,
+                        one.rejected,
+                        now(),
+                        one.format_score,
+                        one.formats,
+                        one.protocol,
+                        release.seeders,
+                        one.preferred,
+                        release.info_url,
+                        release.freeleech
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
