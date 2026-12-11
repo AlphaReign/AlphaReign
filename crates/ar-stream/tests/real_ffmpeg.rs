@@ -100,7 +100,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
     let index = keyframes::read_index(&mkv).unwrap();
     let grid = Grid::from_keyframes(&index.times, probed.duration, 3.0);
     assert!(grid.len() >= 6, "{grid:?}");
-    let session = |name: &str| {
+    let session = |name: &str, start: f64| {
         let sdir = dir.join(name);
         Arc::new(Session {
             id: name.into(),
@@ -112,7 +112,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
             ffmpeg: PathBuf::from("ffmpeg"),
             decision: Decision { method: Method::Remux, reasons: vec![], video: None, audio: None },
             grid: grid.clone(),
-            start: 0.0,
+            start,
             duration: probed.duration,
             dir: sdir.clone(),
             video: Some(Arc::new(Rendition::new(RenditionKind::Video { index: 0 }, sdir.join("v")))),
@@ -125,8 +125,8 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
             ended: Default::default(),
         })
     };
-    let whole = session("whole");
-    let seek = session("seek");
+    let whole = session("whole", 0.0);
+    let seek = session("seek", grid.starts[3]);
     let last = grid.len() - 1;
     let v_whole = whole.video.clone().unwrap();
     let v_seek = seek.video.clone().unwrap();
@@ -134,6 +134,8 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
     for n in 0..=last {
         whole.segment(&v_whole, n).await.unwrap();
     }
+    // A player asks for the init segment first.
+    tokio::time::timeout(std::time::Duration::from_secs(5), seek.init(&v_seek)).await.expect("init in time").unwrap();
     for n in 3..=last {
         seek.segment(&v_seek, n).await.unwrap();
     }
@@ -149,7 +151,12 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
         let a = pts_of(&v_whole, n);
         let b = pts_of(&v_seek, n);
         assert_eq!(a, b, "segment {n} differs after a seek");
-        assert!((a[0] - grid.starts[n]).abs() < 0.002, "segment {n} starts at {} not {}", a[0], grid.starts[n]);
+        assert!(
+            (a[0] - grid.starts[n] - ar_stream::session::TIMELINE_OFFSET).abs() < 0.002,
+            "segment {n} starts at {} not {}",
+            a[0],
+            grid.starts[n]
+        );
     }
     // Sound is cut on the same grid.
     let a_seek = seek.audio[0].clone();

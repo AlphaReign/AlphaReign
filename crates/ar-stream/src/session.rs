@@ -23,6 +23,11 @@ use crate::fmp4::{Piece, Splitter};
 use crate::plan::{Decision, Grid};
 use crate::{Error, Result};
 
+/// Every stream's timestamps are moved this far forward. With B-frames the first decode time is
+/// below zero, which browsers read as a huge number; the same shift in every run keeps the runs
+/// on one timeline. Players place segments by the playlist, so the shift is not seen.
+pub const TIMELINE_OFFSET: f64 = 10.0;
+
 /// How long a segment request waits before it gives up.
 const WAIT: Duration = Duration::from_secs(20);
 /// A request this many segments past the running ffmpeg waits for it instead of starting anew.
@@ -169,62 +174,70 @@ impl Session {
 
     async fn wait_for(self: &Arc<Self>, r: &Arc<Rendition>, n: usize, init_only: bool) -> Result<()> {
         let deadline = Instant::now() + WAIT;
+        let ready = |state: &RenditionState| if init_only { state.init } else { state.done.contains(&n) };
         loop {
             if self.is_ended() {
                 return Err(Error::NotFound);
             }
-            let notified = r.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
+            let moved = {
                 let mut state = r.lock();
-                let ready = if init_only { state.init } else { state.done.contains(&n) };
-                if ready {
-                    if !init_only {
-                        state.wanted = n;
-                        drop(state);
-                        r.changed.notify_waiters();
-                    }
-                    return Ok(());
-                }
                 if let Some(error) = state.error.take() {
                     return Err(Error::Ffmpeg(error));
                 }
+                // The viewer is here now: the running ffmpeg may go on (or must wait).
+                let moved = !init_only && state.wanted != n;
                 if !init_only {
                     state.wanted = n;
                 }
-                let near = match state.running {
-                    Some((_, next)) => init_only || (n >= next && n <= next + NEAR),
-                    None => false,
-                };
-                if !near {
-                    state.generation += 1;
-                    state.runs += 1;
-                    state.running = Some((state.generation, n));
-                    let generation = state.generation;
-                    let session = self.clone();
-                    let rendition = r.clone();
-                    tokio::spawn(async move {
-                        let result = session.produce(&rendition, generation, n).await;
-                        let mut state = rendition.lock();
-                        if state.running.is_some_and(|(g, _)| g == generation) {
-                            state.running = None;
-                            if let Err(e) = result {
-                                tracing::warn!(session = %session.id, error = %e, "a stream run failed");
-                                state.error = Some(e.to_string());
-                            }
-                        }
-                        drop(state);
-                        rendition.changed.notify_waiters();
-                    });
+                if !ready(&state) {
+                    let near = match state.running {
+                        Some((_, next)) => init_only || (n >= next && n <= next + NEAR),
+                        None => false,
+                    };
+                    if !near {
+                        self.spawn_run(r, &mut state, n);
+                    }
                 }
+                moved
+            };
+            if moved {
+                r.changed.notify_waiters();
             }
-            r.changed.notify_waiters();
+            // Listen first, then look, so a segment finished in between is not missed.
+            let notified = r.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ready(&r.lock()) {
+                return Ok(());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
                 return Err(Error::Timeout);
             }
         }
+    }
+
+    /// Start a new ffmpeg run of `r` at segment `n`; an older run stops by itself.
+    fn spawn_run(self: &Arc<Self>, r: &Arc<Rendition>, state: &mut RenditionState, n: usize) {
+        state.generation += 1;
+        state.runs += 1;
+        state.running = Some((state.generation, n));
+        let generation = state.generation;
+        let session = self.clone();
+        let rendition = r.clone();
+        tokio::spawn(async move {
+            let result = session.produce(&rendition, generation, n).await;
+            let mut state = rendition.lock();
+            if state.running.is_some_and(|(g, _)| g == generation) {
+                state.running = None;
+                if let Err(e) = result {
+                    tracing::warn!(session = %session.id, error = %e, "a stream run failed");
+                    state.error = Some(e.to_string());
+                }
+            }
+            drop(state);
+            rendition.changed.notify_waiters();
+        });
     }
 
     fn ffmpeg_args(&self, r: &Rendition, start: usize) -> Vec<String> {
@@ -264,6 +277,7 @@ impl Session {
                 args.extend(["-frag_duration".into(), "250000".into()]);
             }
         }
+        args.extend(["-output_ts_offset".into(), format!("{TIMELINE_OFFSET}")]);
         args.extend(["-use_editlist", "0", "-avoid_negative_ts", "disabled", "-f", "mp4", "pipe:1"].map(String::from));
         args
     }
@@ -308,6 +322,7 @@ impl Session {
                     }
                 }
                 Some(Piece::Fragment { time, bytes }) => {
+                    let time = time - TIMELINE_OFFSET;
                     let n = if video { self.grid.segment_of_video(time) } else { self.grid.segment_at(time) }
                         .min(self.grid.len() - 1);
                     if n < start {
