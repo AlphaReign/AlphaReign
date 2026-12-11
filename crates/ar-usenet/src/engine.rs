@@ -670,9 +670,7 @@ impl Usenet {
             return Err(UsenetError::NoSpace { needed: total.saturating_mul(2).saturating_add(reserve), free });
         }
 
-        // Recovery volumes are only needed when something is damaged, so they wait.
-        let (recovery, main): (Vec<NzbFile>, Vec<NzbFile>) =
-            nzb.files.into_iter().partition(|f| f.is_par2() && f.name.to_lowercase().contains(".vol"));
+        let (recovery, main) = split_recovery(nzb.files);
 
         let progress = Arc::new(AtomicU64::new(0));
         crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
@@ -784,10 +782,14 @@ impl Usenet {
         }
         if !post::archives(folder).is_empty() {
             self.set_state(id, "unpacking", None)?;
+            let evened = post::even_volume_numbers(folder);
+            if evened > 0 {
+                tracing::info!(download = id, evened, "archive volumes got the number width of their set");
+            }
             if let Err(first) = post::unpack(folder, password).await {
                 // Every article passed its own check and the archive is still bad: the post itself
                 // has a fault. Its recovery volumes can mend that, so repair once and unpack again.
-                if repaired || recovery.is_empty() || post::main_par2(folder).is_none() {
+                if repaired || recovery.is_empty() {
                     return Err(UsenetError::Unpack(first));
                 }
                 tracing::warn!(download = id, error = %first, "unpacking failed; repairing with par2 and trying again");
@@ -796,6 +798,12 @@ impl Usenet {
                     let _slot = self.fetch_slot.lock().await;
                     fetch(recovery, servers, folder, progress, cancel.clone()).await?;
                 }
+                // The recovery volumes can be the first par2 files the folder has: they know the
+                // real names, and the repair goes by the names the set gives.
+                post::restore_names(folder);
+                if post::main_par2(folder).is_none() {
+                    return Err(UsenetError::Unpack(first));
+                }
                 post::repair(folder)
                     .await
                     .map_err(|e| UsenetError::Unpack(format!("{first}; the repair that followed also failed: {e}")))?;
@@ -803,6 +811,7 @@ impl Usenet {
                     return Err(UsenetError::Cancelled);
                 }
                 self.set_state(id, "unpacking", None)?;
+                post::even_volume_numbers(folder);
                 post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
             }
         }
@@ -868,6 +877,21 @@ fn in_hours(hour: i64, from: i64, to: i64) -> bool {
     if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
 }
 
+/// Split a post into what is fetched first and the recovery volumes, which wait until something is
+/// damaged. A post whose par2 files are all recovery volumes (`x.vol-01.par2`, with no plain
+/// `x.par2`) gets its smallest one fetched first: each volume holds the index too, and without
+/// it hidden names cannot be put right nor a missing file be seen.
+fn split_recovery(files: Vec<NzbFile>) -> (Vec<NzbFile>, Vec<NzbFile>) {
+    let (mut recovery, mut main): (Vec<NzbFile>, Vec<NzbFile>) =
+        files.into_iter().partition(|f| f.is_par2() && f.name.to_lowercase().contains(".vol"));
+    if !main.iter().any(NzbFile::is_par2)
+        && let Some(smallest) = (0..recovery.len()).min_by_key(|&i| recovery[i].bytes())
+    {
+        main.push(recovery.remove(smallest));
+    }
+    (recovery, main)
+}
+
 /// "a.part02.rar", "a.part02.rar and a.part03.rar", or the first two and how many more.
 fn name_list(names: &[String]) -> String {
     match names {
@@ -920,5 +944,49 @@ mod progress_tests {
         assert_eq!(usenet.downloads(10).unwrap()[0].done_bytes, 640);
         let stored: i64 = db.read().unwrap().query_row("SELECT done_bytes FROM download", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, 100, "nothing was written for it");
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::nzb::Segment;
+
+    fn file(name: &str, bytes: u64) -> NzbFile {
+        NzbFile {
+            subject: format!("\"{name}\" yEnc (1/1)"),
+            name: name.to_string(),
+            groups: vec!["alt.binaries.test".into()],
+            segments: vec![Segment { number: 1, bytes, message_id: format!("{name}@test") }],
+        }
+    }
+
+    fn names(files: &[NzbFile]) -> Vec<&str> {
+        files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_post_with_only_recovery_volumes_gets_the_smallest_fetched_first() {
+        let (recovery, main) = split_recovery(vec![
+            file("Movie.Name.2020-GRP.part01.rar", 1000),
+            file("Movie.Name.2020-GRP.part010.rar", 1000),
+            file("Movie.Name.2020-GRP.vol-02.par2", 300),
+            file("Movie.Name.2020-GRP.vol-01.par2", 100),
+            file("Movie.Name.2020-GRP.vol-04.par2", 600),
+        ]);
+        assert_eq!(
+            names(&main),
+            ["Movie.Name.2020-GRP.part01.rar", "Movie.Name.2020-GRP.part010.rar", "Movie.Name.2020-GRP.vol-01.par2"]
+        );
+        assert_eq!(names(&recovery), ["Movie.Name.2020-GRP.vol-02.par2", "Movie.Name.2020-GRP.vol-04.par2"]);
+
+        // With a plain index, every volume waits.
+        let (recovery, main) = split_recovery(vec![
+            file("Movie.Name.2020-GRP.part01.rar", 1000),
+            file("Movie.Name.2020-GRP.par2", 50),
+            file("Movie.Name.2020-GRP.vol00+01.par2", 100),
+        ]);
+        assert_eq!(names(&main), ["Movie.Name.2020-GRP.part01.rar", "Movie.Name.2020-GRP.par2"]);
+        assert_eq!(names(&recovery), ["Movie.Name.2020-GRP.vol00+01.par2"]);
     }
 }
