@@ -9,6 +9,8 @@ services:
     ports:
       - "8282:8282"
       # Only for torrents.
+      # When 6881 is taken on this machine, use another outside port, such as "6882:6881" and
+      # "6882:6881/udp", and set AR_TORRENTS_ANNOUNCE_PORT: "6882" under environment.
       - "6881:6881"
       - "6881:6881/udp"
     # The user that owns the two folders below on the host. Find yours with `id -u` and `id -g`.

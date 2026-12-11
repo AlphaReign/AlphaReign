@@ -65,7 +65,7 @@ docker run -d --name alphareign \
 2. **Follow the first-run guide.** Open http://localhost:8282, make the admin account, choose a media folder, add an indexer, a Usenet server and your Plex or Jellyfin.
 3. **Request something.** Search in Discover and press Request. Activity shows the search, the download and the import as they happen.
 
-Port 6881 is only needed for torrents. `:latest` is the newest release, and each release has its own tag, such as `:v0.1.0`. `:edge` is the newest state of `main`.
+Port 6881 is only needed for torrents. When another program has 6881 on the host, publish another outside port, such as `-p 6882:6881 -p 6882:6881/udp`, and add `-e AR_TORRENTS_ANNOUNCE_PORT=6882` so that peers are told the port that reaches AlphaReign. `:latest` is the newest release, and each release has its own tag, such as `:v0.1.0`. `:edge` is the newest state of `main`.
 
 More ways to run it, with Docker Compose, as a downloaded program, as a service, behind a reverse proxy, and how to update: [Installation](https://alphareign.com/docs/installation/). The steps of the guide one by one: [Quick start](https://alphareign.com/docs/quick-start/). Coming from Sonarr, Radarr or Shoko: [Bring in what you have](https://alphareign.com/docs/import/).
 
