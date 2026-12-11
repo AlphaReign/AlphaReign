@@ -674,3 +674,105 @@ async fn a_download_for_an_item_no_longer_wanted_is_not_the_releases_fault() {
     let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
     assert!(matches!(error, ImportError::NotWanted), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_season_pack_replaces_a_file_of_lower_quality_and_leaves_a_better_one() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    let library = make_series(&w);
+    w.db.write()
+        .execute(
+            "UPDATE quality_profile SET qualities = '[\"Bluray-1080p\",\"WEB-1080p\",\"HDTV-720p\"]' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let season = w.data_dir.join("libraries/Shows/Dark (2017)/Season 01");
+    // Episode 4 is on disk in a worse quality, episode 6 in a better one.
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at)
+             VALUES (1, 'episode', 1, 6, 'on_disk', ?1)",
+            [now()],
+        )
+        .unwrap();
+        for (number, quality) in [(4, "HDTV-720p"), (6, "Bluray-1080p")] {
+            let path = format!("Dark (2017)/Season 01/old e{number}.mkv");
+            conn.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, added_at)
+                 SELECT id, ?1, ?2, 1, ?3, ?4 FROM item WHERE title_id = 1 AND episode_number = ?5",
+                params![library, path, quality, now(), number],
+            )
+            .unwrap();
+        }
+    }
+    file(&season.join("old e4.mkv"), 40 * MB);
+    file(&season.join("old e6.mkv"), 40 * MB);
+    for number in 1..=6 {
+        file(&w.folder.join(format!("Dark.S01.1080p.WEB.H264-GRP/dark.s01e0{number}.1080p.web.h264-grp.mkv")), 40 * MB);
+    }
+
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let quality = |number: i64| -> String {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT f.quality FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE i.title_id = 1 AND i.episode_number = ?1 AND f.deleted_at IS NULL",
+                [number],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(quality(4), "WEB-1080p", "the worse file was replaced");
+    assert!(!season.join("old e4.mkv").exists());
+    assert_eq!(quality(6), "Bluray-1080p", "the better file stays");
+    assert!(season.join("old e6.mkv").exists());
+    assert_eq!([4, 6].map(|n| state_of(&w, n)), ["on_disk", "on_disk"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anime_pack_is_matched_in_the_numbering_releases_use() {
+    let w = world("Heat", "Made.Up.Anime.S02.1080p.WEB.H264-GRP");
+    let library = w.catalog.create_library("Anime", "series", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Made Up Anime', year = 2016, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        // TMDB counts one long season: its S01E26 to S01E28 are what releases call S02E01 to S02E03.
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = 1, episode_number = 26, alt_season = 2, alt_episode = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for (number, alt) in [(25, (1, 25)), (27, (2, 2)), (28, (2, 3))] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, alt_season, alt_episode, state, state_changed_at)
+                 VALUES (1, 'episode', 1, ?1, ?2, ?3, 'wanted', ?4)",
+                params![number, alt.0, alt.1, now()],
+            )
+            .unwrap();
+        }
+    }
+    for number in 1..=3 {
+        file(&w.folder.join(format!("Made.Up.Anime.S02E0{number}.1080p.WEB.H264-GRP.mkv")), 40 * MB);
+    }
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let path = |tmdb_episode: i64| -> Option<String> {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT f.path FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE i.title_id = 1 AND i.episode_number = ?1 AND f.deleted_at IS NULL",
+                [tmdb_episode],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    // Release S02E03 is TMDB S01E28; the last episode of release season 1 is not in the pack.
+    assert!(path(28).is_some_and(|p| p.contains("S01E28")), "{:?}", path(28));
+    assert!(path(26).is_some() && path(27).is_some());
+    assert_eq!(path(25), None);
+}

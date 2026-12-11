@@ -346,6 +346,112 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
     Verdict { parsed: Some(release), score, rejected: None }
 }
 
+pub use ar_parser::{PackSeasons, pack_seasons};
+
+/// A whole season that is searched for as one pack: in the numbering releases use (the other
+/// ordering of the series when it has one, else TMDB's).
+pub struct WantedSeason<'a> {
+    pub names: &'a [&'a str],
+    pub year: Option<i64>,
+    pub qualities: &'a [String],
+    pub season: i64,
+    /// How many episodes the season has.
+    pub episodes: i64,
+    /// How many episodes the series has, specials left out. A whole-series pack is judged by it.
+    pub series_episodes: i64,
+    /// How many seasons have episodes that are waited for. A pack of several seasons, or of the
+    /// whole series, is taken only when more than one is.
+    pub seasons_wanted: usize,
+    pub runtime_minutes: Option<i64>,
+    /// The largest an episode may be, 0 for no limit. A pack is judged by its size per episode.
+    pub max_episode_bytes: i64,
+}
+
+/// Judge a release as a pack of a whole season: one that holds the season, judged per episode.
+/// Quality comes first; a pack is taken before a single episode of the same quality.
+pub fn evaluate_season(release_title: &str, size_bytes: i64, wanted: &WantedSeason) -> Verdict {
+    let release_title = before_bar(release_title);
+    let reject = |parsed: Option<ParsedRelease>, reason: String| Verdict { parsed, score: 0, rejected: Some(reason) };
+    let Some((seasons, at)) = pack_seasons(release_title) else {
+        return reject(None, "It is not a pack of a whole season".into());
+    };
+    let Some(release) = parse_episode(release_title).map(|p| p.release).or_else(|| parse_movie(release_title)) else {
+        return reject(None, "The release name could not be read".into());
+    };
+    // For a pack of several seasons or the whole series, the name is what comes before that.
+    let name = release_title[..at].trim_matches(|c: char| !c.is_alphanumeric());
+    if !same_series(name, wanted.names, wanted.year) && !same_series(&release.title, wanted.names, wanted.year) {
+        return reject(Some(release.clone()), format!("The name “{}” is a different series", release.title));
+    }
+    let season = wanted.season;
+    if !seasons.holds(season) {
+        return reject(
+            Some(release.clone()),
+            match seasons {
+                PackSeasons::One(other) => format!("It is all of season {other}, not season {season}"),
+                PackSeasons::Span(first, last) => {
+                    format!("It is all of seasons {first} to {last}, not season {season}")
+                }
+                PackSeasons::All => format!("It is all of season 0, not season {season}"),
+            },
+        );
+    }
+    // One wanted season would pull every other one with it.
+    let held = match seasons {
+        PackSeasons::One(_) => wanted.episodes,
+        PackSeasons::Span(first, last) => {
+            if wanted.seasons_wanted < 2 {
+                return reject(
+                    Some(release.clone()),
+                    format!("It holds seasons {first} to {last}, and only one season is wanted"),
+                );
+            }
+            wanted.episodes * (last - first + 1)
+        }
+        PackSeasons::All => {
+            if wanted.seasons_wanted < 2 {
+                return reject(
+                    Some(release.clone()),
+                    "It holds the whole series, and only one season is wanted".into(),
+                );
+            }
+            wanted.series_episodes.max(wanted.episodes)
+        }
+    }
+    .max(1);
+    if release.hardcoded_subs {
+        return reject(Some(release.clone()), "It has burned-in subtitles".into());
+    }
+    let Some(rank) = wanted.qualities.iter().position(|q| q == release.quality) else {
+        return reject(Some(release.clone()), format!("{} is not in the quality profile", release.quality));
+    };
+    let per_episode = size_bytes / held;
+    if size_bytes > 0 && per_episode < MIN_EPISODE_BYTES {
+        return reject(
+            Some(release.clone()),
+            format!("At {} MB an episode it is too small to be the season", per_episode / 1_048_576),
+        );
+    }
+    if wanted.max_episode_bytes > 0 && per_episode > wanted.max_episode_bytes {
+        return reject(
+            Some(release.clone()),
+            format!(
+                "It is {} GB an episode and the limit is {} GB",
+                per_episode / 1_073_741_824,
+                wanted.max_episode_bytes / 1_073_741_824
+            ),
+        );
+    }
+    let mut score = (wanted.qualities.len() - rank) as i64 * 1000;
+    if release.proper || release.repack {
+        score += 100;
+    }
+    if is_oversized(release.quality, per_episode, wanted.runtime_minutes) {
+        score -= OVERSIZE_PENALTY;
+    }
+    Verdict { parsed: Some(release), score, rejected: None }
+}
+
 /// Judge a release that is named the anime way: by its episode number counted from the first
 /// episode, or by a season word and the number in that season.
 fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpisode) -> Verdict {
@@ -837,5 +943,66 @@ mod tests {
             ""
         );
         assert_eq!(why("[GroupA] Yakusou no Techou (The Herbal Notes) - S03E08 [1080p]"), "");
+    }
+
+    fn season<'a>(qualities: &'a [String], season: i64, seasons_wanted: usize) -> WantedSeason<'a> {
+        WantedSeason {
+            names: &["Made Up Show"],
+            year: Some(2015),
+            qualities,
+            season,
+            episodes: 10,
+            series_episodes: 40,
+            seasons_wanted,
+            runtime_minutes: Some(45),
+            max_episode_bytes: 5 * GB,
+        }
+    }
+
+    #[test]
+    fn a_pack_of_the_season_is_taken_and_one_of_another_season_is_not() {
+        let q = profile();
+        let why = |name: &str, size: i64, seasons_wanted: usize| {
+            evaluate_season(name, size, &season(&q, 2, seasons_wanted)).rejected.unwrap_or_default()
+        };
+        assert_eq!(why("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 30 * GB, 1), "");
+        assert_eq!(why("Made Up Show Season 2 1080p WEB-DL", 20 * GB, 1), "");
+        assert!(why("Made.Up.Show.S03.1080p.BluRay.x264-GRP", 30 * GB, 1).starts_with("It is all of season 3"));
+        assert!(why("Other.Show.S02.1080p.BluRay.x264-GRP", 30 * GB, 1).contains("different series"));
+        // A single episode is no pack.
+        assert_eq!(why("Made.Up.Show.S02E04.1080p.BluRay.x264-GRP", 3 * GB, 1), "It is not a pack of a whole season");
+    }
+
+    #[test]
+    fn a_pack_of_the_whole_series_is_taken_only_when_more_than_one_season_is_wanted() {
+        let q = profile();
+        let why = |name: &str, seasons_wanted: usize| {
+            evaluate_season(name, 100 * GB, &season(&q, 2, seasons_wanted)).rejected.unwrap_or_default()
+        };
+        assert_eq!(why("Made Up Show Complete Series 1080p BluRay x264-GRP", 2), "");
+        assert_eq!(why("Made.Up.Show.S01-S03.1080p.BluRay.x264-GRP", 2), "");
+        assert!(why("Made Up Show Complete Series 1080p BluRay x264-GRP", 1).contains("only one season is wanted"));
+        assert!(why("Made.Up.Show.S01-S03.1080p.BluRay.x264-GRP", 1).contains("only one season is wanted"));
+        assert!(why("Made.Up.Show.S03-S04.1080p.BluRay.x264-GRP", 2).starts_with("It is all of seasons 3 to 4"));
+    }
+
+    #[test]
+    fn a_pack_is_held_to_the_size_limit_per_episode() {
+        let q = profile();
+        let w = season(&q, 2, 1);
+        assert!(evaluate_season("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 40 * GB, &w).rejected.is_none());
+        let big = evaluate_season("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 90 * GB, &w);
+        assert_eq!(big.rejected.as_deref(), Some("It is 9 GB an episode and the limit is 5 GB"));
+        let tiny = evaluate_season("Made.Up.Show.S02.1080p.BluRay.x264-GRP", 50 * 1024 * 1024, &w);
+        assert!(tiny.rejected.unwrap_or_default().contains("too small"));
+    }
+
+    #[test]
+    fn the_seasons_a_pack_holds_are_read_from_its_name() {
+        assert_eq!(pack_seasons("Made.Up.Show.S02.1080p").map(|p| p.0), Some(PackSeasons::One(2)));
+        assert_eq!(pack_seasons("Made.Up.Show.S01-S05.1080p").map(|p| p.0), Some(PackSeasons::Span(1, 5)));
+        assert_eq!(pack_seasons("Made Up Show Seasons 1-3 720p").map(|p| p.0), Some(PackSeasons::Span(1, 3)));
+        assert_eq!(pack_seasons("Made Up Show The Complete Series 1080p").map(|p| p.0), Some(PackSeasons::All));
+        assert_eq!(pack_seasons("Made.Up.Show.S02E05.1080p"), None);
     }
 }

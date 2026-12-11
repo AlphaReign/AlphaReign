@@ -159,14 +159,32 @@ impl Importer {
 
         // What goes where: each video file with the items it holds.
         let anime = library.kind == "anime";
+        // The seasons the pack holds, read from its name in the numbering releases use: a pack of
+        // several seasons or of the whole series holds files of each.
+        let pack_seasons = ar_parser::pack_seasons(&release_name).map(|(seasons, _)| seasons).or_else(|| {
+            parsed_episode
+                .as_ref()
+                .filter(|p| p.episodes.len() > 1)
+                .map(|p| ar_parser::PackSeasons::One(i64::from(p.season)))
+        });
         let is_pack = match &parsed_episode {
+            _ if ar_parser::pack_seasons(&release_name).is_some() => true,
             Some(p) => p.full_season || p.episodes.len() > 1,
             // An anime batch: "[Group] Title - 01-12".
             None => anime && ar_parser::parse_anime(&release_name).is_some_and(|p| p.episodes.len() > 1),
         };
         let plan: Vec<(PathBuf, Vec<i64>)> = match (episode, is_pack) {
             (Some((season, number)), true) => {
-                let plan = self.plan_pack(folder, title_id, item_id, download_id, season, anime)?;
+                let qualities = self.catalog.quality_profile(library.quality_profile_id)?.qualities;
+                let pack = PackPlan {
+                    own_item: item_id,
+                    download_id,
+                    seasons: pack_seasons,
+                    anime,
+                    quality: place.quality.as_deref(),
+                    qualities: &qualities,
+                };
+                let plan = self.plan_pack(folder, title_id, &pack)?;
                 if !plan.iter().any(|(_, items)| items.contains(&item_id)) {
                     return Err(ImportError::Unusable(format!(
                         "The release holds no file for season {season} episode {number}."
@@ -186,7 +204,10 @@ impl Importer {
                 // The download's own item is moved on below, with the download itself.
                 if *placed != item_id {
                     self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [placed])?;
-                    self.lifecycle.transition(*placed, ItemState::OnDisk, None)?;
+                    // An episode on disk whose file the pack replaced stays as it was, watched or not.
+                    if !matches!(self.lifecycle.item_state(*placed)?, ItemState::OnDisk | ItemState::Watched) {
+                        self.lifecycle.transition(*placed, ItemState::OnDisk, None)?;
+                    }
                 }
             }
             if item_ids.contains(&item_id) {
@@ -384,53 +405,70 @@ impl Importer {
 
     /// The episode files of a pack, each with the items it is for.
     ///
-    /// A file is taken for the download's own item, for an episode that waits for this pack,
-    /// and for an episode that has no file and no download of its own. An episode that is on
-    /// disk, was watched and deleted, or has its own download is left alone.
-    fn plan_pack(
-        &self,
-        folder: &Path,
-        title_id: i64,
-        own_item: i64,
-        download_id: i64,
-        pack_season: i64,
-        anime: bool,
-    ) -> ImportResult<Vec<(PathBuf, Vec<i64>)>> {
-        // (id, season, episode, state, pack download, number from the first episode)
-        type Row = (i64, i64, i64, String, Option<i64>, Option<i64>);
+    /// A file is taken for the download's own item, for an episode that waits for this pack, and
+    /// for an episode that has no file and no download of its own: the whole pack is kept, also
+    /// episodes nobody asked for. An episode on disk gets the pack's file when that is of a
+    /// better quality than its own. One deleted after it was watched stays deleted. Files are matched in the numbering
+    /// releases use: the other ordering of the series when it has one.
+    fn plan_pack(&self, folder: &Path, title_id: i64, pack: &PackPlan) -> ImportResult<Vec<(PathBuf, Vec<i64>)>> {
+        // (id, season, episode, state, pack download, number from the first, season and episode
+        // as releases number them, quality of its file)
+        type Row = (i64, i64, i64, String, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<String>);
         let items: Vec<Row> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT id, season_number, episode_number, state, pack_download_id, absolute_number FROM item
-                 WHERE title_id = ?1 AND kind = 'episode'",
+                "SELECT i.id, i.season_number, i.episode_number, i.state, i.pack_download_id, i.absolute_number,
+                        i.alt_season, i.alt_episode,
+                        (SELECT f.quality FROM media_file f WHERE f.item_id = i.id AND f.deleted_at IS NULL
+                          ORDER BY f.id DESC LIMIT 1)
+                   FROM item i WHERE i.title_id = ?1 AND i.kind = 'episode'",
             )?;
-            stmt.query_map([title_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map([title_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let release_numbering = items.iter().any(|row| row.6.is_some());
+        let rank = |quality: Option<&str>| quality.and_then(|q| pack.qualities.iter().position(|known| known == q));
+        let pack_rank = rank(pack.quality);
+        // Better than the file on disk: a quality higher in the profile, or one the profile has
+        // where the file's is not in it. A file of no known quality is left alone.
+        let better = |own: Option<&str>| match (pack_rank, own.map(|q| rank(Some(q)))) {
+            (Some(new), Some(Some(old))) => new < old,
+            (Some(_), Some(None)) => true,
+            _ => false,
         };
         let mut plan = Vec::new();
         for video in video_files(folder, MIN_EPISODE_BYTES) {
             let Some(name) = video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // A file in a pack names its episode: by season and number, or the anime way.
-            let Some(named) = episodes_named(&name, anime) else { continue };
-            let holds = |season: i64, episode: i64, absolute: Option<i64>| match &named {
-                Named::InSeason(s, numbers) => *s == season && numbers.contains(&episode),
-                Named::FromFirst(numbers) => absolute.is_some_and(|n| numbers.contains(&n)),
-            };
-            // A pack of one season brings no other season; an anime batch may run over several.
-            if let Named::InSeason(season, _) = &named
-                && *season != pack_season
+            let Some(named) = episodes_named(&name, pack.anime) else { continue };
+            // A file of a season the pack does not hold is not taken.
+            if let (Named::InSeason(season, _), Some(seasons)) = (&named, pack.seasons)
+                && !seasons.holds(*season)
             {
                 continue;
             }
             let wanted: Vec<i64> = items
                 .iter()
-                .filter(|(_, s, e, _, _, absolute)| holds(*s, *e, *absolute))
-                .filter(|(id, _, _, state, pack, _)| {
-                    *id == own_item
-                        || matches!(state.as_str(), "not_on_disk" | "wanted" | "unavailable")
-                        || (state == "downloading" && *pack == Some(download_id))
+                .filter(|(_, season, episode, _, _, absolute, alt_season, alt_episode, _)| match &named {
+                    Named::InSeason(s, numbers) => {
+                        let (own_season, own_episode) = if release_numbering {
+                            ((*alt_season).unwrap_or(-1), (*alt_episode).unwrap_or(-1))
+                        } else {
+                            (*season, *episode)
+                        };
+                        *s == own_season && numbers.contains(&own_episode)
+                    }
+                    Named::FromFirst(numbers) => absolute.is_some_and(|n| numbers.contains(&n)),
                 })
-                .map(|(id, ..)| *id)
+                .filter(|(id, _, _, state, waits, _, _, _, quality)| {
+                    *id == pack.own_item
+                        || matches!(state.as_str(), "not_on_disk" | "wanted" | "unavailable")
+                        || (state == "downloading" && *waits == Some(pack.download_id))
+                        || (matches!(state.as_str(), "on_disk" | "watched") && better(quality.as_deref()))
+                })
+                .map(|row| row.0)
                 .collect();
             if !wanted.is_empty() {
                 plan.push((video, wanted));
@@ -1418,6 +1456,18 @@ fn episodes_named(name: &str, anime: bool) -> Option<Named> {
         Some(season) => Named::InSeason(i64::from(season), numbers),
         None => Named::FromFirst(numbers),
     })
+}
+
+/// What a pack download is, for matching its files to episodes.
+struct PackPlan<'a> {
+    own_item: i64,
+    download_id: i64,
+    /// The seasons it holds, as releases number them. `None` when its name does not say.
+    seasons: Option<ar_parser::PackSeasons>,
+    anime: bool,
+    /// Its quality, and the profile's qualities best first.
+    quality: Option<&'a str>,
+    qualities: &'a [String],
 }
 
 /// Why a file was not taken: a reason to list it, or an error that ends the scan.

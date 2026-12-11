@@ -24,6 +24,8 @@ struct Fake {
     late: Arc<AtomicBool>,
     /// The indexer also has a French dub of the movie, in the best quality.
     dubs: Arc<AtomicBool>,
+    /// How many times a whole season was asked for, by season with no episode.
+    season_asks: Arc<AtomicUsize>,
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -46,6 +48,32 @@ async fn api(
     }
     if q.get("apikey").map(String::as_str) != Some("key") {
         return (StatusCode::OK, r#"<error code="100" description="Incorrect user credentials"/>"#.into());
+    }
+    let tvdb = q.get("tvdbid").map(String::as_str);
+    if q.get("t").map(String::as_str) == Some("tvsearch") && !q.contains_key("ep") {
+        fake.season_asks.fetch_add(1, Ordering::SeqCst);
+    }
+    // Made-up series for the season pack tests: (tvdb id, season, pack, single episodes).
+    let packs: &[(&str, &str, &str, &str)] = &[
+        ("701", "1", "Lesser.Pack.Show.S01.1080p.HDTV.x264-PACK", "Lesser.Pack.Show.S01E0{}.1080p.BluRay.x264-EP"),
+        ("702", "1", "Better.Pack.Show.S01.1080p.BluRay.x264-PACK", "Better.Pack.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
+        ("703", "1", "Airing.Show.S01.1080p.BluRay.x264-PACK", "Airing.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
+        ("808", "2", "Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP", ""),
+    ];
+    if q.get("t").map(String::as_str) == Some("tvsearch")
+        && let Some((_, _, pack, single)) = packs
+            .iter()
+            .find(|(id, season, ..)| Some(*id) == tvdb && q.get("season").map(String::as_str) == Some(*season))
+    {
+        let body = match q.get("ep") {
+            None => item(pack, &format!("pack-{pack}"), 6 * GB),
+            Some(_) if single.is_empty() => String::new(),
+            Some(episode) => {
+                let name = single.replace("{}", episode);
+                item(&name, &format!("ep-{name}"), GB)
+            }
+        };
+        return (StatusCode::OK, format!("<rss xmlns:newznab=\"x\"><channel>{body}</channel></rss>"));
     }
     let body = match q.get("t").map(String::as_str) {
         Some("caps") => return (StatusCode::OK, "<caps><server title=\"fake\"/></caps>".into()),
@@ -70,7 +98,16 @@ async fn api(
             if q.get("tvdbid").map(String::as_str) == Some("81189")
                 && q.get("season").map(String::as_str) == Some("1") =>
         {
-            let episode = q.get("ep").cloned().unwrap_or_default();
+            // A search for the whole season, with no episode, finds the pack.
+            let Some(episode) = q.get("ep").cloned() else {
+                return (
+                    StatusCode::OK,
+                    format!(
+                        "<rss xmlns:newznab=\"x\"><channel>{}</channel></rss>",
+                        item("Breaking.Bad.S01.1080p.BluRay.x264-PACK", "pack", 30 * GB)
+                    ),
+                );
+            };
             [
                 item(&format!("Breaking.Bad.S01E0{episode}.1080p.BluRay.x264-EP"), &format!("ep{episode}"), GB),
                 item("Breaking.Bad.S01.1080p.BluRay.x264-PACK", "pack", 30 * GB),
@@ -85,7 +122,10 @@ async fn api(
         }
         // A series that three groups release. ALPHA is late with episode 3.
         Some("tvsearch") if q.get("tvdbid").map(String::as_str) == Some("555") => {
-            let episode = q.get("ep").cloned().unwrap_or_default();
+            // The groups post no season packs.
+            let Some(episode) = q.get("ep").cloned() else {
+                return (StatusCode::OK, "<rss xmlns:newznab=\"x\"><channel></channel></rss>".to_string());
+            };
             let mut items = vec![
                 item(&format!("Groups.S01E0{episode}.1080p.WEB-DL.x264-BETA"), &format!("beta{episode}"), GB),
                 item(
@@ -557,31 +597,26 @@ async fn two_episodes_share_one_season_pack_download() {
         w.indexers.download_failed(download, "test", ar_indexers::Blame::Release).unwrap();
     };
 
+    // The season has aired: it is searched for as one pack first, and the pack is as good as the
+    // single episodes. It is taken, and the other waiting episode is tied to it at once.
     w.indexers.search_item(second, 0).await.unwrap();
-    w.indexers.search_item(third, 0).await.unwrap();
-    assert!(current(second).unwrap().1.contains("S01E02.1080p"));
-
-    // Fail the second episode's releases until only the season pack is left for it.
-    let pack = loop {
-        let (id, name) = current(second).expect("the second episode keeps finding a release");
-        if name.contains("PACK") {
-            break id;
-        }
-        fail(id);
-    };
-    // The third episode's own release fails too. The pack is its next choice, and it waits for
-    // the download that already runs instead of starting a second one.
-    let (single, _) = current(third).unwrap();
-    fail(single);
-    assert!(current(third).is_none(), "the pack must not be downloaded twice");
+    let (pack, name) = current(second).expect("the pack was grabbed");
+    assert!(name.contains("PACK"), "{name}");
     assert_eq!(waits_for(third), Some(pack));
     assert_eq!(w.lifecycle.item_state(third).unwrap(), ItemState::Downloading);
+    assert!(current(third).is_none(), "the pack must not be downloaded twice");
+    // The third episode's own search finds it on its way, and starts nothing.
+    assert_eq!(w.indexers.search_item(third, 0).await.unwrap(), SearchOutcome::NotWanted);
+    assert!(current(third).is_none());
 
-    // The pack fails: neither episode waits for it any more, and each takes the release it has left.
+    // The pack fails: neither episode waits for it any more. The second takes its single
+    // episode, and the third is wanted and searched for again.
     fail(pack);
     assert_eq!(waits_for(third), None);
-    assert!(current(third).unwrap().1.contains("S01E03E09"));
-    assert!(current(second).unwrap().1.contains("S01E02E09"));
+    assert!(current(second).unwrap().1.contains("S01E02.1080p.BluRay.x264-EP"));
+    assert_eq!(w.lifecycle.item_state(third).unwrap(), ItemState::Wanted);
+    w.indexers.search_item(third, 0).await.unwrap();
+    assert!(current(third).unwrap().1.contains("S01E03.1080p.BluRay.x264-EP"));
 }
 
 #[tokio::test]
@@ -658,7 +693,8 @@ async fn a_library_prefers_groups_and_words_in_order_and_keeps_a_season_with_one
     let allowed: Vec<&str> =
         releases.iter().filter(|r| r.rejected_reason.is_none()).map(|r| r.title.rsplit('-').next().unwrap()).collect();
     assert_eq!(allowed, ["GAMMA"]);
-    assert!(releases.last().unwrap().rejected_reason.as_deref().unwrap().contains("Dub | Dual Audio"));
+    let of_episode: Vec<_> = releases.iter().filter(|r| !r.other_episode).collect();
+    assert!(of_episode.last().unwrap().rejected_reason.as_deref().unwrap().contains("Dub | Dual Audio"));
     catalog.set_title_preferences(title, &[], &[]).unwrap();
 
     // The first episode turned out to be from ALPHA. With the switch on, the season stays with ALPHA,
@@ -776,9 +812,18 @@ async fn a_season_pack_is_taken_first_when_the_whole_season_is_wanted() {
     let pack = w.indexers.releases(episodes[0]).unwrap().remove(0);
     assert!(pack.pack);
     assert_eq!(pack.preferred, ["Whole season"]);
-    // The next episode joins the same download.
-    let outcome = w.indexers.search_item(episodes[1], 0).await.unwrap();
-    assert!(matches!(outcome, SearchOutcome::Grabbed { download_id: same, .. } if same == download_id));
+    // The other episodes were tied to the same download when it was grabbed, and wait for it.
+    for episode in &episodes[1..] {
+        let waits: Option<i64> =
+            w.db.read()
+                .unwrap()
+                .query_row("SELECT pack_download_id FROM item WHERE id = ?1", [episode], |r| r.get(0))
+                .unwrap();
+        assert_eq!(waits, Some(download_id));
+        assert_eq!(w.indexers.search_item(*episode, 0).await.unwrap(), SearchOutcome::NotWanted);
+    }
+    let downloads: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM download", [], |r| r.get(0)).unwrap();
+    assert_eq!(downloads, 1, "one download for the season");
 }
 
 #[tokio::test]
@@ -1026,4 +1071,130 @@ async fn an_item_with_a_download_on_its_way_gets_no_second_one_whatever_its_stat
     w.indexers.download_failed(first, "the release is incomplete", ar_indexers::Blame::Release).unwrap();
     assert_eq!(downloads(), 2);
     assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
+}
+
+/// A series in the first library, made a series library: its episodes as (season, episode, the
+/// season and episode releases use when they differ, air date). Every episode is wanted.
+/// (season, episode, the season and episode releases use when they differ, air date)
+type Episode<'a> = (i64, i64, Option<(i64, i64)>, &'a str);
+
+fn series(w: &World, name: &str, tvdb: &str, episodes: &[Episode]) -> Vec<i64> {
+    let library: i64 = w.db.read().unwrap().query_row("SELECT id FROM library LIMIT 1", [], |r| r.get(0)).unwrap();
+    let conn = w.db.write();
+    conn.execute("UPDATE library SET kind = 'series' WHERE id = ?1", [library]).unwrap();
+    conn.execute(
+        "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('series', ?1, ?2, ?2, 2015, ?3)",
+        params![library, name, now()],
+    )
+    .unwrap();
+    let title = conn.last_insert_rowid();
+    conn.execute("INSERT INTO external_id (title_id, source, value) VALUES (?1, 'tvdb', ?2)", params![title, tvdb])
+        .unwrap();
+    episodes
+        .iter()
+        .map(|(season, episode, alt, aired)| {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, alt_season, alt_episode, air_date, state, state_changed_at)
+                 VALUES (?1, 'episode', ?2, ?3, ?4, ?5, ?6, 'wanted', ?7)",
+                params![title, season, episode, alt.map(|a| a.0), alt.map(|a| a.1), aired, now()],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        })
+        .collect()
+}
+
+fn grabbed_name(outcome: &SearchOutcome) -> &str {
+    match outcome {
+        SearchOutcome::Grabbed { release_title, .. } => release_title,
+        other => panic!("expected a grab, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quality_comes_first_and_at_the_same_quality_the_pack_wins() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+
+    // A BluRay-1080p pack beats WEB-1080p single episodes.
+    let better = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let outcome = w.indexers.search_item(better[0], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Better.Pack.Show.S01.1080p.BluRay.x264-PACK");
+
+    // An HDTV-1080p pack loses to BluRay-1080p single episodes, and each episode takes its own.
+    let lesser = series(&w, "Lesser Pack Show", "701", &[aired(1), aired(2), aired(3)]);
+    let outcome = w.indexers.search_item(lesser[0], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Lesser.Pack.Show.S01E01.1080p.BluRay.x264-EP");
+    let pack = w.indexers.releases(lesser[0]).unwrap().into_iter().find(|r| r.title.contains("PACK")).unwrap();
+    assert_eq!(pack.rejected_reason, None, "the pack was allowed, only worse");
+    assert_eq!(pack.preferred, ["Whole season"]);
+}
+
+#[tokio::test]
+async fn a_season_is_searched_for_as_a_pack_once_a_day_and_not_while_it_airs() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+
+    // The pack loses on quality, so each episode is searched for. The season is asked for once.
+    let lesser = series(&w, "Lesser Pack Show", "701", &[aired(1), aired(2), aired(3)]);
+    for episode in &lesser {
+        let outcome = w.indexers.search_item(*episode, 0).await.unwrap();
+        assert!(grabbed_name(&outcome).ends_with("-EP"));
+    }
+    assert_eq!(w.fake.season_asks.load(Ordering::SeqCst), 1, "one season search for the three episodes");
+
+    // A season with an episode still to air is searched for episode by episode, with no pack.
+    let airing = series(&w, "Airing Show", "703", &[aired(1), aired(2), (1, 3, None, "2099-01-01")]);
+    let outcome = w.indexers.search_item(airing[0], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Airing.Show.S01E01.1080p.WEB-DL.x264-EP");
+    assert_eq!(w.fake.season_asks.load(Ordering::SeqCst), 1, "no season search for a season that airs");
+}
+
+#[tokio::test]
+async fn an_anime_that_tmdb_counts_as_one_long_season_takes_a_pack_in_release_numbering() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    // TMDB S01E26 to S01E28 are what releases call S02E01 to S02E03.
+    let episodes = series(
+        &w,
+        "Made Up Anime",
+        "808",
+        &[
+            (1, 25, Some((1, 25)), "2016-03-01"),
+            (1, 26, Some((2, 1)), "2016-10-01"),
+            (1, 27, Some((2, 2)), "2016-10-08"),
+            (1, 28, Some((2, 3)), "2016-10-15"),
+        ],
+    );
+    let outcome = w.indexers.search_item(episodes[2], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP");
+    let SearchOutcome::Grabbed { download_id, .. } = outcome else { unreachable!() };
+    let waits = |item: i64| -> Option<i64> {
+        w.db.read().unwrap().query_row("SELECT pack_download_id FROM item WHERE id = ?1", [item], |r| r.get(0)).unwrap()
+    };
+    // The other episodes of release season 2 wait for it; the last episode of season 1 does not.
+    assert_eq!(waits(episodes[1]), Some(download_id));
+    assert_eq!(waits(episodes[3]), Some(download_id));
+    assert_eq!(waits(episodes[0]), None);
+    assert_eq!(w.lifecycle.item_state(episodes[0]).unwrap(), ItemState::Wanted);
+}
+
+#[tokio::test]
+async fn an_episode_waits_while_another_episode_searches_its_season() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+    let better = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let title: i64 =
+        w.db.read().unwrap().query_row("SELECT title_id FROM item WHERE id = ?1", [better[1]], |r| r.get(0)).unwrap();
+    // The first episode's search of the season has started and not ended.
+    w.db.write()
+        .execute("INSERT INTO season_search (title_id, season, searched_at) VALUES (?1, 1, ?2)", params![title, now()])
+        .unwrap();
+    let outcome = w.indexers.search_item(better[1], 0).await.unwrap();
+    assert_eq!(outcome, SearchOutcome::WaitingForSeason { retry_in_secs: 60 });
+    assert_eq!(w.fake.calls.load(Ordering::SeqCst), 0, "nothing was searched meanwhile");
+    assert!(w.queued(ar_lifecycle::JOB_SEARCH_ITEM) >= 1);
 }

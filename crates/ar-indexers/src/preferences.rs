@@ -89,17 +89,19 @@ pub fn score(
     (total, matched)
 }
 
-/// The name shown for a season pack that was preferred because the whole season is wanted.
+/// The name shown for a pack of a whole season of a season that has aired.
 pub const WHOLE_SEASON: &str = "Whole season";
-/// What a preferred season pack adds to the preference score: more than every entry and the
-/// season's group together, so that one download brings the season.
-pub const PACK_BONUS: i64 = 1 << (MAX_ENTRIES + 1);
 
 /// One step of preference in the final score. Larger than every step of quality together:
 /// what the library or the title prefers is taken before a better quality.
 pub const PREFERENCE_STEP: i64 = 10_000_000_000;
-/// One step of quality in the final score. Larger than every indexer rank together.
-pub const QUALITY_STEP: i64 = 40_000_000;
+/// One step of quality in the final score. Larger than a whole-season pack's place and every
+/// indexer rank together.
+pub const QUALITY_STEP: i64 = 80_000_000;
+/// What a pack of a whole season that has aired gains: less than a step of quality, more than
+/// every indexer rank and small difference together. Quality comes first; at the same quality
+/// the pack is taken before a single episode, whatever indexer either came from.
+pub const PACK_FIRST: i64 = 40_000_000;
 /// What a pack that is not asked for loses: more than every preference together, so that it
 /// stays below every release of the one episode.
 const PACK_STEP: i64 = 100_000_000_000_000_000;
