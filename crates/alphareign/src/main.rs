@@ -1063,11 +1063,24 @@ fn main() -> Result<()> {
     // Keep the guard alive so buffered log lines are written on exit.
     let _log_guard = init_logging(&config)?;
 
-    tokio::runtime::Builder::new_multi_thread()
+    // Two sets of threads. The page and its API are answered by the first; jobs, downloads and
+    // the feeds run on the second. A search that keeps the second busy does not make a click
+    // wait, and the database lets what the first asks for go before the second (see ar_db).
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let page = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.clamp(2, 8))
+        .thread_name("ar-page")
         .enable_all()
         .build()
-        .context("cannot start the async runtime")?
-        .block_on(run(config))
+        .context("cannot start the threads of the page")?;
+    let work = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("ar-work")
+        .on_thread_start(ar_db::mark_background_thread)
+        .enable_all()
+        .build()
+        .context("cannot start the threads of background work")?;
+    let page_threads = page.handle().clone();
+    work.block_on(run(config, page_threads))
 }
 
 /// The variables AlphaReign reads from the environment it is started in, as text to print or to keep
@@ -1306,7 +1319,9 @@ async fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
     anyhow::bail!("another AlphaReign is running with the data folder {}. Stop it first.", data_dir.display())
 }
 
-async fn run(config: Config) -> Result<()> {
+/// Start everything and run until a stop signal. This runs on the threads of background work;
+/// the web server is started on `page`, the threads that answer the page.
+async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     tracing::info!(data_dir = %config.data_dir.display(), "starting AlphaReign {}", ar_server::VERSION);
 
     let _lock = lock_data_dir(&config.data_dir).await?;
@@ -1550,7 +1565,7 @@ async fn run(config: Config) -> Result<()> {
         },
     );
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
-    let server = tokio::spawn(ar_server::serve(state, addr, shutdown));
+    let server = page.spawn(ar_server::serve(state, addr, shutdown));
 
     tokio::select! {
         _ = stop_signal() => tracing::info!("stop signal received, shutting down"),
