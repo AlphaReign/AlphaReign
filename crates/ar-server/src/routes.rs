@@ -603,11 +603,28 @@ async fn list_jobs(State(state): State<AppState>, _admin: Admin) -> ApiResult<Js
 }
 
 /// Server-sent events: one message per change, for signed-in users.
+/// The first message of every event stream: the version of this AlphaReign. A page built for
+/// another version reloads itself, or asks to, when the server was updated under it.
+fn hello() -> Value {
+    json!({"type": "hello", "data": {"version": VERSION}})
+}
+
 async fn events(State(state): State<AppState>, _user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(state.events.subscribe()).filter_map(|message| match message {
+    let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
+    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(|message| match message {
         Ok(value) => Some(Ok(Event::default().data(value.to_string()))),
         // A slow browser missed some messages; tell it to reload its data.
         Err(_) => Some(Ok(Event::default().data(json!({"type": "resync"}).to_string()))),
-    });
+    }));
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+}
+
+#[cfg(test)]
+mod hello_tests {
+    #[test]
+    fn the_event_stream_starts_by_saying_its_version() {
+        let hello = super::hello();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["data"]["version"], env!("CARGO_PKG_VERSION"));
+    }
 }

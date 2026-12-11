@@ -7,6 +7,7 @@ import { AppShell } from '@/components/app-shell'
 import { AuthCard } from '@/components/auth-card'
 import { SignIn } from '@/components/sign-in'
 import { Toaster } from '@/components/ui/sonner'
+import { NewVersionBar } from '@/components/new-version-bar'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useLiveEvents } from '@/hooks/use-live-events'
 import { usePreferencesSync } from '@/hooks/use-preferences'
@@ -146,6 +147,7 @@ export default function App() {
             <Gate />
           </BrowserRouter>
           <Toaster position="bottom-right" />
+          <NewVersionBar />
         </TooltipProvider>
       </QueryClientProvider>
     </ThemeProvider>

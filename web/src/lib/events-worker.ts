@@ -11,16 +11,20 @@ interface ConnectEvent {
 
 const ports = new Set<MessagePort>()
 let source: EventSource | null = null
+/** The server's first message, with its version: a tab that joins later gets it too. */
+let hello: string | null = null
 
 function open() {
   source = new EventSource('/api/v1/events')
   source.onmessage = (message) => {
+    if (typeof message.data === 'string' && message.data.includes('"type":"hello"')) hello = message.data
     for (const port of ports) port.postMessage(message.data)
   }
 }
 
 function join(port: MessagePort) {
   ports.add(port)
+  if (hello !== null) port.postMessage(hello)
   if (source === null || source.readyState === EventSource.CLOSED) open()
 }
 

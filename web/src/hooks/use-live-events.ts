@@ -1,6 +1,7 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import type { Download } from '@/lib/api'
+import { NEW_VERSION_EVENT, isOtherVersion } from '../lib/version.ts'
 
 // Keeps cached data fresh: the server sends one message per change and the
 // matching queries are refetched. The browser reconnects by itself.
@@ -45,7 +46,17 @@ export function refreshSoon(queryClient: QueryClient, queryKey: string[]) {
 
 function handle(queryClient: QueryClient, data: string) {
   try {
-    const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number } }
+    const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number; version?: string } }
+    // The server says its version first. A page built for another one is out of date: a tab out
+    // of view reloads itself, one in view asks to.
+    if (event.type === 'hello') {
+      const version = event.data?.version
+      if (isOtherVersion(version, __AR_VERSION__)) {
+        if (document.visibilityState === 'hidden') window.location.reload()
+        else window.dispatchEvent(new CustomEvent(NEW_VERSION_EVENT, { detail: version }))
+      }
+      return
+    }
     // Progress arrives every second: update the cached row instead of asking the server again.
     if (event.type === 'downloads' && event.data?.doneBytes !== undefined) {
       const { id, doneBytes, speed } = event.data
