@@ -1,4 +1,5 @@
 import { AppearanceCard } from '@/components/appearance-card'
+import { HomeChoiceCard } from '@/components/home-choice-card'
 import { LinksCard } from '@/components/links-card'
 import { NotifyCard } from '@/components/notify-card'
 import { PasswordCard } from '@/components/password-card'
@@ -25,6 +26,7 @@ export function AccountPage({ user }: { user: User }) {
         </Card>
         <LinksCard />
         <NotifyCard />
+        <HomeChoiceCard user={user} />
         <AppearanceCard />
         <PasswordCard />
       </div>

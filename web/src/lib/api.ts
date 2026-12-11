@@ -126,6 +126,8 @@ export interface Preferences {
   colorScheme?: string
   /** Discover shows titles already in a library in its lists. Left out means no. */
   discoverShowOwned?: boolean
+  /** The page that opens first: watch (what to watch) or server (requests and what the server does). */
+  home?: 'watch' | 'server'
 }
 
 export interface SetupStatus {
@@ -941,6 +943,8 @@ export interface PlaySession {
   start: number
   urls: { hls: string | null; file: string | null; subtitle: string | null }
   tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
+  /** The next episode, for Up next. */
+  next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
 
 export interface ContinueItem {
@@ -1080,6 +1084,7 @@ export const api = {
   playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
+  nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),
   setRequestScope: (id: number, scope: RequestScope) => request<{ request: MediaRequest }>('PUT', `/requests/${id}/scope`, scope),

@@ -18,6 +18,7 @@ import {
 import { api, type PlaySession, type PlayTrack } from '@/lib/api'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverUrl } from '@/lib/server'
+import { drawSubtitles } from '@/lib/subtitle-renderers'
 
 const QUALITIES = [
   { value: 'auto', label: 'Best (original when it plays)' },
@@ -162,6 +163,51 @@ export function WatchPage() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // A subtitle the page draws itself (ASS, PGS), or a converted one shown from the stream.
+  useEffect(() => {
+    const element = video.current
+    const plan = session?.subtitle
+    if (!element || !session || !plan) return
+    if (plan.action === 'client' && session.urls.subtitle && (plan.codec === 'ass' || plan.codec === 'pgs')) {
+      let undo: (() => void) | null = null
+      let alive = true
+      void drawSubtitles(element, plan.codec, serverUrl(session.urls.subtitle)).then((u) => {
+        if (alive) undo = u
+        else u()
+      })
+      return () => {
+        alive = false
+        undo?.()
+      }
+    }
+    if (plan.action === 'convert') {
+      const player = hls.current
+      if (!player) return
+      const pick = () => {
+        const n = player.subtitleTracks.findIndex((t) => t.url.includes(`/s/${plan.index}/`))
+        if (n >= 0) {
+          player.subtitleTrack = n
+          player.subtitleDisplay = true
+        }
+      }
+      pick()
+      player.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, pick)
+      return () => {
+        player.off(Hls.Events.SUBTITLE_TRACKS_UPDATED, pick)
+      }
+    }
+  }, [session])
+
+  // Up next: the card shows in the last 30 seconds of an episode; at the end the next one plays.
+  const [remaining, setRemaining] = useState<number | null>(null)
+  const next = session?.next ?? null
+  const series = title.split(' · ')[0]
+  const playNext = useCallback(() => {
+    if (!next) return
+    const label = `S${String(next.seasonNumber ?? 0).padStart(2, '0')}E${String(next.episodeNumber ?? 0).padStart(2, '0')}${next.name ? ` · ${next.name}` : ''}`
+    navigate(`/watch/${next.itemId}?name=${encodeURIComponent(`${series} · ${label}`)}`, { replace: true })
+  }, [next, series, navigate])
+
   const restartWith = (change: Partial<typeof choice>) => {
     setChoice((c) => ({ ...c, ...change, start: video.current?.currentTime ?? c.start }))
   }
@@ -269,6 +315,14 @@ export function WatchPage() {
           playsInline
           autoPlay
           onPause={() => report('paused')}
+          onTimeUpdate={(e) => {
+            const v = e.currentTarget
+            if (v.duration > 0) setRemaining(v.duration - v.currentTime)
+          }}
+          onEnded={() => {
+            report('ended')
+            if (next) playNext()
+          }}
           onWaiting={() => {
             stalls.current.count += 1
             stalls.current.since = performance.now()
@@ -282,6 +336,20 @@ export function WatchPage() {
         </video>
         {!session && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" />}
         {error && <p className="absolute max-w-md rounded-lg bg-black/80 p-4 text-center text-sm">{error}</p>}
+        {next && remaining !== null && remaining < 30 && (
+          <div className="absolute right-4 bottom-20 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+            <div className="min-w-0">
+              <p className="text-white/70">Up next</p>
+              <p className="truncate font-medium">
+                S{String(next.seasonNumber ?? 0).padStart(2, '0')}E{String(next.episodeNumber ?? 0).padStart(2, '0')}
+                {next.name ? ` · ${next.name}` : ''}
+              </p>
+            </div>
+            <Button size="sm" onClick={playNext}>
+              Play now
+            </Button>
+          </div>
+        )}
         {info && session && (
           <div className="absolute top-3 right-3 max-w-sm space-y-1 rounded-lg bg-black/80 p-4 text-sm">
             <p>{describe(session)}</p>

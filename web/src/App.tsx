@@ -24,6 +24,8 @@ import { CalendarPage } from '@/pages/calendar'
 import { TitlePage } from '@/pages/title'
 import { SettingsPage } from '@/pages/settings'
 import { WelcomePage } from '@/pages/welcome'
+import { WatchHomePage } from '@/pages/watch-home'
+import { useStreaming } from '@/hooks/use-streaming'
 
 // The player and hls.js load only when someone presses Play.
 const WatchPage = lazy(() => import('@/pages/watch').then((m) => ({ default: m.WatchPage })))
@@ -119,7 +121,7 @@ function Gate() {
         }
       />
       <Route element={<AppShell user={user} instanceName={instanceName} />}>
-        <Route index element={admin ? <FirstRun user={user} /> : <HomePage user={user} />} />
+        <Route index element={<Home user={user} admin={admin} />} />
         <Route path="discover" element={<DiscoverPage isAdmin={admin} />} />
         <Route path="discover/:kind/:tmdbId" element={<DiscoverTitlePage isAdmin={admin} />} />
         <Route path="people/:id" element={<PersonPage />} />
@@ -137,6 +139,16 @@ function Gate() {
 }
 
 /** Home for an admin: a new install goes to the first-run guide once, an install in use goes straight home. */
+/** The first page: watch-first for users, the server's page for admins, unless the person chose
+ * otherwise in their account. Without watching switched on, the server's page for everyone. */
+function Home({ user, admin }: { user: User; admin: boolean }) {
+  const streaming = useStreaming()
+  const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
+  const choice = preferences.data?.preferences.home ?? (admin ? 'server' : 'watch')
+  if (streaming && choice === 'watch') return <WatchHomePage user={user} />
+  return admin ? <FirstRun user={user} /> : <HomePage user={user} />
+}
+
 function FirstRun({ user }: { user: User }) {
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const home = useQuery({ queryKey: ['home'], queryFn: api.home })

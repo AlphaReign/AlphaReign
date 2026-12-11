@@ -66,9 +66,9 @@ async function build(): Promise<PlayProfile> {
     containers,
     video: [...video.values()],
     audio,
-    // WebVTT is drawn by the page. ASS and PGS are drawn by the page once their renderers are in
-    // (phase 4); until then the server turns ASS into WebVTT and burns PGS into the picture.
-    subtitles: { text: ['webvtt'], styled: [], image: [] },
+    // The page draws all three itself (ASS and PGS with renderers loaded when needed), so no
+    // subtitle makes the server burn it into the picture.
+    subtitles: { text: ['webvtt'], styled: ['ass'], image: ['pgs'] },
     maxBitrate: 0,
   }
 }
