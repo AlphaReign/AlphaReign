@@ -737,6 +737,8 @@ export interface Release {
   releaseGroup: string | null
   score: number
   rejectedReason: string | null
+  /** It is not this episode at all: a wider search found it for another episode. */
+  otherEpisode: boolean
   grabbedAt: number | null
   formatScore: number
   formats: string[]

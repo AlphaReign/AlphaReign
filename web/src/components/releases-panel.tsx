@@ -94,7 +94,9 @@ function FileActions({ itemId, refresh }: { itemId: number; refresh: () => void 
   const wrong = useMutation({
     mutationFn: () => api.wrongSubtitles(itemId),
     onSuccess: ({ removed }) =>
-      toast.success(removed > 0 ? 'The subtitles are deleted and AlphaReign looks for others.' : 'AlphaReign fetched no subtitles for this file. It looks for some now.'),
+      toast.success(
+        removed > 0 ? 'The subtitles are deleted and AlphaReign looks for others.' : 'AlphaReign fetched no subtitles for this file. It looks for some now.',
+      ),
     onError: (error) => toast.error(error.message),
   })
   if (asking) {
@@ -171,8 +173,14 @@ export function ReleasesPanel({ itemId, state }: { itemId: number; state: ItemSt
   const hasFile = state === 'on_disk' || state === 'watched'
   // A release can be taken unless one is on its way. With a file on disk it replaces the file.
   const canGrab = state !== 'downloading' && state !== 'watched'
-  const list = releases.data?.releases ?? []
-  const usable = list.filter((r) => !r.rejectedReason).length
+  const all = releases.data?.releases ?? []
+  // Releases a wider search brought for other episodes are kept apart: they are no answer for
+  // this one, and counting them with it made "244 found" of the 3 that were.
+  const [showOthers, setShowOthers] = useState(false)
+  const ofThis = all.filter((r) => !r.otherEpisode)
+  const others = all.length - ofThis.length
+  const list = showOthers ? all : ofThis
+  const usable = ofThis.filter((r) => !r.rejectedReason).length
   return (
     <div className="grid gap-3">
       {hasFile && <FileActions itemId={itemId} refresh={refresh} />}
@@ -180,9 +188,17 @@ export function ReleasesPanel({ itemId, state }: { itemId: number; state: ItemSt
         <p className="text-sm text-muted-foreground">
           {releases.isPending
             ? 'Loading…'
-            : list.length === 0
+            : all.length === 0
               ? 'No releases have been looked up yet.'
-              : `${list.length} found, ${usable} allowed by the quality profile and rules.`}
+              : `${ofThis.length} found for this episode, ${usable} allowed by the quality profile and rules.`}
+          {others > 0 && (
+            <>
+              {' '}
+              <button type="button" className="underline" onClick={() => setShowOthers(!showOthers)}>
+                {showOthers ? 'Hide' : 'Show'} {others} found for other episodes
+              </button>
+            </>
+          )}
           {state === 'on_disk' && list.length > 0 && ' A release you choose replaces the file.'}
         </p>
         <div className="flex flex-wrap gap-2">

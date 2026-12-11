@@ -140,6 +140,8 @@ pub struct Release {
     /// It holds more than one episode: a season pack, a batch or a double episode.
     pub pack: bool,
     pub rejected_reason: Option<String>,
+    /// It is not this episode at all: it was found by a wider search, for another episode.
+    pub other_episode: bool,
     pub grabbed_at: Option<i64>,
     /// `usenet` or `torrent`.
     pub protocol: String,
@@ -883,6 +885,7 @@ impl Indexers {
                     quality: r.get(6)?,
                     release_group: r.get(7)?,
                     score: r.get(8)?,
+                    other_episode: r.get::<_, Option<String>>(9)?.as_deref().is_some_and(decision::is_another_episode),
                     rejected_reason: r.get(9)?,
                     grabbed_at: r.get(10)?,
                     format_score: r.get(11)?,
@@ -921,12 +924,21 @@ impl Indexers {
         if let Some(outcome) = self.grab_best(item_id)? {
             return Ok(outcome);
         }
+        // Counted as the title page counts them: the releases stored for this episode, not the
+        // ones a wider search brought for other episodes.
+        let of_this = self.releases(item_id)?.iter().filter(|r| !r.other_episode).count();
         let detail = if asked == 0 {
             "No indexer is set up or all are backing off after errors.".to_string()
         } else if found == 0 {
             "The indexers have no release for this title yet.".to_string()
+        } else if of_this == 0 {
+            "Releases were found, but none is this episode. Open the title to see them.".to_string()
         } else {
-            format!("{found} releases were found, but none is allowed. Open the title to see why.")
+            format!(
+                "{of_this} {} of this episode {} found, but none is allowed. Open the title to see why.",
+                if of_this == 1 { "release" } else { "releases" },
+                if of_this == 1 { "was" } else { "were" }
+            )
         };
         // Said once, at the first try, and not again at each retry.
         if attempt == 0 {
@@ -2240,6 +2252,33 @@ mod seeder_tests {
         // under two names when they find nothing.
         assert_eq!(most_site_calls_for_episode(&names, &episode(Some((3, 7)), Some(55)), true), 8);
         assert_eq!(most_site_calls_for_episode(&only, &episode(None, None), false), 1);
+    }
+
+    #[test]
+    fn a_site_is_asked_for_an_episode_of_a_third_season_by_its_count_and_its_season() {
+        // TMDB's season 1 episode 56 is season 3 episode 8 where releases count three seasons.
+        let qualities: Vec<String> = Vec::new();
+        let names = ["Made Up Show", "Tsukurareta Bangumi"];
+        let episode = decision::WantedEpisode {
+            names: &names,
+            year: None,
+            qualities: &qualities,
+            season: 1,
+            episode: 56,
+            runtime_minutes: None,
+            absolute: Some(56),
+            alt: Some((3, 8)),
+            air_date: None,
+        };
+        assert_eq!(
+            site_asks_for_episode(&names, &episode, true),
+            vec![
+                SiteAsk::Count("Made Up Show", 56),
+                SiteAsk::Numbered("Made Up Show", 3, 8),
+                SiteAsk::Count("Tsukurareta Bangumi", 56),
+                SiteAsk::Numbered("Tsukurareta Bangumi", 3, 8),
+            ]
+        );
     }
 
     #[test]
