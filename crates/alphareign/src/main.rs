@@ -1691,7 +1691,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
         async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                streaming.end_idle();
+                streaming.housekeeping();
             }
         }
     });

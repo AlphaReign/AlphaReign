@@ -1,17 +1,22 @@
-//! Playback sessions and their renditions. A rendition (the video, or one audio track) is made by
-//! at most one ffmpeg run at a time. The run's output is split into fragments and grouped into
-//! our segments on the grid, written to the session's folder, and each waiting request is woken
-//! the moment its segment is complete.
+//! Renditions and sessions.
+//!
+//! A rendition is one stream made for players: the video (copied or encoded a given way) or one
+//! audio track, of one file, on one segment grid. It is shared: two sessions that need the same
+//! thing use the same rendition, its segments and its ffmpeg. At most one ffmpeg run makes it at a
+//! time; the run's fragmented MP4 is split and grouped into our segments, written to the cache,
+//! and each waiting request is woken the moment its segment is complete.
 //!
 //! - A request for a segment that is made: answered from disk.
 //! - A request a little ahead of the running ffmpeg: waits for it.
-//! - Anything else is a seek: a new ffmpeg starts at that segment's keyframe; the old one stops.
+//! - Anything else is a seek: a new ffmpeg starts at that segment; the old one stops.
 //! - Throttling: the run stops reading ffmpeg's output once it is `ahead` segments past the last
 //!   request, so ffmpeg blocks on its full pipe and uses nothing until the viewer catches up.
+//! - A hardware run that fails before it made anything is started again in software.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +24,7 @@ use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
+use crate::command::{self, Map, Output};
 use crate::fmp4::{Piece, Splitter};
 use crate::plan::{Decision, Grid};
 use crate::{Error, Result};
@@ -28,22 +34,33 @@ use crate::{Error, Result};
 /// on one timeline. Players place segments by the playlist, so the shift is not seen.
 pub const TIMELINE_OFFSET: f64 = 10.0;
 
-/// How long a segment request waits before it gives up.
-const WAIT: Duration = Duration::from_secs(20);
+/// How long a segment request waits before it gives up. A transcode on a slow machine needs the
+/// most; a remux answers in milliseconds.
+const WAIT: Duration = Duration::from_secs(30);
 /// A request this many segments past the running ffmpeg waits for it instead of starting anew.
 const NEAR: usize = 3;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum RenditionKind {
-    Video { index: u32 },
-    Audio { index: u32, convert: Option<u32> },
+/// What a rendition is made from and how.
+#[derive(Debug, Clone)]
+pub struct Spec {
+    pub input: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub grid: Arc<Grid>,
+    /// The stream and what is done to it.
+    pub map: Map,
+    /// The same in software, used when the hardware fails.
+    pub fallback: Option<Map>,
+    /// Segments to make ahead of the viewer before waiting.
+    pub ahead: usize,
 }
 
 pub struct Rendition {
-    pub kind: RenditionKind,
+    pub key: String,
     pub dir: PathBuf,
+    spec: Mutex<Spec>,
     state: Mutex<RenditionState>,
     changed: Notify,
+    users: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -57,49 +74,64 @@ struct RenditionState {
     /// The last segment asked for: the viewer is about here.
     wanted: usize,
     error: Option<String>,
-    /// Counters, for the session report and the measurements.
     runs: u32,
+    /// Seconds of media made and seconds spent making it, for the speed in Now playing.
+    made_seconds: f64,
+    spent_seconds: f64,
 }
 
-/// Measured per session, for the "Now playing" view and the harness.
+/// Measured per session, for Now playing and the harness.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Counters {
     pub ffmpeg_runs: u32,
     pub segments_made: usize,
-}
-
-pub struct Session {
-    pub id: String,
-    pub token: String,
-    pub user_id: i64,
-    pub item_id: i64,
-    pub media_file_id: i64,
-    pub path: PathBuf,
-    pub ffmpeg: PathBuf,
-    pub decision: Decision,
-    pub grid: Grid,
-    pub start: f64,
-    pub duration: f64,
-    pub dir: PathBuf,
-    pub video: Option<Arc<Rendition>>,
-    pub audio: Vec<Arc<Rendition>>,
-    /// Segments to make ahead of the viewer before waiting.
-    pub ahead: usize,
-    pub created: Instant,
-    pub last_seen: Mutex<Instant>,
-    pub position: Mutex<f64>,
-    pub watched_marked: Mutex<bool>,
-    pub ended: std::sync::atomic::AtomicBool,
+    /// Media seconds made per second of work, over the session's renditions.
+    pub speed: Option<f64>,
 }
 
 impl Rendition {
-    pub fn new(kind: RenditionKind, dir: PathBuf) -> Self {
-        Self { kind, dir, state: Mutex::new(RenditionState::default()), changed: Notify::new() }
+    /// A rendition whose folder may already hold segments from an earlier session.
+    pub fn new(key: String, dir: PathBuf, spec: Spec) -> Self {
+        let mut state = RenditionState::default();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "init.mp4" {
+                    state.init = true;
+                } else if let Some(n) = name.strip_suffix(".m4s").and_then(|n| n.parse().ok()) {
+                    state.done.insert(n);
+                }
+            }
+        }
+        Self {
+            key,
+            dir,
+            spec: Mutex::new(spec),
+            state: Mutex::new(state),
+            changed: Notify::new(),
+            users: AtomicUsize::new(0),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RenditionState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn spec(&self) -> Spec {
+        self.spec.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.spec().map, Map::Video { .. })
+    }
+
+    /// The file's stream this rendition is made from.
+    pub fn stream_index(&self) -> u32 {
+        match self.spec().map {
+            Map::Video { index, .. } | Map::Audio { index, .. } | Map::Subtitle { index, .. } => index,
+            Map::Attachments => 0,
+        }
     }
 
     pub fn segment_path(&self, n: usize) -> PathBuf {
@@ -110,77 +142,81 @@ impl Rendition {
         self.dir.join("init.mp4")
     }
 
-    fn counters(&self) -> (u32, usize) {
+    pub fn attach(&self) {
+        self.users.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// One user fewer. With none left, the running ffmpeg stops; what was made stays on disk.
+    /// Returns true when nobody uses it any more.
+    pub fn detach(&self) -> bool {
+        let left = self.users.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+        if left == 0 {
+            self.lock().generation += 1;
+            self.changed.notify_waiters();
+        }
+        left == 0
+    }
+
+    pub fn users(&self) -> usize {
+        self.users.load(Ordering::SeqCst)
+    }
+
+    fn unused(&self) -> bool {
+        self.users() == 0
+    }
+
+    fn counters(&self) -> (u32, usize, f64, f64) {
         let state = self.lock();
-        (state.runs, state.done.len())
-    }
-}
-
-impl Session {
-    pub fn touch(&self) {
-        *self.last_seen.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        (state.runs, state.done.len(), state.made_seconds, state.spent_seconds)
     }
 
-    pub fn idle_for(&self) -> Duration {
-        self.last_seen.lock().unwrap_or_else(|p| p.into_inner()).elapsed()
-    }
-
-    pub fn counters(&self) -> Counters {
-        let mut c = Counters::default();
-        for r in self.video.iter().chain(self.audio.iter()) {
-            let (runs, made) = r.counters();
-            c.ffmpeg_runs += runs;
-            c.segments_made += made;
+    /// Remove segments more than `behind` before the viewer and more than `ahead` past them, to
+    /// keep the cache under its cap. Returns the bytes freed.
+    pub fn prune(&self, behind: usize, ahead: usize) -> u64 {
+        let mut freed = 0;
+        let mut state = self.lock();
+        let wanted = state.wanted;
+        let running = state.running.map(|(_, next)| next);
+        let drop: Vec<usize> = state
+            .done
+            .iter()
+            .copied()
+            .filter(|n| *n + behind < wanted || *n > wanted + ahead.max(1) && running.is_none_or(|r| *n + 2 < r))
+            .collect();
+        for n in drop {
+            let path = self.segment_path(n);
+            freed += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                state.done.remove(&n);
+            }
         }
-        c
+        freed
     }
 
-    pub fn rendition_for(&self, video: bool, index: u32) -> Option<Arc<Rendition>> {
-        if video {
-            return self.video.clone();
-        }
-        self.audio.iter().find(|r| matches!(r.kind, RenditionKind::Audio { index: i, .. } if i == index)).cloned()
+    /// The init segment, starting ffmpeg at segment `first` when nothing runs.
+    pub async fn init(self: &Arc<Self>, first: usize) -> Result<PathBuf> {
+        self.wait_for(first, true).await?;
+        Ok(self.init_path())
     }
 
-    /// Stop every ffmpeg run of the session and remove its folder.
-    pub fn end(&self) {
-        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
-        for r in self.video.iter().chain(self.audio.iter()) {
-            r.lock().generation += 1;
-            r.changed.notify_waiters();
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-
-    fn is_ended(&self) -> bool {
-        self.ended.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The init segment of a rendition, starting ffmpeg at the session's start when nothing runs.
-    pub async fn init(self: &Arc<Self>, r: &Arc<Rendition>) -> Result<PathBuf> {
-        let first = self.grid.segment_at(self.start);
-        self.wait_for(r, first, true).await?;
-        Ok(r.init_path())
-    }
-
-    /// Segment `n` of a rendition, made if need be.
-    pub async fn segment(self: &Arc<Self>, r: &Arc<Rendition>, n: usize) -> Result<PathBuf> {
-        if n >= self.grid.len() {
+    /// Segment `n`, made if need be.
+    pub async fn segment(self: &Arc<Self>, n: usize) -> Result<PathBuf> {
+        if n >= self.spec().grid.len() {
             return Err(Error::NotFound);
         }
-        self.wait_for(r, n, false).await?;
-        Ok(r.segment_path(n))
+        self.wait_for(n, false).await?;
+        Ok(self.segment_path(n))
     }
 
-    async fn wait_for(self: &Arc<Self>, r: &Arc<Rendition>, n: usize, init_only: bool) -> Result<()> {
+    async fn wait_for(self: &Arc<Self>, n: usize, init_only: bool) -> Result<()> {
         let deadline = Instant::now() + WAIT;
         let ready = |state: &RenditionState| if init_only { state.init } else { state.done.contains(&n) };
         loop {
-            if self.is_ended() {
+            if self.unused() {
                 return Err(Error::NotFound);
             }
             let moved = {
-                let mut state = r.lock();
+                let mut state = self.lock();
                 if let Some(error) = state.error.take() {
                     return Err(Error::Ffmpeg(error));
                 }
@@ -195,19 +231,19 @@ impl Session {
                         None => false,
                     };
                     if !near {
-                        self.spawn_run(r, &mut state, n);
+                        self.spawn_run(&mut state, n);
                     }
                 }
                 moved
             };
             if moved {
-                r.changed.notify_waiters();
+                self.changed.notify_waiters();
             }
             // Listen first, then look, so a segment finished in between is not missed.
-            let notified = r.changed.notified();
+            let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if ready(&r.lock()) {
+            if ready(&self.lock()) {
                 return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -217,22 +253,33 @@ impl Session {
         }
     }
 
-    /// Start a new ffmpeg run of `r` at segment `n`; an older run stops by itself.
-    fn spawn_run(self: &Arc<Self>, r: &Arc<Rendition>, state: &mut RenditionState, n: usize) {
+    /// Start a new ffmpeg run at segment `n`; an older run stops by itself.
+    fn spawn_run(self: &Arc<Self>, state: &mut RenditionState, n: usize) {
         state.generation += 1;
         state.runs += 1;
         state.running = Some((state.generation, n));
         let generation = state.generation;
-        let session = self.clone();
-        let rendition = r.clone();
+        let rendition = self.clone();
         tokio::spawn(async move {
-            let result = session.produce(&rendition, generation, n).await;
+            let made_before = rendition.lock().done.len();
+            let result = rendition.produce(generation, n).await;
             let mut state = rendition.lock();
             if state.running.is_some_and(|(g, _)| g == generation) {
                 state.running = None;
                 if let Err(e) = result {
-                    tracing::warn!(session = %session.id, error = %e, "a stream run failed");
-                    state.error = Some(e.to_string());
+                    let made_nothing = state.done.len() == made_before;
+                    let mut spec = rendition.spec.lock().unwrap_or_else(|p| p.into_inner());
+                    match spec.fallback.take() {
+                        // The hardware failed before anything came out: the same in software.
+                        Some(software) if made_nothing => {
+                            tracing::warn!(rendition = %rendition.key, error = %e, "hardware run failed; trying the processor");
+                            spec.map = software;
+                        }
+                        _ => {
+                            tracing::warn!(rendition = %rendition.key, error = %e, "a stream run failed");
+                            state.error = Some(e.to_string());
+                        }
+                    }
                 }
             }
             drop(state);
@@ -240,58 +287,23 @@ impl Session {
         });
     }
 
-    fn ffmpeg_args(&self, r: &Rendition, start: usize) -> Vec<String> {
-        let mut args: Vec<String> =
-            ["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts"].map(String::from).to_vec();
-        if start > 0 {
-            // The demuxer lands on the keyframe at or before this; fragments before the
-            // segment are skipped.
-            args.extend(["-ss".into(), format!("{:.6}", self.grid.starts[start])]);
-        }
-        args.extend(["-i".into(), self.path.to_string_lossy().into_owned()]);
-        match &r.kind {
-            RenditionKind::Video { index } => {
-                args.extend(["-map".into(), format!("0:{index}"), "-c".into(), "copy".into()]);
-                args.extend([
-                    "-movflags".into(),
-                    "+frag_keyframe+empty_moov+default_base_moof+frag_discont+dash+delay_moov+skip_sidx".into(),
-                ]);
-            }
-            RenditionKind::Audio { index, convert } => {
-                args.extend(["-map".into(), format!("0:{index}")]);
-                match convert {
-                    None => args.extend(["-c".into(), "copy".into()]),
-                    Some(channels) => args.extend([
-                        "-c:a".into(),
-                        "aac".into(),
-                        "-ac".into(),
-                        channels.to_string(),
-                        "-b:a".into(),
-                        if *channels > 2 { "384k".into() } else { "192k".into() },
-                    ]),
-                }
-                args.extend([
-                    "-movflags".into(),
-                    "+empty_moov+default_base_moof+frag_discont+dash+delay_moov+skip_sidx".into(),
-                ]);
-                args.extend(["-frag_duration".into(), "250000".into()]);
-            }
-        }
-        args.extend(["-output_ts_offset".into(), format!("{TIMELINE_OFFSET}")]);
-        // Video keeps an edit list: it tells the player that the first frame shows after its decode
-        // time (B-frames), so the first fraction of a second is not a hole.
-        if !matches!(r.kind, RenditionKind::Video { .. }) {
-            args.extend(["-use_editlist".into(), "0".into()]);
-        }
-        args.extend(["-avoid_negative_ts", "disabled", "-f", "mp4", "pipe:1"].map(String::from));
-        args
-    }
-
-    /// One ffmpeg run of a rendition from segment `start` on.
-    async fn produce(self: &Arc<Self>, r: &Arc<Rendition>, generation: u64, start: usize) -> Result<()> {
-        std::fs::create_dir_all(&r.dir).map_err(|e| Error::Io(e.to_string()))?;
-        let mut child = tokio::process::Command::new(&self.ffmpeg)
-            .args(self.ffmpeg_args(r, start))
+    /// One ffmpeg run from segment `start` on.
+    async fn produce(self: &Arc<Self>, generation: u64, start: usize) -> Result<()> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::Io(e.to_string()))?;
+        let spec = self.spec();
+        let grid = spec.grid.clone();
+        let video = matches!(spec.map, Map::Video { .. });
+        let job = command::Job {
+            input: spec.input.clone(),
+            start: (start > 0).then(|| grid.starts[start]),
+            maps: vec![spec.map.clone()],
+            output: Output::Stream { offset: TIMELINE_OFFSET },
+        };
+        let args = command::args(&job);
+        tracing::debug!(rendition = %self.key, args = %args.join(" "), "starting ffmpeg");
+        let started = Instant::now();
+        let mut child = tokio::process::Command::new(&spec.ffmpeg)
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -307,36 +319,40 @@ impl Session {
             }
             text
         });
-        let video = matches!(r.kind, RenditionKind::Video { .. });
         let mut split = Splitter::new(stdout);
         let mut current: Option<usize> = None;
         let mut buffer: Vec<u8> = Vec::new();
-        let stale = |r: &Rendition| r.lock().generation != generation || self.is_ended();
+        let mut working = Duration::ZERO;
+        let mut since = Instant::now();
+        let stale = |r: &Rendition| r.lock().generation != generation || r.unused();
         loop {
-            if stale(r) {
+            if stale(self) {
                 return Ok(());
             }
             let piece = split.next().await.map_err(|e| Error::Ffmpeg(e.to_string()))?;
             match piece {
                 Some(Piece::Init(bytes)) => {
-                    let first = !r.lock().init;
+                    let first = !self.lock().init;
                     if first {
-                        write_atomic(&r.init_path(), &bytes)?;
-                        r.lock().init = true;
-                        r.changed.notify_waiters();
+                        write_atomic(&self.init_path(), &bytes)?;
+                        self.lock().init = true;
+                        self.changed.notify_waiters();
                     }
                 }
                 Some(Piece::Fragment { time, bytes }) => {
                     let time = time - TIMELINE_OFFSET;
-                    let n = if video { self.grid.segment_of_video(time) } else { self.grid.segment_at(time) }
-                        .min(self.grid.len() - 1);
+                    let n = if video { grid.segment_of_video(time) } else { grid.segment_at(time) }.min(grid.len() - 1);
                     if n < start {
                         continue;
                     }
                     if current.is_some_and(|c| c != n) {
                         let finished = current.take().expect("checked");
-                        self.finish(r, generation, finished, &mut buffer).await?;
-                        if stale(r) {
+                        working += since.elapsed();
+                        self.record_speed(&grid, finished, working);
+                        working = Duration::ZERO;
+                        self.finish(generation, finished, &mut buffer).await?;
+                        since = Instant::now();
+                        if stale(self) {
                             return Ok(());
                         }
                     }
@@ -345,7 +361,7 @@ impl Session {
                 }
                 None => {
                     if let Some(finished) = current.take() {
-                        self.finish(r, generation, finished, &mut buffer).await?;
+                        self.finish(generation, finished, &mut buffer).await?;
                     }
                     break;
                 }
@@ -353,19 +369,20 @@ impl Session {
         }
         let status = child.wait().await.map_err(|e| Error::Ffmpeg(e.to_string()))?;
         let errors = errors.await.unwrap_or_default();
-        if !status.success() && !stale(r) {
+        if !status.success() && !stale(self) {
             let why =
                 errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg stopped").trim().to_string();
             return Err(Error::Ffmpeg(why));
         }
+        tracing::debug!(rendition = %self.key, seconds = started.elapsed().as_secs_f64(), "ffmpeg run ended");
         // Segments the grid has but the file never reached (a short last piece): mark them empty
         // so a request does not wait forever.
-        if !stale(r) {
-            let last = self.grid.len() - 1;
-            let mut state = r.lock();
+        if !stale(self) {
+            let last = grid.len() - 1;
+            let mut state = self.lock();
             for n in start..=last {
-                if !state.done.contains(&n) && !r.segment_path(n).exists() {
-                    let _ = std::fs::write(r.segment_path(n), []);
+                if !state.done.contains(&n) && !self.segment_path(n).exists() {
+                    let _ = std::fs::write(self.segment_path(n), []);
                     state.done.insert(n);
                 }
             }
@@ -373,29 +390,36 @@ impl Session {
         Ok(())
     }
 
+    fn record_speed(&self, grid: &Grid, n: usize, spent: Duration) {
+        let mut state = self.lock();
+        state.made_seconds += grid.duration_of(n);
+        state.spent_seconds += spent.as_secs_f64();
+    }
+
     /// Write a finished segment, wake whoever waits for it, and wait while far enough ahead.
-    async fn finish(&self, r: &Arc<Rendition>, generation: u64, n: usize, buffer: &mut Vec<u8>) -> Result<()> {
-        let already = r.lock().done.contains(&n);
+    async fn finish(&self, generation: u64, n: usize, buffer: &mut Vec<u8>) -> Result<()> {
+        let already = self.lock().done.contains(&n);
         if !already {
-            write_atomic(&r.segment_path(n), buffer)?;
+            write_atomic(&self.segment_path(n), buffer)?;
         }
         buffer.clear();
         {
-            let mut state = r.lock();
+            let mut state = self.lock();
             state.done.insert(n);
             if state.generation == generation {
                 state.running = Some((generation, n + 1));
             }
         }
-        r.changed.notify_waiters();
+        self.changed.notify_waiters();
+        let ahead = self.spec().ahead;
         // Throttle: wait until the viewer comes within `ahead` segments.
         loop {
-            let notified = r.changed.notified();
+            let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let state = r.lock();
-                if state.generation != generation || self.is_ended() || n < state.wanted + self.ahead {
+                let state = self.lock();
+                if state.generation != generation || self.unused() || n < state.wanted + ahead {
                     return Ok(());
                 }
             }
@@ -404,9 +428,84 @@ impl Session {
     }
 }
 
+/// One person watching one file.
+pub struct Session {
+    pub id: String,
+    pub token: String,
+    pub user_id: i64,
+    pub item_id: i64,
+    pub media_file_id: i64,
+    pub path: PathBuf,
+    pub decision: Decision,
+    pub grid: Arc<Grid>,
+    pub start: f64,
+    pub duration: f64,
+    pub master: String,
+    /// The file's subtitle streams.
+    pub subtitle_indexes: Vec<u32>,
+    pub video: Option<Arc<Rendition>>,
+    pub audio: Vec<Arc<Rendition>>,
+    pub created: Instant,
+    pub last_seen: Mutex<Instant>,
+    pub position: Mutex<f64>,
+    pub watched_marked: Mutex<bool>,
+}
+
+impl Session {
+    pub fn touch(&self) {
+        *self.last_seen.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_seen.lock().unwrap_or_else(|p| p.into_inner()).elapsed()
+    }
+
+    pub fn counters(&self) -> Counters {
+        let mut c = Counters::default();
+        let (mut made, mut spent) = (0.0, 0.0);
+        for r in self.video.iter().take(1) {
+            let (runs, segments, m, s) = r.counters();
+            c.ffmpeg_runs += runs;
+            c.segments_made += segments;
+            made += m;
+            spent += s;
+        }
+        for r in &self.audio {
+            let (runs, segments, _, _) = r.counters();
+            c.ffmpeg_runs += runs;
+            c.segments_made += segments;
+        }
+        c.speed = (spent > 0.0).then(|| made / spent);
+        c
+    }
+
+    pub fn renditions(&self) -> impl Iterator<Item = &Arc<Rendition>> {
+        self.video.iter().chain(self.audio.iter())
+    }
+
+    pub fn rendition_for(&self, video: bool, index: u32) -> Option<Arc<Rendition>> {
+        if video {
+            return self.video.clone();
+        }
+        self.audio.iter().find(|r| r.stream_index() == index).cloned()
+    }
+
+    /// The segment the session starts at.
+    pub fn first_segment(&self) -> usize {
+        self.grid.segment_at(self.start)
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, bytes).map_err(|e| Error::Io(e.to_string()))?;
     std::fs::rename(&tmp, path).map_err(|e| Error::Io(e.to_string()))?;
     Ok(())
+}
+
+impl Session {
+    /// Whether the file has a subtitle stream with this index.
+    pub fn decision_has_subtitle(&self, index: u32) -> bool {
+        self.subtitle_indexes.contains(&index)
+    }
 }

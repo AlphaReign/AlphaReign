@@ -1,7 +1,14 @@
 //! Watching in AlphaReign: what is in each file, how a device plays it, and the streams.
 //! See docs/streaming/ for the design and the contract the clients follow.
+//!
+//! For other jobs that work on media (a convert job, a quality check), the parts to use are:
+//! `facts` (what is in a file, `MediaFacts::quality`), `plan::decide` with `plan::devices` (what a
+//! device plays and what must change), `caps` (what ffmpeg and the hardware can do here, through
+//! `Streaming::capabilities` and `Streaming::hardware_for`), and `command` (the one ffmpeg command
+//! builder, with file output).
 
 pub mod caps;
+pub mod command;
 pub mod facts;
 pub mod fmp4;
 pub mod keyframes;
@@ -10,7 +17,8 @@ pub mod session;
 pub mod tools;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,9 +27,10 @@ use ar_db::{Db, Settings};
 use serde::Serialize;
 
 use crate::caps::Capabilities;
+use crate::command::{AudioOp, Burn, Hardware, Map, SubtitleFormat, ToneMap, VideoCodec, VideoEncode, VideoOp};
 use crate::facts::MediaFacts;
-use crate::plan::{AudioEntry, Decision, Grid, Method, Profile};
-use crate::session::{Rendition, RenditionKind, Session};
+use crate::plan::{AudioEntry, Choice, Decision, Grid, Method, Profile, SubtitleEntry};
+use crate::session::{Rendition, Session, Spec};
 
 /// The job that reads the facts and keyframes of files.
 pub const JOB_READ_FACTS: &str = "read_media_facts";
@@ -29,8 +38,10 @@ pub const JOB_READ_FACTS: &str = "read_media_facts";
 /// The version of the contract in docs/streaming/api.md.
 pub const CONTRACT: u32 = 1;
 
-/// Segments are at least this long, except the last.
+/// Remux segments are at least this long, except the last.
 const MIN_SEGMENT: f64 = 3.0;
+/// Transcode segments, after a one-second first one.
+const TRANSCODE_SEGMENT: f64 = 3.0;
 
 /// A session with no request and no report for this long is ended.
 const IDLE: Duration = Duration::from_secs(90);
@@ -74,7 +85,11 @@ struct Inner {
     data_dir: PathBuf,
     resolve: Resolver,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Renditions in use, shared by the sessions that need the same thing.
+    renditions: Mutex<HashMap<String, Arc<Rendition>>>,
     caps: RwLock<Option<Capabilities>>,
+    /// One subtitle extraction at a time; each reads the whole file.
+    extracting: tokio::sync::Mutex<()>,
 }
 
 /// What a client asks for to start watching.
@@ -86,6 +101,8 @@ pub struct StartRequest {
     pub audio_track: Option<u32>,
     pub subtitle_track: Option<u32>,
     pub start: Option<f64>,
+    /// auto or original (the best the limits allow), or a height: 2160p, 1080p, 720p, 480p.
+    pub quality: Option<String>,
     pub profile: Profile,
 }
 
@@ -108,6 +125,8 @@ pub struct Started {
 pub struct Urls {
     pub hls: Option<String>,
     pub file: Option<String>,
+    /// The chosen subtitle as a file the client draws or shows (ASS, PGS or WebVTT).
+    pub subtitle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,6 +147,9 @@ pub struct Track {
     pub channels: Option<u32>,
     pub default: bool,
     pub forced: bool,
+    /// The file's track carries Dolby Atmos. Whether the client gets Atmos is in `audio.atmos`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub atmos: bool,
 }
 
 /// One session as listed in Now playing.
@@ -140,6 +162,7 @@ pub struct SessionInfo {
     pub media_file_id: i64,
     pub method: Method,
     pub reasons: Vec<&'static str>,
+    pub hardware: Option<String>,
     pub position: f64,
     pub duration: f64,
     pub seconds: u64,
@@ -156,6 +179,24 @@ pub struct Position {
     pub updated_at: i64,
 }
 
+fn fingerprint(value: &impl std::fmt::Debug) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{value:?}").hash(&mut h);
+    h.finish()
+}
+
+/// The height a quality name asks for.
+fn quality_height(quality: Option<&str>) -> Option<u32> {
+    match quality? {
+        "2160p" => Some(2160),
+        "1440p" => Some(1440),
+        "1080p" => Some(1080),
+        "720p" => Some(720),
+        "480p" => Some(480),
+        _ => None,
+    }
+}
+
 impl Streaming {
     pub fn new(db: Db, settings: Settings, data_dir: PathBuf, resolve: Resolver) -> Self {
         Self {
@@ -165,7 +206,9 @@ impl Streaming {
                 data_dir,
                 resolve,
                 sessions: Mutex::new(HashMap::new()),
+                renditions: Mutex::new(HashMap::new()),
                 caps: RwLock::new(None),
+                extracting: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -194,6 +237,25 @@ impl Streaming {
 
     pub fn capabilities(&self) -> Option<Capabilities> {
         self.inner.caps.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// The hardware to encode `codec` with: the one chosen at the test, when its encoder for this
+    /// codec passed; else the processor.
+    pub fn hardware_for(&self, codec: VideoCodec) -> Hardware {
+        let Some(caps) = self.capabilities() else { return Hardware::None };
+        match caps.hardware.as_deref().map(Hardware::from_name) {
+            Some(hw) if hw != Hardware::None && caps.encoder_works(codec.encoder(hw)) => hw,
+            _ => Hardware::None,
+        }
+    }
+
+    /// How HDR becomes SDR on the processor with this ffmpeg: the best filter it has.
+    pub fn software_tone_map(&self) -> ToneMap {
+        match self.capabilities() {
+            Some(c) if c.has_filter("tonemapx") => ToneMap::Tonemapx,
+            Some(c) if c.has_filter("zscale") => ToneMap::Zscale,
+            _ => ToneMap::Basic,
+        }
     }
 
     /// The folder for stream pieces.
@@ -240,14 +302,14 @@ impl Streaming {
     }
 
     /// Stored facts, read now when missing or out of date.
-    async fn facts_for(&self, media_file_id: i64, path: &std::path::Path) -> Result<(MediaFacts, Vec<f64>)> {
+    async fn facts_for(&self, media_file_id: i64, path: &Path) -> Result<(MediaFacts, Vec<f64>, (i64, i64))> {
         let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let stored = match facts::load(&self.inner.db, media_file_id)? {
             Some(s) if (s.size_bytes, s.modified_at) == stamp && s.facts.is_some() => s,
             _ => self.read_facts(media_file_id, false).await?,
         };
         let facts = stored.facts.ok_or_else(|| Error::Unreadable(stored.error.unwrap_or_else(|| "unknown".into())))?;
-        Ok((facts, stored.keyframes))
+        Ok((facts, stored.keyframes, stamp))
     }
 
     /// The media file to play for an item: the one asked for, else the newest.
@@ -265,8 +327,29 @@ impl Streaming {
         id.ok_or(Error::NotFound)
     }
 
-    /// Start watching. The decision, the playlists' addresses and the tracks.
-    pub async fn start(&self, user_id: i64, request: StartRequest) -> Result<Started> {
+    /// A rendition for a session: the one in use when another session needs the same, else a
+    /// new one (which finds what an earlier session left in the cache).
+    fn rendition(&self, key: String, spec: Spec) -> Arc<Rendition> {
+        let mut map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
+        let r = map
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Rendition::new(key.clone(), self.cache_dir().join("r").join(&key), spec)))
+            .clone();
+        r.attach();
+        r
+    }
+
+    fn release(&self, r: &Arc<Rendition>) {
+        if r.detach() {
+            let mut map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
+            if map.get(&r.key).is_some_and(|m| Arc::ptr_eq(m, r)) {
+                map.remove(&r.key);
+            }
+        }
+    }
+
+    /// Start watching. `limit` is the most bits per second this person may get now (0: none).
+    pub async fn start(&self, user_id: i64, request: StartRequest, limit: u64) -> Result<Started> {
         if !self.inner.settings.get_bool("streaming.enabled") {
             return Err(Error::Disabled);
         }
@@ -275,44 +358,125 @@ impl Streaming {
         if item_id != request.item_id {
             return Err(Error::NotFound);
         }
-        let (facts, keyframes) = self.facts_for(media_file_id, &path).await?;
-        let decision = plan::decide(&facts, &request.profile, request.audio_track);
+        let (facts, keyframes, stamp) = self.facts_for(media_file_id, &path).await?;
+        let choice = Choice {
+            audio: request.audio_track,
+            subtitle: request.subtitle_track,
+            max_height: quality_height(request.quality.as_deref()),
+            max_bitrate: limit,
+        };
+        let mut decision = plan::decide(&facts, &request.profile, &choice);
         let start = match request.start {
             Some(s) => s,
             None => self.position(user_id, item_id)?.map(|p| p.position).unwrap_or(0.0),
         }
         .clamp(0.0, facts.duration.max(0.0));
-        if decision.method == Method::Transcode {
-            return Err(Error::NotPlayable("this device needs the video converted, which comes in a later version"));
-        }
-        if decision.method == Method::Remux && keyframes.is_empty() {
-            return Err(Error::NotPlayable("the file's keyframes are not read yet; try again in a minute"));
-        }
-        let id = hex::encode(rand::random::<[u8; 12]>());
-        let token = hex::encode(rand::random::<[u8; 16]>());
-        let dir = self.cache_dir().join(&id);
         let end = facts.duration.max(keyframes.last().copied().unwrap_or(0.0));
-        let grid = Grid::from_keyframes(&keyframes, end, MIN_SEGMENT);
-        let ahead = ((self.inner.settings.get_int("streaming.read_ahead_seconds").max(20) as f64) / grid.average())
-            .ceil() as usize;
-        let video = decision
-            .video
-            .as_ref()
-            .filter(|_| decision.method == Method::Remux)
-            .map(|v| Arc::new(Rendition::new(RenditionKind::Video { index: v.index }, dir.join("v"))));
-        // Every audio track can be switched to; the chosen one first.
-        let mut audio = Vec::new();
-        if decision.method == Method::Remux {
-            let profile = &request.profile;
-            for a in facts.audio() {
-                let one = plan::decide(&facts, profile, Some(a.index));
-                let convert = one.audio.as_ref().filter(|p| p.action == "convert").and_then(|p| p.channels);
-                audio.push(Arc::new(Rendition::new(
-                    RenditionKind::Audio { index: a.index, convert },
-                    dir.join("a").join(a.index.to_string()),
-                )));
+        // A remux needs the keyframes; without them the picture is made anew on a fixed grid.
+        if decision.method == Method::Remux && keyframes.is_empty() {
+            decision.method = Method::Transcode;
+            decision.reasons.push("keyframes_not_read");
+            if let (Some(v), Some(source)) = (decision.video.as_mut(), facts.video()) {
+                v.action = "convert";
+                v.from = Some(source.codec.clone());
+                v.height = source.height;
+                v.bitrate = Some(plan::bitrate_for(source.height.unwrap_or(1080)));
             }
         }
+        let grid = Arc::new(match decision.method {
+            Method::Transcode => Grid::fixed(facts.start_time.max(0.0), end, TRANSCODE_SEGMENT),
+            _ => Grid::from_keyframes(&keyframes, end, MIN_SEGMENT),
+        });
+        let ahead = ((self.inner.settings.get_int("streaming.read_ahead_seconds").max(20) as f64) / grid.average())
+            .ceil() as usize;
+        let id = hex::encode(rand::random::<[u8; 12]>());
+        let token = hex::encode(rand::random::<[u8; 16]>());
+        let base = format!("{media_file_id}-{}-{}-{:x}", stamp.0, stamp.1, grid.fingerprint());
+        let spec = |map: Map, fallback: Option<Map>| Spec {
+            input: path.clone(),
+            ffmpeg: self.ffmpeg(),
+            grid: grid.clone(),
+            map,
+            fallback,
+            ahead: ahead.max(3),
+        };
+
+        let mut hardware_used = None;
+        let video = match (decision.method, facts.video(), decision.video.as_ref()) {
+            (Method::Direct, _, _) | (_, None, _) | (_, _, None) => None,
+            (_, Some(source), Some(plan)) => {
+                let op = if plan.action == "copy" {
+                    VideoOp::Copy
+                } else {
+                    let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
+                    let burn = decision.subtitle.as_ref().filter(|s| s.action == "burn").map(|s| {
+                        if s.codec.contains("pgs") || s.codec.contains("dvd") || s.codec.contains("dvb") {
+                            Burn::Image { index: s.index }
+                        } else {
+                            Burn::Text { nth: facts.subtitles().position(|x| x.index == s.index).unwrap_or(0) as u32 }
+                        }
+                    });
+                    let hardware = self.hardware_for(codec);
+                    let hw_tone = hardware != Hardware::None && burn.is_none();
+                    hardware_used = Some(hardware.name().to_string());
+                    VideoOp::Encode(Box::new(VideoEncode {
+                        codec,
+                        hardware,
+                        max_height: plan.height,
+                        bitrate: plan.bitrate,
+                        quality: None,
+                        tone_map: plan
+                            .tone_map
+                            .then(|| if hw_tone { ToneMap::Hardware } else { self.software_tone_map() }),
+                        ten_bit: codec == VideoCodec::Hevc && !plan.tone_map && source.hdr.is_some(),
+                        keyframes_at: grid.starts.clone(),
+                        burn,
+                        slow: false,
+                    }))
+                };
+                let map = Map::Video { index: source.index, op: op.clone(), source: Box::new(source.clone()) };
+                let fallback = match &op {
+                    VideoOp::Encode(e) if e.hardware != Hardware::None => {
+                        let mut software = (**e).clone();
+                        software.hardware = Hardware::None;
+                        if software.tone_map.is_some() {
+                            software.tone_map = Some(self.software_tone_map());
+                        }
+                        Some(Map::Video {
+                            index: source.index,
+                            op: VideoOp::Encode(Box::new(software)),
+                            source: Box::new(source.clone()),
+                        })
+                    }
+                    _ => None,
+                };
+                let key = format!("{base}-v{:x}", fingerprint(&map));
+                Some(self.rendition(key, spec(map, fallback)))
+            }
+        };
+        // Every audio track can be switched to without touching the video; the chosen one first.
+        let mut audio = Vec::new();
+        if decision.method != Method::Direct {
+            for a in facts.audio() {
+                let one = plan::decide(&facts, &request.profile, &Choice { audio: Some(a.index), ..choice.clone() });
+                let op = match one.audio.as_ref().filter(|p| p.action == "convert") {
+                    Some(p) => AudioOp::Encode {
+                        codec: p.codec.clone(),
+                        channels: p.channels.unwrap_or(2),
+                        bitrate: match (p.codec.as_str(), p.channels.unwrap_or(2)) {
+                            ("eac3", _) => 640,
+                            (_, c) if c > 2 => 384,
+                            _ => 192,
+                        },
+                    },
+                    None => AudioOp::Copy,
+                };
+                let map = Map::Audio { index: a.index, op };
+                let key = format!("{base}-a{:x}", fingerprint(&map));
+                audio.push(self.rendition(key, spec(map, None)));
+            }
+        }
+
         let tracks = Tracks {
             audio: facts
                 .audio()
@@ -324,6 +488,7 @@ impl Streaming {
                     channels: a.channels,
                     default: a.default,
                     forced: a.forced,
+                    atmos: a.atmos,
                 })
                 .collect(),
             subtitles: facts
@@ -336,13 +501,23 @@ impl Streaming {
                     channels: None,
                     default: s.default,
                     forced: s.forced,
+                    atmos: false,
                 })
                 .collect(),
         };
+        let subtitle_url = decision.subtitle.as_ref().filter(|s| s.action != "burn").map(|s| {
+            let ext = match s.codec.as_str() {
+                "ass" => "ass",
+                "pgs" => "sup",
+                _ => "vtt",
+            };
+            format!("/stream/{token}/s/{}.{ext}", s.index)
+        });
         let urls = match decision.method {
-            Method::Direct => Urls { hls: None, file: Some(format!("/stream/{token}/file")) },
-            _ => Urls { hls: Some(format!("/stream/{token}/master.m3u8")), file: None },
+            Method::Direct => Urls { hls: None, file: Some(format!("/stream/{token}/file")), subtitle: subtitle_url },
+            _ => Urls { hls: Some(format!("/stream/{token}/master.m3u8")), file: None, subtitle: subtitle_url },
         };
+        let master = self.master(&facts, &decision, &audio);
         let session = Arc::new(Session {
             id: id.clone(),
             token: token.clone(),
@@ -350,57 +525,122 @@ impl Streaming {
             item_id,
             media_file_id,
             path,
-            ffmpeg: self.ffmpeg(),
             decision: decision.clone(),
             grid,
             start,
             duration: facts.duration,
-            dir,
+            master,
+            subtitle_indexes: facts.subtitles().map(|s| s.index).collect(),
             video,
             audio,
-            ahead: ahead.max(3),
             created: Instant::now(),
             last_seen: Mutex::new(Instant::now()),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
-            ended: Default::default(),
         });
-        self.store_master(&session, &facts, &request.audio_track);
+        if let Some(hw) = &hardware_used {
+            tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
+        }
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session);
         Ok(Started { contract: CONTRACT, session_id: id, decision, duration: facts.duration, start, urls, tracks })
     }
 
-    fn store_master(&self, session: &Session, facts: &MediaFacts, chosen: &Option<u32>) {
-        let Some(video) = facts.video() else { return };
-        let chosen = chosen.or_else(|| session.decision.audio.as_ref().map(|a| a.index));
-        let entries: Vec<AudioEntry> = session
-            .audio
+    fn master(&self, facts: &MediaFacts, decision: &Decision, audio: &[Arc<Rendition>]) -> String {
+        let (Some(source), Some(plan)) = (facts.video(), decision.video.as_ref()) else { return String::new() };
+        let video = plan::video_out(source, plan);
+        let chosen = decision.audio.as_ref().map(|a| a.index);
+        let entries: Vec<AudioEntry> = audio
             .iter()
             .filter_map(|r| {
-                let RenditionKind::Audio { index, convert } = r.kind else { return None };
+                let Map::Audio { index, op } = r.spec().map else { return None };
                 let stream = facts.audio().find(|a| a.index == index)?;
-                let codec = if convert.is_some() { "aac".to_string() } else { stream.codec.clone() };
+                let (codec, channels) = match &op {
+                    AudioOp::Encode { codec, channels, .. } => (codec.clone(), Some(*channels)),
+                    AudioOp::Copy => (stream.codec.clone(), stream.channels),
+                };
                 let codecs = plan::codecs_name(&facts::Stream { codec, ..Default::default() })
                     .unwrap_or_else(|| "mp4a.40.2".into());
-                let name = stream
+                let mut name = stream
                     .title
                     .clone()
                     .or_else(|| stream.language.clone())
                     .unwrap_or_else(|| format!("Track {index}"));
+                if stream.atmos && !matches!(op, AudioOp::Copy) {
+                    name.push_str(" (without Atmos)");
+                }
                 Some(AudioEntry {
                     index,
                     name,
                     language: stream.language.as_deref(),
                     default: Some(index) == chosen,
                     codecs,
-                    channels: convert.or(stream.channels).unwrap_or(2),
+                    channels: channels.unwrap_or(2),
                 })
             })
             .collect();
-        let bandwidth = facts.bit_rate.unwrap_or(8_000_000).max(500_000);
-        let master = plan::master_playlist(video, bandwidth, &entries);
-        let _ = std::fs::create_dir_all(&session.dir);
-        let _ = std::fs::write(session.dir.join("master.m3u8"), master);
+        // Text subtitles as WebVTT renditions, for players that show only what the playlist has.
+        let subtitles: Vec<SubtitleEntry> = facts
+            .subtitles()
+            .filter(|s| matches!(s.codec.as_str(), "subrip" | "webvtt" | "mov_text" | "text" | "ass" | "ssa"))
+            .map(|s| SubtitleEntry {
+                index: s.index,
+                name: s
+                    .title
+                    .clone()
+                    .or_else(|| s.language.clone())
+                    .unwrap_or_else(|| format!("Subtitles {}", s.index)),
+                language: s.language.as_deref(),
+                forced: s.forced,
+            })
+            .collect();
+        let bandwidth = plan.bitrate.or(facts.bit_rate).unwrap_or(8_000_000).max(500_000) + 384_000;
+        plan::master_playlist(&video, bandwidth, &entries, &subtitles)
+    }
+
+    /// A subtitle of a session's file as a file: extracted once, kept in the cache.
+    pub async fn subtitle(
+        &self,
+        session: &Session,
+        index: u32,
+        format: SubtitleFormat,
+        for_hls: bool,
+    ) -> Result<PathBuf> {
+        let stamp = facts::file_stamp(&session.path).map_err(|e| Error::Unreadable(e.to_string()))?;
+        let dir = self.cache_dir().join("subs");
+        let name = format!("{}-{}-{}-{index}", session.media_file_id, stamp.0, stamp.1);
+        let plain = dir.join(format!("{name}.{}", format.extension()));
+        if !plain.exists() {
+            let _one = self.inner.extracting.lock().await;
+            if !plain.exists() {
+                std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+                let tmp = dir.join(format!("{name}.part.{}", format.extension()));
+                let out = tokio::process::Command::new(self.ffmpeg())
+                    .args(command::subtitle_args(&session.path, index, format, &tmp))
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
+                if !out.status.success() {
+                    let why = String::from_utf8_lossy(&out.stderr);
+                    return Err(Error::Ffmpeg(why.lines().last().unwrap_or("subtitle extraction failed").to_string()));
+                }
+                std::fs::rename(&tmp, &plain).map_err(|e| Error::Io(e.to_string()))?;
+            }
+        }
+        if !for_hls || format != SubtitleFormat::WebVtt {
+            return Ok(plain);
+        }
+        // For HLS: the time map that lines the cues up with the shifted stream.
+        let hls = dir.join(format!("{name}.hls.vtt"));
+        if !hls.exists() {
+            let text = std::fs::read_to_string(&plain).map_err(|e| Error::Io(e.to_string()))?;
+            let mpegts = (session::TIMELINE_OFFSET * 90_000.0) as u64;
+            let body = text.strip_prefix("WEBVTT").unwrap_or(&text);
+            let mapped = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000{body}");
+            std::fs::write(&hls, mapped).map_err(|e| Error::Io(e.to_string()))?;
+        }
+        Ok(hls)
     }
 
     /// The session a media token belongs to; marks it as in use.
@@ -415,16 +655,22 @@ impl Streaming {
     }
 
     pub fn end(&self, id: &str) -> bool {
-        let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(token) = sessions.values().find(|s| s.id == id).map(|s| s.token.clone()) else { return false };
-        if let Some(session) = sessions.remove(&token) {
-            session.end();
+        let session = {
+            let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(token) = sessions.values().find(|s| s.id == id).map(|s| s.token.clone()) else { return false };
+            sessions.remove(&token)
+        };
+        if let Some(session) = session {
+            for r in session.renditions() {
+                self.release(r);
+            }
         }
         true
     }
 
-    /// End sessions nobody has used for a while. Called every few seconds.
-    pub fn end_idle(&self) -> usize {
+    /// End sessions nobody has used for a while, and keep the cache under its cap. Called every
+    /// few seconds.
+    pub fn housekeeping(&self) {
         let idle: Vec<String> = self
             .inner
             .sessions
@@ -434,7 +680,53 @@ impl Streaming {
             .filter(|s| s.idle_for() > IDLE)
             .map(|s| s.id.clone())
             .collect();
-        idle.iter().filter(|id| self.end(id)).count()
+        for id in idle {
+            self.end(&id);
+        }
+        let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
+        self.keep_cache_under(cap);
+    }
+
+    /// Remove what nobody uses, oldest first, then what lies far from the viewers, until the
+    /// cache is under `cap` bytes. Returns the bytes in the cache afterwards.
+    pub fn keep_cache_under(&self, cap: u64) -> u64 {
+        let root = self.cache_dir().join("r");
+        let in_use: Vec<Arc<Rendition>> =
+            self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        let mut folders: Vec<(PathBuf, u64, std::time::SystemTime)> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| {
+                let path = e.path();
+                let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                (path.clone(), folder_size(&path), modified)
+            })
+            .collect();
+        let subs = folder_size(&self.cache_dir().join("subs"));
+        let mut total: u64 = folders.iter().map(|f| f.1).sum::<u64>() + subs;
+        if total <= cap {
+            return total;
+        }
+        folders.sort_by_key(|f| f.2);
+        for (path, size, _) in &folders {
+            if total <= cap {
+                break;
+            }
+            let used = in_use.iter().any(|r| &r.dir == path);
+            if !used && std::fs::remove_dir_all(path).is_ok() {
+                total = total.saturating_sub(*size);
+            }
+        }
+        // Still over: segments far behind or far ahead of the viewers go.
+        for r in &in_use {
+            if total <= cap {
+                break;
+            }
+            let ahead = r.spec().ahead;
+            total = total.saturating_sub(r.prune(20, ahead * 2));
+        }
+        total
     }
 
     pub fn sessions(&self) -> Vec<SessionInfo> {
@@ -448,6 +740,10 @@ impl Streaming {
                 media_file_id: s.media_file_id,
                 method: s.decision.method,
                 reasons: s.decision.reasons.clone(),
+                hardware: s.video.as_ref().and_then(|v| match v.spec().map {
+                    Map::Video { op: VideoOp::Encode(e), .. } => Some(e.hardware.name().to_string()),
+                    _ => None,
+                }),
                 position: *s.position.lock().unwrap_or_else(|p| p.into_inner()),
                 duration: s.duration,
                 seconds: s.created.elapsed().as_secs(),
@@ -524,4 +820,12 @@ impl Streaming {
             .map_err(ar_db::DbError::from)?;
         Ok(rows)
     }
+}
+
+fn folder_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| folder_size(&e.path())).sum()
 }

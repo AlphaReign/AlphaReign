@@ -1,0 +1,635 @@
+//! The one place that turns a job into ffmpeg arguments. A play session and a convert job both
+//! describe what they want in these terms (what to copy, what to encode and how, where it goes),
+//! and nothing outside this module writes an ffmpeg flag. A Rust engine later takes the same
+//! description.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::facts::Stream;
+
+/// Where frames are decoded, filtered and encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Hardware {
+    /// The processor.
+    None,
+    VideoToolbox,
+    Qsv,
+    Vaapi,
+    Nvenc,
+}
+
+impl Hardware {
+    pub fn from_name(name: &str) -> Hardware {
+        match name {
+            "videotoolbox" => Hardware::VideoToolbox,
+            "qsv" => Hardware::Qsv,
+            "vaapi" => Hardware::Vaapi,
+            "nvenc" => Hardware::Nvenc,
+            _ => Hardware::None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Hardware::None => "none",
+            Hardware::VideoToolbox => "videotoolbox",
+            Hardware::Qsv => "qsv",
+            Hardware::Vaapi => "vaapi",
+            Hardware::Nvenc => "nvenc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
+        }
+    }
+
+    /// The ffmpeg encoder for this codec on this hardware.
+    pub fn encoder(self, hw: Hardware) -> &'static str {
+        match (self, hw) {
+            (VideoCodec::H264, Hardware::None) => "libx264",
+            (VideoCodec::Hevc, Hardware::None) => "libx265",
+            (VideoCodec::Av1, Hardware::None) => "libsvtav1",
+            (VideoCodec::H264, Hardware::VideoToolbox) => "h264_videotoolbox",
+            (VideoCodec::Hevc, Hardware::VideoToolbox) => "hevc_videotoolbox",
+            (VideoCodec::Av1, Hardware::VideoToolbox) => "libsvtav1",
+            (VideoCodec::H264, Hardware::Qsv) => "h264_qsv",
+            (VideoCodec::Hevc, Hardware::Qsv) => "hevc_qsv",
+            (VideoCodec::Av1, Hardware::Qsv) => "av1_qsv",
+            (VideoCodec::H264, Hardware::Vaapi) => "h264_vaapi",
+            (VideoCodec::Hevc, Hardware::Vaapi) => "hevc_vaapi",
+            (VideoCodec::Av1, Hardware::Vaapi) => "av1_vaapi",
+            (VideoCodec::H264, Hardware::Nvenc) => "h264_nvenc",
+            (VideoCodec::Hevc, Hardware::Nvenc) => "hevc_nvenc",
+            (VideoCodec::Av1, Hardware::Nvenc) => "av1_nvenc",
+        }
+    }
+}
+
+/// How HDR is turned into SDR, best first. Chosen from what the ffmpeg build has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ToneMap {
+    /// On the GPU of the hardware path (scale_vt, vpp_qsv, tonemap_vaapi, tonemap_cuda).
+    Hardware,
+    /// jellyfin-ffmpeg's fast software filter.
+    Tonemapx,
+    /// zimg: correct, slower.
+    Zscale,
+    /// Without zimg: an approximation, better than the pale picture of no tone mapping.
+    Basic,
+}
+
+/// A subtitle drawn into the picture.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Burn {
+    /// A text subtitle (SRT, ASS): drawn by libass. `nth` counts subtitle streams from 0.
+    Text { nth: u32 },
+    /// A picture subtitle (PGS, VobSub): laid over the picture. `index` is the stream index.
+    Image { index: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoEncode {
+    pub codec: VideoCodec,
+    pub hardware: Hardware,
+    /// Never larger than the source; the aspect ratio is kept.
+    pub max_height: Option<u32>,
+    /// Bits per second (capped, for streaming).
+    pub bitrate: Option<u64>,
+    /// Constant quality instead of a bitrate (for files): x264 CRF scale.
+    pub quality: Option<u32>,
+    pub tone_map: Option<ToneMap>,
+    /// 10-bit output (HEVC, AV1); else 8-bit.
+    pub ten_bit: bool,
+    /// Keyframes at these source times (the segment grid), as well as wherever the encoder likes.
+    pub keyframes_at: Vec<f64>,
+    pub burn: Option<Burn>,
+    /// Slower and smaller (files) instead of fast (streams).
+    pub slow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoOp {
+    Copy,
+    Encode(Box<VideoEncode>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AudioOp {
+    Copy,
+    Encode { codec: String, channels: u32, bitrate: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Map {
+    Video {
+        index: u32,
+        op: VideoOp,
+        source: Box<Stream>,
+    },
+    Audio {
+        index: u32,
+        op: AudioOp,
+    },
+    /// Copy a subtitle stream (files only); `mov_text` turns text into MP4's own format.
+    Subtitle {
+        index: u32,
+        mov_text: bool,
+    },
+    /// Font attachments of an MKV (files only), so ASS keeps its look.
+    Attachments,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Output {
+    /// Fragmented MP4 on stdout for a stream: source timestamps moved `offset` seconds forward.
+    Stream { offset: f64 },
+    /// A file (convert job).
+    File { path: PathBuf, container: Container },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    Mkv,
+    Mp4,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    pub input: PathBuf,
+    /// Start reading here (seconds of the source).
+    pub start: Option<f64>,
+    pub maps: Vec<Map>,
+    pub output: Output,
+}
+
+fn quote_filter_path(path: &Path) -> String {
+    // Inside a filter argument: escape the characters the filter parser treats specially.
+    let raw = path.to_string_lossy();
+    let mut out = String::new();
+    for c in raw.chars() {
+        if matches!(c, '\\' | ':' | '\'' | ',' | '[' | ']' | ';') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The software filter chain that turns HDR into SDR BT.709.
+fn software_tone_map(how: ToneMap) -> &'static str {
+    match how {
+        ToneMap::Tonemapx => "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p",
+        ToneMap::Zscale => {
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        }
+        // No zimg: tone curve on the coded values, then the colour space. Not exact.
+        ToneMap::Basic | ToneMap::Hardware => {
+            "format=gbrpf32le,tonemap=tonemap=hable:desat=0,colorspace=all=bt709:iall=bt2020:itrc=bt2020-10:format=yuv420p"
+        }
+    }
+}
+
+/// Arguments for one ffmpeg run (without the program name).
+pub fn args(job: &Job) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
+    let stream = matches!(job.output, Output::Stream { .. });
+    let video = job.maps.iter().find_map(|m| match m {
+        Map::Video { index, op, source } => Some((*index, op, source)),
+        _ => None,
+    });
+    let encode = video.and_then(|(_, op, _)| match op {
+        VideoOp::Encode(e) => Some(e.as_ref()),
+        VideoOp::Copy => None,
+    });
+    // A burned-in subtitle needs the frames in memory: the hardware then only encodes.
+    let hw_frames = encode.is_some_and(|e| e.hardware != Hardware::None && e.burn.is_none());
+
+    // Input options.
+    if let Some(e) = encode {
+        match (e.hardware, hw_frames) {
+            (Hardware::VideoToolbox, true) => {
+                a.extend(["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"].map(String::from))
+            }
+            (Hardware::Qsv, _) => {
+                a.extend(["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"].map(String::from));
+                if hw_frames {
+                    a.extend(["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"].map(String::from));
+                }
+            }
+            (Hardware::Vaapi, _) => {
+                a.extend(
+                    ["-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-filter_hw_device", "va"].map(String::from),
+                );
+                if hw_frames {
+                    a.extend(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"].map(String::from));
+                }
+            }
+            (Hardware::Nvenc, true) => {
+                a.extend(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"].map(String::from))
+            }
+            _ => {}
+        }
+    }
+    if stream {
+        a.push("-copyts".into());
+    }
+    if let Some(start) = job.start.filter(|s| *s > 0.0) {
+        a.extend(["-ss".into(), format!("{start:.6}")]);
+    }
+    a.extend(["-i".into(), job.input.to_string_lossy().into_owned()]);
+
+    let mut audio_out = 0usize;
+    let mut subtitle_out = 0usize;
+    for map in &job.maps {
+        match map {
+            Map::Video { index, op: VideoOp::Copy, .. } => {
+                a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
+            }
+            Map::Video { index, op: VideoOp::Encode(e), source } => video_encode(&mut a, *index, e, source, hw_frames),
+            Map::Audio { index, op } => {
+                a.extend(["-map".into(), format!("0:{index}")]);
+                match op {
+                    AudioOp::Copy => a.extend([format!("-c:a:{audio_out}"), "copy".into()]),
+                    AudioOp::Encode { codec, channels, bitrate } => a.extend([
+                        format!("-c:a:{audio_out}"),
+                        codec.clone(),
+                        format!("-ac:a:{audio_out}"),
+                        channels.to_string(),
+                        format!("-b:a:{audio_out}"),
+                        format!("{bitrate}k"),
+                    ]),
+                }
+                audio_out += 1;
+            }
+            Map::Subtitle { index, mov_text } => {
+                a.extend(["-map".into(), format!("0:{index}")]);
+                a.extend([format!("-c:s:{subtitle_out}"), if *mov_text { "mov_text".into() } else { "copy".into() }]);
+                subtitle_out += 1;
+            }
+            Map::Attachments => a.extend(["-map".into(), "0:t?".into(), "-c:t".into(), "copy".into()]),
+        }
+    }
+
+    match &job.output {
+        Output::Stream { offset } => {
+            let flags = if video.is_some() {
+                "+frag_keyframe+empty_moov+default_base_moof+frag_discont+dash+delay_moov+skip_sidx"
+            } else {
+                "+empty_moov+default_base_moof+frag_discont+dash+delay_moov+skip_sidx"
+            };
+            a.extend(["-movflags".into(), flags.into()]);
+            if video.is_none() {
+                // Sound in quarter-second fragments; it is grouped into segments by time.
+                a.extend(["-frag_duration".into(), "250000".into()]);
+                a.extend(["-use_editlist".into(), "0".into()]);
+            }
+            // Video keeps its edit list: the first frame shows after its decode time (B-frames),
+            // and without it the player sees a hole at the start.
+            a.extend(["-output_ts_offset".into(), format!("{offset}")]);
+            a.extend(["-avoid_negative_ts", "disabled", "-f", "mp4", "pipe:1"].map(String::from));
+        }
+        Output::File { path, container } => {
+            match container {
+                Container::Mp4 => a.extend(["-movflags".into(), "+faststart".into(), "-f".into(), "mp4".into()]),
+                Container::Mkv => a.extend(["-f".into(), "matroska".into()]),
+            }
+            a.extend(["-y".into(), path.to_string_lossy().into_owned()]);
+        }
+    }
+    a
+}
+
+fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Stream, hw_frames: bool) {
+    let height = e.max_height.filter(|h| source.height.is_some_and(|s| s > *h));
+    let mut chain: Vec<String> = Vec::new();
+    let hdr_out = e.tone_map.is_none() && source.hdr.is_some();
+    if hw_frames {
+        match e.hardware {
+            Hardware::VideoToolbox => {
+                let mut f = String::from("scale_vt");
+                let mut parts = Vec::new();
+                if let Some(h) = height {
+                    parts.push(format!("w=-2:h={h}"));
+                }
+                if e.tone_map.is_some() {
+                    parts.push("color_matrix=bt709:color_primaries=bt709:color_transfer=bt709".into());
+                }
+                if !parts.is_empty() {
+                    f.push('=');
+                    f.push_str(&parts.join(":"));
+                    chain.push(f);
+                }
+            }
+            Hardware::Qsv => {
+                let mut parts = vec![format!("format={}", if e.ten_bit { "p010" } else { "nv12" })];
+                if let Some(h) = height {
+                    parts.push(format!("w=-1:h={h}"));
+                }
+                if e.tone_map.is_some() {
+                    parts.push("tonemap=1".into());
+                }
+                chain.push(format!("vpp_qsv={}", parts.join(":")));
+            }
+            Hardware::Vaapi => {
+                if e.tone_map.is_some() {
+                    chain.push("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709".into());
+                }
+                let scale = height.map(|h| format!("w=-2:h={h}:")).unwrap_or_default();
+                chain.push(format!("scale_vaapi={scale}format={}", if e.ten_bit { "p010" } else { "nv12" }));
+            }
+            Hardware::Nvenc => {
+                if e.tone_map.is_some() {
+                    chain.push("tonemap_cuda=format=yuv420p:t=bt709:m=bt709:p=bt709".into());
+                }
+                if let Some(h) = height {
+                    chain.push(format!("scale_cuda=w=-2:h={h}"));
+                }
+            }
+            Hardware::None => {}
+        }
+    } else {
+        if let Some(h) = height {
+            chain.push(format!("scale=w=-2:h={h}"));
+        }
+        if let Some(how) = e.tone_map {
+            chain.push(software_tone_map(how).into());
+        }
+        if let Some(Burn::Text { nth }) = &e.burn {
+            // Filled in below: the subtitles filter needs the input path.
+            chain.push(format!("@subtitles:{nth}"));
+        }
+        let pix = if e.ten_bit && e.codec != VideoCodec::H264 { "yuv420p10le" } else { "yuv420p" };
+        match e.hardware {
+            Hardware::Vaapi => chain.push("format=nv12,hwupload".into()),
+            Hardware::Qsv => chain.push("format=nv12,hwupload=extra_hw_frames=64".into()),
+            _ => chain.push(format!("format={pix}")),
+        }
+    }
+    let input_path = a.iter().position(|x| x == "-i").and_then(|i| a.get(i + 1)).cloned().unwrap_or_default();
+    let chain: Vec<String> = chain
+        .into_iter()
+        .map(|f| match f.strip_prefix("@subtitles:") {
+            Some(nth) => format!("subtitles=filename={}:si={nth}", quote_filter_path(Path::new(&input_path))),
+            None => f,
+        })
+        .collect();
+    match &e.burn {
+        Some(Burn::Image { index: sub }) => {
+            let rest = if chain.is_empty() { String::new() } else { format!(",{}", chain.join(",")) };
+            a.extend(["-filter_complex".into(), format!("[0:{index}][0:{sub}]overlay=eof_action=pass{rest}[v]")]);
+            a.extend(["-map".into(), "[v]".into()]);
+        }
+        _ => {
+            a.extend(["-map".into(), format!("0:{index}")]);
+            if !chain.is_empty() {
+                a.extend(["-vf".into(), chain.join(",")]);
+            }
+        }
+    }
+    a.extend(["-c:v".into(), e.codec.encoder(e.hardware).into()]);
+    match (e.codec, e.hardware) {
+        (VideoCodec::H264, Hardware::None) => {
+            a.extend(["-preset".into(), if e.slow { "medium".into() } else { "veryfast".into() }]);
+            a.extend(["-profile:v".into(), "high".into(), "-sc_threshold".into(), "0".into()]);
+        }
+        (VideoCodec::Hevc, Hardware::None) => {
+            a.extend(["-preset".into(), if e.slow { "medium".into() } else { "veryfast".into() }]);
+            a.extend(["-x265-params".into(), "log-level=error:scenecut=0".into(), "-tag:v".into(), "hvc1".into()]);
+        }
+        (VideoCodec::Av1, Hardware::None) => {
+            a.extend(["-preset".into(), if e.slow { "6".into() } else { "10".into() }])
+        }
+        (codec, Hardware::VideoToolbox) => {
+            if codec == VideoCodec::H264 {
+                a.extend(["-profile:v".into(), "high".into()]);
+            } else {
+                a.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            if !e.slow {
+                a.extend(["-realtime".into(), "1".into()]);
+            }
+        }
+        (_, Hardware::Qsv) => a.extend([
+            "-preset".into(),
+            if e.slow { "slow".into() } else { "veryfast".into() },
+            "-forced_idr".into(),
+            "1".into(),
+        ]),
+        (_, Hardware::Nvenc) => a.extend([
+            "-preset".into(),
+            if e.slow { "p5".into() } else { "p1".into() },
+            "-forced-idr".into(),
+            "1".into(),
+        ]),
+        (_, Hardware::Vaapi) => {}
+    }
+    if e.codec == VideoCodec::Hevc && e.hardware != Hardware::None && e.hardware != Hardware::VideoToolbox {
+        a.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    match (e.bitrate, e.quality) {
+        (Some(b), _) => a.extend([
+            "-b:v".into(),
+            b.to_string(),
+            "-maxrate".into(),
+            b.to_string(),
+            "-bufsize".into(),
+            (b * 2).to_string(),
+        ]),
+        (None, Some(q)) => match e.hardware {
+            Hardware::None => a.extend(["-crf".into(), q.to_string()]),
+            Hardware::Qsv => a.extend(["-global_quality".into(), q.to_string()]),
+            Hardware::Nvenc => a.extend(["-cq".into(), q.to_string()]),
+            Hardware::Vaapi => a.extend(["-qp".into(), q.to_string()]),
+            Hardware::VideoToolbox => a.extend(["-q:v".into(), (100 - q.min(50) * 2).to_string()]),
+        },
+        (None, None) => {}
+    }
+    if !e.keyframes_at.is_empty() {
+        let times: Vec<String> = e.keyframes_at.iter().map(|t| format!("{t:.3}")).collect();
+        a.extend(["-force_key_frames".into(), times.join(",")]);
+        // Long gaps between the forced ones; the encoder adds no keyframes of its own.
+        a.extend(["-g".into(), "600".into()]);
+    }
+    if hdr_out {
+        // HDR kept (10-bit HEVC or AV1): pass the colour description on.
+        for (flag, value) in [
+            ("-color_primaries", source.color_primaries.as_deref()),
+            ("-color_trc", source.color_transfer.as_deref()),
+            ("-colorspace", source.color_space.as_deref()),
+        ] {
+            if let Some(v) = value {
+                a.extend([flag.into(), v.into()]);
+            }
+        }
+    } else if e.tone_map.is_some() {
+        a.extend(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"].map(String::from));
+    }
+}
+
+/// The format a subtitle is extracted to for a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleFormat {
+    /// Text for any player. Carries the HLS time map, so cues line up with the shifted stream.
+    WebVtt,
+    /// Styled ASS, for players that draw it.
+    Ass,
+    /// Blu-ray pictures (PGS), for players that draw them.
+    Sup,
+}
+
+impl SubtitleFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            SubtitleFormat::WebVtt => "vtt",
+            SubtitleFormat::Ass => "ass",
+            SubtitleFormat::Sup => "sup",
+        }
+    }
+}
+
+/// Arguments that extract one subtitle stream of the whole file into `out`.
+pub fn subtitle_args(input: &Path, index: u32, format: SubtitleFormat, out: &Path) -> Vec<String> {
+    let (codec, muxer) = match format {
+        SubtitleFormat::WebVtt => ("webvtt", "webvtt"),
+        SubtitleFormat::Ass => ("ass", "ass"),
+        SubtitleFormat::Sup => ("copy", "sup"),
+    };
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-i"].map(String::from).to_vec();
+    a.push(input.to_string_lossy().into_owned());
+    a.extend([
+        "-map".into(),
+        format!("0:{index}"),
+        "-c:s".into(),
+        codec.into(),
+        "-f".into(),
+        muxer.into(),
+        "-y".into(),
+    ]);
+    a.push(out.to_string_lossy().into_owned());
+    a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr_4k() -> Stream {
+        Stream {
+            index: 0,
+            kind: "video".into(),
+            codec: "hevc".into(),
+            width: Some(3840),
+            height: Some(2160),
+            bit_depth: Some(10),
+            hdr: Some("hdr10".into()),
+            color_transfer: Some("smpte2084".into()),
+            ..Default::default()
+        }
+    }
+
+    fn encode(hardware: Hardware, tone_map: Option<ToneMap>, burn: Option<Burn>) -> Job {
+        Job {
+            input: PathBuf::from("/m/a b.mkv"),
+            start: Some(13.013),
+            maps: vec![Map::Video {
+                index: 0,
+                op: VideoOp::Encode(Box::new(VideoEncode {
+                    codec: VideoCodec::H264,
+                    hardware,
+                    max_height: Some(1080),
+                    bitrate: Some(8_000_000),
+                    quality: None,
+                    tone_map,
+                    ten_bit: false,
+                    keyframes_at: vec![13.013, 16.5],
+                    burn,
+                    slow: false,
+                })),
+                source: Box::new(hdr_4k()),
+            }],
+            output: Output::Stream { offset: 10.0 },
+        }
+    }
+
+    fn joined(job: &Job) -> String {
+        args(job).join(" ")
+    }
+
+    #[test]
+    fn software_transcode_of_hdr_tone_maps_scales_and_forces_keyframes() {
+        let a = joined(&encode(Hardware::None, Some(ToneMap::Zscale), None));
+        assert!(a.contains("-copyts -ss 13.013000 -i /m/a b.mkv"), "{a}");
+        assert!(a.contains("-vf scale=w=-2:h=1080,zscale=t=linear"), "{a}");
+        assert!(a.contains("-c:v libx264 -preset veryfast"), "{a}");
+        assert!(a.contains("-force_key_frames 13.013,16.500"), "{a}");
+        assert!(a.contains("-color_trc bt709"), "{a}");
+        assert!(a.ends_with("-output_ts_offset 10 -avoid_negative_ts disabled -f mp4 pipe:1"), "{a}");
+    }
+
+    #[test]
+    fn each_hardware_path_keeps_frames_on_the_gpu() {
+        let vt = joined(&encode(Hardware::VideoToolbox, Some(ToneMap::Hardware), None));
+        assert!(vt.contains("-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld"), "{vt}");
+        assert!(vt.contains("scale_vt=w=-2:h=1080:color_matrix=bt709"), "{vt}");
+        let qsv = joined(&encode(Hardware::Qsv, Some(ToneMap::Hardware), None));
+        assert!(qsv.contains("-hwaccel qsv") && qsv.contains("vpp_qsv=format=nv12:w=-1:h=1080:tonemap=1"), "{qsv}");
+        assert!(qsv.contains("-c:v h264_qsv") && qsv.contains("-forced_idr 1"), "{qsv}");
+        let va = joined(&encode(Hardware::Vaapi, Some(ToneMap::Hardware), None));
+        assert!(va.contains("tonemap_vaapi=format=nv12") && va.contains("scale_vaapi=w=-2:h=1080:format=nv12"), "{va}");
+        let nv = joined(&encode(Hardware::Nvenc, None, None));
+        assert!(
+            nv.contains("-hwaccel cuda") && nv.contains("scale_cuda=w=-2:h=1080") && nv.contains("-forced-idr 1"),
+            "{nv}"
+        );
+    }
+
+    #[test]
+    fn a_burned_subtitle_filters_on_the_processor_and_uploads_for_the_encoder() {
+        let image = joined(&encode(Hardware::Vaapi, None, Some(Burn::Image { index: 3 })));
+        assert!(!image.contains("-hwaccel vaapi"), "{image}");
+        assert!(
+            image.contains("[0:0][0:3]overlay=eof_action=pass,scale=w=-2:h=1080,format=nv12,hwupload[v]"),
+            "{image}"
+        );
+        let text = joined(&encode(Hardware::None, None, Some(Burn::Text { nth: 1 })));
+        assert!(text.contains("subtitles=filename=/m/a b.mkv:si=1"), "{text}");
+    }
+
+    #[test]
+    fn a_file_job_keeps_fonts_and_converts_sound() {
+        let job = Job {
+            input: PathBuf::from("in.mkv"),
+            start: None,
+            maps: vec![
+                Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(hdr_4k()) },
+                Map::Audio { index: 1, op: AudioOp::Copy },
+                Map::Audio { index: 2, op: AudioOp::Encode { codec: "eac3".into(), channels: 6, bitrate: 1024 } },
+                Map::Subtitle { index: 3, mov_text: false },
+                Map::Attachments,
+            ],
+            output: Output::File { path: PathBuf::from("out.mkv"), container: Container::Mkv },
+        };
+        let a = joined(&job);
+        assert!(a.contains("-c:a:0 copy -map 0:2 -c:a:1 eac3 -ac:a:1 6 -b:a:1 1024k"), "{a}");
+        assert!(a.contains("-map 0:t? -c:t copy -f matroska -y out.mkv"), "{a}");
+        assert!(!a.contains("-copyts"), "{a}");
+    }
+}

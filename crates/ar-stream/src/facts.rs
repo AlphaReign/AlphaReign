@@ -60,6 +60,9 @@ pub struct Stream {
     pub channels: Option<u32>,
     pub channel_layout: Option<String>,
     pub sample_rate: Option<u32>,
+    /// Dolby Atmos (E-AC-3 JOC or TrueHD with objects), as ffmpeg names it in the profile.
+    #[serde(default)]
+    pub atmos: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -164,6 +167,7 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
             channels: s["channels"].as_u64().map(|c| c as u32),
             channel_layout: text(&s["channel_layout"]),
             sample_rate: int(&s["sample_rate"]).map(|r| r as u32),
+            atmos: s["codec_type"] == "audio" && s["profile"].as_str().is_some_and(|p| p.contains("Atmos")),
         });
     }
     for c in report["chapters"].as_array().into_iter().flatten() {
@@ -371,5 +375,86 @@ mod tests {
         });
         let video = from_ffprobe(&report).unwrap().video().cloned().unwrap();
         assert_eq!((video.hdr.as_deref(), video.dovi_profile, video.dovi_compat), (Some("dovi"), Some(8), Some(1)));
+    }
+}
+
+/// What a file's quality is, from its streams: for judging a file whose quality was never
+/// recorded (an upgrade decision, a season pack). Source (WEB, BluRay) cannot be read from the
+/// streams; the file name tells that, when it does.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Quality {
+    /// 2160, 1080, 720, 576, 480: the height class, also for cropped pictures (1920x800 is 1080).
+    pub resolution: u32,
+    pub width: u32,
+    pub height: u32,
+    pub video_codec: String,
+    pub bit_depth: u32,
+    pub hdr: Option<String>,
+    /// Bits per second of the whole file.
+    pub bit_rate: Option<u64>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub atmos: bool,
+}
+
+impl MediaFacts {
+    /// The quality of the file, or None when it has no picture.
+    pub fn quality(&self) -> Option<Quality> {
+        let v = self.video()?;
+        let (w, h) = (v.width.unwrap_or(0), v.height.unwrap_or(0));
+        // By width as much as by height: a scope film at 1920x800 is 1080p.
+        let resolution = match (w, h) {
+            (w, h) if w >= 3200 || h >= 1800 => 2160,
+            (w, h) if w >= 1600 || h >= 900 => 1080,
+            (w, h) if w >= 1100 || h >= 650 => 720,
+            (_, h) if h >= 560 => 576,
+            _ => 480,
+        };
+        let best_audio = self.audio().max_by_key(|a| (a.atmos, a.channels.unwrap_or(0)));
+        Some(Quality {
+            resolution,
+            width: w,
+            height: h,
+            video_codec: v.codec.clone(),
+            bit_depth: v.bit_depth.unwrap_or(8),
+            hdr: v.hdr.clone(),
+            bit_rate: self.bit_rate,
+            audio_codec: best_audio.map(|a| a.codec.clone()),
+            audio_channels: best_audio.and_then(|a| a.channels),
+            atmos: self.audio().any(|a| a.atmos),
+        })
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn a_scope_film_counts_as_1080p_and_atmos_is_seen() {
+        let facts = MediaFacts {
+            bit_rate: Some(9_000_000),
+            streams: vec![
+                Stream {
+                    kind: "video".into(),
+                    codec: "hevc".into(),
+                    width: Some(1920),
+                    height: Some(800),
+                    bit_depth: Some(10),
+                    ..Default::default()
+                },
+                Stream {
+                    kind: "audio".into(),
+                    codec: "eac3".into(),
+                    channels: Some(6),
+                    atmos: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let q = facts.quality().unwrap();
+        assert_eq!((q.resolution, q.bit_depth, q.atmos, q.audio_codec.as_deref()), (1080, 10, true, Some("eac3")));
     }
 }
