@@ -1036,6 +1036,11 @@ impl Indexers {
             ItemState::Wanted | ItemState::Unavailable => {}
             _ => return Ok(SearchOutcome::NotWanted),
         }
+        // A download of its own is on its way: nothing to search for, and the item must not be
+        // called unavailable meanwhile.
+        if self.has_download_on_its_way(item_id)? {
+            return Ok(SearchOutcome::NotWanted);
+        }
         // A season pack that is on its way for another episode brings this one too.
         if let Some(outcome) = self.join_running_pack(item_id)? {
             return Ok(outcome);
@@ -1743,7 +1748,25 @@ impl Indexers {
 
     /// Wait for a download of the same series that is under way and holds this episode: a
     /// season pack, or a release of several episodes. Nothing is searched for then.
+    /// Whether the item has a download on its way: one of its own that is not an upgrade, or the
+    /// season pack it waits for. No second automatic download is started for such an item,
+    /// whatever its state says: a wrong state once cost hundreds of gigabytes of downloads that
+    /// were thrown away.
+    pub fn has_download_on_its_way(&self, item_id: i64) -> IndexerResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND is_upgrade = 0
+                              AND state NOT IN ('imported', 'failed', 'cancelled'))
+                 OR EXISTS(SELECT 1 FROM item i JOIN download d ON d.id = i.pack_download_id
+                            WHERE i.id = ?1 AND d.state NOT IN ('imported', 'failed', 'cancelled'))",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
     fn join_running_pack(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
+        if self.has_download_on_its_way(item_id)? {
+            return Ok(Some(SearchOutcome::NotWanted));
+        }
         let episode: Option<(i64, i64, i64)> = self
             .db
             .read()?
@@ -1841,6 +1864,9 @@ impl Indexers {
 
         // The search took time, and the item may have got a download or a file meanwhile.
         // A second download would then have no use and nothing to run it.
+        if self.has_download_on_its_way(item_id)? {
+            return Ok(Some(SearchOutcome::NotWanted));
+        }
         match self.lifecycle.item_state(item_id)? {
             ItemState::Wanted => {}
             // An unavailable item is wanted again before it can start downloading.
@@ -2236,6 +2262,12 @@ impl Indexers {
     /// A download failed or was stopped: put its release on the blocklist as `blame` says, and
     /// move to the next best release, or search again when none is left.
     pub fn download_failed(&self, download_id: i64, reason: &str, blame: Blame) -> IndexerResult<()> {
+        // It is over, also when the downloader is still stopping it: the next release may start.
+        self.db.write().execute(
+            "UPDATE download SET state = 'cancelled', finished_at = coalesce(finished_at, ?2)
+              WHERE id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled')",
+            params![download_id, now()],
+        )?;
         let (item_id, release_id): (i64, Option<i64>) = self.db.read()?.query_row(
             "SELECT item_id, release_id FROM download WHERE id = ?1",
             [download_id],

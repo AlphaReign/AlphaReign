@@ -988,3 +988,56 @@ fn the_requests_on_a_title_are_removed_at_once() {
     assert_eq!(w.lifecycle.cancel_title_requests(boss, true, other).unwrap(), 0);
     assert_eq!(w.lifecycle.item_state(other_item).unwrap(), ItemState::NotOnDisk);
 }
+
+/// A download of an item, as a grab makes it.
+fn download_of(w: &World, item: i64, state: &str) -> i64 {
+    let conn = w.db.write();
+    conn.execute(
+        "INSERT INTO download (item_id, protocol, name, state, created_at) VALUES (?1, 'torrent', 'Made.Up.Show.S01E01', ?2, ?3)",
+        ar_db::rusqlite::params![item, state, ar_db::now()],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+#[test]
+fn the_sweep_never_makes_an_episode_that_is_downloading_wanted_again() {
+    let w = world(false);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "keep");
+    let (title, episodes) = w.series("Made Up Show", library, 3, "Returning Series");
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    // The first episode was grabbed: its download is on its way.
+    w.lifecycle.transition(episodes[0], ItemState::Downloading, None).unwrap();
+    download_of(&w, episodes[0], "queued");
+    let searches = w.queued("search_item");
+
+    // Two sweeps, as every five minutes.
+    w.lifecycle.sweep().unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert_eq!(w.lifecycle.item_state(episodes[0]).unwrap(), ItemState::Downloading);
+    assert_eq!(w.queued("search_item"), searches, "no new search for any episode");
+    let downloads: i64 =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT count(*) FROM download WHERE item_id = ?1", [episodes[0]], |r| r.get(0))
+            .unwrap();
+    assert_eq!(downloads, 1);
+}
+
+#[test]
+fn a_cancel_stops_every_download_of_the_item_whatever_its_state_says() {
+    let w = world(false);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "keep");
+    let (title, episodes) = w.series("Made Up Show", library, 3, "Returning Series");
+    let request = w.lifecycle.request_title(ana, false, title).unwrap();
+    // A search that found nothing new called the first episode unavailable while its download waited.
+    w.lifecycle.transition(episodes[0], ItemState::Unavailable, None).unwrap();
+    download_of(&w, episodes[0], "queued");
+    let cancels = w.queued("cancel_download");
+
+    w.lifecycle.cancel_request(ana, false, request.id).unwrap();
+    assert_eq!(w.queued("cancel_download"), cancels + 1, "its download is stopped");
+    assert_eq!(w.lifecycle.item_state(episodes[0]).unwrap(), ItemState::NotOnDisk);
+}

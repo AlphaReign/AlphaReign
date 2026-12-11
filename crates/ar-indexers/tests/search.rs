@@ -995,3 +995,35 @@ async fn the_blocklist_is_cleared_by_choice_by_kind_by_reason_or_all_at_once() {
     assert_eq!(w.indexers.clear_blocklist(&BlocklistChoice { all: true, ..Default::default() }).unwrap(), 2);
     assert!(left().is_empty());
 }
+
+#[tokio::test]
+async fn an_item_with_a_download_on_its_way_gets_no_second_one_whatever_its_state_says() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    assert!(matches!(w.indexers.search_item(w.item, 0).await.unwrap(), SearchOutcome::Grabbed { .. }));
+    let downloads = || -> i64 {
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT count(*) FROM download WHERE item_id = ?1", [w.item], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(downloads(), 1);
+
+    // A wrong state: the item says wanted while its download waits in the queue.
+    w.lifecycle.transition(w.item, ItemState::Wanted, None).unwrap();
+    assert!(matches!(w.indexers.grab_best(w.item).unwrap(), Some(SearchOutcome::NotWanted)));
+    assert!(matches!(w.indexers.search_item(w.item, 0).await.unwrap(), SearchOutcome::NotWanted));
+    assert_eq!(downloads(), 1, "no second download");
+    assert_ne!(
+        w.lifecycle.item_state(w.item).unwrap(),
+        ItemState::Unavailable,
+        "a search does not call it unavailable"
+    );
+
+    // Once that download is over, the next release may be taken.
+    let first: i64 = w.db.read().unwrap().query_row("SELECT max(id) FROM download", [], |r| r.get(0)).unwrap();
+    w.lifecycle.transition(w.item, ItemState::Downloading, None).unwrap();
+    w.indexers.download_failed(first, "the release is incomplete", ar_indexers::Blame::Release).unwrap();
+    assert_eq!(downloads(), 2);
+    assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
+}
