@@ -127,6 +127,9 @@ pub struct Usenet {
     /// The bytes each running download has, kept here every second for the page. The database
     /// gets them every `PROGRESS_WRITE_SECS` and when a download changes step.
     live: Arc<Mutex<HashMap<i64, u64>>>,
+    /// Downloads that went on from a run cut off by a stop of AlphaReign. A fault found after
+    /// such a download may be AlphaReign's and not the release's.
+    resumed: Arc<Mutex<std::collections::HashSet<i64>>>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
@@ -170,6 +173,7 @@ impl Usenet {
             cancels: Arc::default(),
             speeds: Arc::default(),
             live: Arc::default(),
+            resumed: Arc::default(),
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
@@ -541,6 +545,19 @@ impl Usenet {
     }
 
     /// Delete a download's folder. Only ever a folder directly under the downloads root.
+    /// Whether this download went on from a run that a stop of AlphaReign cut off.
+    pub fn was_resumed(&self, id: i64) -> bool {
+        self.resumed.lock().unwrap_or_else(|p| p.into_inner()).contains(&id)
+    }
+
+    /// Write what the download's folder holds to the log, so a failure can be read afterwards.
+    /// Called before the folder is removed.
+    pub fn log_folder(&self, id: i64, why: &str) {
+        if let Ok(Some(folder)) = self.folder_of(id) {
+            tracing::warn!(download = id, why, files = %post::folder_listing(&folder), "what the download folder held");
+        }
+    }
+
     pub fn remove_folder(&self, id: i64) {
         if let Ok(Some(folder)) = self.folder_of(id)
             && folder.parent() == Some(self.downloads_root().as_path())
@@ -619,6 +636,9 @@ impl Usenet {
                         | UsenetError::BadArticle(_)
                         | UsenetError::Invalid(_)
                 );
+                if matches!(error, UsenetError::Unpack(_)) {
+                    self.log_folder(id, &reason);
+                }
                 self.remove_folder(id);
                 self.set_state(id, "failed", Some(&reason))?;
                 Ok(Outcome::Failed { reason, lasting })
@@ -676,7 +696,10 @@ impl Usenet {
         crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
         let ticker = tokio::spawn(self.clone().report_progress(id, progress.clone()));
         // A folder with no usable note of an earlier run is emptied, so nothing old gets mixed in.
-        if !crate::fetch::can_resume(&main, &folder) {
+        if crate::fetch::can_resume(&main, &folder) {
+            self.resumed.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        } else {
+            self.resumed.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             let _ = std::fs::remove_dir_all(&folder);
             std::fs::create_dir_all(&folder)?;
         }

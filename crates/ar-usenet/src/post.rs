@@ -318,6 +318,43 @@ async fn unpack_once(folder: &Path, password: Option<&str>) -> Result<usize, Str
     Ok(sets.len())
 }
 
+/// The names and sizes of what `folder` holds, and one level down, for the log. At most 80 entries.
+pub fn folder_listing(folder: &Path) -> String {
+    let mut lines = Vec::new();
+    let mut add = |path: &Path, prefix: &str| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => lines.push(format!("{prefix}{name}/")),
+            Ok(meta) => lines.push(format!("{prefix}{name} ({} bytes)", meta.len())),
+            Err(_) => lines.push(format!("{prefix}{name} (unreadable)")),
+        }
+    };
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> =
+            std::fs::read_dir(dir).map(|e| e.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        all.sort();
+        all
+    };
+    for path in entries(folder) {
+        add(&path, "");
+        if path.is_dir() {
+            let dir = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            for inner in entries(&path) {
+                add(&inner, &format!("{dir}/"));
+            }
+        }
+    }
+    let total = lines.len();
+    if total == 0 {
+        return "nothing".into();
+    }
+    if total > 80 {
+        lines.truncate(80);
+        lines.push(format!("and {} more", total - 80));
+    }
+    lines.join(", ")
+}
+
 /// Remove par2 files once they are no longer needed.
 pub fn remove_par2(folder: &Path) {
     for path in files_in(folder) {
@@ -407,6 +444,21 @@ mod tests {
         assert!(taken.join("a.part010.rar").is_file());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(taken);
+    }
+
+    #[test]
+    fn the_folder_listing_names_files_and_one_level_down() {
+        let dir = folder_with(&["Made.Up.Film.nfo", "Made.Up.Film.part01.rar"]);
+        std::fs::create_dir_all(dir.join("BDMV/STREAM")).unwrap();
+        std::fs::write(dir.join("BDMV/index.bdmv"), b"abc").unwrap();
+        assert_eq!(
+            folder_listing(&dir),
+            "BDMV/, BDMV/STREAM/, BDMV/index.bdmv (3 bytes), Made.Up.Film.nfo (10 bytes), Made.Up.Film.part01.rar (11 bytes)"
+        );
+        let empty = folder_with(&[]);
+        assert_eq!(folder_listing(&empty), "nothing");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(empty);
     }
 
     #[test]

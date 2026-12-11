@@ -887,14 +887,23 @@ impl JobHandler for ImportDownload {
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
+                // Not proven yet: a Usenet download that went on after a restart can end with no
+                // video file through a fault of AlphaReign. Until the folder listing in the log
+                // shows whose fault it is, such a release is kept off for a while only.
+                let blame = if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
+                    ar_indexers::Blame::Moment
+                } else {
+                    ar_indexers::Blame::Release
+                };
                 if torrent {
                     self.torrents.remove(id).await;
                     self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 } else {
+                    self.usenet.log_folder(id, &reason);
                     self.usenet.remove_folder(id);
                     self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 }
-                self.indexers.download_failed(id, &reason, ar_indexers::Blame::Release).map_err(|e| e.to_string())?;
+                self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "unusable", "reason": reason}))
             }
             // Another release filled the item, or its request went: the download is let go, and
