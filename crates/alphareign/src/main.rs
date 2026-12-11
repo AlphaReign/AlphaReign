@@ -111,7 +111,9 @@ impl JobHandler for SearchItem {
     async fn run(&self, payload: Value) -> Result<Value, String> {
         let item_id = payload["itemId"].as_i64().ok_or("the job has no itemId")?;
         let attempt = payload["attempt"].as_u64().unwrap_or(0) as usize;
-        let outcome = self.0.search_item(item_id, attempt).await.map_err(|e| e.to_string())?;
+        // A person's "search now" goes ahead also while the item's grabs are paused.
+        let by_hand = payload["byHand"].as_bool().unwrap_or(false);
+        let outcome = self.0.search_item_with(item_id, attempt, by_hand).await.map_err(|e| e.to_string())?;
         serde_json::to_value(outcome).map_err(|e| e.to_string())
     }
 
@@ -907,15 +909,18 @@ impl JobHandler for ImportDownload {
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
-                // A release taken as a pack that holds no file of its episode was read wrong
-                // ("Title #05 S01" read as a whole season): not the release's fault.
+                // A season pack that holds no file of its episode is not a bad release: it is good
+                // for the season's other episodes. It is not blocked; the episode takes no pack again.
                 let misread_pack = reason.starts_with(ar_import::NO_FILE_FOR_EPISODE);
+                if misread_pack {
+                    self.indexers.refuse_packs_for_download(id).map_err(|e| e.to_string())?;
+                }
                 // Not proven yet: a Usenet download that went on after a restart can end with no
                 // video file through a fault of AlphaReign. Until the folder listing in the log
                 // shows whose fault it is, such a release is kept off for a while only.
-                let blame = if misread_pack
-                    || (!torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE)
-                {
+                let blame = if misread_pack {
+                    ar_indexers::Blame::NotTheRelease
+                } else if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
                     ar_indexers::Blame::Moment
                 } else {
                     ar_indexers::Blame::Release

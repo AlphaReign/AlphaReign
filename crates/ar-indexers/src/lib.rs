@@ -252,6 +252,11 @@ enum SeasonTurn {
     Skip,
 }
 
+/// How many failed downloads of one item within an hour pause its grabs.
+const FAILURES_BEFORE_PAUSE: i64 = 2;
+/// How long the grabs of such an item are paused.
+const GRAB_PAUSE_SECS: i64 = 6 * 3600;
+
 /// How long the search of a season by another episode is waited for before going on alone.
 const SEASON_SEARCH_WAIT_SECS: i64 = 600;
 /// A season is searched for as one pack at most this often.
@@ -317,6 +322,9 @@ struct Scoring<'a> {
     /// The item's season as one pack, when every episode of it has aired. A pack is then judged
     /// as the season, and taken before single episodes of the same quality.
     season: Option<decision::WantedSeason<'a>>,
+    /// Why no pack is taken for this item, when none is: a pack did not hold it before, or most
+    /// of its season is on disk already.
+    packs_refused: Option<&'static str>,
 }
 
 /// The languages a release may say it is in: those of the setting and the one the title was
@@ -1110,17 +1118,26 @@ impl Indexers {
 
     /// Search every usable indexer for an item, store what was found, and grab the best release.
     pub async fn search_item(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
-        match self.search_item_now(item_id, attempt).await {
+        self.search_item_with(item_id, attempt, false).await
+    }
+
+    /// The same; `by_hand` is a person's "search now", which goes ahead also while the item's
+    /// grabs are paused after failed downloads.
+    pub async fn search_item_with(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<SearchOutcome> {
+        match self.search_item_now(item_id, attempt, by_hand).await {
             // The title was removed while the search ran: there is nothing left to search for.
             Err(_) if self.lifecycle.item_state(item_id).is_err() => Ok(SearchOutcome::NotWanted),
             other => other,
         }
     }
 
-    async fn search_item_now(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+    async fn search_item_now(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<SearchOutcome> {
         match self.lifecycle.item_state(item_id)? {
             ItemState::Wanted | ItemState::Unavailable => {}
             _ => return Ok(SearchOutcome::NotWanted),
+        }
+        if !by_hand && let Some(until) = self.grabs_paused_until(item_id)? {
+            return self.hold_for_pause(item_id, until, attempt);
         }
         // A download of its own is on its way: nothing to search for, and the item must not be
         // called unavailable meanwhile.
@@ -1374,6 +1391,10 @@ impl Indexers {
                 runtime_minutes: item_runtime.or(title.runtime_minutes),
             }),
         };
+        let packs_refused = match &wanted {
+            Target::Episode(_) => self.packs_refused(item_id)?,
+            _ => None,
+        };
         let scoring = Scoring {
             formats: self.compiled_formats()?,
             scores: &profile.format_scores,
@@ -1400,23 +1421,26 @@ impl Indexers {
                 * 1_073_741_824,
             season_group: if library.same_group { self.season_group(item_id)? } else { None },
             indexers: &library.indexers,
+            packs_refused,
             season: match (&wanted, self.season_info(item_id)?) {
-                (Target::Episode(e), Some(info)) if info.fully_aired => Some(decision::WantedSeason {
-                    names: &names,
-                    year: title.year,
-                    qualities: &profile.qualities,
-                    season: info.season,
-                    episodes: info.episodes.len() as i64,
-                    series_episodes: info.series_episodes,
-                    seasons_wanted: info.seasons_wanted,
-                    runtime_minutes: e.runtime_minutes,
-                    max_episode_bytes: library
-                        .type_settings
-                        .max_gb
-                        .unwrap_or_else(|| self.catalog.settings().get_int("releases.max_episode_gb"))
-                        .max(0)
-                        * 1_073_741_824,
-                }),
+                (Target::Episode(e), Some(info)) if info.fully_aired && packs_refused.is_none() => {
+                    Some(decision::WantedSeason {
+                        names: &names,
+                        year: title.year,
+                        qualities: &profile.qualities,
+                        season: info.season,
+                        episodes: info.episodes.len() as i64,
+                        series_episodes: info.series_episodes,
+                        seasons_wanted: info.seasons_wanted,
+                        runtime_minutes: e.runtime_minutes,
+                        max_episode_bytes: library
+                            .type_settings
+                            .max_gb
+                            .unwrap_or_else(|| self.catalog.settings().get_int("releases.max_episode_gb"))
+                            .max(0)
+                            * 1_073_741_824,
+                    })
+                }
                 _ => None,
             },
         };
@@ -1893,6 +1917,7 @@ impl Indexers {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut whole_season = false;
+        let refused_pack = scoring.packs_refused.filter(|_| is_pack(&release.title));
         let mut verdict = match wanted {
             Target::Movie(movie) => decision::evaluate(&release.title, release.size_bytes, movie),
             // A pack of a season that has aired is judged as the season, per episode.
@@ -1914,7 +1939,11 @@ impl Indexers {
             Target::Album(album) => decision::evaluate_album(&release.title, release.size_bytes, album),
         };
         let music_quality = matches!(wanted, Target::Album(_)).then(|| decision::music_quality(&release.title));
-        if for_good > 0 {
+        if let Some(why) = refused_pack
+            && verdict.rejected.is_none()
+        {
+            verdict.rejected = Some(why.into());
+        } else if for_good > 0 {
             verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
         } else if let Some(until) = until {
             let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
@@ -2237,11 +2266,106 @@ impl Indexers {
         Ok(tied)
     }
 
+    /// Why no season pack is taken for this episode, or `None` when one may be. A pack is taken
+    /// when the season has no file yet (it is being started), or when at least three of its
+    /// episodes, or half of them, are wanted. One or two missing episodes of a season that is
+    /// otherwise on disk are searched for on their own: a pack would bring little else, and
+    /// packs often lack such an episode (a late one-off, or one the releases number apart).
+    /// After a pack did not hold the episode, none is taken for it again.
+    pub fn packs_refused(&self, item_id: i64) -> IndexerResult<Option<&'static str>> {
+        let refused: Option<i64> = self
+            .db
+            .read()?
+            .query_row("SELECT packs_refused_at FROM item WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if refused.is_some() {
+            return Ok(Some("A season pack did not hold this episode before; it is searched for on its own"));
+        }
+        let Some(info) = self.season_info(item_id)? else { return Ok(None) };
+        let (wanted, on_disk): (i64, i64) = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT state IN ('wanted', 'unavailable'), state IN ('on_disk', 'watched') FROM item WHERE id = ?1",
+            )?;
+            let mut counts = (0, 0);
+            for id in &info.episodes {
+                let (is_wanted, has_file): (bool, bool) = stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                counts.0 += i64::from(is_wanted);
+                counts.1 += i64::from(has_file);
+            }
+            counts
+        };
+        let episodes = info.episodes.len() as i64;
+        let pays = on_disk == 0 || wanted >= 3 || wanted * 2 >= episodes;
+        Ok((!pays).then_some("Most of its season is on disk: a season pack would bring little but this episode"))
+    }
+
+    /// A season pack was taken for this item and held no file for it: from now on it is searched
+    /// for as a single episode, and the packs already found for it are not taken.
+    pub fn refuse_packs(&self, item_id: i64) -> IndexerResult<()> {
+        self.db.write().execute("UPDATE item SET packs_refused_at = ?1 WHERE id = ?2", params![now(), item_id])?;
+        let found: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT id, title FROM release WHERE item_id = ?1 AND rejected_reason IS NULL")?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, _) in found.into_iter().filter(|(_, title)| is_pack(title)) {
+            self.db.write().execute(
+                "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
+                params!["A season pack did not hold this episode before; it is searched for on its own", id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The same for the item a download was for.
+    pub fn refuse_packs_for_download(&self, download_id: i64) -> IndexerResult<()> {
+        let item_id: i64 =
+            self.db.read()?.query_row("SELECT item_id FROM download WHERE id = ?1", [download_id], |r| r.get(0))?;
+        self.refuse_packs(item_id)
+    }
+
+    /// When an item may be grabbed for again after two of its downloads failed within an hour:
+    /// `Some(time)` while that wait runs. A loop of any cause then costs two downloads at most.
+    pub fn grabs_paused_until(&self, item_id: i64) -> IndexerResult<Option<i64>> {
+        let (count, last): (i64, Option<i64>) = self.db.read()?.query_row(
+            "SELECT count(*), max(finished_at) FROM download
+              WHERE item_id = ?1 AND state = 'failed' AND finished_at > ?2",
+            params![item_id, now() - 3600],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(last
+            .filter(|_| count >= FAILURES_BEFORE_PAUSE)
+            .map(|last| last + GRAB_PAUSE_SECS)
+            .filter(|until| *until > now()))
+    }
+
+    /// Hold an item whose grabs are paused: it is unavailable with the reason, and searched for
+    /// again when the pause ends.
+    fn hold_for_pause(&self, item_id: i64, until: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+        let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
+        let detail = format!(
+            "Two downloads failed within an hour; nothing is grabbed for it for {hours} {}. Search now goes ahead anyway.",
+            if hours == 1 { "hour" } else { "hours" }
+        );
+        tracing::warn!(item = item_id, until, "two downloads of an item failed within an hour; its grabs are paused");
+        if self.lifecycle.item_state(item_id)? == ItemState::Downloading {
+            self.lifecycle.transition(item_id, ItemState::Wanted, None)?;
+        }
+        if self.lifecycle.item_state(item_id)? == ItemState::Wanted {
+            self.lifecycle.transition(item_id, ItemState::Unavailable, Some(&detail))?;
+        }
+        self.jobs.enqueue_at(JOB_SEARCH_ITEM, json!({"itemId": item_id, "attempt": attempt}), 0, until)?;
+        Ok(SearchOutcome::NothingFound { found: 0, retry_in_secs: until - now() })
+    }
+
     /// Whether this search of an episode looks for its season as one pack. Only one search of a
     /// season does at a time, and a season is searched for so at most once a day.
     fn claim_season_search(&self, item_id: i64) -> IndexerResult<SeasonTurn> {
         let Some(info) = self.season_info(item_id)? else { return Ok(SeasonTurn::Skip) };
-        if !info.fully_aired {
+        if !info.fully_aired || self.packs_refused(item_id)?.is_some() {
             return Ok(SeasonTurn::Skip);
         }
         let at = now();
@@ -2842,6 +2966,10 @@ impl Indexers {
             ItemState::Wanted,
             Some("The last download failed; trying the next release."),
         )?;
+        if let Some(until) = self.grabs_paused_until(item_id)? {
+            self.hold_for_pause(item_id, until, 0)?;
+            return Ok(());
+        }
         if self.grab_best(item_id)?.is_none() {
             self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
         }

@@ -208,7 +208,7 @@ async fn search_now(State(state): State<AppState>, _admin: Admin, Path(id): Path
     state.lifecycle.item_state(id)?;
     let job = state
         .jobs
-        .enqueue(ar_lifecycle::JOB_SEARCH_ITEM, json!({"itemId": id}), 20)
+        .enqueue(ar_lifecycle::JOB_SEARCH_ITEM, json!({"itemId": id, "byHand": true}), 20)
         .map_err(crate::error::ApiError::from)?;
     Ok(Json(json!({"jobId": job})))
 }
