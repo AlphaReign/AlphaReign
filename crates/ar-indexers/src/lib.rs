@@ -2082,6 +2082,13 @@ impl Indexers {
             )?;
             tied += 1;
         }
+        tracing::info!(
+            download = download_id,
+            title = info.title_id,
+            tied,
+            release = release_title,
+            "episodes tied to the season pack"
+        );
         Ok(tied)
     }
 
@@ -2100,6 +2107,12 @@ impl Indexers {
             params![info.title_id, info.season, at, SEASON_SEARCH_EVERY_SECS],
         )?;
         if claimed == 1 {
+            tracing::info!(
+                title = info.title_id,
+                season = info.season,
+                item = item_id,
+                "searching the season as one pack"
+            );
             return Ok(SeasonTurn::Search(info));
         }
         let (searched_at, done_at): (i64, Option<i64>) = self.db.read()?.query_row(
