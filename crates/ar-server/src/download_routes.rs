@@ -129,6 +129,10 @@ async fn list_downloads(State(state): State<AppState>, _admin: Admin) -> ApiResu
     for download in &mut downloads {
         if download.protocol == "torrent" {
             download.speed = state.torrents.speed_of(download.id);
+            // The bytes of this second; the database has them only every few seconds.
+            if let Some(done) = state.torrents.progress_of(download.id) {
+                download.done_bytes = done.min(i64::MAX as u64) as i64;
+            }
         }
     }
     Ok(Json(json!({"downloads": downloads})))

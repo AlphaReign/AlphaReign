@@ -124,6 +124,9 @@ pub struct Usenet {
     http: reqwest::Client,
     cancels: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
     speeds: Arc<Mutex<HashMap<i64, u64>>>,
+    /// The bytes each running download has, kept here every second for the page. The database
+    /// gets them every `PROGRESS_WRITE_SECS` and when a download changes step.
+    live: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
@@ -166,6 +169,7 @@ impl Usenet {
             http,
             cancels: Arc::default(),
             speeds: Arc::default(),
+            live: Arc::default(),
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
@@ -393,6 +397,7 @@ impl Usenet {
              LIMIT ?1",
         )?;
         let speeds = self.speeds.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let live = self.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let rows = stmt
             .query_map([limit], |r| {
                 let id: i64 = r.get(0)?;
@@ -405,7 +410,8 @@ impl Usenet {
                     name: r.get(5)?,
                     state: r.get(6)?,
                     total_bytes: r.get(7)?,
-                    done_bytes: r.get(8)?,
+                    // A running download's bytes of this second, else the last written ones.
+                    done_bytes: live.get(&id).map_or(r.get(8)?, |done| (*done).min(i64::MAX as u64) as i64),
                     error: r.get(9)?,
                     created_at: r.get(10)?,
                     started_at: r.get(11)?,
@@ -584,6 +590,7 @@ impl Usenet {
         let result = self.run_inner(id, &name, url.as_deref(), cancel).await;
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
 
         match result {
             Ok(folder) => {
@@ -820,24 +827,40 @@ impl Usenet {
         let mut last = 0u64;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.tick().await;
+        let mut seconds = 0u64;
         loop {
             tick.tick().await;
+            seconds += 1;
             // The pause switch and the speed limit apply at once, also to a download under way.
             crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
             let done = progress.load(Ordering::Relaxed);
             let speed = done.saturating_sub(last);
             last = done;
             self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, speed);
-            let written = self.db.write().execute(
-                "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
-                params![done.min(i64::MAX as u64) as i64, id],
-            );
-            if written.is_err() {
-                break;
+            self.live.lock().unwrap_or_else(|p| p.into_inner()).insert(id, done);
+            // Once a second only in memory: written every second, on a disk busy with the
+            // downloads themselves, this one-line update held the database writer for seconds.
+            if progress_write_due(seconds) {
+                let written = self.db.write().execute(
+                    "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
+                    params![done.min(i64::MAX as u64) as i64, id],
+                );
+                if written.is_err() {
+                    break;
+                }
             }
             let _ = self.events.send(json!({"id": id, "doneBytes": done, "speed": speed}));
         }
     }
+}
+
+/// How often the bytes of a running download are written to the database. In between they are
+/// kept in memory, where the page reads them.
+pub const PROGRESS_WRITE_SECS: u64 = 20;
+
+/// Whether the progress of a running download is written to the database after `seconds`.
+pub fn progress_write_due(seconds: u64) -> bool {
+    seconds.is_multiple_of(PROGRESS_WRITE_SECS)
 }
 
 /// Whether `hour` is in the hours from `from` up to and with `to`. An end before the start runs through midnight.
@@ -863,5 +886,39 @@ mod hour_tests {
     fn slow_hours_can_run_through_the_night() {
         assert!(in_hours(19, 18, 23) && in_hours(23, 18, 23) && !in_hours(17, 18, 23));
         assert!(in_hours(23, 22, 6) && in_hours(3, 22, 6) && in_hours(6, 22, 6) && !in_hours(12, 22, 6));
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_is_written_now_and_then_and_shown_as_it_is() {
+        // Written once in twenty seconds, not every second.
+        let written = (1..=60).filter(|s| progress_write_due(*s)).count();
+        assert_eq!(written, 3);
+
+        let db = Db::open_temp().unwrap();
+        let data_dir = db.path().parent().unwrap().to_path_buf();
+        let settings = Settings::load(db.clone()).unwrap();
+        let usenet = Usenet::new(db.clone(), settings, &data_dir);
+        let id = {
+            let conn = db.write();
+            conn.execute_batch(
+                "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'movie', 'Made Up Film', 'made up film', 1);
+                 INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'downloading', 1);
+                 INSERT INTO download (item_id, protocol, name, state, total_bytes, done_bytes, created_at)
+                   VALUES (1, 'usenet', 'Made.Up.Film', 'downloading', 1000, 100, 1);",
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        assert_eq!(usenet.downloads(10).unwrap()[0].done_bytes, 100);
+        // The figure of this second, kept in memory, is what the page sees.
+        usenet.live.lock().unwrap().insert(id, 640);
+        assert_eq!(usenet.downloads(10).unwrap()[0].done_bytes, 640);
+        let stored: i64 = db.read().unwrap().query_row("SELECT done_bytes FROM download", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 100, "nothing was written for it");
     }
 }
