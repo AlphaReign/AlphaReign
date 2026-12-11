@@ -60,6 +60,16 @@ pub const PROGRESS_WRITE_SECS: u64 = 20;
 /// How long a failed start of the torrent downloader is remembered before it is tried again.
 const START_RETRY_SECS: i64 = 60;
 
+/// Told how many video files a download holds once that is known, before it is fetched: the
+/// download's id and the count. A "season pack" that holds one video is one episode.
+pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
+
+/// Whether a file name is a video, by its extension.
+pub fn is_video_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm", ".mpg"].iter().any(|ext| lower.ends_with(ext))
+}
+
 #[derive(Clone)]
 pub struct Torrents {
     db: Db,
@@ -78,6 +88,7 @@ pub struct Torrents {
     /// gets them every `PROGRESS_WRITE_SECS` and when the torrent is done.
     live: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
+    files_known: Option<FilesKnown>,
 }
 
 /// The announce addresses in the setting: one on each line; empty lines and lines that are
@@ -127,11 +138,18 @@ impl Torrents {
             cancels: Arc::default(),
             speeds: Arc::default(),
             live: Arc::default(),
+            files_known: None,
             events,
         }
     }
 
     /// Where torrents are downloaded when no media folder is given at start or set in the app.
+    /// Be told how many videos a download holds once its file list is known.
+    pub fn with_files_known(mut self, told: FilesKnown) -> Self {
+        self.files_known = Some(told);
+        self
+    }
+
     pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
         self.default_root = root;
         self
@@ -487,6 +505,19 @@ impl Torrents {
         self.db
             .write()
             .execute("UPDATE download SET info_hash = ?1 WHERE id = ?2", params![handle.info_hash().as_string(), id])?;
+        // The torrent's file list is known now: say how many videos of an episode's size it holds.
+        if let Some(told) = &self.files_known
+            && let Ok(videos) = handle.with_metadata(|meta| {
+                meta.file_infos
+                    .iter()
+                    .filter(|file| {
+                        file.len >= 15 * 1024 * 1024 && is_video_name(&file.relative_filename.to_string_lossy())
+                    })
+                    .count()
+            })
+        {
+            told(id, videos);
+        }
 
         // Room for the torrent and the reserve the admin asked for.
         let reserve = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;

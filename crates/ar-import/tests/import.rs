@@ -776,3 +776,168 @@ async fn an_anime_pack_is_matched_in_the_numbering_releases_use() {
     assert!(path(26).is_some() && path(27).is_some());
     assert_eq!(path(25), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_named_with_its_season_after_it_is_imported_as_that_episode() {
+    let name = "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)";
+    let w = world("Heat", name);
+    make_series(&w);
+    w.db.write().execute("UPDATE title SET name = 'Made Up Show' WHERE id = 1", []).unwrap();
+    w.db.write().execute("UPDATE item SET episode_number = 9 WHERE title_id = 1 AND episode_number = 5", []).unwrap();
+    w.db.write().execute("UPDATE item SET episode_number = 5, name = NULL WHERE id = 1", []).unwrap();
+    file(&w.folder.join(format!("{name}.mkv")), 40 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Made Up Show (2017)/Season 01/Made Up Show (2017) - S01E05 HDTV-1080p.mkv");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_holds_one_video_is_imported_as_its_episode() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    // One video, and its name says no episode.
+    file(&w.folder.join("Dark.S01.1080p.WEB.H264-GRP/video.mkv"), 40 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E01 - Secrets WEB-1080p.mkv");
+    // The other episodes got nothing from it.
+    assert_eq!([2, 3].map(|n| state_of(&w, n)), ["wanted", "not_on_disk"]);
+}
+
+/// A made-up file-facts reader: the picture size comes from the file's name ("w1280h720").
+fn reader_by_name() -> ar_import::facts::ReadFacts {
+    std::sync::Arc::new(|path: PathBuf| {
+        Box::pin(async move {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let size = name.split('w').nth(1)?.split('.').next()?.to_string();
+            let (width, height) = size.split_once('h')?;
+            Some(ar_import::facts::FileFacts {
+                width: width.parse().ok(),
+                height: height.parse().ok(),
+                ..Default::default()
+            })
+        })
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_unknown_quality_is_read_and_replaced_by_a_pack_only_when_that_is_better() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    let library = make_series(&w);
+    w.db.write()
+        .execute("UPDATE quality_profile SET qualities = '[\"Bluray-1080p\",\"WEB-1080p\",\"HDTV-1080p\",\"HDTV-720p\"]' WHERE id = 1", [])
+        .unwrap();
+    let season = w.data_dir.join("libraries/Shows/Dark (2017)/Season 01");
+    // Episodes 4 and 6 are on disk with no quality recorded; 7 cannot be read at all.
+    {
+        let conn = w.db.write();
+        for number in [6, 7] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at)
+                 VALUES (1, 'episode', 1, ?1, 'on_disk', ?2)",
+                params![number, now()],
+            )
+            .unwrap();
+        }
+        for (number, path, release) in [
+            (4, "Dark (2017)/Season 01/old e4 w1280h720.mkv", None),
+            (6, "Dark (2017)/Season 01/old e6 w1920h1080.mkv", Some("Dark.S01E06.1080p.BluRay.x264-OLD")),
+            (7, "Dark (2017)/Season 01/old e7.mkv", None),
+        ] {
+            conn.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
+                 SELECT id, ?1, ?2, 1, NULL, ?3, ?4 FROM item WHERE title_id = 1 AND episode_number = ?5",
+                params![library, path, release, now(), number],
+            )
+            .unwrap();
+        }
+    }
+    for old in ["old e4 w1280h720.mkv", "old e6 w1920h1080.mkv", "old e7.mkv"] {
+        file(&season.join(old), 40 * MB);
+    }
+    for number in 1..=7 {
+        file(&w.folder.join(format!("Dark.S01.1080p.WEB.H264-GRP/dark.s01e0{number}.1080p.web.h264-grp.mkv")), 40 * MB);
+    }
+    let importer = w.importer.clone().with_facts_reader(reader_by_name());
+    importer.import_download(w.download, &w.folder).await.unwrap();
+
+    let file_of = |number: i64| -> (Option<String>, String) {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT f.quality, f.path FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE i.title_id = 1 AND i.episode_number = ?1 AND f.deleted_at IS NULL",
+                [number],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    // 720p with no source said: HDTV-720p, below the pack's WEB-1080p, so replaced.
+    assert_eq!(file_of(4).0.as_deref(), Some("WEB-1080p"));
+    assert!(!season.join("old e4 w1280h720.mkv").exists());
+    // 1080p from a BluRay release: Bluray-1080p, better than the pack, so kept.
+    assert_eq!(file_of(6), (Some("Bluray-1080p".into()), "Dark (2017)/Season 01/old e6 w1920h1080.mkv".into()));
+    // Unreadable: no quality, left alone, and not read again.
+    assert_eq!(file_of(7), (None, "Dark (2017)/Season 01/old e7.mkv".into()));
+    let checked: Option<i64> =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT quality_checked_at FROM media_file WHERE path LIKE '%old e7.mkv'", [], |r| r.get(0))
+            .unwrap();
+    assert!(checked.is_some());
+    // An episode watched and deleted is not brought back by the pack (William, 2026-12-11).
+    assert_eq!(state_of(&w, 5), "deleted");
+    let deleted_files: i64 =
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM media_file f JOIN item i ON i.id = f.item_id
+              WHERE i.title_id = 1 AND i.episode_number = 5 AND f.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(deleted_files, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_named_after_a_later_season_goes_to_that_season() {
+    let w = world("Heat", "[Group] Made Up Show II S01 (BD 1080p)");
+    let library = w.catalog.create_library("Anime", "anime", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Made Up Show', year = 2015, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO title_alias (title_id, name) VALUES (1, 'Made Up Show II')", []).unwrap();
+        // The download is for season 2 episode 1; season 1 episodes 1 and 2 are wanted too.
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = 2, episode_number = 1, absolute_number = 3 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        for (season, episode, absolute) in [(2, 2, 4), (1, 1, 1), (1, 2, 2)] {
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, absolute_number, state, state_changed_at)
+                 VALUES (1, 'episode', ?1, ?2, ?3, 'wanted', ?4)",
+                params![season, episode, absolute, now()],
+            )
+            .unwrap();
+        }
+    }
+    for number in 1..=2 {
+        file(&w.folder.join(format!("[Group] Made Up Show II - 0{number} (BD 1080p).mkv")), 40 * MB);
+    }
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let state = |season: i64, episode: i64| -> String {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM item WHERE title_id = 1 AND season_number = ?1 AND episode_number = ?2",
+                [season, episode],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!([state(2, 1), state(2, 2), state(1, 1), state(1, 2)], ["on_disk", "on_disk", "wanted", "wanted"]);
+}

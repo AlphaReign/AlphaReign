@@ -252,6 +252,11 @@ enum SeasonTurn {
     Skip,
 }
 
+/// How many failed downloads of one item within an hour pause its grabs.
+const FAILURES_BEFORE_PAUSE: i64 = 2;
+/// How long the grabs of such an item are paused.
+const GRAB_PAUSE_SECS: i64 = 6 * 3600;
+
 /// How long the search of a season by another episode is waited for before going on alone.
 const SEASON_SEARCH_WAIT_SECS: i64 = 600;
 /// A season is searched for as one pack at most this often.
@@ -274,6 +279,25 @@ pub struct SeasonInfo {
     /// The season is numbered the way releases number it, not as TMDB does.
     pub release_numbering: bool,
 }
+
+/// A release as judged for an item, ready to be stored.
+struct JudgedRelease {
+    item_id: i64,
+    indexer_id: i64,
+    release: newznab::FoundRelease,
+    quality: Option<&'static str>,
+    group: Option<String>,
+    score: i64,
+    rejected: Option<String>,
+    format_score: i64,
+    formats: String,
+    protocol: &'static str,
+    preferred: String,
+}
+
+/// How many judged releases are stored in one write. Small, so a slow disk holds the writer,
+/// and the page behind it, for a short time only.
+const SAVE_BATCH: usize = 25;
 
 /// The custom formats and the scores the item's quality profile gives them.
 struct Scoring<'a> {
@@ -298,6 +322,9 @@ struct Scoring<'a> {
     /// The item's season as one pack, when every episode of it has aired. A pack is then judged
     /// as the season, and taken before single episodes of the same quality.
     season: Option<decision::WantedSeason<'a>>,
+    /// Why no pack is taken for this item, when none is: a pack did not hold it before, or most
+    /// of its season is on disk already.
+    packs_refused: Option<&'static str>,
 }
 
 /// The languages a release may say it is in: those of the setting and the one the title was
@@ -331,7 +358,17 @@ pub struct Indexers {
     definitions: Option<ar_cardigann::Store>,
     /// The releases of the feeds that were looked at already, so each is judged once.
     seen_in_feeds: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Each indexer's turn: one search at a time on it, whatever number of searches run.
+    turns: IndexerTurns,
 }
+
+/// One lane per indexer, holding when its last search started.
+type IndexerTurns = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>>>>,
+>;
+
+/// The least time between the start of two searches of the same indexer.
+const INDEXER_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The newest releases of each indexer, by indexer id.
 type Feeds = std::collections::HashMap<i64, Vec<newznab::FoundRelease>>;
@@ -446,6 +483,7 @@ impl Indexers {
             http: newznab::http_client(),
             definitions: None,
             seen_in_feeds: Default::default(),
+            turns: Default::default(),
         }
     }
 
@@ -1080,17 +1118,26 @@ impl Indexers {
 
     /// Search every usable indexer for an item, store what was found, and grab the best release.
     pub async fn search_item(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
-        match self.search_item_now(item_id, attempt).await {
+        self.search_item_with(item_id, attempt, false).await
+    }
+
+    /// The same; `by_hand` is a person's "search now", which goes ahead also while the item's
+    /// grabs are paused after failed downloads.
+    pub async fn search_item_with(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<SearchOutcome> {
+        match self.search_item_now(item_id, attempt, by_hand).await {
             // The title was removed while the search ran: there is nothing left to search for.
             Err(_) if self.lifecycle.item_state(item_id).is_err() => Ok(SearchOutcome::NotWanted),
             other => other,
         }
     }
 
-    async fn search_item_now(&self, item_id: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+    async fn search_item_now(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<SearchOutcome> {
         match self.lifecycle.item_state(item_id)? {
             ItemState::Wanted | ItemState::Unavailable => {}
             _ => return Ok(SearchOutcome::NotWanted),
+        }
+        if !by_hand && let Some(until) = self.grabs_paused_until(item_id)? {
+            return self.hold_for_pause(item_id, until, attempt);
         }
         // A download of its own is on its way: nothing to search for, and the item must not be
         // called unavailable meanwhile.
@@ -1313,7 +1360,8 @@ impl Indexers {
         let title = self.catalog.title(title_id)?;
         let album_name = item_name.unwrap_or_default();
         let library = self.catalog.library(library_id.ok_or(IndexerError::NotFound("The title's library"))?)?;
-        let profile = self.catalog.quality_profile(library.quality_profile_id)?;
+        // The title's own profile when it has one, else its library's.
+        let profile = self.catalog.effective_quality_profile(title_id)?;
         let mut names = vec![title.name.as_str()];
         names.extend(title.original_name.as_deref().filter(|n| *n != title.name));
         names.extend(title.aliases.iter().map(String::as_str));
@@ -1343,8 +1391,10 @@ impl Indexers {
                 runtime_minutes: item_runtime.or(title.runtime_minutes),
             }),
         };
-        let imdb = title.external_ids.get("imdb").map(String::as_str);
-        let tvdb = title.external_ids.get("tvdb").map(String::as_str);
+        let packs_refused = match &wanted {
+            Target::Episode(_) => self.packs_refused(item_id)?,
+            _ => None,
+        };
         let scoring = Scoring {
             formats: self.compiled_formats()?,
             scores: &profile.format_scores,
@@ -1371,29 +1421,33 @@ impl Indexers {
                 * 1_073_741_824,
             season_group: if library.same_group { self.season_group(item_id)? } else { None },
             indexers: &library.indexers,
+            packs_refused,
             season: match (&wanted, self.season_info(item_id)?) {
-                (Target::Episode(e), Some(info)) if info.fully_aired => Some(decision::WantedSeason {
-                    names: &names,
-                    year: title.year,
-                    qualities: &profile.qualities,
-                    season: info.season,
-                    episodes: info.episodes.len() as i64,
-                    series_episodes: info.series_episodes,
-                    seasons_wanted: info.seasons_wanted,
-                    runtime_minutes: e.runtime_minutes,
-                    max_episode_bytes: library
-                        .type_settings
-                        .max_gb
-                        .unwrap_or_else(|| self.catalog.settings().get_int("releases.max_episode_gb"))
-                        .max(0)
-                        * 1_073_741_824,
-                }),
+                (Target::Episode(e), Some(info)) if info.fully_aired && packs_refused.is_none() => {
+                    Some(decision::WantedSeason {
+                        names: &names,
+                        year: title.year,
+                        qualities: &profile.qualities,
+                        season: info.season,
+                        episodes: info.episodes.len() as i64,
+                        series_episodes: info.series_episodes,
+                        seasons_wanted: info.seasons_wanted,
+                        runtime_minutes: e.runtime_minutes,
+                        max_episode_bytes: library
+                            .type_settings
+                            .max_gb
+                            .unwrap_or_else(|| self.catalog.settings().get_int("releases.max_episode_gb"))
+                            .max(0)
+                            * 1_073_741_824,
+                    })
+                }
                 _ => None,
             },
         };
 
         let mut found = 0usize;
         let mut asked = 0usize;
+        let mut asks: Vec<(Indexer, i64)> = Vec::new();
         for indexer in self.list()? {
             if !indexer.enabled || indexer.disabled_until.is_some_and(|until| until > now()) {
                 continue;
@@ -1403,6 +1457,7 @@ impl Indexers {
                 continue;
             }
             if let Some(feeds) = feeds {
+                let mut judged = Vec::new();
                 for release in feeds.get(&indexer.id).into_iter().flatten() {
                     // Only a release that names the title is worth judging.
                     let release_name = loose(&release.title);
@@ -1412,9 +1467,10 @@ impl Indexers {
                         .any(|name| name.chars().count() >= 3 && release_name.contains(&name))
                     {
                         found += 1;
-                        self.store(item_id, &indexer, release, &wanted, &scoring)?;
+                        judged.push(self.judge(item_id, &indexer, release, &wanted, &scoring)?);
                     }
                 }
+                self.save_judged(&judged)?;
                 asked += 1;
                 continue;
             }
@@ -1441,174 +1497,238 @@ impl Indexers {
                 continue;
             }
             asked += 1;
-            let started = std::time::Instant::now();
-            // What the search really cost, when it is known: a site stops early once it has found something.
-            let mut calls_made = calls;
-            let result = if let Some(season) = pack_season {
-                self.search_season_on(&indexer, &names, &title, season, library.kind == "anime").await.map(
-                    |(list, made)| {
-                        calls_made = made;
-                        list
-                    },
-                )
-            } else if indexer.kind == "definition" {
-                self.search_site(&indexer, &wanted, &names, &title, library.kind == "anime").await.map(
-                    |(list, made)| {
-                        calls_made = made;
-                        list
-                    },
-                )
-            } else if indexer.kind == "nyaa" {
-                // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
-                let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
-                    Target::Movie(m) => (
-                        names
-                            .iter()
-                            .take(4)
-                            .map(|name| match m.year {
-                                Some(year) => format!("{name} {year}"),
-                                None => name.to_string(),
-                            })
-                            .collect(),
-                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
-                    ),
-                    Target::Episode(e) => (
-                        // The site finds whole words only, and "S01E05" is one word: an episode is
-                        // asked for in each way it is written, under the names that differ from each other.
-                        words_to_search(&names, 3)
-                            .into_iter()
-                            .flat_map(|name| {
-                                let mut ways = vec![format!("{name} S{:02}E{:02}", e.season, e.episode)];
-                                if let Some((season, episode)) = e.alt {
-                                    ways.push(format!("{name} S{season:02}E{episode:02}"));
-                                }
-                                if let Some(number) = e.absolute {
-                                    ways.push(format!("{name} {number:02}"));
-                                }
-                                ways
-                            })
-                            .collect(),
-                        if library.kind == "anime" { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
-                    ),
-                    Target::Album(a) => (vec![format!("{} {}", a.artist, a.album)], nyaa::Section::Audio),
-                };
-                let mut result = nyaa::search(&self.http, &indexer.url, &queries, section).await;
-                // Nothing for the exact episode: ask for the title alone, which brings its newest
-                // releases however they are numbered. Each is judged as any other.
-                if matches!(&result, Ok(list) if list.is_empty()) && matches!(wanted, Target::Episode(_)) {
-                    let wider: Vec<String> = words_to_search(&names, 2).into_iter().map(str::to_string).collect();
-                    result = nyaa::search(&self.http, &indexer.url, &wider, section).await;
+            asks.push((indexer, calls));
+        }
+        // The indexers are asked side by side. Each one answers one search at a time, with a
+        // pause after the one before, however many searches run.
+        let anime = library.kind == "anime";
+        let answers = futures_util::future::join_all(asks.into_iter().map(|(indexer, calls)| {
+            let (wanted, names, title) = (&wanted, &names, &title);
+            async move {
+                let turn = self.indexer_turn(indexer.id).await;
+                // Another search may have used the day's calls while this one waited its turn.
+                let fresh = self.get(indexer.id).ok();
+                if fresh.is_some_and(|fresh| fresh.daily_limit.is_some_and(|limit| fresh.calls_today + calls > limit)) {
+                    return (indexer, None);
                 }
-                result
-            } else {
-                match &wanted {
-                    Target::Movie(_) => {
-                        newznab::search_movie(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            MOVIE_CATEGORIES,
-                            imdb,
-                            &title.name,
-                            title.year,
-                        )
-                        .await
-                    }
-                    Target::Episode(e) => {
-                        let mut found = newznab::search_episode(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            TV_CATEGORIES,
-                            tvdb,
-                            &title.name,
-                            e.season,
-                            e.episode,
-                        )
-                        .await;
-                        // A show with an episode on most days is posted by its day: ask for that too.
-                        if let (Ok(list), Some(day)) =
-                            (&mut found, e.air_date.filter(|_| e.episode > 60 || e.season > 1900))
-                            && let Ok(more) = newznab::search_by_name(
-                                &self.http,
-                                &indexer.url,
-                                &indexer.api_key,
-                                TV_CATEGORIES,
-                                &format!("{} {}", title.name, day.replace('-', " ")),
-                            )
-                            .await
-                        {
-                            list.extend(more);
-                        }
-                        // Anime is posted under "Title - 30": ask by name and count as well.
-                        if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
-                            // The name in the catalogue and up to three other names that differ and
-                            // are in Latin letters: anime is mostly posted under its Japanese name
-                            // written that way, and a name in another script finds nothing.
-                            for name in words_to_search(&names, 4) {
-                                let query = format!("{name} {number:02}");
-                                if let Ok(more) = newznab::search_by_name(
-                                    &self.http,
-                                    &indexer.url,
-                                    &indexer.api_key,
-                                    ANIME_CATEGORIES,
-                                    &query,
-                                )
-                                .await
-                                {
-                                    list.extend(more);
-                                }
-                            }
-                        }
-                        // Nothing for the exact episode: ask for the title alone.
-                        if let Ok(list) = &mut found
-                            && list.is_empty()
-                            && let Ok(more) = newznab::search_by_name(
-                                &self.http,
-                                &indexer.url,
-                                &indexer.api_key,
-                                TV_CATEGORIES,
-                                &title.name,
-                            )
-                            .await
-                        {
-                            list.extend(more);
-                        }
-                        found
-                    }
-                    Target::Album(a) => {
-                        newznab::search_album(
-                            &self.http,
-                            &indexer.url,
-                            &indexer.api_key,
-                            MUSIC_CATEGORIES,
-                            a.artist,
-                            a.album,
-                        )
-                        .await
-                    }
+                let started = std::time::Instant::now();
+                let (result, calls_made) =
+                    self.ask_indexer(&indexer, wanted, names, title, anime, pack_season, calls).await;
+                // Noted before the turn ends, so the next search of this indexer sees the calls.
+                let noted = self.note_query(
+                    &indexer,
+                    calls_made,
+                    result.is_ok(),
+                    result.as_ref().map_or(0, Vec::len),
+                    started.elapsed().as_millis(),
+                );
+                drop(turn);
+                if let Err(error) = noted {
+                    tracing::warn!(indexer = %indexer.name, %error, "the search could not be noted");
                 }
+                (indexer, Some(result))
+            }
+        }))
+        .await;
+        for (indexer, result) in answers {
+            let Some(result) = result else {
+                tracing::debug!(indexer = %indexer.name, "the day's searches were used up meanwhile; the indexer is left out");
+                asked -= 1;
+                continue;
             };
-            self.note_query(
-                &indexer,
-                calls_made,
-                result.is_ok(),
-                result.as_ref().map_or(0, Vec::len),
-                started.elapsed().as_millis(),
-            )?;
             match result {
                 Ok(releases) => {
                     self.mark_success(&indexer)?;
                     found += releases.len();
-                    for release in releases {
-                        self.store(item_id, &indexer, &release, &wanted, &scoring)?;
-                    }
+                    let judged = releases
+                        .iter()
+                        .map(|release| self.judge(item_id, &indexer, release, &wanted, &scoring))
+                        .collect::<IndexerResult<Vec<_>>>()?;
+                    self.save_judged(&judged)?;
                 }
                 Err(error) => self.mark_failure(&indexer, &error)?,
             }
         }
 
         Ok((found, asked))
+    }
+
+    /// Ask one indexer for what is wanted, in each way it can be asked. Returns what it found and
+    /// how many calls that took: a site stops early once it has found something.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_indexer(
+        &self,
+        indexer: &Indexer,
+        wanted: &Target<'_>,
+        names: &[&str],
+        title: &ar_catalog::TitleDetail,
+        anime: bool,
+        pack_season: Option<i64>,
+        calls: i64,
+    ) -> (IndexerResult<Vec<newznab::FoundRelease>>, i64) {
+        let imdb = title.external_ids.get("imdb").map(String::as_str);
+        let tvdb = title.external_ids.get("tvdb").map(String::as_str);
+        let mut calls_made = calls;
+        let result = if let Some(season) = pack_season {
+            self.search_season_on(indexer, names, title, season, anime).await.map(|(list, made)| {
+                calls_made = made;
+                list
+            })
+        } else if indexer.kind == "definition" {
+            self.search_site(indexer, wanted, names, title, anime).await.map(|(list, made)| {
+                calls_made = made;
+                list
+            })
+        } else if indexer.kind == "nyaa" {
+            // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
+            let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
+                Target::Movie(m) => (
+                    names
+                        .iter()
+                        .take(4)
+                        .map(|name| match m.year {
+                            Some(year) => format!("{name} {year}"),
+                            None => name.to_string(),
+                        })
+                        .collect(),
+                    if anime { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                ),
+                Target::Episode(e) => (
+                    // The site finds whole words only, and "S01E05" is one word: an episode is
+                    // asked for in each way it is written, under the names that differ from each other.
+                    words_to_search(names, 3)
+                        .into_iter()
+                        .flat_map(|name| {
+                            let mut ways = vec![format!("{name} S{:02}E{:02}", e.season, e.episode)];
+                            if let Some((season, episode)) = e.alt {
+                                ways.push(format!("{name} S{season:02}E{episode:02}"));
+                            }
+                            if let Some(number) = e.absolute {
+                                ways.push(format!("{name} {number:02}"));
+                            }
+                            ways
+                        })
+                        .collect(),
+                    if anime { nyaa::Section::Anime } else { nyaa::Section::LiveAction },
+                ),
+                Target::Album(a) => (vec![format!("{} {}", a.artist, a.album)], nyaa::Section::Audio),
+            };
+            let mut result = nyaa::search(&self.http, &indexer.url, &queries, section).await;
+            // Nothing for the exact episode: ask for the title alone, which brings its newest
+            // releases however they are numbered. Each is judged as any other.
+            if matches!(&result, Ok(list) if list.is_empty()) && matches!(wanted, Target::Episode(_)) {
+                let wider: Vec<String> = words_to_search(names, 2).into_iter().map(str::to_string).collect();
+                result = nyaa::search(&self.http, &indexer.url, &wider, section).await;
+            }
+            result
+        } else {
+            match &wanted {
+                Target::Movie(_) => {
+                    newznab::search_movie(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        MOVIE_CATEGORIES,
+                        imdb,
+                        &title.name,
+                        title.year,
+                    )
+                    .await
+                }
+                Target::Episode(e) => {
+                    let mut found = newznab::search_episode(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        TV_CATEGORIES,
+                        tvdb,
+                        &title.name,
+                        e.season,
+                        e.episode,
+                    )
+                    .await;
+                    // A show with an episode on most days is posted by its day: ask for that too.
+                    if let (Ok(list), Some(day)) =
+                        (&mut found, e.air_date.filter(|_| e.episode > 60 || e.season > 1900))
+                        && let Ok(more) = newznab::search_by_name(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            TV_CATEGORIES,
+                            &format!("{} {}", title.name, day.replace('-', " ")),
+                        )
+                        .await
+                    {
+                        list.extend(more);
+                    }
+                    // Anime is posted under "Title - 30": ask by name and count as well.
+                    if let (Ok(list), Some(number)) = (&mut found, e.absolute) {
+                        // The name in the catalogue and up to three other names that differ and
+                        // are in Latin letters: anime is mostly posted under its Japanese name
+                        // written that way, and a name in another script finds nothing.
+                        for name in words_to_search(names, 4) {
+                            let query = format!("{name} {number:02}");
+                            if let Ok(more) = newznab::search_by_name(
+                                &self.http,
+                                &indexer.url,
+                                &indexer.api_key,
+                                ANIME_CATEGORIES,
+                                &query,
+                            )
+                            .await
+                            {
+                                list.extend(more);
+                            }
+                        }
+                    }
+                    // Nothing for the exact episode: ask for the title alone.
+                    if let Ok(list) = &mut found
+                        && list.is_empty()
+                        && let Ok(more) = newznab::search_by_name(
+                            &self.http,
+                            &indexer.url,
+                            &indexer.api_key,
+                            TV_CATEGORIES,
+                            &title.name,
+                        )
+                        .await
+                    {
+                        list.extend(more);
+                    }
+                    found
+                }
+                Target::Album(a) => {
+                    newznab::search_album(
+                        &self.http,
+                        &indexer.url,
+                        &indexer.api_key,
+                        MUSIC_CATEGORIES,
+                        a.artist,
+                        a.album,
+                    )
+                    .await
+                }
+            }
+        };
+        (result, calls_made)
+    }
+
+    /// Wait for this indexer's turn: one search at a time on each indexer, and at least
+    /// `INDEXER_PAUSE` after the one before. Hold the returned guard while asking it.
+    async fn indexer_turn(&self, indexer_id: i64) -> tokio::sync::OwnedMutexGuard<Option<std::time::Instant>> {
+        let lane = {
+            let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.entry(indexer_id).or_default().clone()
+        };
+        let mut guard = lane.lock_owned().await;
+        if let Some(last) = *guard {
+            let since = last.elapsed();
+            if since < INDEXER_PAUSE {
+                tokio::time::sleep(INDEXER_PAUSE - since).await;
+            }
+        }
+        *guard = Some(std::time::Instant::now());
+        guard
     }
 
     /// Ask one indexer for a whole season: by season number where it can, and by words. Returns
@@ -1779,14 +1899,16 @@ impl Indexers {
         Ok((found, made))
     }
 
-    fn store(
+    /// Judge a release for an item: what it is, whether it may be taken and how good it is.
+    /// Nothing is written: see [`Self::save_judged`].
+    fn judge(
         &self,
         item_id: i64,
         indexer: &Indexer,
         release: &newznab::FoundRelease,
         wanted: &Target,
         scoring: &Scoring,
-    ) -> IndexerResult<()> {
+    ) -> IndexerResult<JudgedRelease> {
         // (blocked for good, blocked until): only blocks that are in force count.
         let (for_good, until): (i64, Option<i64>) = self.db.read()?.query_row(
             "SELECT count(*) FILTER (WHERE until IS NULL), max(until) FILTER (WHERE until > ?2)
@@ -1795,6 +1917,7 @@ impl Indexers {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut whole_season = false;
+        let refused_pack = scoring.packs_refused.filter(|_| is_pack(&release.title));
         let mut verdict = match wanted {
             Target::Movie(movie) => decision::evaluate(&release.title, release.size_bytes, movie),
             // A pack of a season that has aired is judged as the season, per episode.
@@ -1816,7 +1939,11 @@ impl Indexers {
             Target::Album(album) => decision::evaluate_album(&release.title, release.size_bytes, album),
         };
         let music_quality = matches!(wanted, Target::Album(_)).then(|| decision::music_quality(&release.title));
-        if for_good > 0 {
+        if let Some(why) = refused_pack
+            && verdict.rejected.is_none()
+        {
+            verdict.rejected = Some(why.into());
+        } else if for_good > 0 {
             verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
         } else if let Some(until) = until {
             let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
@@ -1923,40 +2050,68 @@ impl Indexers {
         + if whole_season && verdict.rejected.is_none() { preferences::PACK_FIRST } else { 0 }
         // The last word between releases that are equal in everything else: the exact count.
         + release.seeders.unwrap_or(0).clamp(0, 500);
-        // A release seen before keeps its grabbed mark; its verdict is brought up to date.
-        self.db.write().execute(
-            "INSERT INTO release (item_id, indexer_id, protocol, title, guid, download_url, size_bytes, published_at,
-                                  quality, release_group, score, rejected_reason, found_at, format_score, formats, seeders,
-                                  preferred, info_url, freeleech)
-             VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)
-             ON CONFLICT(item_id, guid) DO UPDATE SET
-                 download_url = excluded.download_url, score = excluded.score, seeders = excluded.seeders,
-                 info_url = excluded.info_url, freeleech = excluded.freeleech,
-                 rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
-                 format_score = excluded.format_score, formats = excluded.formats,
-                 release_group = excluded.release_group, preferred = excluded.preferred",
-            params![
-                item_id,
-                indexer.id,
-                release.title,
-                release.guid,
-                release.download_url,
-                release.size_bytes,
-                release.published_at,
-                parsed.map(|p| p.quality).or(music_quality),
-                group,
-                score,
-                verdict.rejected,
-                now(),
-                format_score,
-                serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
-                protocol,
-                release.seeders,
-                serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
-                release.info_url,
-                release.freeleech
-            ],
-        )?;
+        Ok(JudgedRelease {
+            item_id,
+            indexer_id: indexer.id,
+            release: release.clone(),
+            quality: parsed.map(|p| p.quality).or(music_quality),
+            group,
+            score,
+            rejected: verdict.rejected,
+            format_score,
+            formats: serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
+            protocol,
+            preferred: serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
+        })
+    }
+
+    /// Store judged releases, a few in each write, so the writer is taken a few times for a
+    /// search and never for long. A release seen before keeps its grabbed mark; its verdict is
+    /// brought up to date.
+    fn save_judged(&self, judged: &[JudgedRelease]) -> IndexerResult<()> {
+        for batch in judged.chunks(SAVE_BATCH) {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO release (item_id, indexer_id, protocol, title, guid, download_url, size_bytes, published_at,
+                                          quality, release_group, score, rejected_reason, found_at, format_score, formats, seeders,
+                                          preferred, info_url, freeleech)
+                     VALUES (?1, ?2, ?15, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(item_id, guid) DO UPDATE SET
+                         download_url = excluded.download_url, score = excluded.score, seeders = excluded.seeders,
+                         info_url = excluded.info_url, freeleech = excluded.freeleech,
+                         rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
+                         format_score = excluded.format_score, formats = excluded.formats,
+                         release_group = excluded.release_group, preferred = excluded.preferred",
+                )?;
+                for one in batch {
+                    let release = &one.release;
+                    insert.execute(params![
+                        one.item_id,
+                        one.indexer_id,
+                        release.title,
+                        release.guid,
+                        release.download_url,
+                        release.size_bytes,
+                        release.published_at,
+                        one.quality,
+                        one.group,
+                        one.score,
+                        one.rejected,
+                        now(),
+                        one.format_score,
+                        one.formats,
+                        one.protocol,
+                        release.seeders,
+                        one.preferred,
+                        release.info_url,
+                        release.freeleech
+                    ])?;
+                }
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -2031,17 +2186,37 @@ impl Indexers {
     pub fn tie_pack(&self, download_id: i64, item_id: i64, release_title: &str) -> IndexerResult<usize> {
         let Some(info) = self.season_info(item_id)? else { return Ok(0) };
         let release_title = release_title.split('|').next().unwrap_or(release_title);
+        // A name of the series that stands for a later season ("Made Up Show II S01") is that season.
+        let title = self.catalog.title(info.title_id)?;
+        let mut names = vec![title.name.as_str()];
+        names.extend(title.original_name.as_deref());
+        names.extend(title.aliases.iter().map(String::as_str));
+        let series = ar_parser::parse_episode(release_title)
+            .map(|p| p.release.title)
+            .or_else(|| ar_parser::parse_anime(release_title).map(|p| p.title))
+            .unwrap_or_default();
+        let named = ar_parser::season_named(&series, &names).map(i64::from);
+        let in_season = |own: i64| match named {
+            Some(named) if own <= 1 => named,
+            _ => own,
+        };
         // What the pack holds, in the numbering releases use: (season, episode, count from the first).
         let holds: Box<dyn Fn(i64, i64, Option<i64>) -> bool> =
             if let Some((seasons, _)) = decision::pack_seasons(release_title) {
+                let seasons = match seasons {
+                    decision::PackSeasons::One(own) => decision::PackSeasons::One(in_season(own)),
+                    other => other,
+                };
                 Box::new(move |season, _, _| seasons.holds(season))
             } else if let Some(parsed) = ar_parser::parse_episode(release_title).filter(|p| p.episodes.len() > 1) {
+                let own = in_season(i64::from(parsed.season));
                 Box::new(move |season, episode, _| {
-                    season == i64::from(parsed.season) && parsed.episodes.iter().any(|e| i64::from(*e) == episode)
+                    season == own && parsed.episodes.iter().any(|e| i64::from(*e) == episode)
                 })
             } else if let Some(parsed) = ar_parser::parse_anime(release_title).filter(|p| p.episodes.len() > 1) {
-                Box::new(move |season, episode, absolute| match parsed.season {
-                    Some(own) => season == i64::from(own) && parsed.episodes.iter().any(|e| i64::from(*e) == episode),
+                let own = parsed.season.map(i64::from).map(in_season).or(named);
+                Box::new(move |season, episode, absolute| match own {
+                    Some(own) => season == own && parsed.episodes.iter().any(|e| i64::from(*e) == episode),
                     None => absolute.is_some_and(|n| parsed.episodes.iter().any(|e| i64::from(*e) == n)),
                 })
             } else {
@@ -2081,14 +2256,116 @@ impl Indexers {
             )?;
             tied += 1;
         }
+        tracing::info!(
+            download = download_id,
+            title = info.title_id,
+            tied,
+            release = release_title,
+            "episodes tied to the season pack"
+        );
         Ok(tied)
+    }
+
+    /// Why no season pack is taken for this episode, or `None` when one may be. A pack is taken
+    /// when the season has no file yet (it is being started), or when at least three of its
+    /// episodes, or half of them, are wanted. One or two missing episodes of a season that is
+    /// otherwise on disk are searched for on their own: a pack would bring little else, and
+    /// packs often lack such an episode (a late one-off, or one the releases number apart).
+    /// After a pack did not hold the episode, none is taken for it again.
+    pub fn packs_refused(&self, item_id: i64) -> IndexerResult<Option<&'static str>> {
+        let refused: Option<i64> = self
+            .db
+            .read()?
+            .query_row("SELECT packs_refused_at FROM item WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        if refused.is_some() {
+            return Ok(Some("A season pack did not hold this episode before; it is searched for on its own"));
+        }
+        let Some(info) = self.season_info(item_id)? else { return Ok(None) };
+        let (wanted, on_disk): (i64, i64) = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT state IN ('wanted', 'unavailable'), state IN ('on_disk', 'watched') FROM item WHERE id = ?1",
+            )?;
+            let mut counts = (0, 0);
+            for id in &info.episodes {
+                let (is_wanted, has_file): (bool, bool) = stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                counts.0 += i64::from(is_wanted);
+                counts.1 += i64::from(has_file);
+            }
+            counts
+        };
+        let episodes = info.episodes.len() as i64;
+        let pays = on_disk == 0 || wanted >= 3 || wanted * 2 >= episodes;
+        Ok((!pays).then_some("Most of its season is on disk: a season pack would bring little but this episode"))
+    }
+
+    /// A season pack was taken for this item and held no file for it: from now on it is searched
+    /// for as a single episode, and the packs already found for it are not taken.
+    pub fn refuse_packs(&self, item_id: i64) -> IndexerResult<()> {
+        self.db.write().execute("UPDATE item SET packs_refused_at = ?1 WHERE id = ?2", params![now(), item_id])?;
+        let found: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT id, title FROM release WHERE item_id = ?1 AND rejected_reason IS NULL")?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, _) in found.into_iter().filter(|(_, title)| is_pack(title)) {
+            self.db.write().execute(
+                "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
+                params!["A season pack did not hold this episode before; it is searched for on its own", id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The same for the item a download was for.
+    pub fn refuse_packs_for_download(&self, download_id: i64) -> IndexerResult<()> {
+        let item_id: i64 =
+            self.db.read()?.query_row("SELECT item_id FROM download WHERE id = ?1", [download_id], |r| r.get(0))?;
+        self.refuse_packs(item_id)
+    }
+
+    /// When an item may be grabbed for again after two of its downloads failed within an hour:
+    /// `Some(time)` while that wait runs. A loop of any cause then costs two downloads at most.
+    pub fn grabs_paused_until(&self, item_id: i64) -> IndexerResult<Option<i64>> {
+        let (count, last): (i64, Option<i64>) = self.db.read()?.query_row(
+            "SELECT count(*), max(finished_at) FROM download
+              WHERE item_id = ?1 AND state = 'failed' AND finished_at > ?2",
+            params![item_id, now() - 3600],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(last
+            .filter(|_| count >= FAILURES_BEFORE_PAUSE)
+            .map(|last| last + GRAB_PAUSE_SECS)
+            .filter(|until| *until > now()))
+    }
+
+    /// Hold an item whose grabs are paused: it is unavailable with the reason, and searched for
+    /// again when the pause ends.
+    fn hold_for_pause(&self, item_id: i64, until: i64, attempt: usize) -> IndexerResult<SearchOutcome> {
+        let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
+        let detail = format!(
+            "Two downloads failed within an hour; nothing is grabbed for it for {hours} {}. Search now goes ahead anyway.",
+            if hours == 1 { "hour" } else { "hours" }
+        );
+        tracing::warn!(item = item_id, until, "two downloads of an item failed within an hour; its grabs are paused");
+        if self.lifecycle.item_state(item_id)? == ItemState::Downloading {
+            self.lifecycle.transition(item_id, ItemState::Wanted, None)?;
+        }
+        if self.lifecycle.item_state(item_id)? == ItemState::Wanted {
+            self.lifecycle.transition(item_id, ItemState::Unavailable, Some(&detail))?;
+        }
+        self.jobs.enqueue_at(JOB_SEARCH_ITEM, json!({"itemId": item_id, "attempt": attempt}), 0, until)?;
+        Ok(SearchOutcome::NothingFound { found: 0, retry_in_secs: until - now() })
     }
 
     /// Whether this search of an episode looks for its season as one pack. Only one search of a
     /// season does at a time, and a season is searched for so at most once a day.
     fn claim_season_search(&self, item_id: i64) -> IndexerResult<SeasonTurn> {
         let Some(info) = self.season_info(item_id)? else { return Ok(SeasonTurn::Skip) };
-        if !info.fully_aired {
+        if !info.fully_aired || self.packs_refused(item_id)?.is_some() {
             return Ok(SeasonTurn::Skip);
         }
         let at = now();
@@ -2099,6 +2376,12 @@ impl Indexers {
             params![info.title_id, info.season, at, SEASON_SEARCH_EVERY_SECS],
         )?;
         if claimed == 1 {
+            tracing::info!(
+                title = info.title_id,
+                season = info.season,
+                item = item_id,
+                "searching the season as one pack"
+            );
             return Ok(SeasonTurn::Search(info));
         }
         let (searched_at, done_at): (i64, Option<i64>) = self.db.read()?.query_row(
@@ -2378,7 +2661,7 @@ impl Indexers {
             let mut stmt = conn.prepare(
                 "SELECT i.id, f.quality, p.qualities, p.cutoff, coalesce(t.retention, l.retention, 'keep')
                  FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
-                 JOIN quality_profile p ON p.id = l.quality_profile_id
+                 JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
                  JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
                  WHERE i.state = 'on_disk' AND p.upgrades_allowed = 1
                    AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
@@ -2478,7 +2761,7 @@ impl Indexers {
         ) = self.db.read()?.query_row(
             "SELECT f.quality, p.qualities, f.release_name, coalesce(f.release_group, f.anidb_group), l.same_group FROM item i
              JOIN title t ON t.id = i.title_id
-             JOIN library l ON l.id = t.library_id JOIN quality_profile p ON p.id = l.quality_profile_id
+             JOIN library l ON l.id = t.library_id JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
              JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 LIMIT 1",
             [item_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -2599,6 +2882,29 @@ impl Indexers {
         Ok(waiting.len())
     }
 
+    /// A download's file list became known. When it was taken as a pack and holds one video or
+    /// none, it is one episode: the other episodes that wait for it are freed at once and
+    /// searched for on their own. Nothing is blocked. Returns how many were freed.
+    pub fn pack_files_known(&self, download_id: i64, videos: usize) -> IndexerResult<usize> {
+        if videos > 1 {
+            return Ok(0);
+        }
+        let waiting: i64 =
+            self.db
+                .read()?
+                .query_row("SELECT count(*) FROM item WHERE pack_download_id = ?1", [download_id], |r| r.get(0))?;
+        if waiting == 0 {
+            return Ok(0);
+        }
+        tracing::warn!(
+            download = download_id,
+            videos,
+            waiting,
+            "a release taken as a season pack holds one episode; the others are searched for on their own"
+        );
+        self.release_waiting(download_id, None)
+    }
+
     /// The same for every unfinished download of `item_id`, which is about to be stopped.
     pub fn release_waiting_for_item(&self, item_id: i64) -> IndexerResult<usize> {
         let downloads: Vec<i64> = {
@@ -2660,6 +2966,10 @@ impl Indexers {
             ItemState::Wanted,
             Some("The last download failed; trying the next release."),
         )?;
+        if let Some(until) = self.grabs_paused_until(item_id)? {
+            self.hold_for_pause(item_id, until, 0)?;
+            return Ok(());
+        }
         if self.grab_best(item_id)?.is_none() {
             self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 10)?;
         }

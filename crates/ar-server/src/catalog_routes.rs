@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/titles/{id}/files/delete", axum::routing::post(delete_title_files))
         .route("/items/{id}/file", axum::routing::delete(delete_item_file))
         .route("/titles/{id}/retention", axum::routing::put(set_title_retention))
+        .route("/titles/{id}/quality-profile", axum::routing::put(set_title_quality_profile))
         .route("/titles/{id}/library", axum::routing::put(move_title))
         .route("/libraries/{id}/default", axum::routing::put(set_default_library))
         .route("/libraries/{id}/name", axum::routing::put(rename_library))
@@ -516,7 +517,25 @@ async fn collection(State(state): State<AppState>, _user: User, Path(id): Path<i
 
 /// Request every movie of a collection that the person has not got or asked for yet. A movie
 /// that is not out yet waits for its day, as any requested movie does.
-async fn request_collection(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct CollectionRequest {
+    /// The movie library the movies that are not in the catalogue yet go in. Left out, the default one.
+    library_id: Option<i64>,
+}
+
+async fn request_collection(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+    Query(choice): Query<CollectionRequest>,
+) -> ApiResult<Json<Value>> {
+    if let Some(library) = choice.library_id {
+        let library = state.catalog.library(library)?;
+        if library.kind != "movie" {
+            return Err(ApiError::bad_request(format!("{} is not a movie library.", library.name)));
+        }
+    }
     let (c, parts) = collection_parts(&state, id).await?;
     let mine: Vec<i64> = state.lifecycle.requests(Some(user.id))?.into_iter().map(|r| r.title_id).collect();
     let (mut requested, mut skipped) = (0, 0);
@@ -529,7 +548,7 @@ async fn request_collection(State(state): State<AppState>, user: User, Path(id):
             continue;
         }
         let Some(tmdb_id) = part["tmdbId"].as_i64() else { continue };
-        let title_id = add_from_tmdb(&state, tmdb_id, Some("movie"), None).await?;
+        let title_id = add_from_tmdb(&state, tmdb_id, Some("movie"), choice.library_id).await?;
         match state.lifecycle.request_title(user.id, user.is_admin(), title_id) {
             Ok(_) => requested += 1,
             // The person's limit of titles is reached: what was asked for so far stays.
@@ -832,6 +851,29 @@ async fn set_title_retention(
     // What the requests on the title ask for changes with it: with Keep, every episode that
     // was not watched. That starts now and does not wait for the next regular look.
     state.lifecycle.top_up_all(Some(id))?;
+    state.publish("titles", json!({"id": id}));
+    Ok(Json(json!({"title": state.catalog.title(id)?})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TitleQualityProfile {
+    /// `null` follows the library's profile again.
+    quality_profile_id: Option<i64>,
+}
+
+/// Give a title its own quality profile, or let it follow its library's again. Files on disk
+/// stay; the title's files are looked at first by the next search for upgrades.
+async fn set_title_quality_profile(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+    Json(body): Json<TitleQualityProfile>,
+) -> ApiResult<Json<Value>> {
+    state.catalog.set_title_quality_profile(id, body.quality_profile_id)?;
+    tracing::info!(title = id, profile = ?body.quality_profile_id, by = %admin.username, "quality profile of a title changed");
+    state.db.write().execute("UPDATE item SET upgrade_checked_at = NULL WHERE title_id = ?1", [id])?;
+    state.jobs.enqueue("upgrade_search", json!({}), 5)?;
     state.publish("titles", json!({"id": id}));
     Ok(Json(json!({"title": state.catalog.title(id)?})))
 }

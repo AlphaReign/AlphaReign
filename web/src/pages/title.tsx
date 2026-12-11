@@ -238,6 +238,51 @@ function TitleRetention({ title, isAdmin, request }: { title: TitleDetail; isAdm
 }
 
 /**
+ * The quality profile the title is searched by. “As the library” follows the library's profile,
+ * also when that changes; a profile of its own stays when the title moves to another library.
+ */
+function TitleQuality({ title }: { title: TitleDetail }) {
+  const queryClient = useQueryClient()
+  const profiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000 })
+  const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, staleTime: 60_000 })
+  const save = useMutation({
+    mutationFn: (id: number | null) => api.setTitleQualityProfile(title.id, id),
+    onSuccess: () => {
+      for (const queryKey of [['title'], ['titles'], ['quality-profiles']]) void queryClient.invalidateQueries({ queryKey })
+    },
+    onError: (error) => toast.error(error.message),
+  })
+  const all = profiles.data?.qualityProfiles ?? []
+  const library = libraries.data?.libraries.find((one) => one.id === title.libraryId)
+  const libraryProfile = all.find((profile) => profile.id === library?.qualityProfileId)
+  if (all.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-border/60 p-4">
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium">Quality</p>
+        <p className="text-xs text-muted-foreground">
+          The qualities this title is searched for and upgraded to. “As the library” follows the library’s profile, also when that changes. Files on disk stay.
+        </p>
+      </div>
+      <select
+        aria-label="Quality profile of this title"
+        className={`${selectClass} w-56`}
+        value={title.ownQualityProfileId ?? ''}
+        disabled={save.isPending}
+        onChange={(e) => save.mutate(e.target.value === '' ? null : Number(e.target.value))}
+      >
+        <option value="">As the library{libraryProfile ? ` (${libraryProfile.name})` : ''}</option>
+        {all.map((profile) => (
+          <option key={profile.id} value={profile.id}>
+            {profile.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
+}
+
+/**
  * The library a title is in. An admin can move it, with its files, to another library that holds its
  * kind. It is the first block of the title's settings: hidden until they are opened, as William
  * asked, and open by itself right after a title was added. It shows once the libraries are loaded,
@@ -246,6 +291,11 @@ function TitleRetention({ title, isAdmin, request }: { title: TitleDetail; isAdm
 function TitleLibrary({ title }: { title: TitleDetail }) {
   const queryClient = useQueryClient()
   const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, staleTime: 60_000 })
+  // A title with a quality profile of its own keeps it in the other library.
+  const profiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000 })
+  const ownProfile = title.ownQualityProfileId
+    ? (profiles.data?.qualityProfiles.find((profile) => profile.id === title.ownQualityProfileId)?.name ?? 'a profile of its own')
+    : null
   const all = libraries.data?.libraries ?? []
   const current = all.find((library) => library.id === title.libraryId)
   // A series can be in a series library or an anime library.
@@ -269,8 +319,9 @@ function TitleLibrary({ title }: { title: TitleDetail }) {
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium">Library: {current?.name ?? 'none yet'}</p>
         <p className="text-xs text-muted-foreground">
-          Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s quality, preferences and choice
-          to keep files.
+          {ownProfile
+            ? `Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s preferences and choice to keep files. It keeps its own quality profile, ${ownProfile}.`
+            : 'Move this title to another library. Its files go to that library’s folder, and from then on it follows that library’s quality, preferences and choice to keep files.'}
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -297,7 +348,7 @@ function TitleLibrary({ title }: { title: TitleDetail }) {
 
 /** The settings of one title. Closed until asked for, unless the title was just added to set it up. */
 function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDetail; startOpen: boolean; isAdmin: boolean; request?: MediaRequest }) {
-  const count = title.preferences.length + title.required.length + title.forbidden.length + (title.ownRetention ? 1 : 0)
+  const count = title.preferences.length + title.required.length + title.forbidden.length + (title.ownRetention ? 1 : 0) + (title.ownQualityProfileId ? 1 : 0)
   const [open, setOpen] = useState(startOpen)
   const queryClient = useQueryClient()
   const refresh = useMutation({
@@ -330,6 +381,7 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
       {open && (
         <>
           {isAdmin && <TitleLibrary title={title} />}
+          {isAdmin && title.kind !== 'artist' && <TitleQuality title={title} />}
           {request && (
             <div className="grid gap-2 rounded-xl border border-border/60 p-4">
               <div>
@@ -395,6 +447,8 @@ export function TitlePage({ user }: { user: User }) {
   const request = useRequestTitle()
   const cancel = useCancelRequest()
   const streaming = useStreaming()
+  // The quality profile the title is searched by, shown beside the other facts.
+  const qualityProfiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000 })
 
   if (title.isPending) return <Skeleton className="h-96 w-full" />
   if (title.isError) {
@@ -413,6 +467,7 @@ export function TitlePage({ user }: { user: User }) {
   const t = title.data.title
   const isSeries = t.kind === 'series'
   const isArtist = t.kind === 'artist'
+  const profileName = qualityProfiles.data?.qualityProfiles.find((profile) => profile.id === t.qualityProfileId)?.name
   const item = t.items[0]
   // A series is summed up by its most active episode; a movie by its one item.
   const order: ItemState[] = ['downloading', 'wanted', 'on_disk', 'watched', 'unavailable', 'deleted', 'not_on_disk']
@@ -451,6 +506,11 @@ export function TitlePage({ user }: { user: User }) {
             {t.runtimeMinutes ? <span>{t.runtimeMinutes} min</span> : null}
             {t.status && <span>{t.status}</span>}
             <Badge variant="outline">{t.retention === 'jit' ? 'Just-in-time' : 'Keep'}</Badge>
+            {profileName && (
+              <Badge variant="outline" title={t.ownQualityProfileId ? 'This title’s own quality profile' : 'The library’s quality profile'}>
+                {profileName}
+              </Badge>
+            )}
           </p>
 
           <div className="mt-6 rounded-xl border border-border/60 bg-card/60 p-4 backdrop-blur">

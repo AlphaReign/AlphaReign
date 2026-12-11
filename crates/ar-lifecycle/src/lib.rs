@@ -148,6 +148,8 @@ pub struct SweepReport {
     pub newly_wanted: usize,
     /// Bytes freed because the disk was too full or the libraries were over their limit.
     pub freed_for_space: u64,
+    /// Episodes marked downloading with no download left on its way, searched for again.
+    pub stranded: usize,
 }
 
 /// What a look for files deleted outside AlphaReign found.
@@ -1419,6 +1421,7 @@ impl Lifecycle {
     pub fn sweep(&self) -> LifecycleResult<SweepReport> {
         // An episode that aired since the last run may now be owed to someone.
         let mut report = SweepReport { newly_wanted: self.top_up_all(None)?, ..Default::default() };
+        report.stranded = self.free_stranded()?;
         let delay = self.settings.get_int("jit.delete_delay_hours").max(0) * 3600;
         let watched: Vec<(i64, i64)> = {
             let conn = self.db.read()?;
@@ -1449,6 +1452,41 @@ impl Lifecycle {
         report.freed_bytes += bytes;
         report.freed_for_space = bytes;
         Ok(report)
+    }
+
+    /// Items marked downloading that have no download on its way: their own downloads are all
+    /// over, and the pack they waited for is over too (or gone). A pack that held less than it
+    /// was taken for left them so before 0.1.11. They are wanted again and searched for. An item
+    /// with a download still on its way is never touched, and one whose download ended in the
+    /// last ten minutes is left to its import. Returns how many were freed.
+    pub fn free_stranded(&self) -> LifecycleResult<usize> {
+        let settled = now() - 600;
+        let stranded: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.id FROM item i
+                  WHERE i.state = 'downloading'
+                    AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
+                                     AND (d.state NOT IN ('imported', 'failed', 'cancelled')
+                                          OR coalesce(d.finished_at, 0) > ?1))
+                    AND NOT EXISTS (SELECT 1 FROM download p WHERE p.id = i.pack_download_id
+                                     AND (p.state NOT IN ('imported', 'failed', 'cancelled')
+                                          OR coalesce(p.finished_at, 0) > ?1))",
+            )?;
+            stmt.query_map([settled], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for item_id in &stranded {
+            self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [item_id])?;
+            self.transition(*item_id, ItemState::Wanted, Some("The release it waited for did not bring it."))?;
+            self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), SEARCH_REGULAR_PRIORITY)?;
+        }
+        if !stranded.is_empty() {
+            tracing::warn!(
+                count = stranded.len(),
+                "episodes marked downloading had no download on its way; searching for them again"
+            );
+        }
+        Ok(stranded.len())
     }
 
     /// Tie a file that is in a library folder to a movie, an episode or an album by hand: for a

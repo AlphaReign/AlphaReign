@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { BanIcon, DownloadIcon, FolderInputIcon, Loader2Icon, SearchIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
@@ -64,6 +64,7 @@ export function LibraryBulkBar({
 
   // Albums are asked for one by one on the artist's page, so an artist is left out of a request.
   const requestable = selected.filter((title) => title.kind !== 'artist')
+  const profiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000, enabled: isAdmin }).data?.qualityProfiles ?? []
   const targets = libraries.filter((library) => selected.some((title) => fits(title, library) && title.libraryId !== library.id))
   const n = selected.length
 
@@ -124,6 +125,29 @@ export function LibraryBulkBar({
               <option value="jit">Just-in-time</option>
               <option value="library">As the library says</option>
             </select>
+            {profiles.length > 0 && (
+              <select
+                aria-label="Quality profile of the selected titles"
+                className={`${selectClass} h-8 w-44`}
+                disabled={busy}
+                value=""
+                onChange={(e) => {
+                  const id = e.target.value === 'library' ? null : Number(e.target.value)
+                  const titles = selected.filter((title) => title.kind !== 'artist')
+                  void run('Changing', 'Changed the quality of', titles, (title) => api.setTitleQualityProfile(title.id, id), false)
+                }}
+              >
+                <option value="" disabled>
+                  Quality profile…
+                </option>
+                <option value="library">As the library</option>
+                {profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name}
+                  </option>
+                ))}
+              </select>
+            )}
             {targets.length > 0 && (
               <select
                 aria-label="Move the selected titles to another library"

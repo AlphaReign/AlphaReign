@@ -574,6 +574,81 @@ mod tests {
     }
 
     #[test]
+    fn a_single_episode_blocked_as_a_misread_season_pack_is_let_go() {
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'series', 'Made Up Show', 'made up show', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'episode', 'wanted', 1);",
+        )
+        .unwrap();
+        for (guid, reason) in [
+            ("g-misread", "The release holds no file for season 1 episode 5."),
+            ("g-real", "The download has no video file."),
+        ] {
+            conn.execute(
+                "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason)
+                 VALUES (1, 'torrent', ?1, ?1, 'x', 1, 'It failed to download: ' || ?2)",
+                rusqlite::params![guid, reason],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol) VALUES (1, ?1, ?1, ?2, 1, 'torrent')",
+                rusqlite::params![guid, reason],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(include_str!("../migrations/0048_blocklist_cleanup_misread_packs.sql")).unwrap();
+        let blocked = |guid: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [guid], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((blocked("g-misread"), blocked("g-real")), (0, 1));
+        let rejected: Option<String> =
+            conn.query_row("SELECT rejected_reason FROM release WHERE guid = 'g-misread'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rejected, None);
+    }
+
+    #[test]
+    fn a_season_pack_blocked_for_missing_one_episode_is_let_go() {
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'series', 'Made Up Show', 'made up show', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'episode', 'wanted', 1);",
+        )
+        .unwrap();
+        for (guid, reason) in [
+            ("g-pack", "The release holds no file for season 4 episode 13."),
+            ("g-real", "the release is incomplete: 40 of 900 articles are missing"),
+        ] {
+            conn.execute(
+                "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason)
+                 VALUES (1, 'usenet', ?1, ?1, 'x', 1, 'It failed to download: ' || ?2)",
+                rusqlite::params![guid, reason],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol) VALUES (1, ?1, ?1, ?2, 1, 'usenet')",
+                rusqlite::params![guid, reason],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            include_str!("../migrations/0051_packs_refused.sql")
+                .split("CREATE TEMP TABLE")
+                .nth(1)
+                .map(|rest| format!("CREATE TEMP TABLE{rest}"))
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        let blocked = |guid: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM blocklist WHERE guid = ?1", [guid], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((blocked("g-pack"), blocked("g-real")), (0, 1));
+    }
+
+    #[test]
     fn a_write_never_copies_the_log_in_itself_and_a_checkpoint_does() {
         let db = Db::open_temp().unwrap();
         let auto: i64 = db.write().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();

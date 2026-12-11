@@ -3,10 +3,12 @@ import { ArrowLeftIcon, Loader2Icon, PlusIcon, SearchXIcon } from 'lucide-react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { MediaCard, MediaGrid, Poster } from '@/components/media'
+import { LibrarySelect } from '@/components/library-select'
 import { EmptyState } from '@/components/page'
 import { resultLink } from '@/components/title-extras'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useLibraryChoice } from '@/hooks/use-library-choice'
 import { api, imageUrl } from '@/lib/api'
 
 /** Movies that belong together, such as a trilogy, with one button to request all of them. */
@@ -14,9 +16,11 @@ export function CollectionPage() {
   const id = Number(useParams().id)
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  // With several movie libraries (Movies and Kids Movies), the person says where the movies go.
+  const library = useLibraryChoice('movie')
   const query = useQuery({ queryKey: ['collection', id], queryFn: () => api.collection(id), enabled: Number.isInteger(id), retry: false })
   const requestAll = useMutation({
-    mutationFn: () => api.requestCollection(id),
+    mutationFn: () => api.requestCollection(id, library.libraryId),
     onSuccess: ({ requested, stopped }) => {
       if (stopped) toast.error(`${requested} requested, then: ${stopped}`)
       else toast.success(requested === 0 ? 'There was nothing left to request.' : `Requested ${requested} ${requested === 1 ? 'movie' : 'movies'}`)
@@ -59,6 +63,16 @@ export function CollectionPage() {
           </p>
           <div className="mt-6 rounded-xl border border-border/60 bg-card/60 p-4 backdrop-blur">
             <div className="flex flex-wrap items-center gap-3">
+              {library.hasChoice && open.length > 0 && (
+                <LibrarySelect
+                  label="Library for the movies of this collection"
+                  options={library.options}
+                  value={library.libraryId}
+                  onChange={library.setLibraryId}
+                  disabled={requestAll.isPending}
+                  className="w-48"
+                />
+              )}
               <Button disabled={requestAll.isPending || open.length === 0} onClick={() => requestAll.mutate()}>
                 {requestAll.isPending ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
                 {open.length === 0 ? 'Nothing left to request' : `Request all ${open.length} that are not here`}

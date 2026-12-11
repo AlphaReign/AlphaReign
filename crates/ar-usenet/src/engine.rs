@@ -113,6 +113,16 @@ pub enum Outcome {
     },
 }
 
+/// Told how many video files a download holds once that is known, before it is fetched: the
+/// download's id and the count. A "season pack" that holds one video is one episode.
+pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
+
+/// Whether a file name is a video, by its extension.
+fn is_video_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm", ".mpg"].iter().any(|ext| lower.ends_with(ext))
+}
+
 #[derive(Clone)]
 pub struct Usenet {
     db: Db,
@@ -130,6 +140,7 @@ pub struct Usenet {
     /// Downloads that went on from a run cut off by a stop of AlphaReign. A fault found after
     /// such a download may be AlphaReign's and not the release's.
     resumed: Arc<Mutex<std::collections::HashSet<i64>>>,
+    files_known: Option<FilesKnown>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
@@ -174,6 +185,7 @@ impl Usenet {
             speeds: Arc::default(),
             live: Arc::default(),
             resumed: Arc::default(),
+            files_known: None,
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
@@ -206,6 +218,12 @@ impl Usenet {
     }
 
     /// Where downloads are made when no media folder is given at start or set in the app.
+    /// Be told how many videos a download holds once its file list is known.
+    pub fn with_files_known(mut self, told: FilesKnown) -> Self {
+        self.files_known = Some(told);
+        self
+    }
+
     pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
         self.default_root = root;
         self
@@ -661,6 +679,19 @@ impl Usenet {
             return Err(UsenetError::NoServer);
         }
         let nzb = self.fetch_nzb(url).await?;
+        // The NZB lists the files. Without archives, its videos are what it holds.
+        if let Some(told) = &self.files_known {
+            let archived = nzb.files.iter().any(|f| {
+                let lower = f.name.to_ascii_lowercase();
+                [".rar", ".7z", ".zip", ".001"].iter().any(|ext| lower.ends_with(ext))
+                    || lower.rsplit_once('.').is_some_and(|(_, ext)| {
+                        ext.len() == 3 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit())
+                    })
+            });
+            if !archived {
+                told(id, nzb.files.iter().filter(|f| is_video_name(&f.name) && f.bytes() >= 15 * 1024 * 1024).count());
+            }
+        }
         // One download fetches at a time. Waiting for the turn can be cancelled.
         let slot = {
             let mut stop = cancel.clone();

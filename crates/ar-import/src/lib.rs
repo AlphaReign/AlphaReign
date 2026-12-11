@@ -1,9 +1,9 @@
 //! Moves a finished download into its library and records the file.
 
 pub mod convert;
+pub mod facts;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
@@ -11,7 +11,7 @@ use ar_db::{Db, DbError, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, JOB_LIBRARY_CHANGED, Lifecycle, LifecycleError};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const AUDIO_EXTENSIONS: &[&str] = &["flac", "mp3", "m4a", "ogg", "opus", "wav", "ape", "wv", "alac", "aac", "wma"];
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg"];
@@ -19,6 +19,9 @@ const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "t
 const MIN_MOVIE_BYTES: u64 = 50 * 1024 * 1024;
 /// The same for an episode, which can be short and small.
 const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
+/// How the reason starts when a release taken as a pack holds no file of its own episode.
+pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
+
 /// The reason a download is refused when it holds no video file.
 pub const NO_VIDEO_FILE: &str = "The download has no video file.";
 
@@ -65,11 +68,72 @@ pub struct Importer {
     jobs: Jobs,
     catalog: Catalog,
     lifecycle: Lifecycle,
+    /// Reads what a video file is. ffprobe for now; see [`facts`] for the shared reader that replaces it.
+    read_facts: facts::ReadFacts,
 }
+
+/// Job that reads the quality of files whose quality was never recorded, a batch at a time.
+pub const JOB_FILL_QUALITIES: &str = "fill_qualities";
 
 impl Importer {
     pub fn new(db: Db, jobs: Jobs, catalog: Catalog, lifecycle: Lifecycle) -> Self {
-        Self { db, jobs, catalog, lifecycle }
+        Self { db, jobs, catalog, lifecycle, read_facts: facts::ffprobe_reader() }
+    }
+
+    /// Read file facts with this reader instead of ffprobe: the shared file-facts reader once it
+    /// is on main, or a made-up one in tests.
+    pub fn with_facts_reader(mut self, read_facts: facts::ReadFacts) -> Self {
+        self.read_facts = read_facts;
+        self
+    }
+
+    /// Give a quality to files on disk whose quality was never recorded (an import from another
+    /// app, a file found by a look through the folder), from their stream facts and their names.
+    /// Each file is read once; one that cannot be read keeps no quality and is not replaced by
+    /// a pack. With `title_id`, only that title's files. Returns how many got a quality.
+    pub async fn fill_unknown_qualities(&self, title_id: Option<i64>, limit: i64) -> ImportResult<usize> {
+        // (file id, path in the library, library id, release name)
+        let files: Vec<(i64, String, i64, Option<String>)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT f.id, f.path, f.library_id, f.release_name FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE f.deleted_at IS NULL AND (f.quality IS NULL OR f.quality = 'Unknown')
+                    AND f.quality_checked_at IS NULL AND (?1 IS NULL OR i.title_id = ?1)
+                  ORDER BY f.id LIMIT ?2",
+            )?;
+            stmt.query_map(params![title_id, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut filled = 0;
+        for (id, path, library_id, release_name) in files {
+            let quality = match self.catalog.library(library_id) {
+                // A path that tries to leave the library is not read.
+                Ok(library) if !path.split(['/', '\\']).any(|part| part == "..") => {
+                    let file = self.catalog.library_path(&library).join(&path);
+                    let name = release_name.clone().unwrap_or_else(|| path.clone());
+                    (self.read_facts)(file).await.and_then(|facts| {
+                        facts::quality_from_facts(&facts, &name).map(|quality| (quality, facts.to_json()))
+                    })
+                }
+                _ => None,
+            };
+            match &quality {
+                Some((quality, media_info)) => {
+                    self.db.write().execute(
+                        "UPDATE media_file SET quality = ?1, media_info = coalesce(media_info, ?2), quality_checked_at = ?3
+                          WHERE id = ?4",
+                        params![quality, media_info.to_string(), now(), id],
+                    )?;
+                    filled += 1;
+                }
+                None => {
+                    self.db
+                        .write()
+                        .execute("UPDATE media_file SET quality_checked_at = ?1 WHERE id = ?2", params![now(), id])?;
+                }
+            }
+        }
+        Ok(filled)
     }
 
     /// Import the files of download `download_id` from `folder`.
@@ -175,19 +239,48 @@ impl Importer {
         };
         let plan: Vec<(PathBuf, Vec<i64>)> = match (episode, is_pack) {
             (Some((season, number)), true) => {
-                let qualities = self.catalog.quality_profile(library.quality_profile_id)?.qualities;
+                // A file on disk whose quality was never recorded is read first: the pack replaces it
+                // only when it is better.
+                self.fill_unknown_qualities(Some(title_id), 1000).await?;
+                let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
+                // A name of the series that stands for a later season ("Made Up Show II S01") is that season.
+                let mut names = vec![title.name.clone()];
+                names.extend(title.original_name.clone());
+                names.extend(title.aliases.iter().cloned());
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let series = parsed_episode.as_ref().map(|p| p.release.title.clone()).unwrap_or_default();
+                let pack_seasons = match (pack_seasons, ar_parser::season_named(&series, &name_refs)) {
+                    (Some(ar_parser::PackSeasons::One(own)), Some(named)) if own <= 1 => {
+                        Some(ar_parser::PackSeasons::One(i64::from(named)))
+                    }
+                    (seasons, _) => seasons,
+                };
                 let pack = PackPlan {
                     own_item: item_id,
                     download_id,
                     seasons: pack_seasons,
+                    names: names.clone(),
                     anime,
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
                 };
-                let plan = self.plan_pack(folder, title_id, &pack)?;
+                let mut plan = self.plan_pack(folder, title_id, &pack)?;
+                // Taken as a pack but holding one video that names no other episode: it is the
+                // episode it was taken for.
+                let videos = video_files(folder, MIN_EPISODE_BYTES);
+                let names_no_episode = |video: &Path| {
+                    video.file_name().is_none_or(|n| episodes_named(&n.to_string_lossy(), anime).is_none())
+                };
+                if !plan.iter().any(|(_, items)| items.contains(&item_id))
+                    && videos.len() == 1
+                    && names_no_episode(&videos[0])
+                {
+                    tracing::warn!(download = download_id, release = %release_name, "a release taken as a pack holds one video; it is imported as the episode");
+                    plan = vec![(videos[0].clone(), vec![item_id])];
+                }
                 if !plan.iter().any(|(_, items)| items.contains(&item_id)) {
                     return Err(ImportError::Unusable(format!(
-                        "The release holds no file for season {season} episode {number}."
+                        "{NO_FILE_FOR_EPISODE} season {season} episode {number}."
                     )));
                 }
                 plan
@@ -443,6 +536,17 @@ impl Importer {
             let Some(name) = video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // A file in a pack names its episode: by season and number, or the anime way.
             let Some(named) = episodes_named(&name, pack.anime) else { continue };
+            // "Made Up Show IV - 12.mkv" is episode 12 of season 4.
+            let series = ar_parser::parse_episode(&name)
+                .map(|p| p.release.title)
+                .or_else(|| ar_parser::parse_anime(&name).map(|p| p.title))
+                .unwrap_or_default();
+            let names: Vec<&str> = pack.names.iter().map(String::as_str).collect();
+            let named = match (named, ar_parser::season_named(&series, &names).map(i64::from)) {
+                (Named::InSeason(own, numbers), Some(season)) if own <= 1 => Named::InSeason(season, numbers),
+                (Named::FromFirst(numbers), Some(season)) => Named::InSeason(season, numbers),
+                (named, _) => named,
+            };
             // A file of a season the pack does not hold is not taken.
             if let (Named::InSeason(season, _), Some(seasons)) = (&named, pack.seasons)
                 && !seasons.holds(*season)
@@ -526,7 +630,7 @@ impl Importer {
         let target = place.library_root.join(&base).join(&file_name);
         std::fs::create_dir_all(place.library_root.join(&base))?;
 
-        let media_info = probe(source).await;
+        let media_info = (self.read_facts)(source.to_path_buf()).await.map(|facts| facts.to_json());
         // Files this one replaces. They are removed once the new file is in place.
         let mut replaced: Vec<String> = Vec::new();
         for item_id in item_ids {
@@ -765,36 +869,9 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Media details from ffprobe, when it is installed. Import never fails for lack of it.
-pub(crate) async fn probe(file: &Path) -> Option<Value> {
-    let output = tokio::process::Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(file)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let full: Value = serde_json::from_slice(&output.stdout).ok()?;
-    // Keep the facts worth showing, not the whole report.
-    let streams = full["streams"].as_array()?;
-    let pick = |kind: &str| streams.iter().find(|s| s["codec_type"] == kind);
-    let video = pick("video");
-    Some(json!({
-        "container": full["format"]["format_name"],
-        "durationSeconds": full["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()),
-        "videoCodec": video.map(|v| v["codec_name"].clone()),
-        "width": video.map(|v| v["width"].clone()),
-        "height": video.map(|v| v["height"].clone()),
-        "audioCodec": pick("audio").map(|a| a["codec_name"].clone()),
-        "audioChannels": pick("audio").map(|a| a["channels"].clone()),
-        "audioLanguages": streams.iter().filter(|s| s["codec_type"] == "audio").filter_map(|s| s["tags"]["language"].as_str()).collect::<Vec<_>>(),
-        "subtitleLanguages": streams.iter().filter(|s| s["codec_type"] == "subtitle").filter_map(|s| s["tags"]["language"].as_str()).collect::<Vec<_>>(),
-    }))
+/// The facts of a video file as kept in the database, read with ffprobe.
+pub(crate) async fn probe(file: &Path) -> Option<serde_json::Value> {
+    facts::ffprobe_reader()(file.to_path_buf()).await.map(|facts| facts.to_json())
 }
 
 #[cfg(test)]
@@ -1464,6 +1541,8 @@ struct PackPlan<'a> {
     download_id: i64,
     /// The seasons it holds, as releases number them. `None` when its name does not say.
     seasons: Option<ar_parser::PackSeasons>,
+    /// The names of the series, to read a later season from a file's name ("Made Up Show IV - 12").
+    names: Vec<String>,
     anime: bool,
     /// Its quality, and the profile's qualities best first.
     quality: Option<&'a str>,

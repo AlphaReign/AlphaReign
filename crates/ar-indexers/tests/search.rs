@@ -26,6 +26,12 @@ struct Fake {
     dubs: Arc<AtomicBool>,
     /// How many times a whole season was asked for, by season with no episode.
     season_asks: Arc<AtomicUsize>,
+    /// When each movie search came in.
+    movie_asks: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    /// How long each answer takes, in milliseconds.
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// How many more releases of the movie the indexer has, all alike.
+    many: Arc<AtomicUsize>,
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -43,6 +49,13 @@ async fn api(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> (StatusCode, String) {
     fake.calls.fetch_add(1, Ordering::SeqCst);
+    if q.get("t").map(String::as_str) == Some("movie") {
+        fake.movie_asks.lock().unwrap().push(std::time::Instant::now());
+    }
+    let delay = fake.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     if fake.broken.load(Ordering::SeqCst) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "down".into());
     }
@@ -59,6 +72,13 @@ async fn api(
         ("702", "1", "Better.Pack.Show.S01.1080p.BluRay.x264-PACK", "Better.Pack.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
         ("703", "1", "Airing.Show.S01.1080p.BluRay.x264-PACK", "Airing.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
         ("808", "2", "Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP", ""),
+        // One episode named with its season after it, the way some anime groups do.
+        (
+            "704",
+            "1",
+            "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)",
+            "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)",
+        ),
     ];
     if q.get("t").map(String::as_str) == Some("tvsearch")
         && let Some((_, _, pack, single)) = packs
@@ -85,6 +105,9 @@ async fn api(
                 item("Heat.1995.1080p.BluRay.x264-BEST", "g1080", 12 * GB),
                 item("Heat.1995.1080p.WEB-DL.x264-WEB", "gweb", 8 * GB),
                 item("Heat.1995.2160p.UHD.BluRay.x265-BIG", "g2160", 60 * GB),
+                (0..fake.many.load(Ordering::SeqCst))
+                    .map(|n| item(&format!("Heat.1995.1080p.WEB-DL.x264-G{n}"), &format!("gmany{n}"), 8 * GB))
+                    .collect::<String>(),
                 item("Heat.2.2027.1080p.BluRay.x264-SEQUEL", "gother", 12 * GB),
                 if fake.dubs.load(Ordering::SeqCst) {
                     item("Heat.1995.FRENCH.1080p.BluRay.REMUX.AVC-DUB", "gdub", 30 * GB)
@@ -1197,4 +1220,193 @@ async fn an_episode_waits_while_another_episode_searches_its_season() {
     assert_eq!(outcome, SearchOutcome::WaitingForSeason { retry_in_secs: 60 });
     assert_eq!(w.fake.calls.load(Ordering::SeqCst), 0, "nothing was searched meanwhile");
     assert!(w.queued(ar_lifecycle::JOB_SEARCH_ITEM) >= 1);
+}
+
+#[tokio::test]
+async fn an_episode_named_with_its_season_after_it_is_one_episode_and_never_a_pack() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired: Vec<Episode> = (1..=12).map(|n| (1, n, None, "2016-03-01")).collect();
+    let episodes = series(&w, "Made Up Show", "704", &aired);
+
+    // Episode 5 takes it as its own release; no other episode is tied to it.
+    let outcome = w.indexers.search_item(episodes[4], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)");
+    let tied: i64 =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT count(*) FROM item WHERE pack_download_id IS NOT NULL", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(tied, 0);
+    // For episode 1 it is another episode, not a season pack.
+    w.indexers.search_item(episodes[0], 0).await.unwrap();
+    let theirs = w.indexers.releases(episodes[0]).unwrap();
+    assert!(
+        theirs.iter().all(|r| r.other_episode && !r.pack),
+        "{:?}",
+        theirs.iter().map(|r| &r.rejected_reason).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_pack_whose_file_list_shows_one_video_frees_its_episodes_at_once() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+    let better = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let outcome = w.indexers.search_item(better[0], 0).await.unwrap();
+    let SearchOutcome::Grabbed { download_id, .. } = outcome else { panic!("expected a grab, got {outcome:?}") };
+    // Two videos or more: nothing changes.
+    assert_eq!(w.indexers.pack_files_known(download_id, 3).unwrap(), 0);
+    // One video: the two other episodes wait no longer and nothing is blocked.
+    assert_eq!(w.indexers.pack_files_known(download_id, 1).unwrap(), 2);
+    for episode in &better[1..] {
+        let waits: Option<i64> =
+            w.db.read()
+                .unwrap()
+                .query_row("SELECT pack_download_id FROM item WHERE id = ?1", [episode], |r| r.get(0))
+                .unwrap();
+        assert_eq!(waits, None);
+        assert_ne!(w.lifecycle.item_state(*episode).unwrap(), ItemState::Downloading);
+    }
+    let blocked: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM blocklist", [], |r| r.get(0)).unwrap();
+    assert_eq!(blocked, 0);
+}
+
+#[tokio::test]
+async fn a_title_with_its_own_quality_profile_is_judged_by_it_and_not_by_its_library() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    // The library allows 1080p only. The movie gets its own profile that takes 720p only.
+    let own: i64 = {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO quality_profile (name, qualities, created_at) VALUES ('Small', '[\"Bluray-720p\"]', ?1)",
+            [now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let title: i64 =
+        w.db.read().unwrap().query_row("SELECT title_id FROM item WHERE id = ?1", [w.item], |r| r.get(0)).unwrap();
+    w.db.write().execute("UPDATE title SET quality_profile_id = ?1 WHERE id = ?2", params![own, title]).unwrap();
+    let outcome = w.indexers.search_item(w.item, 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Heat.1995.720p.BluRay.x264-LOW");
+    let best = w.indexers.releases(w.item).unwrap().into_iter().find(|r| r.title.contains("-BEST")).unwrap();
+    assert!(best.rejected_reason.unwrap_or_default().contains("not in the quality profile"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_indexers_of_one_search_are_asked_side_by_side() {
+    let w = world().await;
+    w.indexers.create("newznab", "First", &w.url, "key").unwrap();
+    w.indexers.create("newznab", "Second", &format!("{}/", w.url), "key").unwrap();
+    w.fake.delay_ms.store(800, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    w.indexers.search_only(w.item).await.unwrap();
+    // Each answers in 0.8 s: one after the other would take 1.6 s at least.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500), "{:?}", started.elapsed());
+    assert_eq!(w.fake.movie_asks.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_indexer_answers_one_search_at_a_time_with_a_pause_between() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let (first, second) = tokio::join!(w.indexers.search_only(w.item), w.indexers.search_only(w.item));
+    first.unwrap();
+    second.unwrap();
+    let asks = w.fake.movie_asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2);
+    let gap = asks[1].duration_since(asks[0]);
+    assert!(gap >= std::time::Duration::from_millis(1900), "{gap:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_with_hundreds_of_releases_stores_them_all() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    w.fake.many.store(300, Ordering::SeqCst);
+    w.indexers.search_only(w.item).await.unwrap();
+    assert!(w.db.slow_writes().is_empty(), "{:?}", w.db.slow_writes());
+    let stored: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM release", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 305);
+}
+
+#[tokio::test]
+async fn a_lone_missing_episode_of_a_season_on_disk_takes_no_season_pack() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired: Vec<Episode> = (1..=13).map(|n| (1, n, None, "2016-03-01")).collect();
+    let episodes = series(&w, "Better Pack Show", "702", &aired);
+    // Episodes 1 to 12 are on disk; only 13 is wanted.
+    for episode in &episodes[..12] {
+        w.db.write().execute("UPDATE item SET state = 'on_disk' WHERE id = ?1", [episode]).unwrap();
+    }
+    let outcome = w.indexers.search_item(episodes[12], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Better.Pack.Show.S01E013.1080p.WEB-DL.x264-EP");
+    assert_eq!(w.fake.season_asks.load(Ordering::SeqCst), 0, "no season search for one missing episode");
+}
+
+#[tokio::test]
+async fn a_pack_without_the_episode_is_not_blocked_and_the_episode_takes_no_pack_again() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+    let episodes = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let outcome = w.indexers.search_item(episodes[0], 0).await.unwrap();
+    let SearchOutcome::Grabbed { download_id, release_title } = outcome else { panic!("expected a grab") };
+    assert!(release_title.ends_with("-PACK"));
+    // The import finds no file for episode 1 in the pack.
+    w.db.write()
+        .execute("UPDATE download SET state = 'failed', finished_at = ?1 WHERE id = ?2", params![now(), download_id])
+        .unwrap();
+    w.indexers.refuse_packs_for_download(download_id).unwrap();
+    w.indexers
+        .download_failed(
+            download_id,
+            "The release holds no file for season 1 episode 1.",
+            ar_indexers::Blame::NotTheRelease,
+        )
+        .unwrap();
+    let blocked: i64 = w.db.read().unwrap().query_row("SELECT count(*) FROM blocklist", [], |r| r.get(0)).unwrap();
+    assert_eq!(blocked, 0, "the pack is good for the other episodes");
+    // Episode 1 takes its single release now, and never a pack.
+    let name: String =
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM download WHERE item_id = ?1 AND state = 'queued' ORDER BY id DESC LIMIT 1",
+                [episodes[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(name, "Better.Pack.Show.S01E01.1080p.WEB-DL.x264-EP");
+    assert!(w.indexers.packs_refused(episodes[0]).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn two_failed_downloads_within_an_hour_pause_the_grabs_of_an_item() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    for _ in 0..2 {
+        w.db.write()
+            .execute(
+                "INSERT INTO download (item_id, protocol, name, state, created_at, finished_at)
+                 VALUES (?1, 'usenet', 'Heat.1995.1080p.BluRay.x264-BAD', 'failed', ?2, ?2)",
+                params![w.item, now()],
+            )
+            .unwrap();
+    }
+    let calls = w.fake.calls.load(Ordering::SeqCst);
+    let outcome = w.indexers.search_item(w.item, 0).await.unwrap();
+    let SearchOutcome::NothingFound { retry_in_secs, .. } = outcome else {
+        panic!("expected a pause, got {outcome:?}")
+    };
+    assert!(retry_in_secs > 5 * 3600, "{retry_in_secs}");
+    assert_eq!(w.fake.calls.load(Ordering::SeqCst), calls, "nothing was searched");
+    assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Unavailable);
+    // A person's search now goes ahead.
+    let outcome = w.indexers.search_item_with(w.item, 0, true).await.unwrap();
+    assert!(matches!(outcome, SearchOutcome::Grabbed { .. }), "{outcome:?}");
 }

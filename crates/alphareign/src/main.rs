@@ -104,19 +104,23 @@ impl JobHandler for CheckFiles {
 }
 
 /// Searches the indexers for one wanted item and grabs the best release.
-struct SearchItem(ar_indexers::Indexers);
+struct SearchItem(ar_indexers::Indexers, ar_db::Settings);
 
 #[async_trait]
 impl JobHandler for SearchItem {
     async fn run(&self, payload: Value) -> Result<Value, String> {
         let item_id = payload["itemId"].as_i64().ok_or("the job has no itemId")?;
         let attempt = payload["attempt"].as_u64().unwrap_or(0) as usize;
-        let outcome = self.0.search_item(item_id, attempt).await.map_err(|e| e.to_string())?;
+        // A person's "search now" goes ahead also while the item's grabs are paused.
+        let by_hand = payload["byHand"].as_bool().unwrap_or(false);
+        let outcome = self.0.search_item_with(item_id, attempt, by_hand).await.map_err(|e| e.to_string())?;
         serde_json::to_value(outcome).map_err(|e| e.to_string())
     }
 
     fn concurrency(&self) -> usize {
-        2
+        // Each indexer answers one search at a time however many run, so more at once only
+        // asks different indexers side by side and clears a long queue sooner.
+        self.1.get_int("indexers.searches_at_once").clamp(1, 6) as usize
     }
 }
 
@@ -482,6 +486,21 @@ impl IdentifyAnime {
 }
 
 /// Fetches the newest site definitions, once the admin has fetched them a first time.
+/// Reads the quality of files on disk whose quality was never recorded, a batch at a time.
+struct FillQualities(ar_import::Importer);
+
+#[async_trait]
+impl JobHandler for FillQualities {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let filled = self.0.fill_unknown_qualities(None, 100).await.map_err(|e| e.to_string())?;
+        Ok(json!({"filled": filled}))
+    }
+
+    fn concurrency(&self) -> usize {
+        1
+    }
+}
+
 struct UpdateDefinitions(ar_indexers::Indexers);
 
 #[async_trait]
@@ -875,6 +894,9 @@ impl JobHandler for ImportDownload {
         .ok_or("the download has no folder")?;
         match self.importer.import_download(id, &folder).await {
             Ok(imported) => {
+                // Episodes that waited for this download and got no file from it (a pack that
+                // turned out to hold less) are searched for on their own now.
+                self.indexers.release_waiting(id, None).map_err(|e| e.to_string())?;
                 if torrent {
                     // The library has its link or copy; the download folder goes on seeding.
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
@@ -887,10 +909,18 @@ impl JobHandler for ImportDownload {
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
+                // A season pack that holds no file of its episode is not a bad release: it is good
+                // for the season's other episodes. It is not blocked; the episode takes no pack again.
+                let misread_pack = reason.starts_with(ar_import::NO_FILE_FOR_EPISODE);
+                if misread_pack {
+                    self.indexers.refuse_packs_for_download(id).map_err(|e| e.to_string())?;
+                }
                 // Not proven yet: a Usenet download that went on after a restart can end with no
                 // video file through a fault of AlphaReign. Until the folder listing in the log
                 // shows whose fault it is, such a release is kept off for a while only.
-                let blame = if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
+                let blame = if misread_pack {
+                    ar_indexers::Blame::NotTheRelease
+                } else if !torrent && self.usenet.was_resumed(id) && reason == ar_import::NO_VIDEO_FILE {
                     ar_indexers::Blame::Moment
                 } else {
                     ar_indexers::Blame::Release
@@ -1484,7 +1514,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     jobs.register(ar_server::download_routes::JOB_RESUME, ResumeDownloads(state.settings.clone()));
     jobs.register(ar_lifecycle::JOB_CHECK_FILES, CheckFiles(state.lifecycle.clone()));
     jobs.schedule(ar_lifecycle::JOB_CHECK_FILES, 3600)?;
-    jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone()));
+    jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone(), state.settings.clone()));
     jobs.register(
         ar_indexers::JOB_DOWNLOAD,
         Download {
@@ -1627,6 +1657,17 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     );
     // Also on a schedule: for the other files of a season pack, and after a failure.
     jobs.schedule(ar_import::convert::JOB_CONVERT, 1800)?;
+    jobs.register(
+        ar_import::JOB_FILL_QUALITIES,
+        FillQualities(ar_import::Importer::new(
+            state.db.clone(),
+            jobs.clone(),
+            state.catalog.clone(),
+            state.lifecycle.clone(),
+        )),
+    );
+    // Every hour, before the search for upgrades needs them: 100 files a run.
+    jobs.schedule(ar_import::JOB_FILL_QUALITIES, 3600)?;
     jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone()));
     jobs.schedule("upgrade_search", 6 * 3600)?;
     jobs.register(

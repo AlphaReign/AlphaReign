@@ -92,13 +92,24 @@ impl AppState {
             .with_definitions(ar_cardigann::Store::new(&data_dir.join("definitions")));
         let anidb = ar_anidb::AniDb::new(settings.clone());
         let subtitles = ar_subtitles::Subtitles::new(db.clone(), settings.clone(), catalog.clone());
+        // A "season pack" whose file list shows one episode frees the episodes that wait for it.
+        let pack_check = {
+            let indexers = indexers.clone();
+            std::sync::Arc::new(move |download_id: i64, videos: usize| {
+                if let Err(error) = indexers.pack_files_known(download_id, videos) {
+                    tracing::warn!(download = download_id, %error, "the episodes waiting for a pack could not be freed");
+                }
+            })
+        };
         let mut torrents = Torrents::new(db.clone(), settings.clone(), &data_dir)
-            .with_default_downloads_root(downloads.join("torrents"));
+            .with_default_downloads_root(downloads.join("torrents"))
+            .with_files_known(pack_check.clone());
         if let Some(media) = &media_dir {
             torrents = torrents.with_downloads_root(media.join("downloads").join("torrents"));
         }
-        let mut usenet =
-            Usenet::new(db.clone(), settings.clone(), &data_dir).with_default_downloads_root(downloads.join("usenet"));
+        let mut usenet = Usenet::new(db.clone(), settings.clone(), &data_dir)
+            .with_default_downloads_root(downloads.join("usenet"))
+            .with_files_known(pack_check);
         if let Some(media) = &media_dir {
             usenet = usenet.with_downloads_root(media.join("downloads").join("usenet"));
         }
