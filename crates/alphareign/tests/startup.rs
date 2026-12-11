@@ -230,9 +230,15 @@ fn the_environment_gives_folders_port_admin_and_settings() {
 fn a_flag_goes_before_the_environment_which_goes_before_the_file() {
     let install = Install::new("order");
     let (file_port, env_port, flag_port) = (free_port(), free_port(), free_port());
+    // The data folder is inside this run's own folder: a relative one would land in the folder the
+    // program is started from, the temp folder every test run on this computer shares.
+    let file_data = install.path("file-data");
     install.write(
         "alphareign.yaml",
-        &format!("host: 127.0.0.1\nport: {file_port}\ndata_dir: file-data\nsettings:\n  general.instance_name: File\n"),
+        &format!(
+            "host: 127.0.0.1\nport: {file_port}\ndata_dir: {}\nsettings:\n  general.instance_name: File\n",
+            file_data.display()
+        ),
     );
     let env_port_text = env_port.to_string();
     let env_data = install.path("env-data");
@@ -245,6 +251,7 @@ fn a_flag_goes_before_the_environment_which_goes_before_the_file() {
     // The file alone.
     let running = install.start(file_port, &[], &[]);
     assert!(running.setup().contains("\"instanceName\":\"File\""));
+    assert!(file_data.join("alphareign.db").is_file());
     running.stop();
 
     // The environment over the file.
