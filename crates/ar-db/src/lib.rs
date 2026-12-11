@@ -3,8 +3,10 @@
 mod migrate;
 pub mod settings;
 
+use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use r2d2_sqlite::SqliteConnectionManager;
@@ -42,14 +44,102 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Handle to the database: one writer connection and a pool of readers.
+thread_local! {
+    /// True on a thread that does background work: jobs, downloads, the feeds.
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Mark the calling thread as one that does background work. Its reads come from a pool of
+/// their own, and its writes wait for every write of a thread that answers a person.
+///
+/// The program calls this as each thread of its background runtime starts. A thread that is
+/// not marked answers the web page, and goes first.
+pub fn mark_background_thread() {
+    BACKGROUND.with(|background| background.set(true));
+}
+
+fn on_background_thread() -> bool {
+    BACKGROUND.with(Cell::get)
+}
+
+/// Who may take the writer next. A write that answers a person goes before every write of
+/// background work that is waiting, however long that one has waited.
+#[derive(Default)]
+struct WriteGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    held: bool,
+    /// Writes of threads that answer a person, waiting for the writer.
+    front_waiting: usize,
+}
+
+impl WriteGate {
+    fn enter(&self, background: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if background {
+            while state.held || state.front_waiting > 0 {
+                state = self.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        } else {
+            state.front_waiting += 1;
+            while state.held {
+                state = self.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            state.front_waiting -= 1;
+        }
+        state.held = true;
+    }
+
+    fn leave(&self) {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).held = false;
+        self.changed.notify_all();
+    }
+}
+
+/// The writer connection, held until this is dropped.
+pub struct WriteGuard<'a> {
+    conn: Option<MutexGuard<'a, Connection>>,
+    gate: &'a WriteGate,
+}
+
+impl Deref for WriteGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_deref().expect("the writer is held until the guard is dropped")
+    }
+}
+
+impl DerefMut for WriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_deref_mut().expect("the writer is held until the guard is dropped")
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.take();
+        self.gate.leave();
+    }
+}
+
+/// Handle to the database: one writer connection and two pools of readers.
 ///
 /// SQLite in WAL mode allows many readers beside a single writer, so all
-/// writes go through one connection behind a mutex.
+/// writes go through one connection behind a lock.
+///
+/// Work that answers a person and background work do not wait for each other's readers: each
+/// has a pool of its own. The one writer is shared, and a write that answers a person is let
+/// in before the background writes that wait. See [`mark_background_thread`].
 #[derive(Clone)]
 pub struct Db {
     writer: Arc<Mutex<Connection>>,
+    gate: Arc<WriteGate>,
     readers: r2d2::Pool<SqliteConnectionManager>,
+    background_readers: r2d2::Pool<SqliteConnectionManager>,
     path: Arc<PathBuf>,
 }
 
@@ -65,14 +155,24 @@ impl Db {
 
         // Readers open the file normally and are then made query-only. A connection
         // opened with the read-only flag cannot always take part in WAL locking.
-        let manager = SqliteConnectionManager::file(path).with_init(|c| {
-            c.busy_timeout(std::time::Duration::from_secs(5))?;
-            c.pragma_update(None, "foreign_keys", "ON")?;
-            c.pragma_update(None, "query_only", "ON")
-        });
-        let readers = r2d2::Pool::builder().max_size(8).build(manager)?;
+        let manager = || {
+            SqliteConnectionManager::file(path).with_init(|c| {
+                c.busy_timeout(std::time::Duration::from_secs(5))?;
+                c.pragma_update(None, "foreign_keys", "ON")?;
+                c.pragma_update(None, "query_only", "ON")
+            })
+        };
+        let readers = r2d2::Pool::builder().max_size(8).build(manager())?;
+        // Opened as they are needed: a test or a short command never starts background work.
+        let background_readers = r2d2::Pool::builder().max_size(8).min_idle(Some(0)).build(manager())?;
 
-        Ok(Self { writer: Arc::new(Mutex::new(writer)), readers, path: Arc::new(path.to_path_buf()) })
+        Ok(Self {
+            writer: Arc::new(Mutex::new(writer)),
+            gate: Arc::new(WriteGate::default()),
+            readers,
+            background_readers,
+            path: Arc::new(path.to_path_buf()),
+        })
     }
 
     /// Open a fresh database in a new temporary folder. For tests.
@@ -85,13 +185,19 @@ impl Db {
     }
 
     /// The writer connection. Hold it only for the length of one statement or transaction.
-    pub fn write(&self) -> MutexGuard<'_, Connection> {
-        self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ///
+    /// On a background thread this waits for every write that answers a person.
+    pub fn write(&self) -> WriteGuard<'_> {
+        self.gate.enter(on_background_thread());
+        // The gate lets one in at a time, so this lock is free.
+        let conn = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        WriteGuard { conn: Some(conn), gate: &self.gate }
     }
 
-    /// A read-only connection from the pool.
+    /// A read-only connection: from the pool of background work on a background thread, else
+    /// from the pool of the work that answers a person.
     pub fn read(&self) -> DbResult<r2d2::PooledConnection<SqliteConnectionManager>> {
-        Ok(self.readers.get()?)
+        if on_background_thread() { Ok(self.background_readers.get()?) } else { Ok(self.readers.get()?) }
     }
 
     pub fn path(&self) -> &Path {
@@ -158,6 +264,66 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_answers_a_person_goes_before_background_writes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let db = Db::open_temp().unwrap();
+        db.write().execute("CREATE TABLE turn (who TEXT)", []).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = db.write();
+        // Three background writes queue up behind the held writer, then one from the front.
+        let (ready, started) = mpsc::channel();
+        let mut threads = Vec::new();
+        for who in ["back-1", "back-2", "back-3", "front"] {
+            let (db, order, ready) = (db.clone(), order.clone(), ready.clone());
+            threads.push(std::thread::spawn(move || {
+                if who != "front" {
+                    mark_background_thread();
+                }
+                ready.send(()).unwrap();
+                let conn = db.write();
+                order.lock().unwrap().push(who);
+                conn.execute("INSERT INTO turn (who) VALUES (?1)", [who]).unwrap();
+            }));
+            started.recv().unwrap();
+            // Long enough for the thread to reach the gate.
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(order.lock().unwrap().is_empty(), "nobody writes while the writer is held");
+        drop(held);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(order.lock().unwrap()[0], "front");
+        let rows: i64 = db.read().unwrap().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn background_reads_do_not_use_up_the_readers_of_the_page() {
+        let db = Db::open_temp().unwrap();
+        // A background thread holds every reader it can get.
+        let (hold, release) = std::sync::mpsc::channel::<()>();
+        let (taken, all_taken) = std::sync::mpsc::channel();
+        let background = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                mark_background_thread();
+                let held: Vec<_> = (0..8).map(|_| db.read().unwrap()).collect();
+                taken.send(held.len()).unwrap();
+                let _ = release.recv();
+            }
+        });
+        assert_eq!(all_taken.recv().unwrap(), 8);
+        // The page still reads at once.
+        let version: i64 = db.read().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(version > 0);
+        drop(hold);
+        background.join().unwrap();
+    }
 
     #[test]
     fn a_backup_is_written_when_due_and_old_ones_go() {
