@@ -87,6 +87,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t alphareign:ci .
+      # 7-Zip in the image must have its RAR decoder, or compressed RAR posts cannot be unpacked.
+      - run: docker run --rm --entrypoint 7z alphareign:ci i | grep -E 'D +40305 +Rar5'
       # The image must start, answer on its port and write to both of its folders.
       - run: |
           docker run -d --name alphareign -p 8282:8282 alphareign:ci

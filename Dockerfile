@@ -21,7 +21,10 @@ RUN AR_COMMIT="$AR_COMMIT" cargo build --release --locked
 
 FROM debian:stable-slim
 # 7-Zip unpacks the archives Usenet posts come in. Repair with par2 is built into AlphaReign.
-RUN apt-get update && apt-get install -y --no-install-recommends 7zip ca-certificates ffmpeg \
+# Its RAR decoder comes from Debian non-free (7zip-rar): non-free only because the unRAR terms
+# forbid using it to build a RAR compressor. Without it a compressed RAR fails "Unsupported Method".
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends 7zip 7zip-rar ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 1000 --create-home alphareign \
     && mkdir -p /data /media && chown alphareign:alphareign /data /media
