@@ -80,8 +80,10 @@ package `AlphaReignKit` (API client, models, the capability profile, image cache
 `AVMediaSelectionGroup` (the master playlist's renditions). Picture in Picture, AirPlay, Now Playing
 info. Top Shelf on Apple TV later. Minimum OS versions are a question for the owner. Release 1.0.0.
 
-Proposed minimum versions (for the owner to confirm): iOS, iPadOS, tvOS and macOS 26, the versions
-of the year before 1.0.0. Reasons: one SwiftUI and AVKit generation to build and test against (the
+Minimum versions (the owner agreed 2026-12-11 to the proposal; the owner's devices are on the newest or the
+previous major version, so a floor at the previous major leaves none of them out): iOS, iPadOS, tvOS
+and macOS 26, the versions of the year before 1.0.0. Not to be raised above the previous major
+version without saying which of the owner's devices it would leave out. Reasons: one SwiftUI and AVKit generation to build and test against (the
 26 releases brought the new look the app follows, and the newest SwiftUI APIs for tvOS focus and
 windows on macOS); Swift 6 strict concurrency without fallbacks; most active Apple devices run the
 newest or the previous version. Cost: owners of devices that stopped at 18 cannot install it; which
