@@ -8,6 +8,7 @@ import { IndexersCard, UsenetServersCard, TrackersCard } from '@/components/conn
 import { FormatsCard, NameTesterCard } from '@/components/formats-card'
 import { NotificationsCard } from '@/components/notifications-card'
 import { UsersCard } from '@/components/users-card'
+import { LibraryOrderCard } from '@/components/library-order-card'
 import { ProfilesCard } from '@/components/profiles-card'
 import { LibrariesCard } from '@/components/libraries-card'
 import { MediaServersCard } from '@/components/media-servers-card'
@@ -361,6 +362,7 @@ export function SettingsPage({ user }: { user: User }) {
       {settings.isError && <p className="text-sm text-destructive">Could not load settings: {settings.error.message}</p>}
       <div className="grid gap-6">
         {settings.data && tab === 'libraries' && <LibrariesCard jitEnabled={jitEnabled} advanced={advanced} />}
+        {settings.data && tab === 'libraries' && <LibraryOrderCard />}
         {settings.data && tab === 'quality' && (
           <>
             {advanced ? (

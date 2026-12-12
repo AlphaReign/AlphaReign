@@ -10,7 +10,7 @@ import { EmptyState, PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
-import { api, type Library, type LibraryKind, type TitleSummary } from '@/lib/api'
+import { api, type Library, type TitleSummary } from '@/lib/api'
 import { libraryViewParams, readLibraryView, type LibraryFilter, type LibraryView } from '@/lib/library-view'
 
 type Filter = LibraryFilter
@@ -22,7 +22,6 @@ const FILTERS: { value: Filter; label: string }[] = [
 ]
 
 // Libraries are listed by kind, then by name: Movies and Kids Movies stand together.
-const KIND_ORDER: LibraryKind[] = ['movie', 'series', 'anime', 'music']
 
 // Whether the libraries are shown one under the other or as one list. Kept for the next visit.
 const SPLIT_KEY = 'alphareign.library.split'
@@ -100,9 +99,8 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   }
   const [split, setSplit] = useState(readSplit)
   const all = titles.data?.titles ?? []
-  const libraries: Library[] = [...(libraryList.data?.libraries ?? [])].sort(
-    (a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.name.localeCompare(b.name),
-  )
+  // In the person's order (the server sends it so: their own, else the admin's default).
+  const libraries: Library[] = libraryList.data?.libraries ?? []
   // A library that was removed meanwhile is not a filter any more.
   // An address that names a library wins; else the library the person chose last.
   const chosen = view.library

@@ -132,6 +132,8 @@ export interface Preferences {
   home?: 'watch' | 'server'
   /** The library chosen on Home and the Library page (absent: all libraries). Kept for the person. */
   library?: number
+  /** Their own order of the libraries (ids); absent: the server's order. */
+  libraryOrder?: number[]
 }
 
 export interface SetupStatus {
@@ -1097,6 +1099,9 @@ export const api = {
   lastScan: (id: number) => request<{ scan: LibraryScan | null }>('GET', `/libraries/${id}/scan`),
   removeTitle: (id: number) => request<{ ok: boolean; freedBytes: number }>('DELETE', `/titles/${id}`),
   libraries: () => request<{ libraries: Library[] }>('GET', '/libraries'),
+  /** The server's default order, for the admin's sorting. */
+  librariesInDefaultOrder: () => request<{ libraries: Library[] }>('GET', '/libraries?order=default'),
+  setLibraryOrder: (ids: number[]) => request<{ libraries: Library[] }>('PUT', '/libraries/order', { ids }),
   createLibrary: (body: {
     name: string
     kind: LibraryKind
