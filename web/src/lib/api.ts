@@ -952,6 +952,39 @@ export interface PlaySession {
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
 
+/** One tile of the watch-first home: an item to play (or one still to come), or a title to open. */
+export interface HomeTile {
+  titleId: number
+  titleName: string
+  titleKind: 'movie' | 'series' | 'artist'
+  year: number | null
+  posterPath: string | null
+  backdropPath: string | null
+  itemId: number | null
+  itemName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+  position: number
+  duration: number | null
+  playable: boolean
+  state: 'wanted' | 'downloading' | 'not_on_disk' | 'unavailable' | 'upcoming' | null
+  airDate: string | null
+  note: string | null
+  progress: number | null
+}
+
+export interface HomeRow {
+  id: string
+  heading: string
+  tiles: HomeTile[]
+}
+
+/** What a series' Play button does: continue an episode, the next one, the first, or the first again. */
+export interface SeriesPlay {
+  action: 'continue' | 'next' | 'start' | 'again'
+  tile: HomeTile
+}
+
 /** A session as Now playing lists it. */
 export interface NowPlayingSession {
   sessionId: string
@@ -1128,6 +1161,9 @@ export const api = {
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
+  watchHome: () => request<{ rows: HomeRow[] }>('GET', '/play/home'),
+  titlePlay: (titleId: number, season?: number) =>
+    request<{ play: SeriesPlay | null }>('GET', `/play/titles/${titleId}/play${season !== undefined ? `?season=${season}` : ''}`),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),
   setRequestScope: (id: number, scope: RequestScope) => request<{ request: MediaRequest }>('PUT', `/requests/${id}/scope`, scope),

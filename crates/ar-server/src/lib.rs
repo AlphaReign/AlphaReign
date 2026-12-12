@@ -7,6 +7,7 @@ pub mod auth;
 mod catalog_routes;
 pub mod download_routes;
 pub mod error;
+pub mod home;
 mod import_routes;
 mod indexer_routes;
 pub mod login_guard;
