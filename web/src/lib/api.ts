@@ -117,6 +117,8 @@ export interface Account {
   /** Sees every library (the default); otherwise only those in `libraries`. */
   allLibraries: boolean
   libraries: number[]
+  /** Libraries left out of "All libraries" and the home for this user. */
+  hiddenLibraries: number[]
   /** Most Mb/s outside the home: null follows the setting, 0 is no limit. */
   remoteMaxMbps: number | null
 }
@@ -264,6 +266,8 @@ export type Retention = 'keep' | 'jit'
 export interface Library {
   id: number
   name: string
+  /** For the person asking: part of "All libraries" and the home (false: only opens on its own). */
+  shownInAll?: boolean
   kind: LibraryKind
   folder: string
   retention: Retention
@@ -1290,10 +1294,12 @@ export const api = {
       titleLimit?: number
       allLibraries?: boolean
       libraries?: number[]
+      hiddenLibraries?: number[]
       remoteMaxMbps?: number
     },
   ) => request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
+  setLibraryView: (hidden: number[]) => request<{ hidden: number[] }>('PUT', '/auth/library-view', { hidden }),
   me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),
   siteDefinitions: () => request<{ definitions: SiteDefinition[] }>('GET', '/indexers/definitions'),

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { ListChecksIcon, LibraryIcon, SearchIcon } from 'lucide-react'
+import { EyeOffIcon, ListChecksIcon, LibraryIcon, SearchIcon } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { LibraryBulkBar } from '@/components/library-bulk'
@@ -98,6 +98,10 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   )
   // A library that was removed meanwhile is not a filter any more.
   const chosen = libraries.find((library) => library.folder === view.library) ?? null
+  // Libraries this person leaves out of "All libraries" (My settings): they open when chosen.
+  const leftOut = libraries.filter((library) => library.shownInAll === false)
+  const [withLeftOut, setWithLeftOut] = useState(false)
+  const inView = (t: TitleSummary) => chosen !== null || withLeftOut || !leftOut.some((library) => library.id === t.libraryId)
 
   function changeSplit(next: boolean) {
     setSplit(next)
@@ -114,6 +118,7 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   const shown = all
     .filter((t) => filter === 'all' || (filter === 'on_disk' ? onDisk(t) : !onDisk(t)))
     .filter((t) => chosen === null || t.libraryId === chosen.id)
+    .filter(inView)
     .filter((t) => wanted === '' || t.name.toLowerCase().includes(wanted))
   // One part for each library that has something to show, and one for titles in no library.
   const parts = [
@@ -187,6 +192,7 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
                   aria-pressed={chosen?.id === library.id}
                   onClick={() => setLibraryId(library.id)}
                 >
+                  {library.shownInAll === false && <EyeOffIcon aria-label="left out of All libraries" className="size-3.5 text-muted-foreground" />}
                   {library.name}
                   <span className="text-xs text-muted-foreground">{all.filter((t) => t.libraryId === library.id).length}</span>
                 </Button>
@@ -204,6 +210,20 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
             </div>
           )}
         </div>
+      )}
+      {chosen === null && leftOut.length > 0 && (
+        <p className="mb-4 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <EyeOffIcon className="size-4" />
+          {withLeftOut
+            ? `Showing ${leftOut.map((l) => l.name).join(' and ')} too.`
+            : `${leftOut.map((l) => l.name).join(' and ')} ${leftOut.length === 1 ? 'is' : 'are'} left out of All libraries. Choose ${leftOut.length === 1 ? 'it' : 'one'} above to see ${leftOut.length === 1 ? 'it' : 'them'}.`}
+          <Button size="sm" variant="ghost" aria-pressed={withLeftOut} onClick={() => setWithLeftOut(!withLeftOut)}>
+            {withLeftOut ? 'Leave them out' : 'Show them too'}
+          </Button>
+          <Link to="/account" className="text-xs underline-offset-4 hover:underline">
+            Change in My settings
+          </Link>
+        </p>
       )}
       {selecting && shown.length > 0 && (
         <div className="mb-4 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">

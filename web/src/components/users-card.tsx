@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { KeyRoundIcon, Loader2Icon, PlusIcon, Trash2Icon } from 'lucide-react'
+import { Loader2Icon, PlusIcon, SlidersHorizontalIcon, Trash2Icon } from 'lucide-react'
 import { useId, useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -33,7 +33,16 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
   const [allLibraries, setAllLibraries] = useState(account.allLibraries)
   const [chosen, setChosen] = useState<number[]>(account.libraries)
   const [remote, setRemote] = useState(account.remoteMaxMbps === null ? '' : String(account.remoteMaxMbps))
-  const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, enabled: editing })
+  const [hidden, setHidden] = useState<number[]>(account.hiddenLibraries ?? [])
+  const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries })
+  const libraryList = (libraries.data?.libraries ?? []).filter((l) => l.kind !== 'music')
+  const names = (ids: number[]) => libraryList.filter((l) => ids.includes(l.id)).map((l) => l.name)
+  const seesText = account.allLibraries
+    ? 'Sees every library'
+    : account.libraries.length === 0
+      ? 'Sees no library'
+      : `Sees only ${names(account.libraries).join(', ')}`
+  const leftOutText = names(account.hiddenLibraries ?? []).length > 0 ? ` · not in All libraries: ${names(account.hiddenLibraries ?? []).join(', ')}` : ''
   const ids = { password: useId(), limit: useId(), remote: useId() }
   const mine = account.id === me.id
   const name = account.displayName && account.displayName !== account.username ? `${account.displayName} (${account.username})` : account.username
@@ -46,6 +55,7 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
         titleLimit: limit.trim() === '' ? 0 : Number(limit),
         allLibraries,
         libraries: chosen,
+        hiddenLibraries: hidden,
         remoteMaxMbps: remote.trim() === '' ? -1 : Number(remote),
       },
       {
@@ -74,6 +84,10 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
             {account.linkedAccounts ? ` · ${account.linkedAccounts}` : ''}
             {account.hasPassword ? '' : ' · signs in with a media server'}
           </p>
+          <p className={`text-xs ${account.allLibraries ? 'text-muted-foreground' : 'font-medium text-foreground'}`}>
+            {seesText}
+            {leftOutText}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <select
@@ -87,7 +101,7 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
             <option value="admin">Admin</option>
           </select>
           <Button variant="outline" size="sm" aria-expanded={editing} onClick={() => setEditing(!editing)}>
-            <KeyRoundIcon /> Change
+            <SlidersHorizontalIcon /> Edit
           </Button>
           <Switch
             aria-label={`${account.username} may sign in`}
@@ -141,25 +155,51 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
             <Label htmlFor={ids.remote}>Watching from outside the home, Mb/s at most (empty: the setting; 0: no limit)</Label>
             <Input id={ids.remote} type="number" min={0} max={1000} value={remote} onChange={(e) => setRemote(e.target.value)} />
           </div>
-          <fieldset className="grid gap-2 sm:col-span-3">
+          <fieldset className="grid gap-3 sm:col-span-3">
             <legend className="mb-1 text-sm font-medium">Libraries {account.username} sees and watches</legend>
-            <label className="flex items-center gap-2 text-sm">
-              <Switch checked={allLibraries} onCheckedChange={setAllLibraries} /> All libraries, also ones made later
-            </label>
-            {!allLibraries && (
-              <div className="flex flex-wrap gap-x-5 gap-y-2">
-                {(libraries.data?.libraries ?? []).map((library) => (
-                  <label key={library.id} className="flex items-center gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={chosen.includes(library.id)}
-                      onChange={(e) => setChosen(e.target.checked ? [...chosen, library.id] : chosen.filter((id) => id !== library.id))}
-                    />
-                    {library.name}
-                  </label>
-                ))}
-              </div>
-            )}
+            <div role="radiogroup" className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+              <label className="flex items-center gap-2">
+                <input type="radio" name={`libraries-${account.id}`} checked={allLibraries} onChange={() => setAllLibraries(true)} />
+                Every library, also ones made later
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="radio" name={`libraries-${account.id}`} checked={!allLibraries} onChange={() => setAllLibraries(false)} />
+                Only the libraries ticked below
+              </label>
+            </div>
+            <ul className="grid gap-2 rounded-lg border border-border/60 p-3 sm:grid-cols-2">
+              {libraryList.map((library) => {
+                const sees = allLibraries || chosen.includes(library.id)
+                return (
+                  <li key={library.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+                    <label className={`flex min-w-36 items-center gap-2 ${allLibraries ? 'text-muted-foreground' : ''}`}>
+                      <input
+                        type="checkbox"
+                        disabled={allLibraries}
+                        checked={sees}
+                        onChange={(e) => setChosen(e.target.checked ? [...chosen, library.id] : chosen.filter((id) => id !== library.id))}
+                      />
+                      {library.name}
+                    </label>
+                    {sees && (
+                      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Switch
+                          size="sm"
+                          checked={!hidden.includes(library.id)}
+                          onCheckedChange={(on) => setHidden(on ? hidden.filter((id) => id !== library.id) : [...hidden, library.id])}
+                        />
+                        In All libraries and on Home
+                      </label>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+            {!allLibraries && chosen.length === 0 && <p className="text-sm text-destructive">No library is ticked: {account.username} would see nothing.</p>}
+            <p className="text-xs text-muted-foreground">
+              A library {account.username} sees but is not in All libraries opens only when chosen on the Library page. They can change that themself in My
+              settings.
+            </p>
           </fieldset>
           <Button type="submit" disabled={update.isPending}>
             {update.isPending && <Loader2Icon className="animate-spin" />} Save
