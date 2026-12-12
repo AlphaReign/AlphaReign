@@ -192,6 +192,7 @@ async fn set_preferences(
     if let Some(library) = body.library {
         if library > 0 {
             crate::access::ensure_library(&state.db, &user, library)?;
+            state.catalog.library(library)?;
             saved["library"] = json!(library);
         } else if let Some(map) = saved.as_object_mut() {
             map.remove("library");

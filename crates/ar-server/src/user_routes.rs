@@ -184,6 +184,21 @@ async fn update(
         // A user who is switched off is signed out everywhere.
         state.db.write().execute("DELETE FROM session WHERE user_id = ?1", [id])?;
     }
+    // A stream of something the user may no longer see (or of a user switched off) ends now,
+    // not when the viewer stops.
+    if new_disabled || body.libraries.is_some() || body.all_libraries.is_some() {
+        let user = crate::auth::user_by_id(&state.db, id)?;
+        for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
+            let keep = match &user {
+                Some(user) => crate::access::may_see_item(&state.db, user, s.item_id)?,
+                None => false,
+            };
+            if !keep {
+                state.streaming.end(&s.session_id);
+                tracing::info!(user = id, session = %s.session_id, "a stream ended: the user may no longer watch it");
+            }
+        }
+    }
     tracing::info!(user = id, by = %admin.username, "user account changed");
     state.publish("users", json!({"id": id}));
     Ok(Json(json!({"users": all_users(&state)?})))
