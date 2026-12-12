@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowDownToLineIcon, CheckIcon, ChevronDownIcon, FolderInputIcon, Loader2Icon, RefreshCwIcon, TriangleAlertIcon, UploadIcon, XIcon } from 'lucide-react'
+import { ArrowDownToLineIcon, CheckIcon, ChevronDownIcon, FolderInputIcon, Loader2Icon, RefreshCwIcon, TriangleAlertIcon, XIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -54,7 +54,9 @@ export function ImportFiles({ titleId, items, files }: { titleId: number; items:
             <ChevronDownIcon className={`size-4 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`} />
           </button>
         </CardTitle>
-        {!open && <CardDescription>Files you copied into this title’s folder yourself: choose their episodes, and AlphaReign names and moves them.</CardDescription>}
+        {!open && (
+          <CardDescription>Files you copied into this title’s folder yourself: choose their episodes, and AlphaReign names and moves them.</CardDescription>
+        )}
       </CardHeader>
       {open && (
         <CardContent>
@@ -71,7 +73,6 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
   const [choices, setChoices] = useState<Record<string, Choice>>({})
   const [stopDownloads, setStopDownloads] = useState(false)
   const [outcomes, setOutcomes] = useState<ImportOutcome[]>([])
-  const [uploading, setUploading] = useState<{ name: string; done: number } | null>(null)
 
   const episodes = useMemo(
     () =>
@@ -93,8 +94,7 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
 
   const list = scan.data?.scan.files ?? []
   // A file's choice: what the person set, else the guess. An unreadable file is skipped.
-  const choiceOf = (file: ImportFile): Choice =>
-    choices[file.path] ?? { items: file.unreadable ? '' : file.guess.join(','), replace: false }
+  const choiceOf = (file: ImportFile): Choice => choices[file.path] ?? { items: file.unreadable ? '' : file.guess.join(','), replace: false }
   const set = (path: string, change: Partial<Choice>) =>
     setChoices((all) => {
       const file = list.find((f) => f.path === path)
@@ -144,21 +144,6 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
     onError: (error) => toast.error(error.message),
   })
 
-  const upload = async (picked: FileList | null) => {
-    if (!picked) return
-    for (const file of Array.from(picked)) {
-      setUploading({ name: file.name, done: 0 })
-      try {
-        await importFilesApi.upload(titleId, file, (done) => setUploading({ name: file.name, done }))
-        toast.success(`${file.name} is in the folder.`)
-      } catch (error) {
-        toast.error(`${file.name}: ${(error as Error).message}`)
-      }
-    }
-    setUploading(null)
-    void scan.refetch()
-  }
-
   if (scan.isPending) return <p className="text-sm text-muted-foreground">Looking through the folder…</p>
   if (scan.isError) return <p className="text-sm text-destructive">The folder could not be read: {scan.error.message}</p>
   const { folder, folders } = scan.data.scan
@@ -167,25 +152,14 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
     <div className="grid gap-4 text-sm">
       <div className="grid gap-1">
         <p>
-          Copy video files into <code className="rounded bg-muted px-1.5 py-0.5 break-all">{folder}</code>, in any folder inside it and under any name. Subtitle files with the same name go
-          along. Then look again.
+          Copy video files into <code className="rounded bg-muted px-1.5 py-0.5 break-all">{folder}</code>, in any folder inside it and under any name. Subtitle
+          files with the same name go along. Then look again.
         </p>
         {folders.length > 1 && <p className="text-muted-foreground">Also looked through: {folders.slice(1).join(', ')}</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button variant="outline" size="sm" disabled={scan.isFetching} onClick={() => void scan.refetch()}>
             {scan.isFetching ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />} Look again
           </Button>
-          <label className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm hover:bg-muted ${uploading ? 'pointer-events-none opacity-60' : ''}`}>
-            <UploadIcon className="size-4" aria-hidden />
-            Send files from this computer
-            <input type="file" multiple accept="video/*,.mkv,.srt,.ass,.ssa,.sub,.idx,.vtt" className="sr-only" onChange={(event) => void upload(event.target.files)} />
-          </label>
-          {uploading && (
-            <span className="text-muted-foreground" role="status">
-              Sending {uploading.name}: {Math.round(uploading.done * 100)}%
-            </span>
-          )}
-          {!uploading && scan.data.uploadMaxGb > 0 && <span className="text-xs text-muted-foreground">Up to {scan.data.uploadMaxGb} GB a file. Copying on disk is faster.</span>}
         </div>
       </div>
 
@@ -193,7 +167,11 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
         <ul className="grid gap-1 rounded-lg border border-border/60 p-3" aria-label="How the import went">
           {outcomes.map((outcome) => (
             <li key={outcome.path} className="flex items-start gap-2">
-              {outcome.imported ? <CheckIcon className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden /> : <XIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />}
+              {outcome.imported ? (
+                <CheckIcon className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
+              ) : (
+                <XIcon className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden />
+              )}
               <span className="min-w-0 break-all">
                 <span className="text-muted-foreground">{outcome.path.split('/').pop()}:</span> {outcome.message}
               </span>
@@ -239,7 +217,11 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
                         onChange={(event) => set(file.path, { items: event.target.value, replace: false })}
                       >
                         <option value="">Skip this file</option>
-                        {multi && <option value={file.guess.join(',')}>{file.guess.map((id) => (byId.get(id) ? codeOf(byId.get(id) as Item) : id)).join(' + ')} (one file, several episodes)</option>}
+                        {multi && (
+                          <option value={file.guess.join(',')}>
+                            {file.guess.map((id) => (byId.get(id) ? codeOf(byId.get(id) as Item) : id)).join(' + ')} (one file, several episodes)
+                          </option>
+                        )}
                         {episodes.map((item) => (
                           <option key={item.id} value={String(item.id)}>
                             {episodeLabel(item)}
@@ -264,8 +246,8 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
                     <label className="flex flex-wrap items-center gap-2 text-xs">
                       <input type="checkbox" checked={choice.replace} onChange={(event) => set(file.path, { replace: event.target.checked })} />
                       <span>
-                        Replace the file it has now ({existing.map((f) => f.quality ?? 'quality not known').join(', ')}, {formatBytes(existing[0].sizeBytes)}) with this one (
-                        {file.quality ?? 'quality not known'}). Unticked, the file it has stays and this one is left.
+                        Replace the file it has now ({existing.map((f) => f.quality ?? 'quality not known').join(', ')}, {formatBytes(existing[0].sizeBytes)})
+                        with this one ({file.quality ?? 'quality not known'}). Unticked, the file it has stays and this one is left.
                       </span>
                     </label>
                   )}
@@ -278,8 +260,8 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
               <input type="checkbox" className="mt-0.5" checked={stopDownloads} onChange={(event) => setStopDownloads(event.target.checked)} />
               <span>
                 {downloading.size === 1 ? 'One of these episodes has a download' : `${downloading.size} of these episodes have downloads`} on its way. Stop{' '}
-                {downloading.size === 1 ? 'it' : 'them'} and use these files instead. A season pack stops for all of its episodes; the others are searched for again. Unticked, those
-                files are left.
+                {downloading.size === 1 ? 'it' : 'them'} and use these files instead. A season pack stops for all of its episodes; the others are searched for
+                again. Unticked, those files are left.
               </span>
             </label>
           )}
@@ -288,8 +270,7 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
               {run.isPending ? <Loader2Icon className="animate-spin" /> : <CheckIcon />} Finish: import {chosen.length} {chosen.length === 1 ? 'file' : 'files'}
             </Button>
             <span className="text-xs text-muted-foreground">
-              Each file is named as the library names files and moved into its season folder. A replaced file is kept in the library’s .alphareign-replaced folder, never
-              deleted.
+              Each file is named as the library names files and moved into its season folder. The old file is kept for 30 days in .alphareign-replaced.
             </span>
           </div>
         </>

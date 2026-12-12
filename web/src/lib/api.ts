@@ -1298,29 +1298,7 @@ export interface ImportOutcome {
 }
 
 export const importFilesApi = {
-  scan: (titleId: number) => request<{ scan: ImportScan; uploadMaxGb: number }>('GET', `/titles/${titleId}/import-files`),
+  scan: (titleId: number) => request<{ scan: ImportScan }>('GET', `/titles/${titleId}/import-files`),
   run: (titleId: number, files: { path: string; itemIds: number[]; replace: boolean }[], stopDownloads: boolean) =>
     request<{ outcomes: ImportOutcome[] }>('POST', `/titles/${titleId}/import-files`, { files, stopDownloads }),
-  /** Send one file into the title's folder, telling how far it is (0 to 1). */
-  upload: (titleId: number, file: File, progress: (done: number) => void) =>
-    new Promise<void>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
-      xhr.open('PUT', `${serverBase()}/api/v1/titles/${titleId}/upload?name=${encodeURIComponent(file.name)}`)
-      xhr.withCredentials = true
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) progress(event.loaded / event.total)
-      }
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) return resolve()
-        let message = `The server answered ${xhr.status}.`
-        try {
-          message = (JSON.parse(xhr.responseText) as { error?: { message?: string } }).error?.message ?? message
-        } catch {
-          // The answer was not JSON; the status says enough.
-        }
-        reject(new ApiError(xhr.status, 'upload', message))
-      }
-      xhr.onerror = () => reject(new ApiError(0, 'upload', 'The upload broke off.'))
-      xhr.send(file)
-    }),
 }

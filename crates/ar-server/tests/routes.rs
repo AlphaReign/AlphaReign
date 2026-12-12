@@ -316,7 +316,7 @@ async fn a_file_that_cannot_be_read_shows_on_its_title_and_in_health() {
 }
 
 #[tokio::test]
-async fn a_file_sent_from_the_browser_is_listed_with_its_guess_and_imported() {
+async fn a_file_copied_into_the_series_folder_is_listed_with_its_guess_and_imported() {
     let server = Server::start().await;
     let admin = server.admin().await;
     let shows = server.catalog.create_library("Shows", "series", "keep", 1).unwrap();
@@ -344,7 +344,7 @@ async fn a_file_sent_from_the_browser_is_listed_with_its_guess_and_imported() {
     // A real clip when ffmpeg is here, else bytes that only look like one by name.
     let have_ffmpeg = std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
     let video: Vec<u8> = if have_ffmpeg {
-        let dir = std::env::temp_dir().join(format!("ar-upload-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ar-import-clip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("clip.mkv");
         let made = std::process::Command::new("ffmpeg")
@@ -361,25 +361,25 @@ async fn a_file_sent_from_the_browser_is_listed_with_its_guess_and_imported() {
     } else {
         vec![0; 2 * 1024 * 1024]
     };
-    let upload = |name: &str, body: Vec<u8>| {
-        server
-            .http
-            .put(format!("{}/api/v1/titles/{title}/upload", server.base))
-            .query(&[("name", name)])
-            .header("cookie", &admin)
-            .body(body)
-            .send()
-    };
-    // A path in the name is dropped: the file lands in the title's folder.
-    let sent = upload("../../Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv", video.clone()).await.unwrap();
-    assert!(sent.status().is_success(), "{}", sent.status());
-    assert_eq!(upload("Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv", video.clone()).await.unwrap().status(), 409);
-    assert_eq!(upload("tool.exe", vec![1, 2, 3]).await.unwrap().status(), 400);
+    // Copied into the series' folder on disk, under a sub-folder of its own.
+    let folder = server.catalog.library_path(&shows).join("Made Up Show (2019)/copied");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv"), &video).unwrap();
+    // There is no upload from the browser.
+    let upload = server
+        .http
+        .put(format!("{}/api/v1/titles/{title}/upload?name=x.mkv", server.base))
+        .header("cookie", &admin)
+        .body(video.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(upload.status().is_client_error(), "{}", upload.status());
 
     let found = server.get(&admin, &format!("/titles/{title}/import-files")).await;
     let files = found["scan"]["files"].as_array().unwrap();
     assert_eq!(files.len(), 1, "{found}");
-    assert_eq!(files[0]["name"], "Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv");
+    assert_eq!(files[0]["name"], "copied/Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv");
     assert_eq!(files[0]["guess"], json!([episode]));
     assert!(found["scan"]["folder"].as_str().unwrap().ends_with("Made Up Show (2019)"));
 
