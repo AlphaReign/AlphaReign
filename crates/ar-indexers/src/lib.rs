@@ -134,6 +134,10 @@ pub enum Blame {
     NotTheRelease,
 }
 
+/// How the reason starts when a release taken for an episode holds no file of it. The import says
+/// the same; such a release is good for other episodes and is not blocked.
+pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
+
 /// How long a release that failed for a reason of the moment is kept off.
 pub const RETRY_AFTER_SECS: i64 = 12 * 3600;
 /// After this many failures of the moment a release is blocked for good.
@@ -2905,6 +2909,98 @@ impl Indexers {
             "a release taken as a season pack holds one episode; the others are searched for on their own"
         );
         self.release_waiting(download_id, None)
+    }
+
+    /// A download of several videos, whose file names are known before its data is fetched (a
+    /// torrent, once its metadata came). When every video names an episode and none of them is
+    /// the one the download was taken for, the reason to stop it now: it would be fetched only
+    /// to be refused at import. `None` when it may hold the episode, or the names do not tell.
+    /// Matching is generous: any ordering the episode has counts (TMDB's, the other one, the
+    /// number from the first episode), so a pack is never stopped for being numbered another way.
+    pub fn pack_lacks_episode(&self, download_id: i64, files: &[String]) -> IndexerResult<Option<String>> {
+        let videos: Vec<&str> = files
+            .iter()
+            .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
+            .filter(|name| !name.to_lowercase().contains("sample"))
+            .collect();
+        if videos.len() < 2 {
+            return Ok(None);
+        }
+        type Wanted = (i64, i64, i64, Option<i64>, Option<i64>, Option<i64>, String, Option<String>, String);
+        let wanted: Option<Wanted> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT t.id, i.season_number, i.episode_number, i.absolute_number, i.alt_season, i.alt_episode,
+                        t.name, t.original_name, coalesce(l.kind, '')
+                   FROM download d JOIN item i ON i.id = d.item_id JOIN title t ON t.id = i.title_id
+                   LEFT JOIN library l ON l.id = t.library_id
+                  WHERE d.id = ?1 AND i.kind = 'episode'",
+                [download_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title_id, season, episode, absolute, alt_season, alt_episode, name, original, library_kind)) = wanted
+        else {
+            return Ok(None);
+        };
+        let mut names = vec![name];
+        names.extend(original);
+        {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT name FROM title_alias WHERE title_id = ?1")?;
+            names.extend(stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?);
+        }
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let anime = library_kind == "anime";
+        let is_wanted = |own_season: Option<i64>, numbers: &[i64]| {
+            let has = |n: Option<i64>| n.is_some_and(|n| numbers.contains(&n));
+            match own_season {
+                Some(s) => (s == season && has(Some(episode))) || (Some(s) == alt_season && has(alt_episode)),
+                None => has(absolute) || has(Some(episode)) || has(alt_episode),
+            }
+        };
+        for video in &videos {
+            // (season named, numbers); no season for numbers counted from the first episode.
+            let named: Option<(Option<i64>, Vec<i64>)> =
+                match ar_parser::parse_episode(video).filter(|p| !p.full_season && !p.episodes.is_empty()) {
+                    Some(p) => {
+                        let by_name = ar_parser::season_named(&p.release.title, &name_refs);
+                        let own = match by_name {
+                            Some(named) if p.season <= 1 => i64::from(named),
+                            _ => i64::from(p.season),
+                        };
+                        Some((Some(own), p.episodes.iter().map(|e| i64::from(*e)).collect()))
+                    }
+                    None if anime => ar_parser::parse_anime(video).map(|p| {
+                        let season = p.season.or_else(|| ar_parser::season_named(&p.title, &name_refs));
+                        (season.map(i64::from), p.episodes.iter().map(|e| i64::from(*e)).collect())
+                    }),
+                    None => None,
+                };
+            let Some((own_season, numbers)) = named else {
+                // A file that names no episode may be this one.
+                return Ok(None);
+            };
+            if is_wanted(own_season, numbers.as_slice()) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(format!(
+            "{NO_FILE_FOR_EPISODE} season {season} episode {episode}: its file list names only other episodes."
+        )))
     }
 
     /// The same for every unfinished download of `item_id`, which is about to be stopped.

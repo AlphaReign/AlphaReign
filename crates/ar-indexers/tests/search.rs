@@ -1476,3 +1476,53 @@ async fn an_import_that_failed_for_good_fails_its_download_and_frees_its_episode
     // A second call finds nothing importing and changes nothing.
     assert!(!w.indexers.import_failed_for_good(pack, error).unwrap());
 }
+
+#[tokio::test]
+async fn a_pack_whose_file_list_names_only_other_episodes_is_stopped_before_it_is_fetched() {
+    let w = world().await;
+    let aired = |n| (1, n, None, "2016-03-01");
+    let episodes = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let download = |item: i64, name: &str| {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, created_at) VALUES (?1, 'torrent', ?2, 'downloading', ?3)",
+            params![item, name, now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let check = |id: i64, files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        w.indexers.pack_lacks_episode(id, &files).unwrap()
+    };
+    let pack = download(episodes[0], "Better.Pack.Show.S01.1080p.WEB-DL.x264-PACK");
+    // Only episodes 2 and 3: it is stopped, and says why in the import's words.
+    let why = check(pack, &["Pack/Better.Pack.Show.S01E02.mkv", "Pack/Better.Pack.Show.S01E03.mkv"]).unwrap();
+    assert!(why.starts_with(ar_indexers::NO_FILE_FOR_EPISODE) && why.contains("season 1 episode 1"), "{why}");
+    // It holds episode 1, or a file whose name says nothing, or one video: it goes on.
+    assert_eq!(check(pack, &["Pack/Better.Pack.Show.S01E01.mkv", "Pack/Better.Pack.Show.S01E02.mkv"]), None);
+    assert_eq!(check(pack, &["Pack/Better.Pack.Show.S01E02.mkv", "Pack/Extras.mkv"]), None);
+    assert_eq!(check(pack, &["Pack/Better.Pack.Show.S01E02.mkv"]), None);
+
+    // An anime batch of the second season, taken for season 1 episode 13, is stopped; taken for
+    // season 2 episode 13, it goes on.
+    {
+        let conn = w.db.write();
+        conn.execute("UPDATE library SET kind = 'anime'", []).unwrap();
+        let title: i64 =
+            conn.query_row("SELECT title_id FROM item WHERE id = ?1", [episodes[0]], |r| r.get(0)).unwrap();
+        conn.execute("UPDATE title SET name = 'Made Up Show' WHERE id = ?1", [title]).unwrap();
+        conn.execute("INSERT INTO title_alias (title_id, name) VALUES (?1, 'Made Up Show II')", [title]).unwrap();
+        conn.execute("UPDATE item SET episode_number = 13, absolute_number = 13 WHERE id = ?1", [episodes[1]]).unwrap();
+        conn.execute(
+            "UPDATE item SET season_number = 2, episode_number = 13, absolute_number = 26 WHERE id = ?1",
+            [episodes[2]],
+        )
+        .unwrap();
+    }
+    let batch: Vec<String> = (1..=13).map(|n| format!("[Group] Made Up Show II - {n:02} (BD 1080p).mkv")).collect();
+    let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+    let name = "[Group] Made Up Show II 1 - 13 [Dual Audio 1080p 10bit x265 BD]";
+    assert!(check(download(episodes[1], name), &batch).is_some());
+    assert_eq!(check(download(episodes[2], name), &batch), None);
+}

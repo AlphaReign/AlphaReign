@@ -207,6 +207,15 @@ impl JobHandler for TorrentDownload {
                 Ok(json!({"outcome": "ready"}))
             }
             ar_torrent::Outcome::Failed { reason } => {
+                // Its file list names only other episodes: the release is good for those, so it is
+                // not blocked, and the episode takes no pack again.
+                if reason.starts_with(ar_indexers::NO_FILE_FOR_EPISODE) {
+                    self.indexers.refuse_packs_for_download(id).map_err(|e| e.to_string())?;
+                    self.indexers
+                        .download_failed(id, &reason, ar_indexers::Blame::NotTheRelease)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(json!({"outcome": "failed", "reason": reason}));
+                }
                 // No peer, nothing arriving, a file that could not be fetched: the torrent may be
                 // fine another time. It is kept off for a while, and blocked for good only when
                 // it fails again and again.

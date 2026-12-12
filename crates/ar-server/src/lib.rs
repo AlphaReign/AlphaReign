@@ -103,7 +103,18 @@ impl AppState {
         };
         let mut torrents = Torrents::new(db.clone(), settings.clone(), &data_dir)
             .with_default_downloads_root(downloads.join("torrents"))
-            .with_files_known(pack_check.clone());
+            .with_files_known(pack_check.clone())
+            // A torrent taken for an episode whose file list names only other episodes stops before
+            // its data is fetched.
+            .with_files_check({
+                let indexers = indexers.clone();
+                std::sync::Arc::new(move |download_id: i64, videos: &[String]| {
+                    indexers.pack_lacks_episode(download_id, videos).unwrap_or_else(|error| {
+                        tracing::warn!(download = download_id, %error, "a torrent's file list could not be checked");
+                        None
+                    })
+                })
+            });
         if let Some(media) = &media_dir {
             torrents = torrents.with_downloads_root(media.join("downloads").join("torrents"));
         }

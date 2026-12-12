@@ -64,6 +64,10 @@ const START_RETRY_SECS: i64 = 60;
 /// download's id and the count. A "season pack" that holds one video is one episode.
 pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
 
+/// Asked, once the file list is known and before the data is fetched, whether the download should
+/// stop: given the download's id and the names of its videos, the reason to stop, or `None`.
+pub type FilesCheck = Arc<dyn Fn(i64, &[String]) -> Option<String> + Send + Sync>;
+
 /// Whether a file name is a video, by its extension.
 pub fn is_video_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -89,6 +93,7 @@ pub struct Torrents {
     live: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
     files_known: Option<FilesKnown>,
+    files_check: Option<FilesCheck>,
 }
 
 /// The announce addresses in the setting: one on each line; empty lines and lines that are
@@ -139,6 +144,7 @@ impl Torrents {
             speeds: Arc::default(),
             live: Arc::default(),
             files_known: None,
+            files_check: None,
             events,
         }
     }
@@ -147,6 +153,11 @@ impl Torrents {
     /// Be told how many videos a download holds once its file list is known.
     pub fn with_files_known(mut self, told: FilesKnown) -> Self {
         self.files_known = Some(told);
+        self
+    }
+
+    pub fn with_files_check(mut self, check: FilesCheck) -> Self {
+        self.files_check = Some(check);
         self
     }
 
@@ -505,18 +516,28 @@ impl Torrents {
         self.db
             .write()
             .execute("UPDATE download SET info_hash = ?1 WHERE id = ?2", params![handle.info_hash().as_string(), id])?;
-        // The torrent's file list is known now: say how many videos of an episode's size it holds.
-        if let Some(told) = &self.files_known
-            && let Ok(videos) = handle.with_metadata(|meta| {
+        // The torrent's file list is known now: say how many videos of an episode's size it holds,
+        // and stop it before its data is fetched when those videos are not what it was taken for.
+        let videos: Option<Vec<String>> = handle
+            .with_metadata(|meta| {
                 meta.file_infos
                     .iter()
-                    .filter(|file| {
-                        file.len >= 15 * 1024 * 1024 && is_video_name(&file.relative_filename.to_string_lossy())
-                    })
-                    .count()
+                    .map(|file| (file.len, file.relative_filename.to_string_lossy().into_owned()))
+                    .filter(|(len, name)| *len >= 15 * 1024 * 1024 && is_video_name(name))
+                    .map(|(_, name)| name)
+                    .collect()
             })
-        {
-            told(id, videos);
+            .ok();
+        if let Some(videos) = videos {
+            if let Some(told) = &self.files_known {
+                told(id, videos.len());
+            }
+            if let Some(check) = &self.files_check
+                && let Some(reason) = check(id, &videos)
+            {
+                tracing::warn!(download = id, %reason, "the torrent is stopped before its data is fetched");
+                return Ok(Outcome::Failed { reason });
+            }
         }
 
         // Room for the torrent and the reserve the admin asked for.
