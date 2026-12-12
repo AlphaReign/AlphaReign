@@ -1,7 +1,8 @@
 name: Release
 
 # A tag such as v0.1.0 builds AlphaReign for each system, attaches the files to a GitHub release
-# and publishes the Docker image under the version's name, and as :latest when it is not a trial.
+# and publishes the Docker image under the version's name, and as :latest when it is not a trial
+# (a pre-release such as v0.2.0-pre.1 moves :pre instead).
 on:
   push:
     tags: ["v*"]
@@ -209,7 +210,10 @@ jobs:
           VERSION: ${{ github.ref_name }}
         run: |
           tags="-t $IMAGE:$VERSION"
+          # A pre-release (v0.2.0-pre.1) also moves :pre, never :latest; a trial such as
+          # v0.1.0-rc1 moves neither.
           case "$VERSION" in
+            *-pre.*) tags="$tags -t $IMAGE:pre" ;;
             *-*) ;;
             *) tags="$tags -t $IMAGE:latest" ;;
           esac
