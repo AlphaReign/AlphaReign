@@ -437,12 +437,23 @@ impl Streaming {
             let fits = |d: &Decision| used + cost(&facts, d) <= budget + 0.01;
             if !fits(&decision) {
                 let auto = choice.max_height.is_none();
-                if auto && facts.video().and_then(|v| v.height).unwrap_or(0) > 720 {
-                    choice.max_height = Some(720);
-                    decision = plan::decide(&facts, &request.profile, &choice);
-                    // The server chose the lower quality, not the viewer.
-                    decision.reasons.retain(|r| *r != "quality_chosen");
-                    decision.reasons.push("server_busy");
+                // One size down at a time, the first that fits: a 4K film on a small server becomes
+                // 1080p when that fits, not 720p at once.
+                let made = decision.video.as_ref().and_then(|v| v.height).or(facts.video().and_then(|v| v.height));
+                let steps = [1440, 1080, 720].into_iter().filter(|h| made.is_some_and(|m| m > *h));
+                if auto {
+                    for height in steps {
+                        choice.max_height = Some(height);
+                        let mut lower = plan::decide(&facts, &request.profile, &choice);
+                        // The server chose the lower quality, not the viewer.
+                        lower.reasons.retain(|r| *r != "quality_chosen");
+                        lower.reasons.push("server_busy");
+                        let ok = fits(&lower);
+                        decision = lower;
+                        if ok {
+                            break;
+                        }
+                    }
                 }
                 if !fits(&decision) {
                     return Err(Error::Busy);

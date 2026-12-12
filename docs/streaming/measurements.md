@@ -418,3 +418,13 @@ seeks (only conversions write a line). Found:
 hls.js, so a segment asked for in between was refused (by design, the session was gone). The page
 now stops loading first. Three runs of the long film after the change (native, VideoToolbox): no
 404; first picture 419-431 ms; seeks 395-935 ms; no stalls.
+
+## 14. The owner's first Quick Sync conversions (2026-12-12, read from the NAS log)
+
+0.2.0-pre.4 tested ffmpeg at start and measured a budget of 2 (pre.3 had measured 3: the test
+still varies on that machine). The owner played a 4K HEVC HDR10 film (21.6 Mb/s) at home; it was
+converted with Quick Sync, with the reason `server_busy`: the browser could take 4K, a 4K
+conversion costs 4.8 against a budget of 2, and admission went straight to 720p. Admission now
+steps down one size at a time (1440, 1080, 720) and takes the first that fits: on this Mac, with
+the budget set to 2, the 4K HDR test file now gets 1080p (before: 720p); with room it still gets
+2160p. Whether a budget of 2 is right for the J4125 is still to be measured there.
