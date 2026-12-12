@@ -74,6 +74,10 @@ bitrate ladders. Seek-bar pictures come in 0.2.x.
    (`streaming.idle_ahead_seconds`, 600 s), the viewer's run first, Jellyfin's x264 settings, a
    picture no larger than the bitrate and the screen need, short opening segments; Now playing for
    the admin on the Activity page. Still to do: runs on the reference NAS (with permission).
-6. **0.2.0.** Contract version 1 frozen, design tokens published, native sign-in.
+6. **0.2.0.** Native sign-in (device tokens, by password or a TV code) **built**; design tokens
+   (`design-tokens.json`, made by `tools/design-tokens`) **built**; a watch-first home with every row a
+   home should have and Play buttons for series and seasons (`home.md`) **built**. Left: contract
+   version 1 frozen with the 0.2.0 release; Quick Sync measured on the reference NAS (with
+   permission); HDR kept as HDR checked on an HDR screen.
 7. **First client:** `apple` (iPhone, iPad, Mac, Apple TV); its release is 1.0.0. Then the others in
    the order in `clients.md`.

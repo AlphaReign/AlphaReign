@@ -65,3 +65,20 @@ Switching watching on there is a separate step, with Quick Sync passed into the 
   light x264 options). This applies to streams only; the "convert new videos" job is unchanged.
 - The admin sees Now playing on the Activity page; it lists nothing while watching is off.
 - The migration is still 0052 and still only adds; nothing in this run changed the database.
+
+## Sixth run: what the next merge brings
+
+- **Migration 0053** (`0053_devices.sql`): tables `device` and `device_code` for app sign-in. Only
+  adds. Renumber it above main's newest if main has a 0053 by then.
+- New routes: `/api/v1/play/home`, `/api/v1/play/titles/{id}/play`, `/api/v1/auth/devices...`
+  (`api.md`). `Authorization: Bearer` is accepted by every signed-in route.
+- The watch-first home now comes from `/api/v1/play/home`; the series page and each season have a
+  Play button; My settings has a Devices card.
+- The ffmpeg test runs in the background when watching is switched on, and only a conversion waits
+  for it (the first play on the NAS waited 5.8 s for it, and was a repackage that needs no test).
+- The hardware encoder test loops six drawn frames, so the budget is no longer set by drawing test
+  pictures on a small processor. Expect a higher budget than 2 on the NAS; to be confirmed there.
+- Copied HEVC is tagged `hvc1`; the stream cache key has a format number, so the NAS's cached pieces
+  from pre.2 are not reused (they are removed by the cache cap as usual).
+- The player no longer saves position 0 when it closes (both of the owner's test plays lost their
+  resume point that way).
