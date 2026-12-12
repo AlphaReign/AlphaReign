@@ -5,6 +5,7 @@ pub mod access;
 mod anidb_routes;
 pub mod auth;
 mod catalog_routes;
+pub mod devices;
 pub mod download_routes;
 pub mod error;
 pub mod home;

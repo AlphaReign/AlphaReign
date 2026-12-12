@@ -51,6 +51,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::notify::routes())
         .merge(crate::notice_routes::routes())
         .merge(crate::stream_routes::routes())
+        .merge(crate::devices::routes())
 }
 
 async fn health() -> Json<Value> {

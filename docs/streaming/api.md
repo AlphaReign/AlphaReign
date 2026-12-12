@@ -12,9 +12,20 @@ the person to update the app.
 
 - The web app uses the session cookie, as the rest of the app does. **Built.**
 - Scripts and tests use the `X-Api-Key` header. **Built.**
-- Native apps: a device token, made by signing in with name and password or by a code shown on a TV
-  and confirmed on a phone, sent as `Authorization: Bearer <token>`. One token per device, listed and
-  revoked in the account page. Phase 6.
+- Native apps: a device token, sent as `Authorization: Bearer <token>`. One token per device, listed
+  and signed out on the account page (My settings, Devices); only its SHA-256 is stored. **Built.**
+  - `POST /api/v1/auth/devices` with `{"username", "password", "name"}` (name: "Living room Apple
+    TV"): 201 `{"token", "deviceId", "user"}`; 401 `bad_credentials`; the same limits on guessing as
+    the web sign-in.
+  - By a code, for a TV: `POST /api/v1/auth/devices/code` with `{"name"}` (no sign-in): 201
+    `{"code": "ABCD-2345", "pollToken", "expiresIn": 600, "interval": 3}`. The TV shows the code;
+    the person types it on My settings, Devices (`POST /api/v1/auth/devices/code/confirm` with
+    `{"code"}`, signed in). The TV asks every `interval` seconds with
+    `POST /api/v1/auth/devices/code/poll` and `{"pollToken"}`: 202 `{"waiting": true}`, then once 200
+    `{"token", "deviceId", "user"}`, or 404 when the code expired.
+  - `GET /api/v1/auth/devices`: the person's devices (an admin sees all);
+    `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once.
+  - A token stops working when its user is disabled. A 401 means: sign in again.
 
 Remote use is through the owner's own reverse proxy or VPN; there is no relay service.
 

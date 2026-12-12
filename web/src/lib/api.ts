@@ -952,6 +952,16 @@ export interface PlaySession {
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
 
+/** An app signed in with a device token. */
+export interface Device {
+  id: number
+  name: string
+  createdAt: number
+  lastUsedAt: number | null
+  username: string
+  mine: boolean
+}
+
 /** One tile of the watch-first home: an item to play (or one still to come), or a title to open. */
 export interface HomeTile {
   titleId: number
@@ -1162,6 +1172,9 @@ export const api = {
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
   watchHome: () => request<{ rows: HomeRow[] }>('GET', '/play/home'),
+  devices: () => request<{ devices: Device[] }>('GET', '/auth/devices'),
+  revokeDevice: (id: number) => request<{ ok: boolean }>('DELETE', `/auth/devices/${id}`),
+  confirmDeviceCode: (code: string) => request<{ name: string }>('POST', '/auth/devices/code/confirm', { code }),
   titlePlay: (titleId: number, season?: number) =>
     request<{ play: SeriesPlay | null }>('GET', `/play/titles/${titleId}/play${season !== undefined ? `?season=${season}` : ''}`),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),

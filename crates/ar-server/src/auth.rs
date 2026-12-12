@@ -46,7 +46,7 @@ pub fn random_token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
 
-fn token_hash(token: &str) -> String {
+pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
@@ -169,6 +169,16 @@ fn user_for_session(db: &Db, token: &str) -> ApiResult<Option<User>> {
         .optional()?)
 }
 
+/// An active user by id.
+pub fn user_by_id(db: &Db, id: i64) -> ApiResult<Option<User>> {
+    Ok(db
+        .read()?
+        .query_row("SELECT id, username, display_name, role FROM user WHERE id = ?1 AND disabled = 0", [id], |r| {
+            Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? })
+        })
+        .optional()?)
+}
+
 fn first_admin(db: &Db) -> ApiResult<Option<User>> {
     Ok(db
         .read()?
@@ -181,7 +191,8 @@ fn first_admin(db: &Db) -> ApiResult<Option<User>> {
 }
 
 /// Any signed-in user. Accepts the session cookie, or the API key in `X-Api-Key`
-/// (which acts as the first admin).
+/// (which acts as the first admin), or a device token
+/// (`Authorization: Bearer`) from a native app.
 impl FromRequestParts<AppState> for User {
     type Rejection = ApiError;
 
@@ -192,6 +203,14 @@ impl FromRequestParts<AppState> for User {
                 return first_admin(&state.db)?.ok_or_else(ApiError::unauthorized);
             }
             return Err(ApiError::unauthorized());
+        }
+        if let Some(token) = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            return crate::devices::user_for_device(&state.db, token.trim())?.ok_or_else(ApiError::unauthorized);
         }
         let jar = CookieJar::from_headers(&parts.headers);
         let token = jar.get(SESSION_COOKIE).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
