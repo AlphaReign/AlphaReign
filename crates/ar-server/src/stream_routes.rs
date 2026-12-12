@@ -183,6 +183,7 @@ async fn progress(
 }
 
 async fn position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, item_id)?;
     Ok(Json(json!({"position": state.streaming.position(user.id, item_id)?})))
 }
 
@@ -198,6 +199,7 @@ async fn set_position(
     Path(item_id): Path<i64>,
     Json(body): Json<SetPosition>,
 ) -> ApiResult<StatusCode> {
+    crate::access::ensure_item(&state.db, &user, item_id)?;
     if !body.position.is_finite() || body.position < 0.0 {
         return Err(ApiError::bad_request("The position must be a number of seconds."));
     }
@@ -503,6 +505,7 @@ fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
         watched_share: state.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0,
         now,
         today: crate::home::today(now),
+        hidden: crate::access::hidden_libraries(&state.db, user.id)?,
     })
 }
 

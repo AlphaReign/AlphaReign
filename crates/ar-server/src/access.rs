@@ -8,7 +8,7 @@ use ar_db::rusqlite::OptionalExtension;
 use axum::http::HeaderMap;
 
 use crate::auth::User;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 
 /// The libraries a user may see: None for all of them.
 pub fn libraries_of(db: &Db, user: &User) -> ApiResult<Option<Vec<i64>>> {
@@ -26,6 +26,27 @@ pub fn libraries_of(db: &Db, user: &User) -> ApiResult<Option<Vec<i64>>> {
     let mut stmt = conn.prepare("SELECT library_id FROM user_library WHERE user_id = ?1")?;
     let ids = stmt.query_map([user.id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
     Ok(Some(ids))
+}
+
+/// Libraries the user leaves out of "All libraries" and the home (they still open on their own).
+pub fn hidden_libraries(db: &Db, user_id: i64) -> ApiResult<Vec<i64>> {
+    let conn = db.read()?;
+    let mut stmt = conn.prepare("SELECT library_id FROM library_hidden WHERE user_id = ?1")?;
+    let ids = stmt.query_map([user_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    Ok(ids)
+}
+
+/// Set the libraries a user leaves out of "All libraries" and the home.
+pub fn set_hidden_libraries(db: &Db, user_id: i64, hidden: &[i64]) -> ApiResult<()> {
+    let conn = db.write();
+    conn.execute("DELETE FROM library_hidden WHERE user_id = ?1", [user_id])?;
+    for library in hidden {
+        conn.execute(
+            "INSERT OR IGNORE INTO library_hidden (user_id, library_id) SELECT ?1, id FROM library WHERE id = ?2",
+            ar_db::rusqlite::params![user_id, library],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether a user may see a title (by its library). A title in no library is seen by all.
@@ -111,5 +132,23 @@ mod tests {
             is_remote(Some("10.0.0.2".parse().unwrap()), &proxied),
             "a made-up home address in front does not count"
         );
+    }
+}
+
+/// Refuse a title in a library the user may not see, as if it did not exist.
+pub fn ensure_title(db: &Db, user: &User, title_id: i64) -> ApiResult<()> {
+    if may_see_title(db, user, title_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such title.")) }
+}
+
+/// Refuse an item in a library the user may not see, as if it did not exist.
+pub fn ensure_item(db: &Db, user: &User, item_id: i64) -> ApiResult<()> {
+    if may_see_item(db, user, item_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such item.")) }
+}
+
+/// Refuse a library the user may not see.
+pub fn ensure_library(db: &Db, user: &User, library_id: i64) -> ApiResult<()> {
+    match libraries_of(db, user)? {
+        Some(allowed) if !allowed.contains(&library_id) => Err(ApiError::not_found("There is no such library.")),
+        _ => Ok(()),
     }
 }

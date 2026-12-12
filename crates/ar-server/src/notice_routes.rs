@@ -113,6 +113,7 @@ struct ReportBody {
 }
 
 async fn report(State(state): State<AppState>, user: User, Json(body): Json<ReportBody>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, body.item_id)?;
     let problem = state.lifecycle.report_problem(user.id, body.item_id, &body.kind, &body.note)?;
     Ok(Json(json!({"problem": problem})))
 }

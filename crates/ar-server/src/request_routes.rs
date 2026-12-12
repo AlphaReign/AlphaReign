@@ -56,9 +56,12 @@ async fn create_request(
     Json(body): Json<NewRequest>,
 ) -> ApiResult<Json<Value>> {
     let title_id = match (body.title_id, body.tmdb_id) {
-        (Some(id), _) => id,
+        (Some(id), _) => {
+            crate::access::ensure_title(&state.db, &user, id)?;
+            id
+        }
         (None, Some(tmdb_id)) => {
-            crate::catalog_routes::add_from_tmdb(&state, tmdb_id, body.kind.as_deref(), body.library_id).await?
+            crate::catalog_routes::add_from_tmdb(&state, &user, tmdb_id, body.kind.as_deref(), body.library_id).await?
         }
         (None, None) => return Err(ApiError::bad_request("Say which title to request.")),
     };
@@ -86,6 +89,7 @@ struct KeepAheadBody {
 
 /// The items of a title the person has watched.
 async fn watched_items(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     Ok(Json(json!({"itemIds": state.lifecycle.watched_items(user.id, id)?})))
 }
 
@@ -103,6 +107,7 @@ async fn mark_watched_many(
     Path(id): Path<i64>,
     Json(body): Json<WatchedBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let changed = state.lifecycle.mark_watched_many(user.id, id, &body.item_ids, body.watched)?;
     state.publish("titles", json!({"id": id}));
     Ok(Json(json!({"changed": changed, "itemIds": state.lifecycle.watched_items(user.id, id)?})))
@@ -110,6 +115,7 @@ async fn mark_watched_many(
 
 /// Whether an artist is followed, and by whom.
 async fn follow_state(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let follower = state.lifecycle.follower(id)?;
     Ok(Json(json!({
         "following": follower.as_ref().is_some_and(|(who, _)| *who == user.id),
@@ -129,6 +135,7 @@ async fn set_follow(
     Path(id): Path<i64>,
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     // Somebody else's following is theirs to stop, or the admin's.
     if let Some((who, name)) = state.lifecycle.follower(id)?
         && who != user.id
@@ -211,12 +218,14 @@ async fn cancel_title_requests(
 /// Mark an item as watched by the caller, as if a media server had reported it.
 /// For viewing that happened somewhere AlphaReign cannot see.
 async fn mark_watched(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, id)?;
     state.lifecycle.record_watched(user.id, id, ar_db::now(), None)?;
     state.publish("titles", json!({}));
     Ok(Json(json!({"ok": true})))
 }
 
 async fn mark_unwatched(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, id)?;
     state.lifecycle.record_unwatched(user.id, id)?;
     state.publish("titles", json!({}));
     Ok(Json(json!({"ok": true})))
