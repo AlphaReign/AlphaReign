@@ -413,6 +413,11 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         (VideoCodec::H264, Hardware::None) => {
             a.extend(["-preset".into(), if e.slow { "medium".into() } else { "veryfast".into() }]);
             a.extend(["-profile:v".into(), "high".into(), "-sc_threshold".into(), "0".into()]);
+            if !e.slow {
+                // For streams: the cheapest motion search that still looks right (measured: with these
+                // a machine holds about twice as many conversions as with plain veryfast).
+                a.extend(["-x264opts".into(), "subme=0:me_range=16:rc_lookahead=10:me=hex:open_gop=0".into()]);
+            }
         }
         (VideoCodec::Hevc, Hardware::None) => {
             a.extend(["-preset".into(), if e.slow { "medium".into() } else { "veryfast".into() }]);
@@ -448,6 +453,16 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         a.extend(["-tag:v".into(), "hvc1".into()]);
     }
     match (e.bitrate, e.quality) {
+        // A software stream: constant quality, never above the bitrate allowed. Simple pictures
+        // then cost fewer bits and less work than a fixed bitrate.
+        (Some(b), _) if e.hardware == Hardware::None && !e.slow && e.codec == VideoCodec::H264 => a.extend([
+            "-crf".into(),
+            "23".into(),
+            "-maxrate".into(),
+            b.to_string(),
+            "-bufsize".into(),
+            (b * 2).to_string(),
+        ]),
         (Some(b), _) => a.extend([
             "-b:v".into(),
             b.to_string(),
@@ -587,6 +602,8 @@ mod tests {
         assert!(a.contains("-copyts -ss 13.013000 -i /m/a b.mkv"), "{a}");
         assert!(a.contains("-vf scale=w=-2:h=1080,zscale=t=linear"), "{a}");
         assert!(a.contains("-c:v libx264 -preset veryfast"), "{a}");
+        assert!(a.contains("-x264opts subme=0:me_range=16:rc_lookahead=10:me=hex:open_gop=0"), "{a}");
+        assert!(a.contains("-crf 23 -maxrate 8000000 -bufsize 16000000"), "{a}");
         assert!(a.contains("-force_key_frames 13.013,16.500"), "{a}");
         assert!(a.contains("-color_trc bt709"), "{a}");
         assert!(a.ends_with("-output_ts_offset 10 -avoid_negative_ts disabled -f mp4 pipe:1"), "{a}");
