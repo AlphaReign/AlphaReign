@@ -17,6 +17,7 @@ import { useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Albums } from '@/components/albums'
 import { Episodes, WatchedButton } from '@/components/episodes'
+import { ImportFiles } from '@/components/import-files'
 import { ReleasesPanel } from '@/components/releases-panel'
 import { ReportProblem } from '@/components/report-problem'
 import { SaveForLater } from '@/components/save-for-later'
@@ -588,6 +589,7 @@ export function TitlePage({ user }: { user: User }) {
       {isArtist && <Albums titleId={t.id} items={t.items} />}
 
       {!isSeries && !isArtist && item && user.role === 'admin' && <ManageFile itemId={item.id} state={item.state} />}
+      {!isArtist && user.role === 'admin' && t.libraryId !== null && <ImportFiles titleId={t.id} items={t.items} files={t.files} />}
 
       {(liveFiles.length > 0 || pastFiles.length > 0) && (
         <Card className="mt-10 bg-card/60 backdrop-blur">
