@@ -20,9 +20,9 @@ their own home (watch-first or today's) in the account settings. Title and episo
 - The capability profile comes from the browser: `MediaSource.isTypeSupported` and
   `navigator.mediaCapabilities.decodingInfo` (HDR included), cached per browser.
 - Audio tracks are HLS renditions: switched in hls.js without reloading the video.
-- Subtitles (decided): WebVTT drawn by the page, styled like the app; ASS drawn in the page by a
-  WebAssembly libass renderer (about 1 MB, loaded only for an ASS track); PGS drawn on a canvas.
-  Burned into the picture only when none of these can be used.
+- Subtitles (built): WebVTT from the stream; ASS drawn by JASSUB (libass in WebAssembly, LGPL,
+  about 900 kB compressed, loaded only for an ASS track); PGS drawn by libpgs (MIT). The profile says
+  so, so the server never burns a subtitle into the picture for the web player.
 - Controls: play, pause, seek bar with chapters, ±10 s, volume, audio and subtitle menus, quality
   (Auto, Original, 1080p, 720p, 480p), full screen, picture-in-picture, AirPlay in Safari. Keyboard:
   space, arrows, F, M, C. The Media Session API for media keys and the lock screen.

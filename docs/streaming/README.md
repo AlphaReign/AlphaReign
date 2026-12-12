@@ -61,12 +61,16 @@ bitrate ladders. Seek-bar pictures come in 0.2.x.
    client cannot draw them; Atmos-aware audio. The Docker image carries jellyfin-ffmpeg. Still to do:
    runs on Quick Sync and VAAPI (the NAS, with permission), HDR kept as HDR (HEVC 10-bit) tested on an
    HDR client.
-4. **Web player and home. Partly.** Player page, Play on title and episode pages, sound, subtitles,
-   quality, info panel, Continue watching on the home page, per-library access (server side; the
-   Users screen to set it is still to come). Still to do: ASS and PGS drawn in the page, Up next, the
-   rest of the watch-first home, the admin's home choice.
-5. **Several streams and measuring.** Budget, admission, priority, Now playing; harness runs on the
-   reference NAS (with permission).
+4. **Web player and home. Built.** Player page, Play on title and episode pages, sound, subtitles
+   (WebVTT from the stream; ASS drawn by JASSUB and PGS by libpgs in the page, loaded only when
+   chosen), quality, info panel, Up next; a watch-first home (Continue watching, Next up, Recently
+   added, a row per library); each person chooses their home page in My settings (users start on
+   the watch-first one, admins on the server's); per-library access and the limit outside the home on
+   the Users screen. Still to do: fonts attached to MKV files for ASS, trickplay pictures (0.2.x).
+5. **Several streams and measuring. Built, measured on the Mac.** A budget measured at start
+   (`streaming.max_conversions` overrides it), admission (a lower quality, then 503 `server_busy`),
+   earlier runs going on after a seek, preparing ten minutes ahead while the machine has room, the
+   viewer's run first. Still to do: a Now playing screen; runs on the reference NAS (with permission).
 6. **0.2.0.** Contract version 1 frozen, design tokens published, native sign-in.
 7. **First client:** `apple` (iPhone, iPad, Mac, Apple TV); its release is 1.0.0. Then the others in
    the order in `clients.md`.
