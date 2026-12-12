@@ -320,6 +320,37 @@ impl Importer {
                 }
                 plan
             }
+            // One episode, but several videos: the file is the one whose own name is this episode,
+            // never just the largest. A batch read as one episode would otherwise put another
+            // episode, or another season's, in its place.
+            (Some((season, number)), false) if video_files(folder, MIN_EPISODE_BYTES).len() > 1 => {
+                let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
+                let mut names = vec![title.name.clone()];
+                names.extend(title.original_name.clone());
+                names.extend(title.aliases.iter().cloned());
+                let pack = PackPlan {
+                    own_item: item_id,
+                    download_id,
+                    seasons: None,
+                    names,
+                    anime,
+                    quality: place.quality.as_deref(),
+                    qualities: &qualities,
+                };
+                let own = self
+                    .plan_pack(folder, title_id, &pack)?
+                    .into_iter()
+                    .filter(|(_, items)| items.contains(&item_id))
+                    .max_by_key(|(video, _)| std::fs::metadata(video).map(|m| m.len()).unwrap_or(0));
+                match own {
+                    Some((video, _)) => vec![(video, vec![item_id])],
+                    None => {
+                        return Err(ImportError::Unusable(format!(
+                            "{NO_FILE_FOR_EPISODE} season {season} episode {number}."
+                        )));
+                    }
+                }
+            }
             (Some(_), false) => vec![(find_video_file(folder, MIN_EPISODE_BYTES)?, vec![item_id])],
             (None, _) => vec![(find_video_file(folder, MIN_MOVIE_BYTES)?, vec![item_id])],
         };

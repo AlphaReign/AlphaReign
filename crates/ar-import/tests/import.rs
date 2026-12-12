@@ -1079,3 +1079,73 @@ async fn ffprobe_tells_a_video_from_a_broken_file() {
     assert!(matches!(missing, ar_import::facts::VideoCheck::CannotCheck(_)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An anime library with "Made Up Show", known also as "Made Up Show II" for its second season,
+/// two seasons of 13 episodes, and a download for season `season` episode 13 from `release`,
+/// whose folder holds the second season's 13 files.
+fn second_season_batch(release: &str, season: i64) -> World {
+    let w = world("Heat", release);
+    let library = w.catalog.create_library("Anime", "anime", "keep", 1).unwrap().id;
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Made Up Show', year = 2015, library_id = ?1 WHERE id = 1",
+            [library],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO title_alias (title_id, name) VALUES (1, 'Made Up Show II')", []).unwrap();
+        conn.execute(
+            "UPDATE item SET kind = 'episode', season_number = ?1, episode_number = 13, absolute_number = ?2 WHERE id = 1",
+            params![season, (season - 1) * 13 + 13],
+        )
+        .unwrap();
+        for s in 1..=2 {
+            for e in 1..=13 {
+                if (s, e) == (season, 13) {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO item (title_id, kind, season_number, episode_number, absolute_number, state, state_changed_at)
+                     VALUES (1, 'episode', ?1, ?2, ?3, 'on_disk', ?4)",
+                    params![s, e, (s - 1) * 13 + e, now()],
+                )
+                .unwrap();
+            }
+        }
+    }
+    for number in 1..=13 {
+        file(&w.folder.join(format!("Made Up Show II - {number:02} (BD 1080p).mkv")), 40 * MB);
+    }
+    w
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_of_a_later_season_is_not_put_on_the_first_seasons_episode() {
+    // "1 - 13" is a batch of the second season: it has no file for season 1 episode 13.
+    let release = "[Group] Made Up Show II 1 - 13 [Dual Audio 1080p 10bit x265 BD]";
+    let w = second_season_batch(release, 1);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(
+        matches!(&error, ImportError::Unusable(why) if why == "The release holds no file for season 1 episode 13."),
+        "{error}"
+    );
+    // For season 2 episode 13 it is the file numbered 13.
+    let w = second_season_batch(release, 2);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert!(imported.path.contains("S02E13"), "{}", imported.path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_episode_from_a_folder_of_many_videos_is_the_one_its_name_says() {
+    // Taken as one episode, the release holds 13 videos: none is season 1 episode 13.
+    let w = second_season_batch("[Group] Made Up Show II - 13 (BD 1080p)", 1);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(matches!(&error, ImportError::Unusable(why) if why.contains("season 1 episode 13")), "{error}");
+    assert!(!w.data_dir.join("libraries/Anime/Made Up Show (2015)/Season 01").exists());
+    // For season 2 episode 13, the file named 13 and not the largest.
+    let w = second_season_batch("[Group] Made Up Show II - 13 (BD 1080p)", 2);
+    file(&w.folder.join("Made Up Show II - 05 (BD 1080p).mkv"), 90 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.size_bytes, 40 * MB);
+    assert!(imported.path.contains("S02E13"), "{}", imported.path);
+}

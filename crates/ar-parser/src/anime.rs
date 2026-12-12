@@ -42,6 +42,18 @@ static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
 static TIGHT: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^\[(?P<group>[^\]]+)\][ _.]*(?P<title>.+?)-(?P<ep>\d{1,4})(?:v(?P<ver>\d))?[ _.]*[\[\(]")
 });
+// "Title 1 - 13", "Title 01 - 13": a batch of the first to the last, read by [`DASHED`] as "Title 1",
+// episode 13. The number before the dash must be the first episode and have a space before it.
+static BATCH_FROM_FIRST: LazyLock<Regex> = LazyLock::new(|| re(r"^(?P<title>.*\S)[ _]+0{0,2}1$"));
+// A word before the 1 that makes it part of the name: "Season 1 - 05" is episode 5 of season 1.
+static NUMBERED_WORD: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[ _])(?:season|part|cour|vol|volume|book|arc|no|chapter|#)$"));
+// [Group] Title 01~13 [BD]: a batch with a tilde and no dash.
+static TILDE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)^(?:\[(?P<group>[^\]]+)\][ _.]*)?(?P<title>.+?)[ _.]+(?P<ep>\d{1,4})[ _.]*~[ _.]*(?P<last>\d{1,4})(?:$|[ _.\[\(])",
+    )
+});
 static SEASON_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)[ _.]+(?:S(?P<a>\d{1,2})|(?P<b>\d)(?:st|nd|rd|th)[ _.]Season|Season[ _.](?P<c>\d{1,2}))$")
 });
@@ -142,13 +154,28 @@ pub fn parse_anime_posted(name: &str) -> Option<ParsedAnime> {
 pub fn parse_anime(name: &str) -> Option<ParsedAnime> {
     let name = EXTENSION.replace(name.trim(), "");
     let name = name.as_ref();
-    let found = DASHED.captures(name).or_else(|| TIGHT.captures(name)).or_else(|| PLAIN.captures(name))?;
-    let first: u32 = found.name("ep")?.as_str().parse().ok()?;
-    let episodes = match found.name("last").and_then(|m| m.as_str().parse::<u32>().ok()) {
+    let found = DASHED
+        .captures(name)
+        .or_else(|| TILDE.captures(name))
+        .or_else(|| TIGHT.captures(name))
+        .or_else(|| PLAIN.captures(name))?;
+    let mut first: u32 = found.name("ep")?.as_str().parse().ok()?;
+    let mut last = found.name("last").and_then(|m| m.as_str().parse::<u32>().ok());
+    let mut raw = found.name("title")?.as_str().replace(['.', '_'], " ");
+    // "Title 1 - 13" is the batch of episodes 1 to 13, not episode 13 of "Title 1".
+    if last.is_none()
+        && first > 1
+        && let Some(batch) = BATCH_FROM_FIRST.captures(raw.trim_end())
+        && !NUMBERED_WORD.is_match(&batch["title"])
+    {
+        last = Some(first);
+        first = 1;
+        raw = batch["title"].to_string();
+    }
+    let episodes = match last {
         Some(last) if last > first && last - first < 500 => (first..=last).collect(),
         _ => vec![first],
     };
-    let raw = found.name("title")?.as_str().replace(['.', '_'], " ");
     let mut title = raw.trim().to_string();
     let mut season = None;
     if let Some(tail) = SEASON_TAIL.captures(&title) {
@@ -210,6 +237,23 @@ mod tests {
 
         let p = parsed("[Group] Show Title 08 [1080p].mkv");
         assert_eq!((p.title.as_str(), p.episodes), ("Show Title", vec![8]));
+    }
+
+    #[test]
+    fn a_batch_from_the_first_episode_is_read_as_a_batch() {
+        let p = parsed("[Group] Made Up Show II 1 - 13 [Dual Audio 1080p 10bit x265 BD]");
+        assert_eq!((p.title.as_str(), p.episodes.clone()), ("Made Up Show II", (1..=13).collect::<Vec<_>>()));
+        let p = parsed("[Group] Made Up Show 01 - 12 [BD 1080p]");
+        assert_eq!((p.title.as_str(), p.episodes.len()), ("Made Up Show", 12));
+        let p = parsed("[Group] Made Up Show 01~13 [BD 1080p]");
+        assert_eq!((p.title.as_str(), p.episodes.len()), ("Made Up Show", 13));
+        // One episode stays one episode.
+        let p = parsed("[Group] Made Up Show - 13 [1080p]");
+        assert_eq!((p.title.as_str(), p.episodes.clone()), ("Made Up Show", vec![13]));
+        let p = parsed("[Group] Made Up Show Season 1 - 05 [1080p]");
+        assert_eq!((p.title.as_str(), p.season, p.episodes.clone()), ("Made Up Show", Some(1), vec![5]));
+        let p = parsed("[Group] Made Up Show 2 - 05 [1080p]");
+        assert_eq!((p.title.as_str(), p.episodes.clone()), ("Made Up Show 2", vec![5]));
     }
 
     #[test]
