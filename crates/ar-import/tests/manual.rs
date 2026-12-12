@@ -218,6 +218,7 @@ async fn files_copied_into_a_series_folder_are_guessed_and_imported_as_chosen() 
     let aside = w
         .library_root
         .join(ar_import::REPLACED_FOLDER)
+        .join(ar_import::manual::day_name(now()))
         .join("Made Up Show (2019)/Season 01/Made Up Show (2019) - S01E04 HDTV-720p.mkv");
     assert!(aside.is_file(), "the replaced file is kept at {}", aside.display());
     let live: i64 =
@@ -319,4 +320,32 @@ async fn a_file_already_named_as_alphareign_names_it_stays_where_it_is() {
     let outcomes = w.importer.manual_import(1, &[choice(named, &[e1], false)], false, None).await.unwrap();
     assert_eq!(outcomes[0].placed_as.as_deref(), Some(named), "{}", outcomes[0].message);
     assert!(w.library_root.join(named).is_file(), "the file is still there");
+}
+
+#[test]
+fn a_replaced_file_is_deleted_once_it_has_been_kept_for_thirty_days() {
+    let root = std::env::temp_dir().join(format!("ar-replaced-{}", std::process::id()));
+    let kept = root.join(ar_import::REPLACED_FOLDER);
+    let day = 86_400;
+    let now = 1_797_033_600 + 12 * 3600; // 2026-12-12, noon
+    let old = kept.join(ar_import::manual::day_name(now - 31 * day)).join("Made Up Show (2019)/Season 01");
+    let young = kept.join(ar_import::manual::day_name(now - 30 * day)).join("Made Up Show (2019)/Season 01");
+    file(&old.join("Made Up Show (2019) - S01E04 HDTV-720p.mkv"), 1024);
+    std::fs::write(old.join("Made Up Show (2019) - S01E04 HDTV-720p.en.srt"), "1\n").unwrap();
+    file(&young.join("Made Up Show (2019) - S01E05 HDTV-720p.mkv"), 1024);
+    // Not in a day folder: left alone.
+    file(&kept.join("put here by hand.mkv"), 1024);
+    // The file's own date says nothing: it is old, but was moved there yesterday.
+    let fresh = kept.join(ar_import::manual::day_name(now - day)).join("old film.mkv");
+    file(&fresh, 1024);
+    File::options().write(true).open(&fresh).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+
+    let removed = ar_import::manual::clear_replaced(&root, now);
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(!old.exists() && !old.parent().unwrap().parent().unwrap().exists(), "its empty folders go too");
+    assert!(young.join("Made Up Show (2019) - S01E05 HDTV-720p.mkv").is_file(), "30 days are not over for this one");
+    assert!(kept.join("put here by hand.mkv").is_file() && fresh.is_file());
+    // A day later the next one goes.
+    assert_eq!(ar_import::manual::clear_replaced(&root, now + day).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
 }

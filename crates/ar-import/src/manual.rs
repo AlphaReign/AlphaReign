@@ -3,8 +3,9 @@
 //! First a look at what is there: every video in the title's folder (any sub-folder, any name)
 //! that AlphaReign does not know yet, each with a best guess of its episode and how the guess
 //! was made. Then the import of the person's choices: each file is read, named and moved as a
-//! download would be, one by one, so that one that fails leaves the others in. Nothing is ever
-//! deleted: a file that is replaced is kept in [`REPLACED_FOLDER`].
+//! download would be, one by one, so that one that fails leaves the others in. A file that is
+//! replaced is not deleted then: it is kept in [`REPLACED_FOLDER`], in a folder named for the day it
+//! was moved there, and [`clear_replaced`] removes it once it has been there [`KEEP_REPLACED_DAYS`] days.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -346,7 +347,7 @@ impl Importer {
             keep_source: false,
             only_video: false,
             season_folders: library.season_folders,
-            keep_replaced: Some(root.join(REPLACED_FOLDER)),
+            keep_replaced: Some(root.join(REPLACED_FOLDER).join(day_name(ar_db::now()))),
         };
         let (placed_as, _, new_name) = self.place_file(&place, &source, &choice.item_ids).await.map_err(fail)?;
 
@@ -557,5 +558,107 @@ fn fill_in_order(files: &mut [ManualFile], episodes: &[Episode]) {
                 break;
             }
         }
+    }
+}
+
+/// How long a file replaced by an import by hand is kept in [`REPLACED_FOLDER`], in days.
+pub const KEEP_REPLACED_DAYS: i64 = 30;
+
+/// Days since 1970-01-01 of a date (proleptic Gregorian calendar).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// "2026-12-12": the day (UTC) of a time in seconds, as a folder name.
+pub fn day_name(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The days since 1970 of a folder named "2026-12-12".
+fn day_of_name(name: &str) -> Option<i64> {
+    let mut parts = name.splitn(3, '-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let (year, month, day): (i64, i64, i64) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    ((1..=12).contains(&month) && (1..=31).contains(&day)).then(|| days_from_civil(year, month, day))
+}
+
+/// Delete the files in a library's [`REPLACED_FOLDER`] that were moved there at least
+/// [`KEEP_REPLACED_DAYS`] days before `now`, as told by the day folder they are in, and the
+/// folders that leaves empty. Each removal is logged. Anything not in a day folder is left
+/// alone. Returns the files removed.
+pub fn clear_replaced(library_root: &Path, now: i64) -> Vec<PathBuf> {
+    let kept = library_root.join(REPLACED_FOLDER);
+    let Ok(days) = std::fs::read_dir(&kept) else { return Vec::new() };
+    let today = now.div_euclid(86_400);
+    let mut removed = Vec::new();
+    for day in days.flatten() {
+        let name = day.file_name().to_string_lossy().into_owned();
+        // A file moved there late on that day has been there the full time once the next day is
+        // KEEP_REPLACED_DAYS days past.
+        let Some(moved) = day_of_name(&name) else { continue };
+        if today < moved + 1 + KEEP_REPLACED_DAYS || !day.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk(&day.path(), 0, &mut files);
+        for file in files {
+            match std::fs::remove_file(&file) {
+                Ok(()) => {
+                    tracing::info!(file = %file.display(), "a replaced file kept for {KEEP_REPLACED_DAYS} days is deleted");
+                    removed.push(file);
+                }
+                Err(error) => tracing::warn!(file = %file.display(), %error, "a replaced file could not be deleted"),
+            }
+        }
+        remove_empty_folders(&day.path());
+    }
+    // The folder itself goes once it holds nothing.
+    let _ = std::fs::remove_dir(&kept);
+    removed
+}
+
+/// Remove `folder` and every folder inside it that holds no file, deepest first.
+fn remove_empty_folders(folder: &Path) {
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_folders(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(folder);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_are_named_and_read_back() {
+        assert_eq!(day_name(0), "1970-01-01");
+        assert_eq!(day_name(1_797_033_600 + 86_399), "2026-12-12");
+        assert_eq!(day_name(951_782_400), "2000-02-29");
+        for name in ["1970-01-01", "2000-02-29", "2026-12-12", "2099-12-31"] {
+            assert_eq!(day_name(day_of_name(name).unwrap() * 86_400), name);
+        }
+        assert_eq!(day_of_name("Made Up Show (2019)"), None);
+        assert_eq!(day_of_name("2026-13-01"), None);
     }
 }

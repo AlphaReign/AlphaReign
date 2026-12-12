@@ -26,6 +26,8 @@ struct Housekeeping {
     settings: Settings,
     jobs: Jobs,
     data_dir: std::path::PathBuf,
+    /// For the libraries' folders, where replaced files are kept for a while.
+    catalog: ar_catalog::Catalog,
 }
 
 #[async_trait]
@@ -44,7 +46,13 @@ impl JobHandler for Housekeeping {
                 None
             }
         };
-        Ok(json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup}))
+        // Files replaced by an import by hand are kept for a while, then go.
+        let mut replaced_removed = 0;
+        for library in self.catalog.libraries().map_err(|e| e.to_string())? {
+            let root = self.catalog.library_path(&library);
+            replaced_removed += ar_import::manual::clear_replaced(&root, ar_db::now()).len();
+        }
+        Ok(json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup, "replacedRemoved": replaced_removed}))
     }
 }
 
@@ -1484,15 +1492,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     // the limit for all of them together only has to keep the machine from doing everything at once.
     // It must be well above the long-running kinds, or downloads would hold up the short jobs.
     let jobs = Jobs::new(db.clone(), 16);
-    jobs.register(
-        "housekeeping",
-        Housekeeping {
-            db: db.clone(),
-            settings: settings.clone(),
-            jobs: jobs.clone(),
-            data_dir: config.data_dir.clone(),
-        },
-    );
+    // Housekeeping is registered once the libraries are known, below; it is due every hour.
     jobs.schedule("housekeeping", 3600)?;
 
     let (stop, shutdown) = watch::channel(false);
@@ -1530,6 +1530,16 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     if seeded > 0 {
         tracing::info!(made = seeded, "made what alphareign.yaml asks for and was not there yet");
     }
+    jobs.register(
+        "housekeeping",
+        Housekeeping {
+            db: state.db.clone(),
+            settings: state.settings.clone(),
+            jobs: jobs.clone(),
+            data_dir: config.data_dir.clone(),
+            catalog: state.catalog.clone(),
+        },
+    );
     jobs.register(ar_lifecycle::JOB_SWEEP, Sweep(state.lifecycle.clone()));
     jobs.schedule(ar_lifecycle::JOB_SWEEP, 300)?;
     jobs.register(
