@@ -804,7 +804,12 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
     let client = reqwest::Client::new();
     let base = server["base"].as_str().context("base")?.to_string();
     let auth = server["auth"].as_str().context("auth")?.to_string();
-    let (ar_profile, jf_profile) = profiles();
+    let (mut ar_profile, mut jf_profile) = profiles();
+    // Each viewer a slightly different limit: their own stream, as different people would have,
+    // not one stream shared by all.
+    let limit = 8_000_000u64 - n as u64 * 100_000;
+    ar_profile["maxBitrate"] = json!(limit);
+    jf_profile["MaxStreamingBitrate"] = json!(limit);
     let started = std::time::Instant::now();
     let (master, stop): (String, Box<dyn Fn() -> reqwest::RequestBuilder + Send>) = if target.starts_with("alphareign")
     {
