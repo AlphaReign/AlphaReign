@@ -41,7 +41,7 @@ Private in the AlphaReign organisation; one folder under `~/work/alphareign/`, o
 
 A client matches these, not a picture of them:
 
-- `web/src/index.css`: the theme (Tailwind 4 `@theme`), radius (0.625rem base, scaled sizes), the
+- `web/src/index.css`: the theme (Tailwind 4 `@theme`), radius (0.8rem base, scaled sizes), the
   font (Geist Variable), light and dark.
 - `web/src/color-schemes.css`: 26 colour schemes, each with light and dark values, as CSS variables in
   OKLCH (background, foreground, card, primary, muted, accent, border, ring, sidebar, chart colours).
@@ -50,8 +50,11 @@ A client matches these, not a picture of them:
 - `web/src/components/ui/`: the components (shadcn, style "base-nova" on Base UI): button, card,
   badge, sheet, sidebar, dropdown menu, switch, tooltip, avatar, skeleton. Icons: Lucide.
 - Dark is the default.
-- Phase 6 adds `docs/streaming/design-tokens.json`, made from these files by a small Rust tool, so a
-  Swift, Kotlin, C# or BrightScript client reads the same values instead of copying them.
+- `docs/streaming/design-tokens.json` holds all of it for clients: the 26 schemes, light and dark,
+  every colour resolved to sRGB hex (and OKLCH), the radii in rem and points, the font, the default
+  scheme (zinc) and mode (dark). A Swift, Kotlin, C# or BrightScript client reads it instead of
+  copying values. Made by `tools/design-tokens` (`cargo run --manifest-path
+  tools/design-tokens/Cargo.toml -- .`; `-- . --check` fails when it is out of date). **Built.**
 
 ## Brief for every client agent
 
