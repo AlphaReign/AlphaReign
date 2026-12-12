@@ -94,6 +94,20 @@ struct Inner {
     load: Arc<session::Load>,
     /// One subtitle extraction at a time; each reads the whole file.
     extracting: tokio::sync::Mutex<()>,
+    /// Conversion work let in but not yet a session: starts at the same moment see each other.
+    reserved: Arc<Mutex<f64>>,
+}
+
+/// Work let in by admission, given back when the session is listed (or the start fails).
+struct Reservation {
+    reserved: Arc<Mutex<f64>>,
+    units: f64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        *self.reserved.lock().unwrap_or_else(|p| p.into_inner()) -= self.units;
+    }
 }
 
 /// What a client asks for to start watching.
@@ -216,6 +230,7 @@ impl Streaming {
                 caps: RwLock::new(None),
                 load: session::Load::new(2),
                 extracting: tokio::sync::Mutex::new(()),
+                reserved: Arc::new(Mutex::new(0.0)),
             }),
         }
     }
@@ -383,9 +398,13 @@ impl Streaming {
         let mut decision = plan::decide(&facts, &request.profile, &choice);
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
+        // The work is reserved at once, under one lock, so viewers who start together do not all
+        // see the same room.
+        let mut _reservation = None;
         if decision.method == Method::Transcode {
             let budget = self.budget() as f64;
-            let used = self.units_in_use();
+            let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            let used = self.units_in_use() + *reserved;
             let fits = |d: &Decision| used + cost(&facts, d) <= budget + 0.01;
             if !fits(&decision) {
                 let auto = choice.max_height.is_none();
@@ -398,6 +417,9 @@ impl Streaming {
                     return Err(Error::Busy);
                 }
             }
+            let units = cost(&facts, &decision);
+            *reserved += units;
+            _reservation = Some(Reservation { reserved: self.inner.reserved.clone(), units });
         }
         let start = match request.start {
             Some(s) => s,
