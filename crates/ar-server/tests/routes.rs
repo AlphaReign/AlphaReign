@@ -400,3 +400,46 @@ async fn a_file_copied_into_the_series_folder_is_listed_with_its_guess_and_impor
         assert_eq!(outcome["placedAs"], "Made Up Show (2019)/Season 01/Made Up Show (2019) - S01E01 WEB-480p.mkv");
     }
 }
+
+#[tokio::test]
+async fn only_an_admin_may_list_or_import_a_titles_files() {
+    let server = Server::start().await;
+    let _admin = server.admin().await;
+    let shows = server.catalog.create_library("Shows", "series", "keep", 1).unwrap();
+    server
+        .db
+        .write()
+        .execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('series', ?1, 'Made Up Show', 'made up show', 2019, 1)",
+            [shows.id],
+        )
+        .unwrap();
+    let person = server.person("ana").await;
+    // Limited to this very library, a person who is not an admin is still refused.
+    server.db.write().execute("UPDATE user SET all_libraries = 0 WHERE username = 'ana'", []).unwrap();
+    server
+        .db
+        .write()
+        .execute(
+            "INSERT INTO user_library (user_id, library_id) SELECT id, ?1 FROM user WHERE username = 'ana'",
+            [shows.id],
+        )
+        .unwrap();
+    let listed = server
+        .http
+        .get(format!("{}/api/v1/titles/1/import-files", server.base))
+        .header("cookie", &person)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 403);
+    let imported = server
+        .http
+        .post(format!("{}/api/v1/titles/1/import-files", server.base))
+        .header("cookie", &person)
+        .json(&json!({"files": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imported.status(), 403);
+}
