@@ -24,9 +24,7 @@ impl Tab {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        self.socket
-            .send(Message::Text(json!({"id": id, "method": method, "params": params}).to_string().into()))
-            .await?;
+        self.socket.send(Message::Text(json!({"id": id, "method": method, "params": params}).to_string())).await?;
         while let Some(message) = self.socket.next().await {
             let Message::Text(text) = message? else { continue };
             let value: Value = serde_json::from_str(&text)?;
