@@ -997,10 +997,14 @@ async fn load(dir: &Path, target: &str, file: &str, viewers: usize, seconds: f64
             Err(e) => json!({"error": e.to_string()}),
         });
     }
-    let stalled = results.iter().filter(|r| r["stalls"].as_u64().unwrap_or(0) > 0 || r.get("error").is_some()).count();
+    // A viewer the server turned away for load is counted apart from one whose stream failed.
+    let stalled = results.iter().filter(|r| r["stalls"].as_u64().unwrap_or(0) > 0).count();
+    let busy = |r: &&Value| r["error"].as_str().map(|e| e.contains("server_busy"));
+    let refused = results.iter().filter(|r| busy(r) == Some(true)).count();
+    let failed = results.iter().filter(|r| busy(r) == Some(false)).count();
     let stall_ms: u64 = results.iter().filter_map(|r| r["stallMs"].as_u64()).sum();
     let sample = sample.await.unwrap_or(Value::Null);
-    let line = json!({"target": target, "file": name, "viewers": viewers, "stalledViewers": stalled, "stallMs": stall_ms, "results": results, "sample": sample});
+    let line = json!({"target": target, "file": name, "viewers": viewers, "stalledViewers": stalled, "refused": refused, "failed": failed, "stallMs": stall_ms, "results": results, "sample": sample});
     println!("{line}");
     use std::io::Write;
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("load.jsonl"))?;

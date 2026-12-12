@@ -400,7 +400,7 @@ impl Streaming {
         // the server steps down to 720p first; past that the server says it is busy.
         // The work is reserved at once, under one lock, so viewers who start together do not all
         // see the same room.
-        let mut _reservation = None;
+        let mut _reservation: Option<Reservation> = None;
         if decision.method == Method::Transcode {
             let budget = self.budget() as f64;
             let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
@@ -613,7 +613,16 @@ impl Streaming {
         if let Some(hw) = &hardware_used {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
         }
-        self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session);
+        {
+            // Listed and given back in one step (same lock order as admission), so the work is
+            // never counted twice.
+            let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session);
+            if let Some(r) = _reservation.as_mut() {
+                *reserved -= r.units;
+                r.units = 0.0;
+            }
+        }
         let next = self.next_item(item_id)?;
         Ok(Started {
             contract: CONTRACT,
