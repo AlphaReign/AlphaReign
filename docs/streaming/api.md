@@ -1,8 +1,9 @@
 # Session and segment API: contract draft 1
 
-Status: draft 1, 2026-12-11. The parts marked **built** run on branch `streaming` and are measured;
-the rest is settled design, built in the phases in `README.md`. Every client follows this. Once
-version 1 is frozen (at 0.2.0), fields are only added, never renamed or removed.
+Status: version 1, **not frozen yet**. 0.2.0 ships with it; it is frozen once the Apple app has
+used it (the owner's decision, 2026-12-12), so what that app finds can still change it. The parts
+marked **built** run on the server and are measured. Every client follows this. Once frozen, fields
+are only added, never renamed or removed.
 
 Errors keep the server's shape: `{"error": {"code": "...", "message": "..."}}`. Every control answer
 that starts or changes a session carries `"contract": 1`; a client that finds a higher number tells
@@ -12,9 +13,20 @@ the person to update the app.
 
 - The web app uses the session cookie, as the rest of the app does. **Built.**
 - Scripts and tests use the `X-Api-Key` header. **Built.**
-- Native apps: a device token, made by signing in with name and password or by a code shown on a TV
-  and confirmed on a phone, sent as `Authorization: Bearer <token>`. One token per device, listed and
-  revoked in the account page. Phase 6.
+- Native apps: a device token, sent as `Authorization: Bearer <token>`. One token per device, listed
+  and signed out on the account page (My settings, Devices); only its SHA-256 is stored. **Built.**
+  - `POST /api/v1/auth/devices` with `{"username", "password", "name"}` (name: "Living room Apple
+    TV"): 201 `{"token", "deviceId", "user"}`; 401 `bad_credentials`; the same limits on guessing as
+    the web sign-in.
+  - By a code, for a TV: `POST /api/v1/auth/devices/code` with `{"name"}` (no sign-in): 201
+    `{"code": "ABCD-2345", "pollToken", "expiresIn": 600, "interval": 3}`. The TV shows the code;
+    the person types it on My settings, Devices (`POST /api/v1/auth/devices/code/confirm` with
+    `{"code"}`, signed in). The TV asks every `interval` seconds with
+    `POST /api/v1/auth/devices/code/poll` and `{"pollToken"}`: 202 `{"waiting": true}`, then once 200
+    `{"token", "deviceId", "user"}`, or 404 when the code expired.
+  - `GET /api/v1/auth/devices`: the person's devices (an admin sees all);
+    `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once.
+  - A token stops working when its user is disabled. A 401 means: sign in again.
 
 Remote use is through the owner's own reverse proxy or VPN; there is no relay service.
 
@@ -122,6 +134,15 @@ The event stream sends `playback` events when sessions start and end.
   `titleId`, `titleName`, `posterPath`, and `itemName`, `seasonNumber`, `episodeNumber`.
 - `GET /api/v1/play/next-up`: for each series watched lately, the next episode with a file that
   the person has not watched or started, in the same shape.
+- `GET /api/v1/play/home`: the watch-first home, `{"rows": [{"id", "heading", "tiles": [...]}]}`, in the
+  order to show, empty rows left out. A tile: `titleId`, `titleName`, `titleKind`, `year`,
+  `posterPath`, `backdropPath`; for an item to play also `itemId`, `itemName`, `seasonNumber`,
+  `episodeNumber`, `position` (seconds to start at), `duration`; `playable` (a file is here);
+  `state` when not (`wanted`, `downloading`, `not_on_disk`, `unavailable`, `upcoming`) with
+  `airDate`; `note` (a short line such as "Season 2 · 10 episodes") and `progress` (0 to 1). The rows
+  are in `home.md`. A client that wants its own layout may pick rows by `id`.
+- `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
+  `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 
 ### Admin: **built**
 

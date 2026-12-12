@@ -1,0 +1,13 @@
+# Makes docs/streaming/design-tokens.json from the web app's theme, so native clients read the same
+# colours, radii and font instead of copying them. Its own project, outside the server's workspace.
+[package]
+name = "design-tokens"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }

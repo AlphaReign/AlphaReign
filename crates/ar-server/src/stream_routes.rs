@@ -49,6 +49,8 @@ pub fn routes() -> Router<AppState> {
         .route("/play/positions/{item_id}", get(position).put(set_position))
         .route("/play/continue", get(continue_watching))
         .route("/play/next-up", get(next_up))
+        .route("/play/home", get(home))
+        .route("/play/titles/{id}/play", get(title_play))
         .route("/play/capabilities", get(capabilities).post(test_again))
         .route("/play/files/{id}/facts", get(file_facts).post(read_file_facts))
 }
@@ -181,6 +183,7 @@ async fn progress(
 }
 
 async fn position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, item_id)?;
     Ok(Json(json!({"position": state.streaming.position(user.id, item_id)?})))
 }
 
@@ -196,6 +199,7 @@ async fn set_position(
     Path(item_id): Path<i64>,
     Json(body): Json<SetPosition>,
 ) -> ApiResult<StatusCode> {
+    crate::access::ensure_item(&state.db, &user, item_id)?;
     if !body.position.is_finite() || body.position < 0.0 {
         return Err(ApiError::bad_request("The position must be a number of seconds."));
     }
@@ -490,4 +494,51 @@ async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Va
         }));
     }
     Ok(Json(json!({"items": items})))
+}
+
+fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    Ok(crate::home::Viewer {
+        user_id: user.id,
+        libraries: crate::access::libraries_of(&state.db, user)?,
+        watched_share: state.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0,
+        now,
+        today: crate::home::today(now),
+        hidden: crate::access::hidden_libraries(&state.db, user.id)?,
+    })
+}
+
+/// The watch-first home: every row for this person, in order, empty rows left out.
+async fn home(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let v = viewer(&state, &user)?;
+    let rows = {
+        let conn = state.db.read()?;
+        crate::home::rows(&conn, &v)?
+    };
+    Ok(Json(json!({"rows": rows})))
+}
+
+#[derive(Deserialize)]
+struct PlayQuery {
+    season: Option<i64>,
+}
+
+/// What a title's Play button does for this person: for a series the episode to continue or
+/// start (`?season=` keeps to one season); for a film where they stopped.
+async fn title_play(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+    Query(q): Query<PlayQuery>,
+) -> ApiResult<Json<Value>> {
+    if !crate::access::may_see_title(&state.db, &user, id)? {
+        return Err(ApiError::not_found("There is no such title."));
+    }
+    let v = viewer(&state, &user)?;
+    let play = {
+        let conn = state.db.read()?;
+        crate::home::series_play(&conn, &v, id, q.season)?
+    };
+    Ok(Json(json!({"play": play})))
 }

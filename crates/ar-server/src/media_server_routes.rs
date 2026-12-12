@@ -224,9 +224,10 @@ async fn sync_now(State(state): State<AppState>, _admin: Admin) -> ApiResult<Jso
 /// Where a title can be played: a link into each media server that has it.
 async fn play_links(
     State(state): State<AppState>,
-    _user: crate::auth::User,
+    user: crate::auth::User,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let links: Vec<Value> = state
         .media_servers
         .play_links(id)

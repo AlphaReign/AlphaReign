@@ -65,3 +65,40 @@ Switching watching on there is a separate step, with Quick Sync passed into the 
   light x264 options). This applies to streams only; the "convert new videos" job is unchanged.
 - The admin sees Now playing on the Activity page; it lists nothing while watching is off.
 - The migration is still 0052 and still only adds; nothing in this run changed the database.
+
+## Sixth run: what the next merge brings
+
+- **Migration 0053** (`0053_devices.sql`): tables `device` and `device_code` for app sign-in. Only
+  adds. Renumber it above main's newest if main has a 0053 by then.
+- New routes: `/api/v1/play/home`, `/api/v1/play/titles/{id}/play`, `/api/v1/auth/devices...`
+  (`api.md`). `Authorization: Bearer` is accepted by every signed-in route.
+- The watch-first home now comes from `/api/v1/play/home`; the series page and each season have a
+  Play button; My settings has a Devices card.
+- The ffmpeg test runs in the background when watching is switched on, and only a conversion waits
+  for it (the first play on the NAS waited 5.8 s for it, and was a repackage that needs no test).
+- The hardware encoder test loops six drawn frames, so the budget is no longer set by drawing test
+  pictures on a small processor. Expect a higher budget than 2 on the NAS; to be confirmed there.
+- Copied HEVC is tagged `hvc1`; the stream cache key has a format number, so the NAS's cached pieces
+  from pre.2 are not reused (they are removed by the cache cap as usual).
+- The player no longer saves position 0 when it closes (both of the owner's test plays lost their
+  resume point that way).
+
+## Seventh run: what the next merge brings
+
+- **Migration 0054** (`0054_library_view.sql`): table `library_hidden`. Only adds. With 0053 from the
+  sixth run, the merge brings 0053 and 0054; renumber both above main's newest if main has moved.
+- **Library access, checked end to end with a user limited to two libraries.** Fixed: Discover,
+  search, people and collection pages, artist and AniDB search and the watchlist no longer show a
+  title of a hidden library as in the catalogue; requests, adding titles, collections and AniDB
+  adds only use and only reach libraries the user sees; watched marks, follows, problem reports,
+  media-server play links and play positions refuse hidden titles (404); the calendar, the Home
+  summary's Recently added and the live event stream keep to the user's libraries (a limited user
+  hears only the kind of each change, no ids).
+- **Calendar feed address is per person now** (`/api/v1/calendar/feed/{id}-{key}`), showing only
+  their libraries. Addresses handed out before (the shared key) keep working and show everything.
+- New: `PUT /api/v1/auth/library-view`, `hiddenLibraries` on `PUT /api/v1/users/{id}` and in the user
+  list, `shownInAll` on each library in `GET /api/v1/libraries`.
+- Users screen: a line under each user says what they see; "Edit" (was "Change") opens one place
+  to choose every library or only ticked ones, each in All libraries or not.
+- Not covered: a stream already playing goes on when an admin takes a library away (new starts are
+  refused); Discover marks were checked in code only, as the test server has no TMDB key.

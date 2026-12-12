@@ -390,3 +390,31 @@ picture are quicker here.
 The long-film lead is kept (it was 515 against 930 ms). One of our long runs logged a 404 for one
 segment without a stall, at the end of the run; most likely a request still open when the harness
 ended the session, not yet confirmed.
+
+## 13. Sixth run: the owner's first plays on the reference NAS, and the 404 (2026-12-12)
+
+**Read from the NAS (log, cache folder and database, read only; nothing was started there).**
+0.2.0-pre.2, Celeron J4125, Quick Sync passed in. Two plays:
+
+| Play | File | How it was sent | Pieces made |
+|---|---|---|---|
+| 1 | Film, H.264 1080p, E-AC-3 5.1 | Repackaged; the picture copied, the sound converted to AAC | 57 segments in 40 s |
+| 2 | Episode, HEVC 10-bit 1080p, AAC stereo, ASS subtitles | Repackaged; picture and sound copied | 120 segments in 42 s |
+
+No conversion ran, so Quick Sync made nothing yet. The log has no times for the first picture or
+seeks (only conversions write a line). Found:
+
+- The first play waited 5.8 s for the ffmpeg test, though a repackage needs no encoder. Fixed: the
+  test runs when watching is switched on, and only a conversion waits for it.
+- The budget of 2 comes from a test that draws 1080p test pictures on the processor and converts
+  them to NV12 there before Quick Sync sees them; on a Celeron that drawing is likely the limit. A
+  real conversion on that path decodes, scales and encodes on the GPU. The test now loops six drawn
+  frames. On this Mac the same change moved VideoToolbox from 7 to 8. Not yet measured on the NAS.
+- Both resume points were 0: the player read the time after hls.js had let go of the video. Fixed.
+- The copied HEVC was tagged `hev1` while the playlist says `hvc1` (Chrome plays it, Apple players
+  need `hvc1`). Fixed.
+
+**The 404 at the end of a long-film run:** the bench page ended the session and only then stopped
+hls.js, so a segment asked for in between was refused (by design, the session was gone). The page
+now stops loading first. Three runs of the long film after the change (native, VideoToolbox): no
+404; first picture 419-431 ms; seeks 395-935 ms; no stalls.

@@ -1,0 +1,281 @@
+//! Sign-in for native apps: a token per device, made from a name and password or from a code shown
+//! on a TV and confirmed by the person signed in elsewhere. Sent as `Authorization: Bearer <token>`.
+//! Listed and revoked on the account page. Contract in docs/streaming/api.md.
+
+use std::time::Duration;
+
+use ar_db::rusqlite::{OptionalExtension, params};
+use ar_db::{Db, now};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::auth::{self, User};
+use crate::error::{ApiError, ApiResult};
+use crate::login_guard::ClientIp;
+
+/// How long a TV code can be confirmed, and how often the TV should ask.
+const CODE_SECONDS: i64 = 600;
+const POLL_SECONDS: i64 = 3;
+/// Letters and digits that are not mistaken for each other on a TV (no 0/O, 1/I/L).
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/auth/devices", post(sign_in).get(list))
+        .route("/auth/devices/{id}", delete(revoke))
+        .route("/auth/devices/code", post(new_code))
+        .route("/auth/devices/code/confirm", post(confirm_code))
+        .route("/auth/devices/code/poll", post(poll_code))
+}
+
+fn device_name(name: &str) -> ApiResult<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ApiError::bad_request("Give the device a name of 1 to 80 characters."));
+    }
+    Ok(name.to_string())
+}
+
+/// A new device for a user: returns its id and the token (shown once).
+fn add_device(db: &Db, user_id: i64, name: &str) -> ApiResult<(i64, String)> {
+    let token = auth::random_token();
+    let conn = db.write();
+    conn.execute(
+        "INSERT INTO device (user_id, name, token_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![user_id, name, auth::token_hash(&token), now()],
+    )?;
+    Ok((conn.last_insert_rowid(), token))
+}
+
+/// The user a device token belongs to (not for a disabled user). Notes when it was last used, at
+/// most every five minutes.
+pub fn user_for_device(db: &Db, token: &str) -> ApiResult<Option<User>> {
+    let hash = auth::token_hash(token);
+    let found = db
+        .read()?
+        .query_row(
+            "SELECT d.id, d.last_used_at, u.id, u.username, u.display_name, u.role
+               FROM device d JOIN user u ON u.id = d.user_id
+              WHERE d.token_hash = ?1 AND u.disabled = 0",
+            [&hash],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    User { id: r.get(2)?, username: r.get(3)?, display_name: r.get(4)?, role: r.get(5)? },
+                ))
+            },
+        )
+        .optional()?;
+    let Some((id, last, user)) = found else { return Ok(None) };
+    let t = now();
+    if last.is_none_or(|l| t - l > 300) {
+        db.write().execute("UPDATE device SET last_used_at = ?1 WHERE id = ?2", params![t, id])?;
+    }
+    Ok(Some(user))
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    username: String,
+    password: String,
+    name: String,
+}
+
+/// Name and password once; the device keeps the token.
+async fn sign_in(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(body): Json<SignIn>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let name = device_name(&body.name)?;
+    state.login_guard.check(ip, &body.username)?;
+    let Some(user) = auth::check_login(&state.db, &body.username, &body.password)? else {
+        state.login_guard.wrong(ip, &body.username);
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        tracing::warn!(user = %body.username.trim(), "failed sign-in of a device");
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "bad_credentials", "The user name or password is wrong."));
+    };
+    state.login_guard.right(ip, &body.username);
+    let (id, token) = add_device(&state.db, user.id, &name)?;
+    tracing::info!(user = %user.username, device = %name, "device signed in");
+    Ok((StatusCode::CREATED, Json(json!({"token": token, "deviceId": id, "user": user}))))
+}
+
+/// The person's devices, newest first (an admin sees everyone's).
+async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let conn = state.db.read()?;
+    let mut stmt = conn.prepare(
+        "SELECT d.id, d.name, d.created_at, d.last_used_at, u.username, d.user_id FROM device d JOIN user u ON u.id = d.user_id
+          WHERE d.user_id = ?1 OR ?2 ORDER BY d.created_at DESC",
+    )?;
+    let devices = stmt
+        .query_map(params![user.id, user.is_admin()], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "createdAt": r.get::<_, i64>(2)?,
+                "lastUsedAt": r.get::<_, Option<i64>>(3)?, "username": r.get::<_, String>(4)?,
+                "mine": r.get::<_, i64>(5)? == user.id,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(json!({"devices": devices})))
+}
+
+/// Sign a device out: its token stops working at once.
+async fn revoke(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let gone = state
+        .db
+        .write()
+        .execute("DELETE FROM device WHERE id = ?1 AND (user_id = ?2 OR ?3)", params![id, user.id, user.is_admin()])?;
+    if gone == 0 {
+        return Err(ApiError::not_found("There is no such device."));
+    }
+    tracing::info!(by = %user.username, device = id, "device signed out");
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct NewCode {
+    name: String,
+}
+
+fn random_code() -> String {
+    let bytes = rand::random::<[u8; 8]>();
+    let chars: String = bytes.iter().map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char).collect();
+    format!("{}-{}", &chars[..4], &chars[4..])
+}
+
+/// A TV asks for a code to show. No sign-in needed; the code does nothing until a signed-in person
+/// confirms it.
+async fn new_code(State(state): State<AppState>, Json(body): Json<NewCode>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let name = device_name(&body.name)?;
+    let poll = auth::random_token();
+    let t = now();
+    let conn = state.db.write();
+    conn.execute("DELETE FROM device_code WHERE expires_at < ?1", [t])?;
+    let waiting: i64 = conn.query_row("SELECT count(*) FROM device_code", [], |r| r.get(0))?;
+    if waiting >= 50 {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_codes",
+            "Too many codes wait; try again in a few minutes.",
+        ));
+    }
+    let code = random_code();
+    conn.execute(
+        "INSERT INTO device_code (code, poll_hash, name, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![code, auth::token_hash(&poll), name, t, t + CODE_SECONDS],
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"code": code, "pollToken": poll, "expiresIn": CODE_SECONDS, "interval": POLL_SECONDS})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ConfirmCode {
+    code: String,
+}
+
+/// A signed-in person confirms the code a TV shows; the TV's next poll gets its token.
+async fn confirm_code(
+    State(state): State<AppState>,
+    user: User,
+    ClientIp(ip): ClientIp,
+    Json(body): Json<ConfirmCode>,
+) -> ApiResult<Json<Value>> {
+    // Codes are typed by hand: case and the dash do not matter.
+    let typed: String =
+        body.code.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
+    if typed.len() != 8 {
+        return Err(ApiError::bad_request("A code has eight letters and digits."));
+    }
+    let code = format!("{}-{}", &typed[..4], &typed[4..]);
+    state.login_guard.check(ip, &user.username)?;
+    let name: Option<String> = {
+        let conn = state.db.write();
+        let name = conn
+            .query_row(
+                "SELECT name FROM device_code WHERE code = ?1 AND expires_at > ?2 AND user_id IS NULL",
+                params![code, now()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if name.is_some() {
+            conn.execute("UPDATE device_code SET user_id = ?1 WHERE code = ?2", params![user.id, code])?;
+        }
+        name
+    };
+    let Some(name) = name else {
+        state.login_guard.wrong(ip, &user.username);
+        return Err(ApiError::not_found("That code is not waiting. Codes last ten minutes; ask the TV for a new one."));
+    };
+    tracing::info!(user = %user.username, device = %name, "device code confirmed");
+    Ok(Json(json!({"name": name})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollCode {
+    poll_token: String,
+}
+
+/// The TV asks whether its code was confirmed: 202 while waiting, 200 with the token once, 404
+/// when the code expired.
+async fn poll_code(State(state): State<AppState>, Json(body): Json<PollCode>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let hash = auth::token_hash(&body.poll_token);
+    let found: Option<(String, i64, Option<i64>)> = state
+        .db
+        .read()?
+        .query_row("SELECT name, expires_at, user_id FROM device_code WHERE poll_hash = ?1", [&hash], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    match found {
+        Some((name, _, Some(user_id))) => {
+            state.db.write().execute("DELETE FROM device_code WHERE poll_hash = ?1", [&hash])?;
+            let (id, token) = add_device(&state.db, user_id, &name)?;
+            let user = auth::user_by_id(&state.db, user_id)?.ok_or_else(ApiError::unauthorized)?;
+            tracing::info!(user = %user.username, device = %name, "device signed in by code");
+            Ok((StatusCode::OK, Json(json!({"token": token, "deviceId": id, "user": user}))))
+        }
+        Some((_, expires, None)) if expires > now() => {
+            Ok((StatusCode::ACCEPTED, Json(json!({"waiting": true, "interval": POLL_SECONDS}))))
+        }
+        _ => Err(ApiError::not_found("That code expired. Ask for a new one.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_easy_to_read() {
+        for _ in 0..200 {
+            let c = random_code();
+            assert_eq!(c.len(), 9);
+            assert_eq!(&c[4..5], "-");
+            assert!(c.chars().all(|ch| ch == '-' || CODE_ALPHABET.contains(&(ch as u8))), "{c}");
+        }
+    }
+
+    #[test]
+    fn device_tokens() {
+        let db = Db::open_temp().unwrap();
+        let user = auth::create_user(&db, "viewer", "a long password", "user").unwrap();
+        let (id, token) = add_device(&db, user.id, "Living room TV").unwrap();
+        assert_eq!(user_for_device(&db, &token).unwrap().map(|u| u.id), Some(user.id));
+        assert!(user_for_device(&db, "not a token").unwrap().is_none());
+        db.write().execute("UPDATE user SET disabled = 1 WHERE id = ?1", [user.id]).unwrap();
+        assert!(user_for_device(&db, &token).unwrap().is_none());
+        db.write().execute("DELETE FROM device WHERE id = ?1", [id]).unwrap();
+        db.write().execute("UPDATE user SET disabled = 0 WHERE id = ?1", [user.id]).unwrap();
+        assert!(user_for_device(&db, &token).unwrap().is_none());
+    }
+}

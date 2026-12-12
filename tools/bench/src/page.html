@@ -124,8 +124,9 @@ async function run() {
   } catch (e) {
     res.errors.push('exception ' + (e && e.message ? e.message : String(e)));
   }
-  try { if (session) await session.stop(); } catch (_) {}
+  // Stop loading first: a segment asked for after the session ended is a 404 by design.
   if (hls) hls.destroy();
+  try { if (session) await session.stop(); } catch (_) {}
   res.stage = 'done';
   await send();
 }

@@ -6,7 +6,6 @@ import {
   FileIcon,
   FolderInputIcon,
   Loader2Icon,
-  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SlidersHorizontalIcon,
@@ -21,6 +20,7 @@ import { ImportFiles } from '@/components/import-files'
 import { ReleasesPanel } from '@/components/releases-panel'
 import { ReportProblem } from '@/components/report-problem'
 import { SaveForLater } from '@/components/save-for-later'
+import { FilmPlayButton, SeriesPlayButton } from '@/components/series-play'
 import { TitlePreferences } from '@/components/release-preferences'
 import { Poster, StateBadge } from '@/components/media'
 import { FetchedTitleFacts, FetchedTitleMore, PlayLinks } from '@/components/title-extras'
@@ -532,6 +532,10 @@ export function TitlePage({ user }: { user: User }) {
               </span>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2">
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+                <FilmPlayButton itemId={item.id} name={t.name} />
+              )}
+              {streaming && isSeries && <SeriesPlayButton titleId={t.id} />}
               {waiting && <span className="self-center text-sm text-muted-foreground">Your request waits for an admin.</span>}
               {canRequest && (
                 <Button disabled={request.isPending} onClick={() => request.mutate({ titleId: t.id })}>
@@ -555,11 +559,6 @@ export function TitlePage({ user }: { user: User }) {
                 <WatchedButton itemId={item.id} watched={item.state === 'watched'} label={t.name} />
               )}
               {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
-              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
-                <Button render={<Link to={`/watch/${item.id}?name=${encodeURIComponent(t.name)}`} />}>
-                  <PlayIcon /> Play
-                </Button>
-              )}
               {t.items.some((i) => i.state === 'on_disk' || i.state === 'watched') && <PlayLinks titleId={t.id} />}
               {tmdbId > 0 && <SaveForLater result={{ kind: extrasKind, tmdbId, name: t.name, year: t.year, posterPath: t.posterPath }} />}
               {user.role === 'admin' && (

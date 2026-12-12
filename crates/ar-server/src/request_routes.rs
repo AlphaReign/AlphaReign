@@ -56,9 +56,12 @@ async fn create_request(
     Json(body): Json<NewRequest>,
 ) -> ApiResult<Json<Value>> {
     let title_id = match (body.title_id, body.tmdb_id) {
-        (Some(id), _) => id,
+        (Some(id), _) => {
+            crate::access::ensure_title(&state.db, &user, id)?;
+            id
+        }
         (None, Some(tmdb_id)) => {
-            crate::catalog_routes::add_from_tmdb(&state, tmdb_id, body.kind.as_deref(), body.library_id).await?
+            crate::catalog_routes::add_from_tmdb(&state, &user, tmdb_id, body.kind.as_deref(), body.library_id).await?
         }
         (None, None) => return Err(ApiError::bad_request("Say which title to request.")),
     };
@@ -86,6 +89,7 @@ struct KeepAheadBody {
 
 /// The items of a title the person has watched.
 async fn watched_items(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     Ok(Json(json!({"itemIds": state.lifecycle.watched_items(user.id, id)?})))
 }
 
@@ -103,6 +107,7 @@ async fn mark_watched_many(
     Path(id): Path<i64>,
     Json(body): Json<WatchedBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let changed = state.lifecycle.mark_watched_many(user.id, id, &body.item_ids, body.watched)?;
     state.publish("titles", json!({"id": id}));
     Ok(Json(json!({"changed": changed, "itemIds": state.lifecycle.watched_items(user.id, id)?})))
@@ -110,6 +115,7 @@ async fn mark_watched_many(
 
 /// Whether an artist is followed, and by whom.
 async fn follow_state(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let follower = state.lifecycle.follower(id)?;
     Ok(Json(json!({
         "following": follower.as_ref().is_some_and(|(who, _)| *who == user.id),
@@ -129,6 +135,7 @@ async fn set_follow(
     Path(id): Path<i64>,
     Json(body): Json<FollowBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     // Somebody else's following is theirs to stop, or the admin's.
     if let Some((who, name)) = state.lifecycle.follower(id)?
         && who != user.id
@@ -211,12 +218,14 @@ async fn cancel_title_requests(
 /// Mark an item as watched by the caller, as if a media server had reported it.
 /// For viewing that happened somewhere AlphaReign cannot see.
 async fn mark_watched(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, id)?;
     state.lifecycle.record_watched(user.id, id, ar_db::now(), None)?;
     state.publish("titles", json!({}));
     Ok(Json(json!({"ok": true})))
 }
 
 async fn mark_unwatched(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, id)?;
     state.lifecycle.record_unwatched(user.id, id)?;
     state.publish("titles", json!({}));
     Ok(Json(json!({"ok": true})))
@@ -272,46 +281,67 @@ async fn decline_request(
     Ok(Json(json!({"ok": true})))
 }
 
-/// The path of the calendar as a feed that a phone or desktop calendar can follow.
-async fn calendar_feed_address(State(state): State<AppState>, _user: User) -> ApiResult<Json<Value>> {
-    let token = crate::media_server_routes::internal_token(&state, "internal.calendar_token")?;
+/// The path of the calendar as a feed that a phone or desktop calendar can follow, with a
+/// person's own key: their id and a hash of it with the server's key, so
+/// the feed knows whose libraries to show.
+fn feed_key(state: &AppState, user_id: i64) -> ApiResult<String> {
+    use sha2::{Digest, Sha256};
+    let secret = crate::media_server_routes::internal_token(state, "internal.calendar_token")?;
+    let hash = hex::encode(Sha256::digest(format!("{secret}:{user_id}").as_bytes()));
+    Ok(format!("{user_id}-{}", &hash[..32]))
+}
+
+async fn calendar_feed_address(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let token = feed_key(&state, user.id)?;
     Ok(Json(json!({"path": format!("/api/v1/calendar/feed/{token}")})))
 }
 
 /// The requested titles' episodes and movies, a month back and three ahead, in the iCalendar
-/// form. A calendar app cannot sign in, so the address itself holds a key.
+/// form. A calendar app cannot sign in, so the address itself holds a key: a person's own (only
+/// their libraries), or the server's older shared one (all libraries, for addresses given out
+/// before).
 async fn calendar_feed(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> ApiResult<axum::response::Response> {
     use axum::response::IntoResponse;
     let token = token.trim_end_matches(".ics");
-    if !crate::auth::constant_time_eq(
-        token,
-        &crate::media_server_routes::internal_token(&state, "internal.calendar_token")?,
-    ) {
-        return Err(ApiError::unauthorized());
-    }
+    let shared = crate::media_server_routes::internal_token(&state, "internal.calendar_token")?;
+    let allowed = if crate::auth::constant_time_eq(token, &shared) {
+        None
+    } else {
+        let user_id: i64 = token.split('-').next().and_then(|id| id.parse().ok()).ok_or_else(ApiError::unauthorized)?;
+        if !crate::auth::constant_time_eq(token, &feed_key(&state, user_id)?) {
+            return Err(ApiError::unauthorized());
+        }
+        let user = crate::auth::user_by_id(&state.db, user_id)?.ok_or_else(ApiError::unauthorized)?;
+        crate::access::libraries_of(&state.db, &user)?
+    };
     let (from, to) = (ar_catalog::date_at(ar_db::now() - 30 * 86_400), ar_catalog::date_at(ar_db::now() + 90 * 86_400));
     // (day, item id, title, season, episode, episode name)
     type Row = (String, i64, String, Option<i64>, Option<i64>, Option<String>);
     let rows: Vec<Row> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT i.air_date, i.id, t.name, i.season_number, i.episode_number, i.name
+            "SELECT i.air_date, i.id, t.name, i.season_number, i.episode_number, i.name, t.library_id
                FROM item i JOIN title t ON t.id = i.title_id
               WHERE i.kind = 'episode' AND i.season_number > 0 AND i.air_date BETWEEN ?1 AND ?2
                 AND EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active')
              UNION ALL
-             SELECT substr(t.release_date, 1, 10), i.id, t.name, NULL, NULL, NULL
+             SELECT substr(t.release_date, 1, 10), i.id, t.name, NULL, NULL, NULL, t.library_id
                FROM title t JOIN item i ON i.title_id = t.id
               WHERE t.kind = 'movie' AND substr(t.release_date, 1, 10) BETWEEN ?1 AND ?2
                 AND EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active')
               ORDER BY 1 LIMIT 2000",
         )?;
         stmt.query_map(ar_db::rusqlite::params![from, to], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?), r.get::<_, Option<i64>>(6)?))
         })?
+        .filter(|row| match (&allowed, row) {
+            (Some(allowed), Ok((_, Some(library)))) => allowed.contains(library),
+            _ => true,
+        })
+        .map(|row| row.map(|(entry, _)| entry))
         .collect::<Result<_, _>>()?
     };
     // Text in a calendar file has its commas, semicolons and backslashes marked, and no line breaks.
@@ -404,41 +434,51 @@ struct CalendarQuery {
 /// their air date and movies by their release date, in order of the date.
 async fn calendar(
     State(state): State<AppState>,
-    _user: User,
+    user: User,
     axum::extract::Query(query): axum::extract::Query<CalendarQuery>,
 ) -> ApiResult<Json<Value>> {
     let is_date = |text: &str| text.len() == 10 && text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
     let from = query.from.filter(|d| is_date(d)).unwrap_or_else(|| ar_catalog::date_at(ar_db::now() - 7 * 86_400));
     let to = query.to.filter(|d| is_date(d)).unwrap_or_else(|| ar_catalog::date_at(ar_db::now() + 28 * 86_400));
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
     let conn = state.db.read()?;
     let mut stmt = conn.prepare(
         "SELECT i.air_date, t.id, t.name, t.poster_path, t.kind, i.id, i.season_number, i.episode_number, i.name, i.state,
-                EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active')
+                EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active'), t.library_id
            FROM item i JOIN title t ON t.id = i.title_id
           WHERE i.kind = 'episode' AND i.season_number > 0 AND i.air_date BETWEEN ?1 AND ?2
          UNION ALL
          SELECT substr(t.release_date, 1, 10), t.id, t.name, t.poster_path, t.kind, i.id, NULL, NULL, NULL, i.state,
-                EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active')
+                EXISTS(SELECT 1 FROM request r WHERE r.title_id = t.id AND r.state = 'active'), t.library_id
            FROM title t JOIN item i ON i.title_id = t.id
           WHERE t.kind = 'movie' AND substr(t.release_date, 1, 10) BETWEEN ?1 AND ?2
           ORDER BY 1, 3, 7, 8 LIMIT 1000",
     )?;
     let entries: Vec<Value> = stmt
         .query_map(ar_db::rusqlite::params![from, to], |r| {
-            Ok(json!({
-                "date": r.get::<_, String>(0)?,
-                "titleId": r.get::<_, i64>(1)?,
-                "titleName": r.get::<_, String>(2)?,
-                "posterPath": r.get::<_, Option<String>>(3)?,
-                "kind": r.get::<_, String>(4)?,
-                "itemId": r.get::<_, i64>(5)?,
-                "season": r.get::<_, Option<i64>>(6)?,
-                "episode": r.get::<_, Option<i64>>(7)?,
-                "episodeName": r.get::<_, Option<String>>(8)?,
-                "state": r.get::<_, String>(9)?,
-                "requested": r.get::<_, bool>(10)?,
-            }))
+            Ok((
+                json!({
+                    "date": r.get::<_, String>(0)?,
+                    "titleId": r.get::<_, i64>(1)?,
+                    "titleName": r.get::<_, String>(2)?,
+                    "posterPath": r.get::<_, Option<String>>(3)?,
+                    "kind": r.get::<_, String>(4)?,
+                    "itemId": r.get::<_, i64>(5)?,
+                    "season": r.get::<_, Option<i64>>(6)?,
+                    "episode": r.get::<_, Option<i64>>(7)?,
+                    "episodeName": r.get::<_, Option<String>>(8)?,
+                    "state": r.get::<_, String>(9)?,
+                    "requested": r.get::<_, bool>(10)?,
+                }),
+                r.get::<_, Option<i64>>(11)?,
+            ))
         })?
+        .filter(|row| match (&allowed, row) {
+            // Only titles of libraries this person may see (a title in no library is seen by all).
+            (Some(allowed), Ok((_, Some(library)))) => allowed.contains(library),
+            _ => true,
+        })
+        .map(|row| row.map(|(entry, _)| entry))
         .collect::<Result<_, _>>()?;
     Ok(Json(json!({"from": from, "to": to, "today": ar_catalog::today(), "entries": entries})))
 }
@@ -484,25 +524,37 @@ async fn home(State(state): State<AppState>, user: User) -> ApiResult<Json<Value
     }
     let libraries = state.catalog.libraries()?;
     // What came in lately, for everyone: the titles with the newest files that are still there.
+    // Only libraries this person may see, and not the ones they leave out of "All libraries".
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let hidden = crate::access::hidden_libraries(&state.db, user.id)?;
+    let shown = |library: Option<i64>| {
+        library.is_none_or(|l| allowed.as_ref().is_none_or(|a| a.contains(&l)) && !hidden.contains(&l))
+    };
     let recent: Vec<Value> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.name, t.year, t.poster_path, t.kind, max(f.added_at), count(DISTINCT f.item_id)
+            "SELECT t.id, t.name, t.year, t.poster_path, t.kind, max(f.added_at), count(DISTINCT f.item_id), t.library_id
                FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
               WHERE f.deleted_at IS NULL AND f.added_at > unixepoch() - 30 * 86400
-              GROUP BY t.id ORDER BY max(f.added_at) DESC LIMIT 12",
+              GROUP BY t.id ORDER BY max(f.added_at) DESC LIMIT 60",
         )?;
         stmt.query_map([], |r| {
-            Ok(json!({
-                "titleId": r.get::<_, i64>(0)?,
-                "name": r.get::<_, String>(1)?,
-                "year": r.get::<_, Option<i64>>(2)?,
-                "posterPath": r.get::<_, Option<String>>(3)?,
-                "kind": r.get::<_, String>(4)?,
-                "addedAt": r.get::<_, i64>(5)?,
-                "items": r.get::<_, i64>(6)?,
-            }))
+            Ok((
+                json!({
+                    "titleId": r.get::<_, i64>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "year": r.get::<_, Option<i64>>(2)?,
+                    "posterPath": r.get::<_, Option<String>>(3)?,
+                    "kind": r.get::<_, String>(4)?,
+                    "addedAt": r.get::<_, i64>(5)?,
+                    "items": r.get::<_, i64>(6)?,
+                }),
+                r.get::<_, Option<i64>>(7)?,
+            ))
         })?
+        .filter(|row| row.as_ref().map_or(true, |(_, library)| shown(*library)))
+        .map(|row| row.map(|(entry, _)| entry))
+        .take(12)
         .collect::<Result<_, _>>()?
     };
     Ok(Json(json!({

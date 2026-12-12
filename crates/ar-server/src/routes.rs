@@ -52,6 +52,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::notify::routes())
         .merge(crate::notice_routes::routes())
         .merge(crate::stream_routes::routes())
+        .merge(crate::devices::routes())
 }
 
 async fn health() -> Json<Value> {
@@ -639,6 +640,18 @@ async fn update_setting(
     };
     state.settings.set(&key, value)?;
     tracing::info!(setting = %key, by = %admin.username, "setting changed");
+    // Watching switched on: test ffmpeg now, in the background, not in front of the first viewer.
+    if (key == "streaming.enabled" && state.settings.get_bool("streaming.enabled"))
+        || key == "streaming.hardware"
+        || key == "streaming.ffmpeg_path"
+    {
+        let streaming = state.streaming.clone();
+        tokio::spawn(async move {
+            if streaming.enabled() {
+                streaming.detect_capabilities().await;
+            }
+        });
+    }
     state.publish("settings", json!({"key": key}));
     Ok(Json(json!({"settings": state.settings.list()})))
 }
@@ -665,9 +678,13 @@ fn hello() -> Value {
     json!({"type": "hello", "data": {"version": VERSION}})
 }
 
-async fn events(State(state): State<AppState>, _user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn events(State(state): State<AppState>, user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // A user kept to some libraries hears only what kind of thing changed, never which: the ids
+    // could name titles, requests or streams of libraries they do not see.
+    let limited = crate::access::libraries_of(&state.db, &user).map(|l| l.is_some()).unwrap_or(true);
     let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
-    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(|message| match message {
+    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(move |message| match message {
+        Ok(value) if limited => Some(Ok(Event::default().data(json!({"type": value["type"]}).to_string()))),
         Ok(value) => Some(Ok(Event::default().data(value.to_string()))),
         // A slow browser missed some messages; tell it to reload its data.
         Err(_) => Some(Ok(Event::default().data(json!({"type": "resync"}).to_string()))),

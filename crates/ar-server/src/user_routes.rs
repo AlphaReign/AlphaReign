@@ -29,6 +29,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/links/jellyfin", post(link_jellyfin))
         .route("/auth/links/plex/{ticket}", post(link_plex))
         .route("/auth/links/{server}", axum::routing::delete(unlink))
+        .route("/auth/library-view", put(set_library_view))
 }
 
 fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
@@ -40,7 +41,8 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                 (SELECT group_concat(m.name || ' (' || coalesce(a.server_username, 'linked') || ')', ', ')
                    FROM linked_account a JOIN media_server m ON m.id = a.media_server_id WHERE a.user_id = u.id),
                 u.all_libraries, u.remote_max_mbps,
-                (SELECT group_concat(ul.library_id) FROM user_library ul WHERE ul.user_id = u.id)
+                (SELECT group_concat(ul.library_id) FROM user_library ul WHERE ul.user_id = u.id),
+                (SELECT group_concat(h.library_id) FROM library_hidden h WHERE h.user_id = u.id)
          FROM user u ORDER BY u.role = 'admin' DESC, u.username COLLATE NOCASE",
     )?;
     let rows = stmt
@@ -60,6 +62,7 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                 "allLibraries": r.get::<_, bool>(11)?,
                 "remoteMaxMbps": r.get::<_, Option<i64>>(12)?,
                 "libraries": r.get::<_, Option<String>>(13)?.map(|l| l.split(',').filter_map(|x| x.parse::<i64>().ok()).collect::<Vec<_>>()).unwrap_or_default(),
+                "hiddenLibraries": r.get::<_, Option<String>>(14)?.map(|l| l.split(',').filter_map(|x| x.parse::<i64>().ok()).collect::<Vec<_>>()).unwrap_or_default(),
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -117,6 +120,8 @@ struct UserChange {
     /// `allLibraries` false shows none.
     libraries: Option<Vec<i64>>,
     all_libraries: Option<bool>,
+    /// Libraries left out of "All libraries" and the home for this user (they still open).
+    hidden_libraries: Option<Vec<i64>>,
     /// Most Mb/s outside the home: 0 no limit, below 0 follows the setting.
     remote_max_mbps: Option<i64>,
 }
@@ -165,6 +170,9 @@ async fn update(
                 params![id, library],
             )?;
         }
+    }
+    if let Some(hidden) = &body.hidden_libraries {
+        crate::access::set_hidden_libraries(&state.db, id, hidden)?;
     }
     if let Some(mbps) = body.remote_max_mbps {
         state.db.write().execute(
@@ -528,4 +536,20 @@ async fn unlink(State(state): State<AppState>, user: User, Path(server): Path<i6
     state.publish("media-servers", json!({}));
     state.publish("users", json!({"id": user.id}));
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct LibraryView {
+    /// The libraries to leave out of "All libraries" and the home.
+    hidden: Vec<i64>,
+}
+
+/// A person chooses which of their libraries are left out of "All libraries" and the home.
+async fn set_library_view(
+    State(state): State<AppState>,
+    user: User,
+    Json(body): Json<LibraryView>,
+) -> ApiResult<Json<Value>> {
+    crate::access::set_hidden_libraries(&state.db, user.id, &body.hidden)?;
+    Ok(Json(json!({"hidden": crate::access::hidden_libraries(&state.db, user.id)?})))
 }

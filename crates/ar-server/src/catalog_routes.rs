@@ -87,7 +87,7 @@ const TMDB_PAGE: usize = 20;
 async fn search(State(state): State<AppState>, user: User, Query(query): Query<SearchQuery>) -> ApiResult<Json<Value>> {
     let kind = query.kind.as_deref().unwrap_or("movie");
     if kind == "music" {
-        return search_artists(&state, &query.q).await;
+        return search_artists(&state, &user, &query.q).await;
     }
     let series = match kind {
         "movie" => false,
@@ -127,7 +127,7 @@ async fn search(State(state): State<AppState>, user: User, Query(query): Query<S
             })
         },
         |entry| {
-            Ok(tmdb_card(&state, entry, Some(series))?.map(|mut card| {
+            Ok(tmdb_card(&state, &user, entry, Some(series))?.map(|mut card| {
                 // The kind that was asked for stays: an anime library is chosen by it.
                 card["kind"] = json!(kind);
                 card
@@ -297,7 +297,7 @@ async fn recommended(
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut results = Vec::new();
     for (_, entry) in ranked {
-        let Some(mut card) = tmdb_card(state, &entry, Some(series))? else { continue };
+        let Some(mut card) = tmdb_card(state, user, &entry, Some(series))? else { continue };
         // Anime is told from other series the way the lists do it.
         if series && (card["kind"] == "anime") != (kind == "anime") {
             continue;
@@ -344,7 +344,7 @@ async fn genres(
 
 /// A card for a movie or a series from a TMDB list, with what the catalogue knows about it.
 /// `None` for anything that is neither, such as a person in a mixed list.
-fn tmdb_card(state: &AppState, entry: &Value, series: Option<bool>) -> ApiResult<Option<Value>> {
+fn tmdb_card(state: &AppState, user: &User, entry: &Value, series: Option<bool>) -> ApiResult<Option<Value>> {
     let series = match series {
         Some(series) => series,
         None => match entry["media_type"].as_str() {
@@ -368,6 +368,11 @@ fn tmdb_card(state: &AppState, entry: &Value, series: Option<bool>) -> ApiResult
     };
     let date = entry[if series { "first_air_date" } else { "release_date" }].as_str().unwrap_or_default();
     let title_id = state.catalog.title_id_for(if series { "tmdb_tv" } else { "tmdb_movie" }, &tmdb_id.to_string())?;
+    // A title in a library this person may not see is shown as not in the catalogue.
+    let title_id = match title_id {
+        Some(id) if !crate::access::may_see_title(&state.db, user, id)? => None,
+        other => other,
+    };
     let item_state = match title_id {
         Some(id) => state.catalog.title_state(id)?,
         None => None,
@@ -389,7 +394,7 @@ fn tmdb_card(state: &AppState, entry: &Value, series: Option<bool>) -> ApiResult
 /// in it, a trailer, where it streams and what is like it.
 async fn discover_title(
     State(state): State<AppState>,
-    _user: User,
+    user: User,
     Path((kind, tmdb_id)): Path<(String, i64)>,
 ) -> ApiResult<Json<Value>> {
     let series = match kind.as_str() {
@@ -398,7 +403,7 @@ async fn discover_title(
         _ => return Err(ApiError::bad_request("Only movies, series and anime have a page here.")),
     };
     let d = state.catalog.tmdb().details(series, tmdb_id).await?;
-    let Some(mut card) = tmdb_card(&state, &d, Some(series))? else {
+    let Some(mut card) = tmdb_card(&state, &user, &d, Some(series))? else {
         return Err(ApiError::bad_request("TMDB sent no title."));
     };
     // The kind the page was opened as stays: an anime library is chosen by it.
@@ -459,7 +464,7 @@ async fn discover_title(
     }
     let mut similar = Vec::new();
     for entry in d["recommendations"]["results"].as_array().into_iter().flatten().take(18) {
-        if let Some(card) = tmdb_card(&state, entry, Some(series))? {
+        if let Some(card) = tmdb_card(&state, &user, entry, Some(series))? {
             similar.push(card);
         }
     }
@@ -489,11 +494,11 @@ async fn discover_title(
 }
 
 /// The movies of a collection, oldest first, each with what the catalogue knows about it.
-async fn collection_parts(state: &AppState, id: i64) -> ApiResult<(Value, Vec<Value>)> {
+async fn collection_parts(state: &AppState, user: &User, id: i64) -> ApiResult<(Value, Vec<Value>)> {
     let c = state.catalog.tmdb().collection(id).await?;
     let mut parts = Vec::new();
     for entry in c["parts"].as_array().into_iter().flatten() {
-        if let Some(card) = tmdb_card(state, entry, Some(false))? {
+        if let Some(card) = tmdb_card(state, user, entry, Some(false))? {
             parts.push((entry["release_date"].as_str().unwrap_or("9999").to_string(), card));
         }
     }
@@ -503,8 +508,8 @@ async fn collection_parts(state: &AppState, id: i64) -> ApiResult<(Value, Vec<Va
 }
 
 /// A collection of movies that belong together, such as a trilogy.
-async fn collection(State(state): State<AppState>, _user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let (c, parts) = collection_parts(&state, id).await?;
+async fn collection(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let (c, parts) = collection_parts(&state, &user, id).await?;
     Ok(Json(json!({
         "id": c["id"],
         "name": c["name"],
@@ -531,12 +536,15 @@ async fn request_collection(
     Query(choice): Query<CollectionRequest>,
 ) -> ApiResult<Json<Value>> {
     if let Some(library) = choice.library_id {
+        if !crate::access::libraries_of(&state.db, &user)?.is_none_or(|a| a.contains(&library)) {
+            return Err(ApiError::not_found("There is no such library."));
+        }
         let library = state.catalog.library(library)?;
         if library.kind != "movie" {
             return Err(ApiError::bad_request(format!("{} is not a movie library.", library.name)));
         }
     }
-    let (c, parts) = collection_parts(&state, id).await?;
+    let (c, parts) = collection_parts(&state, &user, id).await?;
     let mine: Vec<i64> = state.lifecycle.requests(Some(user.id))?.into_iter().map(|r| r.title_id).collect();
     let (mut requested, mut skipped) = (0, 0);
     let mut stopped: Option<String> = None;
@@ -548,7 +556,15 @@ async fn request_collection(
             continue;
         }
         let Some(tmdb_id) = part["tmdbId"].as_i64() else { continue };
-        let title_id = add_from_tmdb(&state, tmdb_id, Some("movie"), choice.library_id).await?;
+        // A part already in a library this person does not see is passed over.
+        let title_id = match add_from_tmdb(&state, &user, tmdb_id, Some("movie"), choice.library_id).await {
+            Ok(id) => id,
+            Err(e) if e.code == "not_available" => {
+                skipped += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match state.lifecycle.request_title(user.id, user.is_admin(), title_id) {
             Ok(_) => requested += 1,
             // The person's limit of titles is reached: what was asked for so far stays.
@@ -566,7 +582,7 @@ async fn request_collection(
 }
 
 /// A person, and the movies and series they are known for.
-async fn person(State(state): State<AppState>, _user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+async fn person(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let p = state.catalog.tmdb().person(id).await?;
     let mut seen = std::collections::HashSet::new();
     let mut credits: Vec<(f64, Value)> = Vec::new();
@@ -580,7 +596,7 @@ async fn person(State(state): State<AppState>, _user: User, Path(id): Path<i64>)
             if !seen.insert(key) {
                 continue;
             }
-            if let Some(mut card) = tmdb_card(&state, entry, None)? {
+            if let Some(mut card) = tmdb_card(&state, &user, entry, None)? {
                 card["role"] = entry[role].clone();
                 credits.push((entry["popularity"].as_f64().unwrap_or(0.0), card));
             }
@@ -696,9 +712,11 @@ struct AddTitle {
 }
 
 /// Put a movie, a series or an anime from TMDB in the catalogue and give its title id.
-/// A title that is there already is left as it is. Nothing is requested.
+/// A title that is there already is left as it is. Nothing is requested. Only libraries the
+/// person may see are used, and a title already in a library they may not see is refused.
 pub(crate) async fn add_from_tmdb(
     state: &AppState,
+    user: &User,
     tmdb_id: i64,
     kind: Option<&str>,
     library_id: Option<i64>,
@@ -708,31 +726,50 @@ pub(crate) async fn add_from_tmdb(
     if !matches!(kind, "movie" | "series" | "anime") {
         return Err(ApiError::bad_request("Choose a movie, a series or an anime."));
     }
+    let allowed = crate::access::libraries_of(&state.db, user)?;
+    let open = |id: i64| allowed.as_ref().is_none_or(|a| a.contains(&id));
     let library_id = match library_id {
-        Some(id) => id,
-        // No library named: the default one of the kind.
+        Some(id) if open(id) => id,
+        Some(_) => return Err(ApiError::not_found("There is no such library.")),
+        // No library named: the default one of the kind, else the first of the kind this person sees.
         None => match state.catalog.default_library(kind)? {
-            Some(library) => library.id,
-            None => {
-                return Err(ApiError::conflict(format!(
-                    "There is no {kind} library yet. An admin must add one in Settings."
-                )));
-            }
+            Some(library) if open(library.id) => library.id,
+            _ => match state.catalog.libraries()?.into_iter().find(|l| l.kind == kind && open(l.id)) {
+                Some(library) => library.id,
+                None => {
+                    return Err(ApiError::conflict(format!(
+                        "There is no {kind} library for you yet. An admin can add one or give you one in Settings."
+                    )));
+                }
+            },
         },
     };
-    Ok(if kind == "series" || kind == "anime" {
+    let id = if kind == "series" || kind == "anime" {
         state.catalog.add_series(tmdb_id, library_id).await?.id
     } else {
         state.catalog.add_movie(tmdb_id, library_id).await?.id
-    })
+    };
+    // Already in the catalogue, in a library this person does not see.
+    if !crate::access::may_see_title(&state.db, user, id)? {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "not_available",
+            "This title is not available to you. Ask an admin.",
+        ));
+    }
+    Ok(id)
 }
 
 /// Artists at MusicBrainz. Each result says whether the artist is already in the catalogue.
-async fn search_artists(state: &AppState, query: &str) -> ApiResult<Json<Value>> {
+async fn search_artists(state: &AppState, user: &User, query: &str) -> ApiResult<Json<Value>> {
     let found = state.catalog.musicbrainz().search_artists(query).await?;
     let mut results = Vec::with_capacity(found.len());
     for artist in found {
         let title_id = state.catalog.title_id_for("musicbrainz_artist", &artist.id)?;
+        let title_id = match title_id {
+            Some(id) if !crate::access::may_see_title(&state.db, user, id)? => None,
+            other => other,
+        };
         // What tells artists of the same name apart, then what and where they are.
         let overview = [artist.disambiguation.clone(), artist.kind.clone(), artist.country.clone()]
             .into_iter()
@@ -764,7 +801,7 @@ struct AddArtist {
 
 /// Put an artist and the artist's albums in the catalogue. Nothing is downloaded: albums are
 /// requested one by one on the artist's page. Calling it again brings the album list up to date.
-async fn add_artist(State(state): State<AppState>, _user: User, Json(body): Json<AddArtist>) -> ApiResult<Json<Value>> {
+async fn add_artist(State(state): State<AppState>, user: User, Json(body): Json<AddArtist>) -> ApiResult<Json<Value>> {
     if body.mbid.len() != 36 || !body.mbid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return Err(ApiError::bad_request("That is not a MusicBrainz artist id."));
     }
@@ -777,7 +814,9 @@ async fn add_artist(State(state): State<AppState>, _user: User, Json(body): Json
             }
         },
     };
+    crate::access::ensure_library(&state.db, &user, library_id)?;
     let title = state.catalog.add_artist(&body.mbid, library_id).await?;
+    crate::access::ensure_title(&state.db, &user, title.id)?;
     state.publish("titles", json!({"id": title.id}));
     Ok(Json(json!({"title": title})))
 }
@@ -789,7 +828,7 @@ async fn add_title(
     Admin(admin): Admin,
     Json(body): Json<AddTitle>,
 ) -> ApiResult<Json<Value>> {
-    let id = add_from_tmdb(&state, body.tmdb_id, body.kind.as_deref(), body.library_id).await?;
+    let id = add_from_tmdb(&state, &admin, body.tmdb_id, body.kind.as_deref(), body.library_id).await?;
     let title = state.catalog.title(id)?;
     tracing::info!(title = %title.name, by = %admin.username, "title added without a request");
     state.publish("titles", json!({"id": id}));
@@ -964,6 +1003,17 @@ async fn list_libraries(State(state): State<AppState>, user: User) -> ApiResult<
     if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
         libraries.retain(|l| allowed.contains(&l.id));
     }
+    // Per person: whether the library is part of "All libraries" and the home, or only opens on its own.
+    let hidden = crate::access::hidden_libraries(&state.db, user.id)?;
+    let libraries: Vec<Value> = libraries
+        .into_iter()
+        .map(|l| {
+            let shown = !hidden.contains(&l.id);
+            let mut v = serde_json::to_value(l).unwrap_or(Value::Null);
+            v["shownInAll"] = json!(shown);
+            v
+        })
+        .collect();
     Ok(Json(json!({"libraries": libraries})))
 }
 

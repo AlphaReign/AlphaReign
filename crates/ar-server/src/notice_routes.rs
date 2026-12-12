@@ -113,6 +113,7 @@ struct ReportBody {
 }
 
 async fn report(State(state): State<AppState>, user: User, Json(body): Json<ReportBody>) -> ApiResult<Json<Value>> {
+    crate::access::ensure_item(&state.db, &user, body.item_id)?;
     let problem = state.lifecycle.report_problem(user.id, body.item_id, &body.kind, &body.note)?;
     Ok(Json(json!({"problem": problem})))
 }
@@ -155,6 +156,10 @@ async fn watchlist(State(state): State<AppState>, user: User) -> ApiResult<Json<
     for (kind, tmdb_id, name, year, poster_path) in rows {
         let source = if kind == "movie" { "tmdb_movie" } else { "tmdb_tv" };
         let title_id = state.catalog.title_id_for(source, &tmdb_id.to_string())?;
+        let title_id = match title_id {
+            Some(id) if !crate::access::may_see_title(&state.db, &user, id)? => None,
+            other => other,
+        };
         let item_state = title_id.and_then(|id| titles.iter().find(|t| t.id == id)).and_then(|t| t.state.clone());
         saved.push(json!({
             "kind": kind, "tmdbId": tmdb_id, "name": name, "year": year, "posterPath": poster_path,

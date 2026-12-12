@@ -7,8 +7,11 @@
 //!   ar-bench run DIR TARGET RUNS HLSJS play each file RUNS times (TARGET: alphareign or jellyfin)
 //!   ar-bench report DIR                medians and worst cases from DIR/results.jsonl
 //!   ar-bench down DIR                  stop both servers
+//!   ar-bench shots DIR BASE USER PASSWORD PATH...  screenshots of pages of the web app, signed in
 //!
 //! Nothing here touches real media: the files are test pictures made by ffmpeg.
+
+mod shots;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +26,7 @@ const PAGE: &str = include_str!("page.html");
 const AR_PORT: u16 = 8383;
 const JF_PORT: u16 = 8096;
 const JF_NAME: &str = "ar-bench-jellyfin";
-const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+pub(crate) const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 /// The test files: name, audio made for it, container.
 const FILES: &[(&str, &str, &str)] = &[
@@ -73,6 +76,10 @@ async fn main() -> Result<()> {
         Some("report") => report(&dir(2)?),
         Some("try") => try_it(&dir(2)?, Path::new(args.get(3).context("give the binary")?)).await,
         Some("fragments") => fragments(&args[2..]).await,
+        Some("shots") => {
+            let arg = |n: usize| args.get(n).cloned().context("ar-bench shots DIR BASE USER PASSWORD PATH...");
+            shots::shots(&dir(2)?, &arg(3)?, &arg(4)?, &arg(5)?, &args[6.min(args.len())..]).await
+        }
         Some("load") => {
             let target = args.get(3).context("give the target")?.clone();
             let file = args.get(4).context("give the file name")?.clone();

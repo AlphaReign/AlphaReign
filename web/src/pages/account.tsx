@@ -1,5 +1,7 @@
 import { AppearanceCard } from '@/components/appearance-card'
+import { DevicesCard } from '@/components/devices-card'
 import { HomeChoiceCard } from '@/components/home-choice-card'
+import { LibraryViewCard } from '@/components/library-view-card'
 import { LinksCard } from '@/components/links-card'
 import { NotifyCard } from '@/components/notify-card'
 import { PasswordCard } from '@/components/password-card'
@@ -27,8 +29,10 @@ export function AccountPage({ user }: { user: User }) {
         <LinksCard />
         <NotifyCard />
         <HomeChoiceCard user={user} />
+        <LibraryViewCard />
         <AppearanceCard />
         <PasswordCard />
+        <DevicesCard isAdmin={user.role === 'admin'} />
       </div>
     </>
   )

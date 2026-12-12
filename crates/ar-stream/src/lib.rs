@@ -42,6 +42,9 @@ pub const CONTRACT: u32 = 1;
 const MIN_SEGMENT: f64 = 3.0;
 /// Transcode segments, after a one-second first one.
 const TRANSCODE_SEGMENT: f64 = 3.0;
+/// Raised when what ffmpeg writes changes for the same stream map, so older pieces are not used
+/// (2: copied HEVC is tagged hvc1).
+const CACHE_FORMAT: u32 = 2;
 
 /// A session with no request and no report for this long is ended.
 const IDLE: Duration = Duration::from_secs(90);
@@ -94,6 +97,8 @@ struct Inner {
     load: Arc<session::Load>,
     /// One subtitle extraction at a time; each reads the whole file.
     extracting: tokio::sync::Mutex<()>,
+    /// One ffmpeg test at a time: a start that needs it waits for the one already running.
+    testing: tokio::sync::Mutex<()>,
     /// Conversion work let in but not yet a session: starts at the same moment see each other.
     reserved: Arc<Mutex<f64>>,
 }
@@ -230,6 +235,7 @@ impl Streaming {
                 caps: RwLock::new(None),
                 load: session::Load::new(2),
                 extracting: tokio::sync::Mutex::new(()),
+                testing: tokio::sync::Mutex::new(()),
                 reserved: Arc::new(Mutex::new(0.0)),
             }),
         }
@@ -243,8 +249,29 @@ impl Streaming {
         tools::ffprobe(&self.inner.settings)
     }
 
+    /// Whether watching is switched on.
+    pub fn enabled(&self) -> bool {
+        self.inner.settings.get_bool("streaming.enabled")
+    }
+
     /// Test ffmpeg and the hardware; kept until the next test.
     pub async fn detect_capabilities(&self) -> Capabilities {
+        let _one = self.inner.testing.lock().await;
+        self.run_test().await
+    }
+
+    /// The test, when none was made yet (or wait for the one running).
+    async fn ensure_capabilities(&self) {
+        if self.capabilities().is_some() {
+            return;
+        }
+        let _one = self.inner.testing.lock().await;
+        if self.capabilities().is_none() {
+            self.run_test().await;
+        }
+    }
+
+    async fn run_test(&self) -> Capabilities {
         let wanted = self.inner.settings.get_text("streaming.hardware");
         let caps = caps::detect(&self.ffmpeg(), &self.ffprobe(), wanted.trim()).await;
         if let Some(version) = &caps.ffmpeg {
@@ -379,9 +406,6 @@ impl Streaming {
         if !self.inner.settings.get_bool("streaming.enabled") {
             return Err(Error::Disabled);
         }
-        if self.capabilities().is_none() {
-            self.detect_capabilities().await;
-        }
         let media_file_id = self.pick_file(request.item_id, request.media_file_id)?;
         let (path, item_id) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
         if item_id != request.item_id {
@@ -396,6 +420,11 @@ impl Streaming {
         };
         let mut choice = choice;
         let mut decision = plan::decide(&facts, &request.profile, &choice);
+        // Only a conversion needs the ffmpeg test (encoders, hardware, the budget): direct play
+        // and repackaging start without it.
+        if decision.method == Method::Transcode {
+            self.ensure_capabilities().await;
+        }
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
         // The work is reserved at once, under one lock, so viewers who start together do not all
@@ -433,6 +462,7 @@ impl Streaming {
         if decision.method == Method::Remux && keyframes.is_empty() {
             decision.method = Method::Transcode;
             decision.reasons.push("keyframes_not_read");
+            self.ensure_capabilities().await;
             if let (Some(v), Some(source)) = (decision.video.as_mut(), facts.video()) {
                 v.action = "convert";
                 v.from = Some(source.codec.clone());
@@ -448,7 +478,7 @@ impl Streaming {
             .ceil() as usize;
         let id = hex::encode(rand::random::<[u8; 12]>());
         let token = hex::encode(rand::random::<[u8; 16]>());
-        let base = format!("{media_file_id}-{}-{}-{:x}", stamp.0, stamp.1, grid.fingerprint());
+        let base = format!("{media_file_id}-{}-{}-{:x}-c{CACHE_FORMAT}", stamp.0, stamp.1, grid.fingerprint());
         let idle_seconds = self.inner.settings.get_int("streaming.idle_ahead_seconds").max(0) as f64;
         let spec = |map: Map, fallback: Option<Map>| {
             let encode = matches!(map, Map::Video { op: VideoOp::Encode(_), .. });

@@ -117,6 +117,8 @@ export interface Account {
   /** Sees every library (the default); otherwise only those in `libraries`. */
   allLibraries: boolean
   libraries: number[]
+  /** Libraries left out of "All libraries" and the home for this user. */
+  hiddenLibraries: number[]
   /** Most Mb/s outside the home: null follows the setting, 0 is no limit. */
   remoteMaxMbps: number | null
 }
@@ -264,6 +266,8 @@ export type Retention = 'keep' | 'jit'
 export interface Library {
   id: number
   name: string
+  /** For the person asking: part of "All libraries" and the home (false: only opens on its own). */
+  shownInAll?: boolean
   kind: LibraryKind
   folder: string
   retention: Retention
@@ -952,6 +956,49 @@ export interface PlaySession {
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
 
+/** An app signed in with a device token. */
+export interface Device {
+  id: number
+  name: string
+  createdAt: number
+  lastUsedAt: number | null
+  username: string
+  mine: boolean
+}
+
+/** One tile of the watch-first home: an item to play (or one still to come), or a title to open. */
+export interface HomeTile {
+  titleId: number
+  titleName: string
+  titleKind: 'movie' | 'series' | 'artist'
+  year: number | null
+  posterPath: string | null
+  backdropPath: string | null
+  itemId: number | null
+  itemName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+  position: number
+  duration: number | null
+  playable: boolean
+  state: 'wanted' | 'downloading' | 'not_on_disk' | 'unavailable' | 'upcoming' | null
+  airDate: string | null
+  note: string | null
+  progress: number | null
+}
+
+export interface HomeRow {
+  id: string
+  heading: string
+  tiles: HomeTile[]
+}
+
+/** What a series' Play button does: continue an episode, the next one, the first, or the first again. */
+export interface SeriesPlay {
+  action: 'continue' | 'next' | 'start' | 'again'
+  tile: HomeTile
+}
+
 /** A session as Now playing lists it. */
 export interface NowPlayingSession {
   sessionId: string
@@ -1128,6 +1175,12 @@ export const api = {
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
+  watchHome: () => request<{ rows: HomeRow[] }>('GET', '/play/home'),
+  devices: () => request<{ devices: Device[] }>('GET', '/auth/devices'),
+  revokeDevice: (id: number) => request<{ ok: boolean }>('DELETE', `/auth/devices/${id}`),
+  confirmDeviceCode: (code: string) => request<{ name: string }>('POST', '/auth/devices/code/confirm', { code }),
+  titlePlay: (titleId: number, season?: number) =>
+    request<{ play: SeriesPlay | null }>('GET', `/play/titles/${titleId}/play${season !== undefined ? `?season=${season}` : ''}`),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),
   setRequestScope: (id: number, scope: RequestScope) => request<{ request: MediaRequest }>('PUT', `/requests/${id}/scope`, scope),
@@ -1241,10 +1294,12 @@ export const api = {
       titleLimit?: number
       allLibraries?: boolean
       libraries?: number[]
+      hiddenLibraries?: number[]
       remoteMaxMbps?: number
     },
   ) => request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
+  setLibraryView: (hidden: number[]) => request<{ hidden: number[] }>('PUT', '/auth/library-view', { hidden }),
   me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),
   siteDefinitions: () => request<{ definitions: SiteDefinition[] }>('GET', '/indexers/definitions'),
