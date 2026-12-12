@@ -43,10 +43,6 @@ const NEAR: usize = 3;
 const CUSHION: usize = 3;
 /// Seconds a stream prepares ahead of its viewer while the machine has no room to spare.
 const BUSY_AHEAD: f64 = 30.0;
-/// Under load, seconds made behind a segment a viewer waited for before it is sent, and the
-/// longest it is held for them.
-const HOLD: f64 = 2.0;
-const HOLD_MAX: Duration = Duration::from_secs(4);
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -283,33 +279,7 @@ impl Rendition {
 
     async fn wait_for(self: &Arc<Self>, n: usize, init_only: bool) -> Result<()> {
         let deadline = Instant::now() + WAIT;
-        // A viewer who must wait while the server has no room gets the segment with a cushion
-        // behind it, as a player does after it runs dry: else every next segment comes just late.
-        let hold = if init_only || self.lock().done.contains(&n) || self.spec().load.has_room() {
-            n
-        } else {
-            let grid = &self.spec().grid;
-            let mut m = n;
-            let mut cushion = 0.0;
-            while cushion < HOLD && m + 1 < grid.len() {
-                m += 1;
-                cushion += grid.duration_of(m);
-            }
-            m
-        };
-        let mut held_since: Option<Instant> = None;
-        let ready = |state: &RenditionState, held_since: &mut Option<Instant>| {
-            if init_only {
-                return state.init;
-            }
-            if !state.done.contains(&n) {
-                return false;
-            }
-            if hold == n || (n + 1..=hold).all(|m| state.done.contains(&m)) {
-                return true;
-            }
-            held_since.get_or_insert_with(Instant::now).elapsed() >= HOLD_MAX
-        };
+        let ready = |state: &RenditionState| if init_only { state.init } else { state.done.contains(&n) };
         loop {
             if self.unused() {
                 return Err(Error::NotFound);
@@ -324,7 +294,7 @@ impl Rendition {
                 if !init_only {
                     state.wanted = n;
                 }
-                if !ready(&state, &mut held_since) && (init_only || !state.done.contains(&n)) {
+                if !ready(&state) {
                     let near = if init_only {
                         !state.running.is_empty()
                     } else {
@@ -343,14 +313,10 @@ impl Rendition {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if ready(&self.lock(), &mut held_since) {
+            if ready(&self.lock()) {
                 return Ok(());
             }
-            let mut left = deadline.saturating_duration_since(Instant::now());
-            if let Some(since) = held_since {
-                // Held: look again when the hold is up even if nothing else is made.
-                left = left.min(HOLD_MAX.saturating_sub(since.elapsed()) + Duration::from_millis(5));
-            }
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
                 return Err(Error::Timeout);
             }
