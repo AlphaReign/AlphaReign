@@ -143,15 +143,15 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
         std::fs::write(&joined, bytes).unwrap();
         packets(&joined).into_iter().map(|p| p.0).collect()
     };
-    for n in 3..=last {
+    for (n, &start) in grid.starts.iter().enumerate().skip(3) {
         let a = pts_of(&whole, n);
         let b = pts_of(&seek, n);
         assert_eq!(a, b, "segment {n} differs after a seek");
         assert!(
-            (a[0] - grid.starts[n] - ar_stream::session::TIMELINE_OFFSET).abs() < 0.002,
+            (a[0] - start - ar_stream::session::TIMELINE_OFFSET).abs() < 0.002,
             "segment {n} starts at {} not {}",
             a[0],
-            grid.starts[n]
+            start
         );
     }
     // Sound is cut on the same grid.
@@ -186,15 +186,11 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
     for n in 4..fixed.len() {
         t_seek.segment(n).await.unwrap();
     }
-    for n in 4..fixed.len() {
+    for (n, &start) in fixed.starts.iter().enumerate().skip(4) {
         let a = pts_of(&t_whole, n);
         let b = pts_of(&t_seek, n);
         assert_eq!(a, b, "transcoded segment {n} has other frame times after a seek");
-        assert!(
-            (a[0] - fixed.starts[n] - ar_stream::session::TIMELINE_OFFSET).abs() < 0.05,
-            "segment {n} starts at {}",
-            a[0]
-        );
+        assert!((a[0] - start - ar_stream::session::TIMELINE_OFFSET).abs() < 0.05, "segment {n} starts at {}", a[0]);
     }
     // With room for two runs, the first run (near the end) goes on while a second fills in from
     // segment 1, and stops where the first one's segments begin: nothing is made twice.
