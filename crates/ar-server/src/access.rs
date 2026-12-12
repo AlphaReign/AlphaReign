@@ -115,6 +115,19 @@ pub fn stream_limit(db: &Db, settings: &ar_db::Settings, user: &User, remote: bo
     Ok(mbps * 1_000_000)
 }
 
+/// The library order a person chose (My settings, Libraries), as library ids; empty: the server's.
+pub fn library_order(db: &Db, user_id: i64) -> ApiResult<Vec<i64>> {
+    let raw: String = db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user_id], |r| r.get(0))?;
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(saved["libraryOrder"].as_array().map(|ids| ids.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default())
+}
+
+/// Put things in the person's library order: the libraries they placed first, in their order,
+/// then the rest as they came (the server's order). `id` gives a thing's library.
+pub fn sort_by_library_order<T>(order: &[i64], things: &mut [T], id: impl Fn(&T) -> i64) {
+    things.sort_by_key(|t| order.iter().position(|o| *o == id(t)).unwrap_or(usize::MAX));
+}
+
 /// Refuse a title in a library the user may not see, as if it did not exist.
 pub fn ensure_title(db: &Db, user: &User, title_id: i64) -> ApiResult<()> {
     if may_see_title(db, user, title_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such title.")) }

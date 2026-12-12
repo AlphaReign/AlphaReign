@@ -64,6 +64,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (52, include_str!("../migrations/0052_streaming.sql")),
     (53, include_str!("../migrations/0053_devices.sql")),
     (54, include_str!("../migrations/0054_library_view.sql")),
+    (55, include_str!("../migrations/0055_library_position.sql")),
 ];
 
 pub fn latest_version() -> i64 {

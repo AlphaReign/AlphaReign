@@ -57,6 +57,8 @@ pub struct Viewer {
     pub hidden: Vec<i64>,
     /// The library chosen in the home's selector: every row keeps to it (a left-out one too).
     pub only: Option<i64>,
+    /// The person's order of the libraries (ids); empty: the server's order.
+    pub order: Vec<i64>,
 }
 
 impl Viewer {
@@ -594,9 +596,17 @@ pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
         ("watch-again".into(), "Watch again".into(), watch_again(conn, v)?),
     ];
     let libraries: Vec<(i64, String)> = conn
-        .prepare_cached("SELECT id, name FROM library WHERE kind != 'music' ORDER BY name")?
+        .prepare_cached(
+            "SELECT id, name FROM library WHERE kind != 'music'
+              ORDER BY position IS NULL, position,
+                       CASE kind WHEN 'movie' THEN 0 WHEN 'series' THEN 1 WHEN 'anime' THEN 2 ELSE 3 END,
+                       name COLLATE NOCASE",
+        )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Sql<_>>()?;
+    // The person's own order of the libraries, when they set one.
+    let mut libraries = libraries;
+    libraries.sort_by_key(|(id, _): &(i64, String)| v.order.iter().position(|o| o == id).unwrap_or(usize::MAX));
     for (id, name) in libraries {
         if v.shows(Some(id)) {
             rows.push((format!("library-{id}"), name, library_row(conn, id)?));
@@ -700,6 +710,7 @@ mod tests {
                 today: today(NOW),
                 hidden: vec![],
                 only: None,
+                order: vec![],
             }
         }
     }

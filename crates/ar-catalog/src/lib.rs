@@ -818,7 +818,10 @@ impl Catalog {
                     (SELECT count(*) FROM title t WHERE t.library_id = l.id), l.preferences, l.same_group,
                     l.required, l.season_folders, l.indexers, l.indexers_only, l.by_season, l.convert, l.forbidden, l.subtitle_languages,
                     l.is_default, l.type_settings
-             FROM library l ORDER BY l.name COLLATE NOCASE",
+             FROM library l
+             ORDER BY l.position IS NULL, l.position,
+                      CASE l.kind WHEN 'movie' THEN 0 WHEN 'series' THEN 1 WHEN 'anime' THEN 2 ELSE 3 END,
+                      l.name COLLATE NOCASE",
         )?;
         let rows = stmt
             .query_map([], |r| {

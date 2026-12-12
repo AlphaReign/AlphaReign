@@ -507,6 +507,7 @@ fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
         today: crate::home::today(now),
         hidden: crate::access::hidden_libraries(&state.db, user.id)?,
         only: None,
+        order: crate::access::library_order(&state.db, user.id)?,
     })
 }
 

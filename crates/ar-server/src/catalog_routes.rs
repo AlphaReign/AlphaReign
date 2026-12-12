@@ -32,6 +32,7 @@ pub fn routes() -> Router<AppState> {
         .route("/titles/{id}/retention", axum::routing::put(set_title_retention))
         .route("/titles/{id}/quality-profile", axum::routing::put(set_title_quality_profile))
         .route("/titles/{id}/library", axum::routing::put(move_title))
+        .route("/libraries/order", axum::routing::put(set_library_order))
         .route("/libraries/{id}/default", axum::routing::put(set_default_library))
         .route("/libraries/{id}/name", axum::routing::put(rename_library))
         .route("/libraries/{id}/type-settings", axum::routing::put(set_type_settings))
@@ -998,10 +999,25 @@ async fn search_title(
     Ok(Json(json!({"ok": true, "searching": started})))
 }
 
-async fn list_libraries(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+struct LibraryListQuery {
+    /// `default`: the server's order (for the admin's sorting), not the person's own.
+    order: Option<String>,
+}
+
+async fn list_libraries(
+    State(state): State<AppState>,
+    user: User,
+    Query(q): Query<LibraryListQuery>,
+) -> ApiResult<Json<Value>> {
     let mut libraries = state.catalog.libraries()?;
     if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
         libraries.retain(|l| allowed.contains(&l.id));
+    }
+    // In the person's own order, when they set one; else the server's (the admin's default).
+    if q.order.as_deref() != Some("default") {
+        let order = crate::access::library_order(&state.db, user.id)?;
+        crate::access::sort_by_library_order(&order, &mut libraries, |l| l.id);
     }
     // Per person: whether the library is part of "All libraries" and the home, or only opens on its own.
     let hidden = crate::access::hidden_libraries(&state.db, user.id)?;
@@ -1411,4 +1427,28 @@ mod tests {
         assert_eq!(read, [1, 2]);
         assert_eq!((filled.page, filled.pages), (2, 2));
     }
+}
+
+#[derive(Deserialize)]
+struct LibraryOrder {
+    /// Library ids, first to last.
+    ids: Vec<i64>,
+}
+
+/// The server's default order of the libraries (an admin drags them in Settings, Libraries).
+async fn set_library_order(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(body): Json<LibraryOrder>,
+) -> ApiResult<Json<Value>> {
+    {
+        let conn = state.db.write();
+        conn.execute("UPDATE library SET position = NULL", [])?;
+        for (n, id) in body.ids.iter().enumerate() {
+            conn.execute("UPDATE library SET position = ?1 WHERE id = ?2", ar_db::rusqlite::params![n as i64, id])?;
+        }
+    }
+    tracing::info!(by = %admin.username, "library order changed");
+    state.publish("libraries", json!({}));
+    Ok(Json(json!({"libraries": state.catalog.libraries()?})))
 }

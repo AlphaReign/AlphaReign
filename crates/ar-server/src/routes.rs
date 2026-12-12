@@ -151,6 +151,8 @@ struct PreferencesBody {
     /// The library chosen on Home and the Library page, kept for the person on every device; 0
     /// is all libraries.
     library: Option<i64>,
+    /// The person's own order of the libraries, as ids; empty goes back to the server's order.
+    library_order: Option<Vec<i64>>,
 }
 
 async fn set_preferences(
@@ -196,6 +198,15 @@ async fn set_preferences(
             saved["library"] = json!(library);
         } else if let Some(map) = saved.as_object_mut() {
             map.remove("library");
+        }
+    }
+    if let Some(order) = body.library_order {
+        if order.is_empty() {
+            if let Some(map) = saved.as_object_mut() {
+                map.remove("libraryOrder");
+            }
+        } else {
+            saved["libraryOrder"] = json!(order.into_iter().take(500).collect::<Vec<_>>());
         }
     }
     state.db.write().execute(
