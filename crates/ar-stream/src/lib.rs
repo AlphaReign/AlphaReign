@@ -889,7 +889,9 @@ fn folder_size(path: &Path) -> u64 {
 }
 
 /// What a session costs the machine, in 1080p conversions: nothing for a remux; a conversion by
-/// the size it makes, plus decoding a larger source and tone mapping.
+/// the size it makes, plus a little for decoding a larger source and tone mapping. Measured in
+/// Docker on 12 cores (docs/streaming/measurements.md): the encoder is most of the work, and
+/// 7 conversions of a 4K HDR file to 1080p cost about what 8 to 10 of a 1080p HDR file do.
 pub fn cost(facts: &MediaFacts, decision: &Decision) -> f64 {
     if decision.method != Method::Transcode {
         return 0.0;
@@ -897,9 +899,9 @@ pub fn cost(facts: &MediaFacts, decision: &Decision) -> f64 {
     let pixels = |h: u32| (h as f64 / 1080.0).powi(2);
     let out = decision.video.as_ref().and_then(|v| v.height).unwrap_or(1080);
     let source = facts.video().and_then(|v| v.height).unwrap_or(1080);
-    let mut units = pixels(out).max(0.3) + 0.3 * pixels(source);
+    let mut units = pixels(out).max(0.3) + 0.05 * pixels(source);
     if decision.video.as_ref().is_some_and(|v| v.tone_map) {
-        units += 0.2 * pixels(source);
+        units += 0.05 * pixels(source);
     }
     units
 }
