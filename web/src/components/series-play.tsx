@@ -28,11 +28,27 @@ export function SeriesPlayButton({ titleId, season, size }: { titleId: number; s
   }
   const text = play.action === 'continue' ? `Continue ${label} from ${clock(tile.position)}` : play.action === 'again' ? `Play ${label} again` : `Play ${label}`
   return (
+    <Button size={size} render={<Link to={tileLink(tile)} />} title={tile.itemName ?? undefined}>
+      {play.action === 'again' ? <RotateCcwIcon /> : <PlayIcon />} {text}
+    </Button>
+  )
+}
+
+/** The quiet buttons that go with a series' Continue: play that episode from the start, or forget it. */
+export function SeriesMoreButtons({ titleId, size }: { titleId: number; size?: 'sm' | 'default' }) {
+  const { data } = useQuery({ queryKey: ['title-play', titleId, null], queryFn: () => api.titlePlay(titleId) })
+  const play = data?.play
+  if (!play || play.action !== 'continue' || !play.tile.playable) return null
+  const tile = play.tile
+  const itemId = tile.itemId
+  if (itemId === null) return null
+  const label = episodeLabel(tile) ?? ''
+  return (
     <>
-      <Button size={size} render={<Link to={tileLink(tile)} />} title={tile.itemName ?? undefined}>
-        {play.action === 'again' ? <RotateCcwIcon /> : <PlayIcon />} {text}
+      <Button size={size} variant="ghost" render={<Link to={tileLink({ ...tile, position: 0 }).replace('?', '?from=start&')} />}>
+        <RotateCcwIcon /> Play {label} from the start
       </Button>
-      {play.action === 'continue' && season === undefined && <ForgetButton itemId={tile.itemId} name={`${tile.titleName} ${label}`} size={size} />}
+      <ForgetButton itemId={itemId} name={`${tile.titleName} ${label}`} size={size} />
     </>
   )
 }
@@ -55,38 +71,45 @@ function ForgetButton({ itemId, name, size }: { itemId: number; name: string; si
   )
 }
 
+/** A film's Play button (the strong one): "Continue from 1:02:10" where the person stopped. */
+export function FilmPlayButton({ itemId, name }: { itemId: number; name: string }) {
+  const { data } = useQuery({ queryKey: ['play-position', itemId], queryFn: () => api.playPosition(itemId) })
+  const at = data?.position?.position ?? 0
+  return (
+    <Button render={<Link to={`/watch/${itemId}?${at > 0 ? `t=${Math.floor(at)}&` : ''}name=${encodeURIComponent(name)}`} />}>
+      <PlayIcon /> {at > 0 ? `Continue from ${clock(at)}` : 'Play'}
+    </Button>
+  )
+}
+
 /**
- * A film's Play button, which says where the person stopped, with Play from the start and Remove
- * from Continue watching beside it; and, where no other button does it, Mark watched / unwatched
- * for this person.
+ * The quiet buttons that go with a film's Play: Play from the start and Remove from Continue
+ * watching when there is a resume point, and Mark watched / not watched for this person.
  */
-export function FilmPlayButton({ itemId, titleId, name, markable }: { itemId: number; titleId: number; name: string; markable: boolean }) {
+export function FilmMoreButtons({ itemId, titleId, name }: { itemId: number; titleId: number; name: string }) {
   const queryClient = useQueryClient()
   const { data } = useQuery({ queryKey: ['play-position', itemId], queryFn: () => api.playPosition(itemId) })
-  const watchedQuery = useQuery({ queryKey: ['watched', titleId], queryFn: () => api.watchedItems(titleId), enabled: markable })
+  const watchedQuery = useQuery({ queryKey: ['watched', titleId], queryFn: () => api.watchedItems(titleId) })
   const watched = watchedQuery.data?.itemIds.includes(itemId) ?? false
   const mark = useMutation({
     mutationFn: () => (watched ? api.markUnwatched(itemId) : api.markWatched(itemId)),
     onSuccess: () => {
-      for (const queryKey of [['watched'], ['watch-home'], ['home'], ['play-position'], ['title']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['watched'], ['watch-home'], ['home'], ['play-position'], ['title'], ['title-play']])
+        void queryClient.invalidateQueries({ queryKey })
       toast.success(watched ? `${name} is marked not watched` : `${name} is marked watched`)
     },
     onError: (error) => toast.error(error.message),
   })
   const at = data?.position?.position ?? 0
-  const watch = (from: string) => `/watch/${itemId}?${from}name=${encodeURIComponent(name)}`
   return (
     <>
-      <Button render={<Link to={watch(at > 0 ? `t=${Math.floor(at)}&` : '')} />}>
-        <PlayIcon /> {at > 0 ? `Continue from ${clock(at)}` : 'Play'}
-      </Button>
       {at > 0 && (
-        <Button variant="outline" render={<Link to={watch('from=start&')} />}>
+        <Button variant="ghost" render={<Link to={`/watch/${itemId}?from=start&name=${encodeURIComponent(name)}`} />}>
           <RotateCcwIcon /> Play from the start
         </Button>
       )}
       {at > 0 && <ForgetButton itemId={itemId} name={name} />}
-      {markable && watchedQuery.data && (
+      {watchedQuery.data && (
         <Button variant="ghost" disabled={mark.isPending} onClick={() => mark.mutate()}>
           {watched ? <EyeOffIcon /> : <EyeIcon />} {watched ? 'Mark not watched' : 'Mark watched'}
         </Button>

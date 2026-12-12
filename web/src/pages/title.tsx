@@ -21,7 +21,7 @@ import { RenamePanel } from '@/components/rename-panel'
 import { ReleasesPanel } from '@/components/releases-panel'
 import { ReportProblem } from '@/components/report-problem'
 import { SaveForLater } from '@/components/save-for-later'
-import { FilmPlayButton, SeriesPlayButton } from '@/components/series-play'
+import { FilmMoreButtons, FilmPlayButton, SeriesMoreButtons, SeriesPlayButton } from '@/components/series-play'
 import { TitlePreferences } from '@/components/release-preferences'
 import { Poster, StateBadge } from '@/components/media'
 import { FetchedTitleFacts, FetchedTitleMore, PlayLinks } from '@/components/title-extras'
@@ -532,12 +532,13 @@ export function TitlePage({ user }: { user: User }) {
                         : (item?.stateDetail ?? STATE_HELP[state])}
               </span>
             </div>
+            {/* Row 1: what to do now (play, or ask for it), the strong buttons, with Play on Plex
+                beside them in the quiet style. Row 2: the rest, all quiet. */}
             <div className="mt-4 flex flex-wrap items-center gap-2">
               {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
-                <FilmPlayButton itemId={item.id} titleId={t.id} name={t.name} markable={t.retention !== 'jit'} />
+                <FilmPlayButton itemId={item.id} name={t.name} />
               )}
               {streaming && isSeries && <SeriesPlayButton titleId={t.id} />}
-              {waiting && <span className="self-center text-sm text-muted-foreground">Your request waits for an admin.</span>}
               {canRequest && (
                 <Button disabled={request.isPending} onClick={() => request.mutate({ titleId: t.id })}>
                   {request.isPending ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
@@ -550,18 +551,25 @@ export function TitlePage({ user }: { user: User }) {
                         : 'Request'}
                 </Button>
               )}
+              {t.items.some((i) => i.state === 'on_disk' || i.state === 'watched') && <PlayLinks titleId={t.id} quiet />}
+              {waiting && <span className="self-center text-sm text-muted-foreground">Your request waits for an admin.</span>}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-1 empty:hidden">
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+                <FilmMoreButtons itemId={item.id} titleId={t.id} name={t.name} />
+              )}
+              {streaming && isSeries && <SeriesMoreButtons titleId={t.id} />}
               {mine && (
-                <Button variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate(mine.id)}>
+                <Button variant="ghost" disabled={cancel.isPending} onClick={() => cancel.mutate(mine.id)}>
                   {cancel.isPending ? <Loader2Icon className="animate-spin" /> : <XIcon />}
                   Cancel my request
                 </Button>
               )}
-              {!isSeries && !isArtist && item && t.retention === 'jit' && (item.state === 'on_disk' || item.state === 'watched') && (
-                <WatchedButton itemId={item.id} watched={item.state === 'watched'} label={t.name} />
+              {!streaming && !isSeries && !isArtist && item && t.retention === 'jit' && (item.state === 'on_disk' || item.state === 'watched') && (
+                <WatchedButton itemId={item.id} watched={item.state === 'watched'} label={t.name} withText />
               )}
-              {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
-              {t.items.some((i) => i.state === 'on_disk' || i.state === 'watched') && <PlayLinks titleId={t.id} />}
               {tmdbId > 0 && <SaveForLater result={{ kind: extrasKind, tmdbId, name: t.name, year: t.year, posterPath: t.posterPath }} />}
+              {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
               {user.role === 'admin' && (
                 <RemoveTitle titleId={t.id} name={t.name} hasFiles={t.items.some((i) => i.state === 'on_disk' || i.state === 'watched')} />
               )}

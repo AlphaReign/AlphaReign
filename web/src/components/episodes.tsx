@@ -17,7 +17,7 @@ import type { Item } from '@/lib/api'
 const today = () => new Date().toISOString().slice(0, 10)
 
 /** Mark an item watched or not watched by hand. */
-export function WatchedButton({ itemId, watched, label }: { itemId: number; watched: boolean; label: string }) {
+export function WatchedButton({ itemId, watched, label, withText }: { itemId: number; watched: boolean; label: string; withText?: boolean }) {
   const queryClient = useQueryClient()
   const toggle = useMutation({
     mutationFn: () => (watched ? api.markUnwatched(itemId) : api.markWatched(itemId)),
@@ -30,13 +30,14 @@ export function WatchedButton({ itemId, watched, label }: { itemId: number; watc
   return (
     <Button
       variant="ghost"
-      size="icon-sm"
-      aria-label={watched ? `Mark ${label} as not watched` : `Mark ${label} as watched`}
+      size={withText ? 'default' : 'icon-sm'}
+      aria-label={withText ? undefined : watched ? `Mark ${label} as not watched` : `Mark ${label} as watched`}
       title={watched ? 'Mark as not watched' : 'Mark as watched'}
       disabled={toggle.isPending}
       onClick={() => toggle.mutate()}
     >
       {watched ? <EyeOffIcon /> : <EyeIcon />}
+      {withText && (watched ? 'Mark not watched' : 'Mark watched')}
     </Button>
   )
 }
@@ -170,8 +171,13 @@ function Season({
         </span>
       </button>
       {/* The season's actions show also while it is folded: it can be searched, emptied or marked without opening it. */}
-      <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
-        {streaming && number > 0 && onDisk > 0 && <SeriesPlayButton titleId={titleId} season={number} size="sm" />}
+      {/* Row 1: play this season; row 2: the quiet rest, as on the title. */}
+      {streaming && number > 0 && onDisk > 0 && (
+        <div className="px-2 pb-1">
+          <SeriesPlayButton titleId={titleId} season={number} size="sm" />
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-1 px-2 pb-2 empty:hidden">
         {isAdmin && !split && <BulkActions titleId={titleId} season={number} {...counts(episodes)} what={number === 0 ? 'the specials' : `season ${number}`} />}
         {airedIds.length > 0 && (
           <Button

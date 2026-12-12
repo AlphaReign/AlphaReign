@@ -149,13 +149,13 @@ export function FetchedTitleMore({ kind, tmdbId }: { kind: MediaKind; tmdbId: nu
  * Buttons that open a title in each media server that has it. Nothing shows while it is not on a
  * server. A server sees a new file only after it has looked at its folder, so this asks again every five minutes.
  */
-export function PlayLinks({ titleId }: { titleId: number }) {
+export function PlayLinks({ titleId, quiet }: { titleId: number; quiet?: boolean }) {
   const { data } = useQuery({ queryKey: ['play-links', titleId], queryFn: () => api.playLinks(titleId), refetchInterval: 5 * 60_000, retry: false })
   if (!data || data.links.length === 0) return null
   return (
     <>
       {data.links.map((link) => (
-        <Button key={link.url} render={<a href={link.url} target="_blank" rel="noreferrer" />}>
+        <Button key={link.url} variant={quiet ? 'outline' : 'default'} render={<a href={link.url} target="_blank" rel="noreferrer" />}>
           <PlayIcon /> Play on {link.kind === 'plex' ? 'Plex' : 'Jellyfin'}
           {data.links.filter((other) => other.kind === link.kind).length > 1 ? ` (${link.server})` : ''}
         </Button>
