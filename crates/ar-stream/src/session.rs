@@ -39,6 +39,8 @@ pub const TIMELINE_OFFSET: f64 = 10.0;
 const WAIT: Duration = Duration::from_secs(30);
 /// A request this many segments past the running ffmpeg waits for it instead of starting anew.
 const NEAR: usize = 3;
+/// While the run serving the viewer is fewer segments than this ahead of them, other runs wait.
+const CUSHION: usize = 3;
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -519,8 +521,8 @@ impl Rendition {
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
                 let mine = state.running.iter().any(|r| r.id == generation);
                 // The run serving the viewer is the one that makes what they need next (the nearest at or
-                // after where they are; else the newest). Another run works only while that one has
-                // nothing to do: the viewer gets the machine, the filling in uses what is left.
+                // after where they are; else the newest). While it is less than CUSHION segments ahead of
+                // them, the other runs wait; past that all runs share the machine.
                 let serving = state
                     .running
                     .iter()
@@ -528,7 +530,8 @@ impl Rendition {
                     .min_by_key(|r| r.next - state.wanted)
                     .or_else(|| state.running.iter().max_by_key(|r| r.id))
                     .copied();
-                let behind_newest = serving.is_some_and(|r| r.id != generation && !r.waiting);
+                let behind_newest =
+                    serving.is_some_and(|r| r.id != generation && !r.waiting && r.next < state.wanted + CUSHION);
                 if !mine || self.unused() || (n < state.wanted + ahead && !behind_newest) {
                     drop(state);
                     if waiting.is_some() {
