@@ -263,8 +263,12 @@ pub fn args(job: &Job) -> Vec<String> {
     let mut subtitle_out = 0usize;
     for map in &job.maps {
         match map {
-            Map::Video { index, op: VideoOp::Copy, .. } => {
+            Map::Video { index, op: VideoOp::Copy, source } => {
                 a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
+                // The playlist says hvc1 (what Apple players need); ffmpeg writes hev1 unless told.
+                if source.codec == "hevc" {
+                    a.extend(["-tag:v".into(), "hvc1".into()]);
+                }
             }
             Map::Video { index, op: VideoOp::Encode(e), source } => video_encode(&mut a, *index, e, source, hw_frames),
             Map::Audio { index, op, default } => {
@@ -662,5 +666,6 @@ mod tests {
         assert!(a.contains("-map 0:2 -disposition:a:0 default -c:a:0 copy -map 0:1 -disposition:a:1 0 -c:a:1 eac3 -ac:a:1 6 -b:a:1 1024k"), "{a}");
         assert!(a.contains("-map 0:t? -c:t copy -f matroska -y out.mkv"), "{a}");
         assert!(!a.contains("-copyts"), "{a}");
+        assert!(a.contains("-map 0:0 -c:v copy -tag:v hvc1"), "{a}");
     }
 }
