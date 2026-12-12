@@ -122,6 +122,15 @@ The event stream sends `playback` events when sessions start and end.
   `titleId`, `titleName`, `posterPath`, and `itemName`, `seasonNumber`, `episodeNumber`.
 - `GET /api/v1/play/next-up`: for each series watched lately, the next episode with a file that
   the person has not watched or started, in the same shape.
+- `GET /api/v1/play/home`: the watch-first home, `{"rows": [{"id", "heading", "tiles": [...]}]}`, in the
+  order to show, empty rows left out. A tile: `titleId`, `titleName`, `titleKind`, `year`,
+  `posterPath`, `backdropPath`; for an item to play also `itemId`, `itemName`, `seasonNumber`,
+  `episodeNumber`, `position` (seconds to start at), `duration`; `playable` (a file is here);
+  `state` when not (`wanted`, `downloading`, `not_on_disk`, `unavailable`, `upcoming`) with
+  `airDate`; `note` (a short line such as "Season 2 · 10 episodes") and `progress` (0 to 1). The rows
+  are in `home.md`. A client that wants its own layout may pick rows by `id`.
+- `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
+  `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 
 ### Admin: **built**
 

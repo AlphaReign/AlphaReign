@@ -574,14 +574,14 @@ fn civil(days: i64) -> String {
 /// Every row of the home for the viewer, in the order shown. Rows with nothing in them are left out.
 pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
     let (next_up, started) = series_rows(conn, v)?;
-    let mut rows = vec![
-        ("continue", "Continue watching".to_string(), continue_watching(conn, v)?),
-        ("next-up", "Next up".to_string(), next_up),
-        ("new-episodes", "New episodes".to_string(), new_episodes(conn, v)?),
-        ("recently-added", "Recently added".to_string(), recently_added(conn, v)?),
-        ("started", "Shows you started".to_string(), started),
-        ("unwatched", "Not watched yet".to_string(), unwatched(conn, v)?),
-        ("watch-again", "Watch again".to_string(), watch_again(conn, v)?),
+    let mut rows: Vec<(String, String, Vec<Tile>)> = vec![
+        ("continue".into(), "Continue watching".into(), continue_watching(conn, v)?),
+        ("next-up".into(), "Next up".into(), next_up),
+        ("new-episodes".into(), "New episodes".into(), new_episodes(conn, v)?),
+        ("recently-added".into(), "Recently added".into(), recently_added(conn, v)?),
+        ("started".into(), "Shows you started".into(), started),
+        ("unwatched".into(), "Not watched yet".into(), unwatched(conn, v)?),
+        ("watch-again".into(), "Watch again".into(), watch_again(conn, v)?),
     ];
     let libraries: Vec<(i64, String)> = conn
         .prepare_cached("SELECT id, name FROM library WHERE kind != 'music' ORDER BY name")?
@@ -589,20 +589,11 @@ pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
         .collect::<Sql<_>>()?;
     for (id, name) in libraries {
         if v.sees(Some(id)) {
-            rows.push(("library", name, library_row(conn, id)?));
+            rows.push((format!("library-{id}"), name, library_row(conn, id)?));
         }
     }
-    rows.push(("on-the-way", "On the way".to_string(), on_the_way(conn, v)?));
-    Ok(rows
-        .into_iter()
-        .enumerate()
-        .filter(|(_, r)| !r.2.is_empty())
-        .map(|(n, (id, heading, tiles))| Row {
-            id: if id == "library" { format!("library-{n}") } else { id.to_string() },
-            heading,
-            tiles,
-        })
-        .collect())
+    rows.push(("on-the-way".into(), "On the way".into(), on_the_way(conn, v)?));
+    Ok(rows.into_iter().filter(|r| !r.2.is_empty()).map(|(id, heading, tiles)| Row { id, heading, tiles }).collect())
 }
 
 #[cfg(test)]
