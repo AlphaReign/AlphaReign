@@ -115,6 +115,24 @@ pub fn stream_limit(db: &Db, settings: &ar_db::Settings, user: &User, remote: bo
     Ok(mbps * 1_000_000)
 }
 
+/// Refuse a title in a library the user may not see, as if it did not exist.
+pub fn ensure_title(db: &Db, user: &User, title_id: i64) -> ApiResult<()> {
+    if may_see_title(db, user, title_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such title.")) }
+}
+
+/// Refuse an item in a library the user may not see, as if it did not exist.
+pub fn ensure_item(db: &Db, user: &User, item_id: i64) -> ApiResult<()> {
+    if may_see_item(db, user, item_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such item.")) }
+}
+
+/// Refuse a library the user may not see.
+pub fn ensure_library(db: &Db, user: &User, library_id: i64) -> ApiResult<()> {
+    match libraries_of(db, user)? {
+        Some(allowed) if !allowed.contains(&library_id) => Err(ApiError::not_found("There is no such library.")),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,23 +150,5 @@ mod tests {
             is_remote(Some("10.0.0.2".parse().unwrap()), &proxied),
             "a made-up home address in front does not count"
         );
-    }
-}
-
-/// Refuse a title in a library the user may not see, as if it did not exist.
-pub fn ensure_title(db: &Db, user: &User, title_id: i64) -> ApiResult<()> {
-    if may_see_title(db, user, title_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such title.")) }
-}
-
-/// Refuse an item in a library the user may not see, as if it did not exist.
-pub fn ensure_item(db: &Db, user: &User, item_id: i64) -> ApiResult<()> {
-    if may_see_item(db, user, item_id)? { Ok(()) } else { Err(ApiError::not_found("There is no such item.")) }
-}
-
-/// Refuse a library the user may not see.
-pub fn ensure_library(db: &Db, user: &User, library_id: i64) -> ApiResult<()> {
-    match libraries_of(db, user)? {
-        Some(allowed) if !allowed.contains(&library_id) => Err(ApiError::not_found("There is no such library.")),
-        _ => Ok(()),
     }
 }
