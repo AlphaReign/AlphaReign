@@ -48,6 +48,8 @@ export function WatchPage() {
   const [busy, setBusy] = useState(false)
   const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number; start?: number }>(() => {
     const t = Number(search.get('t'))
+    // ?from=start plays from the beginning even when there is a resume point.
+    if (search.get('from') === 'start') return { quality: 'auto', start: 0 }
     return { quality: 'auto', start: Number.isFinite(t) && t > 0 ? t : undefined }
   })
   const [info, setInfo] = useState(false)

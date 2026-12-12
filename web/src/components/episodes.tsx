@@ -3,8 +3,8 @@ import { useStreaming } from '@/hooks/use-streaming'
 import { ReportProblem } from '@/components/report-problem'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronDownIcon, EyeIcon, EyeOffIcon, ListIcon, Loader2Icon, PlayIcon, SearchIcon, Trash2Icon } from 'lucide-react'
-import { Link } from 'react-router-dom'
-import { useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { ReleasesPanel } from '@/components/releases-panel'
 import { Button } from '@/components/ui/button'
@@ -121,7 +121,10 @@ function Season({
   watched,
   mark,
   marking,
+  focus,
 }: {
+  /** An episode to show and mark (from a link such as Go to episode). */
+  focus: number | null
   /** The seasons shown are not TMDB's own: actions that go by TMDB's season are left out. */
   split: boolean
   titleId: number
@@ -137,6 +140,12 @@ function Season({
 }) {
   const streaming = useStreaming()
   const [expanded, setExpanded] = useState(open)
+  // The episode a link points at: scrolled into the middle of the page once the season is open.
+  useEffect(() => {
+    if (focus !== null && expanded && episodes.some((e) => e.id === focus)) {
+      document.getElementById(`episode-${focus}`)?.scrollIntoView({ block: 'center' })
+    }
+  }, [focus, expanded, episodes])
   const [releasesFor, setReleasesFor] = useState<number | null>(null)
   const onDisk = episodes.filter((e) => e.state === 'on_disk' || e.state === 'watched').length
   const id = `season-${number}`
@@ -185,7 +194,11 @@ function Season({
             const aired = episode.airDate !== null && episode.airDate <= today()
             const label = episode.name ?? `Episode ${episode.episodeNumber}`
             return (
-              <li key={episode.id} className="rounded-lg px-2 py-1.5 text-sm hover:bg-muted/40">
+              <li
+                key={episode.id}
+                id={`episode-${episode.id}`}
+                className={`rounded-lg px-2 py-1.5 text-sm hover:bg-muted/40 ${focus === episode.id ? 'bg-primary/10 ring-1 ring-primary/50' : ''}`}
+              >
                 <div className="flex items-center gap-3">
                   <span
                     className="w-8 shrink-0 text-right text-muted-foreground tabular-nums"
@@ -205,7 +218,11 @@ function Season({
                   </div>
                   <span className="hidden shrink-0 text-xs text-muted-foreground tabular-nums sm:inline">{episode.airDate ?? 'No date yet'}</span>
                   {aired ? (
-                    <StateBadge state={episode.state} className="shrink-0" />
+                    // On a phone "Ready" gives way to the episode's name: the play button says as much.
+                    <StateBadge
+                      state={episode.state}
+                      className={episode.state === 'on_disk' || episode.state === 'watched' ? 'hidden shrink-0 sm:inline-flex' : 'shrink-0'}
+                    />
                   ) : (
                     <span className="shrink-0 text-xs text-muted-foreground">Not aired</span>
                   )}
@@ -291,7 +308,11 @@ export function Episodes({ titleId, titleName, items, isAdmin }: { titleId: numb
   // The season that has something going on opens by itself; with nothing going on, the first one.
   const numbers = [...seasons.keys()].sort((a, b) => (a === 0 ? 1 : b === 0 ? -1 : a - b))
   const busy = numbers.find((n) => n > 0 && seasons.get(n)!.some((e) => e.state !== 'not_on_disk' && e.state !== 'deleted'))
-  const openSeason = busy ?? numbers.find((n) => n > 0)
+  const [params] = useSearchParams()
+  const focus = Number(params.get('episode')) || null
+  const focused = items.find((item) => item.id === focus)
+  const focusSeason = focused ? ((split ? focused.altSeason : null) ?? focused.seasonNumber ?? 0) : undefined
+  const openSeason = focusSeason ?? busy ?? numbers.find((n) => n > 0)
   return (
     <Card className="mt-10 bg-card/60 backdrop-blur">
       <CardHeader className="flex flex-wrap items-center justify-between gap-3">
@@ -338,6 +359,7 @@ export function Episodes({ titleId, titleName, items, isAdmin }: { titleId: numb
             number={number}
             episodes={seasons.get(number)!}
             open={number === openSeason}
+            focus={focus}
             isAdmin={isAdmin}
             split={split}
             watched={watched}

@@ -1268,6 +1268,7 @@ export const api = {
     request<{ changed: number; itemIds: number[] }>('PUT', `/titles/${titleId}/watched`, { itemIds, watched }),
   markWatched: (itemId: number) => request<{ ok: boolean }>('POST', `/items/${itemId}/watched`),
   markUnwatched: (itemId: number) => request<{ ok: boolean }>('DELETE', `/items/${itemId}/watched`),
+  clearPosition: (itemId: number) => request<void>('DELETE', `/play/positions/${itemId}`),
 
   preferences: () => request<{ preferences: Preferences }>('GET', '/auth/preferences'),
   setPreferences: (body: Preferences) => request<{ preferences: Preferences }>('PUT', '/auth/preferences', body),

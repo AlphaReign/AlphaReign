@@ -67,3 +67,21 @@ library has a crossed-out eye.
 - A user never sees a library they may not see in the selector, and the server refuses one (404).
 
 Discover's "in the library" marks are unchanged: they say whether a title is here, which stays true.
+
+## What a tile does
+
+Like the players people know, each tile gives two plain ways and a menu, and nothing needs hovering
+(touch screens have no hover):
+
+- **The picture** plays, or resumes where the person stopped. A round play mark in its corner is
+  always shown when there is something to play. A tile with nothing to play opens the title.
+- **The name under it** opens the title's page. For an episode that is the series page with the
+  episode's season open, the episode in view and marked (`/titles/{id}?episode={itemId}`).
+- **The round "⋯" button** (top right of the picture; a button, so a tap, a click, Tab and Enter
+  all open it) has: Resume from 12:30 (or Play), Play from the start, Go to series (S1 E2) / Go to
+  movie, Mark watched, and Remove from Continue watching (clears the resume point).
+
+On the title page the same things are at hand: a film has Continue from …, Play from the start,
+Remove from Continue watching and Mark watched / not watched (for this person); a series has
+Continue S1 E2 from … with Remove from Continue watching beside it, and per episode the play and
+watched buttons as before. `DELETE /api/v1/play/positions/{itemId}` clears a resume point.

@@ -533,7 +533,7 @@ export function TitlePage({ user }: { user: User }) {
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
-                <FilmPlayButton itemId={item.id} name={t.name} />
+                <FilmPlayButton itemId={item.id} titleId={t.id} name={t.name} markable={t.retention !== 'jit'} />
               )}
               {streaming && isSeries && <SeriesPlayButton titleId={t.id} />}
               {waiting && <span className="self-center text-sm text-muted-foreground">Your request waits for an admin.</span>}
