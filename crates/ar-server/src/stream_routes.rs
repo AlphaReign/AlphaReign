@@ -85,6 +85,9 @@ async fn start(
     Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
 }
 
+/// A title's name, season, episode, episode name and id, for Now playing.
+type Watched = (String, Option<i64>, Option<i64>, Option<String>, i64);
+
 async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
     let all = state.streaming.sessions();
     let mine: Vec<_> = all.into_iter().filter(|s| user.is_admin() || s.user_id == user.id).collect();
@@ -96,7 +99,7 @@ async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value
         let who: Option<String> = db
             .query_row("SELECT COALESCE(display_name, username) FROM user WHERE id = ?1", [s.user_id], |r| r.get(0))
             .optional()?;
-        let what: Option<(String, Option<i64>, Option<i64>, Option<String>, i64)> = db
+        let what: Option<Watched> = db
             .query_row(
                 "SELECT t.name, i.season_number, i.episode_number, i.name, t.id
                    FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",

@@ -939,7 +939,9 @@ async fn play(client: &reqwest::Client, master: &str, seconds: f64, started: std
     }
     // When the last segment came: with the first, how fast the stream was made under load.
     let end_ms = started.elapsed().as_millis() as u64;
-    Ok(json!({"firstMs": first_ms, "endMs": end_ms, "stalls": stalls, "stallMs": stall.as_millis() as u64, "played": due}))
+    Ok(
+        json!({"firstMs": first_ms, "endMs": end_ms, "stalls": stalls, "stallMs": stall.as_millis() as u64, "played": due}),
+    )
 }
 
 /// `viewers` people start the same file at once and watch `seconds` of it.
