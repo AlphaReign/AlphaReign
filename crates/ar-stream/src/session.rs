@@ -520,17 +520,18 @@ impl Rendition {
                 let state = self.lock();
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
                 let mine = state.running.iter().any(|r| r.id == generation);
-                // Which run goes first: the one making what the viewer needs next while it has fewer than
-                // CUSHION segments ready for them; otherwise the newest (where the viewer went last).
-                // The other runs work only while that one waits for its viewer or has finished.
+                // The run serving the viewer is the one that makes what they need next (the nearest at or
+                // after where they are; else the newest). While it is less than CUSHION segments ahead of
+                // them, the other runs wait; past that all runs share the machine.
                 let serving = state
                     .running
                     .iter()
-                    .filter(|r| r.next >= state.wanted && r.next < state.wanted + CUSHION)
+                    .filter(|r| r.next >= state.wanted)
                     .min_by_key(|r| r.next - state.wanted)
+                    .or_else(|| state.running.iter().max_by_key(|r| r.id))
                     .copied();
-                let first = serving.or_else(|| state.running.iter().max_by_key(|r| r.id).copied());
-                let behind_newest = first.is_some_and(|r| r.id != generation && !r.waiting);
+                let behind_newest =
+                    serving.is_some_and(|r| r.id != generation && !r.waiting && r.next < state.wanted + CUSHION);
                 if !mine || self.unused() || (n < state.wanted + ahead && !behind_newest) {
                     drop(state);
                     if waiting.is_some() {
