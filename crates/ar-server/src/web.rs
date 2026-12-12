@@ -34,3 +34,29 @@ fn asset(path: &str, file: rust_embed::EmbeddedFile) -> Response {
         .body(Body::from(file.data.into_owned()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
+
+/// "0.2.0-pre.3 abc1234": the version and commit the embedded web app was built from, from its
+/// `<meta name="alphareign-build">`. `None` for a page built without one.
+pub fn build_stamp() -> Option<String> {
+    let page = Assets::get("index.html")?;
+    stamp_of(&String::from_utf8_lossy(&page.data))
+}
+
+fn stamp_of(page: &str) -> Option<String> {
+    let at = page.find(r#"name="alphareign-build""#)?;
+    let tag_start = page[..at].rfind('<')?;
+    let tag = &page[tag_start..tag_start + page[tag_start..].find('>')?];
+    let content = tag.split(r#"content=""#).nth(1)?.split('"').next()?;
+    Some(content.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_build_stamp_is_read_from_the_page() {
+        let page =
+            r#"<head><meta charset="UTF-8" /><meta name="alphareign-build" content="0.2.0-pre.3 abc1234"></head>"#;
+        assert_eq!(super::stamp_of(page).as_deref(), Some("0.2.0-pre.3 abc1234"));
+        assert_eq!(super::stamp_of("<head></head>"), None);
+    }
+}

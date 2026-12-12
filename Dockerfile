@@ -7,7 +7,9 @@ RUN npm ci
 # The page is built for the server's version, which it reads from Cargo.toml.
 COPY Cargo.toml /src/Cargo.toml
 COPY web/ ./
-RUN npm run build
+# The commit, written into the page so the server can tell it carries the page of its own build.
+ARG AR_COMMIT=
+RUN AR_COMMIT="$AR_COMMIT" npm run build
 
 FROM rust:1-slim AS build
 WORKDIR /src

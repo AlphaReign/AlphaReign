@@ -287,6 +287,16 @@ pub async fn serve(state: AppState, addr: SocketAddr, mut shutdown: watch::Recei
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     tracing::info!("AlphaReign {VERSION} ({COMMIT}) listening on http://{local}");
+    // The web app inside this build: from the same commit, or (a stale build) another.
+    match web::build_stamp() {
+        Some(stamp) if stamp == format!("{VERSION} {COMMIT}") => {
+            tracing::info!(web = %stamp, "the web app in this build is from the same commit")
+        }
+        Some(stamp) => {
+            tracing::warn!(web = %stamp, server = %format!("{VERSION} {COMMIT}"), "the web app in this build is from another commit")
+        }
+        None => tracing::warn!("the web app in this build carries no build stamp"),
+    }
     // 0.0.0.0 is every address of this machine, and not one a browser can open.
     if local.ip().is_unspecified() || local.ip().is_loopback() {
         tracing::info!("open http://localhost:{} in a browser on this computer", local.port());
