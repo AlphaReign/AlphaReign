@@ -7,20 +7,20 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
-ar-anidb = { version = "0.1.0", path = "../ar-anidb" }
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-import = { version = "0.1.0", path = "../ar-import" }
-ar-indexers = { version = "0.1.0", path = "../ar-indexers" }
-ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
-ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
-ar-mediaservers = { version = "0.1.0", path = "../ar-mediaservers" }
-ar-server = { version = "0.1.0", path = "../ar-server" }
-ar-sources = { version = "0.1.0", path = "../ar-sources" }
-ar-stream = { version = "0.1.0", path = "../ar-stream" }
-ar-subtitles = { version = "0.1.0", path = "../ar-subtitles" }
-ar-torrent = { version = "0.1.0", path = "../ar-torrent" }
-ar-usenet = { version = "0.1.0", path = "../ar-usenet" }
+ar-anidb = { path = "../ar-anidb" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-import = { path = "../ar-import" }
+ar-indexers = { path = "../ar-indexers" }
+ar-jobs = { path = "../ar-jobs" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-mediaservers = { path = "../ar-mediaservers" }
+ar-server = { path = "../ar-server" }
+ar-sources = { path = "../ar-sources" }
+ar-stream = { path = "../ar-stream" }
+ar-subtitles = { path = "../ar-subtitles" }
+ar-torrent = { path = "../ar-torrent" }
+ar-usenet = { path = "../ar-usenet" }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

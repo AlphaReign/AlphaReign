@@ -6,19 +6,19 @@ license.workspace = true
 
 [dependencies]
 argon2 = "0.6.0"
-ar-anidb = { version = "0.1.0", path = "../ar-anidb" }
-ar-cardigann = { version = "0.1.0", path = "../ar-cardigann" }
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-indexers = { version = "0.1.0", path = "../ar-indexers" }
-ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
-ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
-ar-mediaservers = { version = "0.1.0", path = "../ar-mediaservers" }
-ar-sources = { version = "0.1.0", path = "../ar-sources" }
-ar-stream = { version = "0.1.0", path = "../ar-stream" }
-ar-subtitles = { version = "0.1.0", path = "../ar-subtitles" }
-ar-torrent = { version = "0.1.0", path = "../ar-torrent" }
-ar-usenet = { version = "0.1.0", path = "../ar-usenet" }
+ar-anidb = { path = "../ar-anidb" }
+ar-cardigann = { path = "../ar-cardigann" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-indexers = { path = "../ar-indexers" }
+ar-jobs = { path = "../ar-jobs" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-mediaservers = { path = "../ar-mediaservers" }
+ar-sources = { path = "../ar-sources" }
+ar-stream = { path = "../ar-stream" }
+ar-subtitles = { path = "../ar-subtitles" }
+ar-torrent = { path = "../ar-torrent" }
+ar-usenet = { path = "../ar-usenet" }
 axum = "0.8.9"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 fs4 = "1.1.0"

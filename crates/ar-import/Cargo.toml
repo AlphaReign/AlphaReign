@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
-ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
-ar-parser = { version = "0.1.0", path = "../ar-parser" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-jobs = { path = "../ar-jobs" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-parser = { path = "../ar-parser" }
 lofty = "0.25.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

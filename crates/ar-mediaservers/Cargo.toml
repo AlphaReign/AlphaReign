@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-lifecycle = { path = "../ar-lifecycle" }
 chrono = "0.4.45"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "http2", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-jobs = { path = "../ar-jobs" }
 fs4 = "1.1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

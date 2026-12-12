@@ -6,12 +6,12 @@ license.workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
-ar-cardigann = { version = "0.1.0", path = "../ar-cardigann" }
-ar-catalog = { version = "0.1.0", path = "../ar-catalog" }
-ar-db = { version = "0.1.0", path = "../ar-db" }
-ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
-ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
-ar-parser = { version = "0.1.0", path = "../ar-parser" }
+ar-cardigann = { path = "../ar-cardigann" }
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-jobs = { path = "../ar-jobs" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-parser = { path = "../ar-parser" }
 chrono = "0.4.45"
 futures-util = "0.3.34"
 regex = "1.13.2"
