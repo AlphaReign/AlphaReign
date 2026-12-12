@@ -378,14 +378,22 @@ impl Grid {
         Grid { starts, end }
     }
 
-    /// For a transcode: a one-second first segment (the first picture comes sooner), then even
-    /// segments of `len` seconds. Keyframes are forced on these times.
+    /// For a transcode: short segments first, then even segments of `len` seconds. Keyframes are
+    /// forced on these times. Playing starts after the first segment, so each next one must be
+    /// made in less time than the ones before it play: with one second, then three, a stream had
+    /// to be made at three times real time, and under load it stalled at once. With four of one
+    /// second and three of two, 1.25 times is enough.
     pub fn fixed(start: f64, end: f64, len: f64) -> Grid {
+        const OPENING: [f64; 7] = [1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
         let mut starts = vec![start];
-        let mut t = start + 1.0;
-        while t < end {
+        let mut t = start;
+        let mut opening = OPENING.iter();
+        loop {
+            t += opening.next().copied().unwrap_or(len).min(len);
+            if t >= end {
+                break;
+            }
             starts.push(t);
-            t += len;
         }
         Self::trim_end(&mut starts, end);
         Grid { starts, end }
@@ -799,7 +807,9 @@ mod tests {
         assert!(playlist.contains("#EXTINF:5.005000,\n0.m4s\n"));
         assert!(playlist.ends_with("5.m4s\n#EXT-X-ENDLIST\n"));
         let fixed = Grid::fixed(0.0, 10.5, 3.0);
-        assert_eq!(fixed.starts, vec![0.0, 1.0, 4.0, 7.0]);
+        assert_eq!(fixed.starts, vec![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0]);
+        let long = Grid::fixed(0.0, 30.0, 3.0);
+        assert_eq!(long.starts[7..], [10.0, 13.0, 16.0, 19.0, 22.0, 25.0, 28.0]);
     }
 
     #[test]
