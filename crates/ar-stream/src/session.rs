@@ -39,8 +39,6 @@ pub const TIMELINE_OFFSET: f64 = 10.0;
 const WAIT: Duration = Duration::from_secs(30);
 /// A request this many segments past the running ffmpeg waits for it instead of starting anew.
 const NEAR: usize = 3;
-/// Segments the run serving the viewer must have ready before earlier runs go on filling in.
-const CUSHION: usize = 10;
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -105,6 +103,8 @@ struct Run {
     id: u64,
     next: usize,
     pid: Option<u32>,
+    /// Waiting for the viewer (it has made all it may for now).
+    waiting: bool,
 }
 
 pub struct Rendition {
@@ -329,7 +329,7 @@ impl Rendition {
         }
         state.generation += 1;
         state.runs += 1;
-        state.running.push(Run { id: state.generation, next: n, pid: None });
+        state.running.push(Run { id: state.generation, next: n, pid: None, waiting: false });
         let generation = state.generation;
         let rendition = self.clone();
         tokio::spawn(async move {
@@ -518,15 +518,29 @@ impl Rendition {
                 let state = self.lock();
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
                 let mine = state.running.iter().any(|r| r.id == generation);
-                // An earlier run waits while the newest run (the one serving the viewer) has less than
-                // a cushion ahead of them: the viewer's run gets the machine first, the filling in after.
-                let newest = state.running.iter().max_by_key(|r| r.id).copied();
-                let behind_newest = newest.is_some_and(|r| r.id != generation && r.next < state.wanted + CUSHION);
+                // The run serving the viewer is the one that makes what they need next (the nearest at or
+                // after where they are; else the newest). Another run works only while that one has
+                // nothing to do: the viewer gets the machine, the filling in uses what is left.
+                let serving = state
+                    .running
+                    .iter()
+                    .filter(|r| r.next >= state.wanted)
+                    .min_by_key(|r| r.next - state.wanted)
+                    .or_else(|| state.running.iter().max_by_key(|r| r.id))
+                    .copied();
+                let behind_newest = serving.is_some_and(|r| r.id != generation && !r.waiting);
                 if !mine || self.unused() || (n < state.wanted + ahead && !behind_newest) {
+                    drop(state);
+                    if waiting.is_some() {
+                        self.set_waiting(generation, false);
+                    }
                     return Ok(());
                 }
             }
-            waiting.get_or_insert_with(|| WaitingGuard::new(&spec.load));
+            if waiting.is_none() {
+                waiting = Some(WaitingGuard::new(&spec.load));
+                self.set_waiting(generation, true);
+            }
             let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
         }
     }
@@ -647,5 +661,15 @@ impl Rendition {
     /// How many ffmpeg runs have made this rendition.
     pub fn ffmpeg_runs(&self) -> u32 {
         self.lock().runs
+    }
+}
+
+impl Rendition {
+    /// Mark a run as waiting for its viewer (or working again), and let the others know.
+    fn set_waiting(&self, run: u64, waiting: bool) {
+        if let Some(r) = self.lock().running.iter_mut().find(|r| r.id == run) {
+            r.waiting = waiting;
+        }
+        self.changed.notify_waiters();
     }
 }
