@@ -101,11 +101,15 @@ export function WatchPage() {
     })()
     return () => {
       alive = false
+      // Read where playing stopped before hls.js lets go of the video: after that it reads 0, and
+      // that 0 replaced the resume point. Nothing played (still at the start it was given): keep it.
+      const position = element.currentTime
       hls.current?.destroy()
       hls.current = null
       if (current) {
-        const position = element.currentTime
-        void api.playProgress(current.sessionId, { position, state: 'stopped' }).catch(() => {})
+        if (position > 0 && Math.abs(position - current.start) > 1) {
+          void api.playProgress(current.sessionId, { position, state: 'stopped' }).catch(() => {})
+        }
         void api.playEnd(current.sessionId).catch(() => {})
       }
     }
