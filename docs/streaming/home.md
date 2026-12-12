@@ -47,3 +47,17 @@ its own; its button keeps to that season). `GET /api/v1/play/titles/{id}/play[?s
 | The next one has no file | A button that is off and says why: **S2 E5 · Not downloaded yet**, **· Downloading**, **· Airs Jun 14** |
 
 A film's Play button says **Continue from 1:02:10** when there is a resume point.
+
+## Libraries left out of "All libraries"
+
+Each person can switch a library they see out of "All libraries" and the home (My settings,
+Libraries; an admin can set it for a user under Settings, Users, Edit). The library still opens when
+chosen on the Library page, where a line says which are left out, with "Show them too".
+
+| Row | A left-out library |
+|---|---|
+| Continue watching, Next up, New episodes, Shows you started, On the way | **Kept**: these are what the person is watching or asked for themself |
+| Recently added, Not watched yet, Watch again, the library's own row | Left out |
+
+The server's other home (requests, Recently added) leaves it out as well. Discover's "in the
+library" marks are unchanged: they say whether a title is here, which stays true.

@@ -59,7 +59,7 @@ A client matches these, not a picture of them:
 ## Brief for every client agent
 
 - **Goal:** a native app that plays AlphaReign's titles as smoothly as the web player, looks like the
-  web app, and follows `docs/streaming/api.md` (contract draft 1; version 1 is frozen at 0.2.0).
+  web app, and follows `docs/streaming/api.md` (contract version 1, frozen once this first app has used it).
 - **First version:** sign in (device token, phase 6 on the server; until then an API key in a debug
   build), the watch-first home (Continue watching, Recently added, libraries), a title page,
   play with resume, audio and subtitle choice, progress reports, the info view (method and reasons).

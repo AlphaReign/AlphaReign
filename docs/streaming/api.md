@@ -1,8 +1,9 @@
 # Session and segment API: contract draft 1
 
-Status: draft 1, 2026-12-11. The parts marked **built** run on branch `streaming` and are measured;
-the rest is settled design, built in the phases in `README.md`. Every client follows this. Once
-version 1 is frozen (at 0.2.0), fields are only added, never renamed or removed.
+Status: version 1, **not frozen yet**. 0.2.0 ships with it; it is frozen once the Apple app has
+used it (the owner's decision, 2026-12-12), so what that app finds can still change it. The parts
+marked **built** run on the server and are measured. Every client follows this. Once frozen, fields
+are only added, never renamed or removed.
 
 Errors keep the server's shape: `{"error": {"code": "...", "message": "..."}}`. Every control answer
 that starts or changes a session carries `"contract": 1`; a client that finds a higher number tells

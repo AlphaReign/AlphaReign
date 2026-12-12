@@ -82,3 +82,23 @@ Switching watching on there is a separate step, with Quick Sync passed into the 
   from pre.2 are not reused (they are removed by the cache cap as usual).
 - The player no longer saves position 0 when it closes (both of the owner's test plays lost their
   resume point that way).
+
+## Seventh run: what the next merge brings
+
+- **Migration 0054** (`0054_library_view.sql`): table `library_hidden`. Only adds. With 0053 from the
+  sixth run, the merge brings 0053 and 0054; renumber both above main's newest if main has moved.
+- **Library access, checked end to end with a user limited to two libraries.** Fixed: Discover,
+  search, people and collection pages, artist and AniDB search and the watchlist no longer show a
+  title of a hidden library as in the catalogue; requests, adding titles, collections and AniDB
+  adds only use and only reach libraries the user sees; watched marks, follows, problem reports,
+  media-server play links and play positions refuse hidden titles (404); the calendar, the Home
+  summary's Recently added and the live event stream keep to the user's libraries (a limited user
+  hears only the kind of each change, no ids).
+- **Calendar feed address is per person now** (`/api/v1/calendar/feed/{id}-{key}`), showing only
+  their libraries. Addresses handed out before (the shared key) keep working and show everything.
+- New: `PUT /api/v1/auth/library-view`, `hiddenLibraries` on `PUT /api/v1/users/{id}` and in the user
+  list, `shownInAll` on each library in `GET /api/v1/libraries`.
+- Users screen: a line under each user says what they see; "Edit" (was "Change") opens one place
+  to choose every library or only ticked ones, each in All libraries or not.
+- Not covered: a stream already playing goes on when an admin takes a library away (new starts are
+  refused); Discover marks were checked in code only, as the test server has no TMDB key.
