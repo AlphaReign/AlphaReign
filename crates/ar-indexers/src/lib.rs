@@ -2354,7 +2354,9 @@ impl Indexers {
         if self.lifecycle.item_state(item_id)? == ItemState::Downloading {
             self.lifecycle.transition(item_id, ItemState::Wanted, None)?;
         }
-        if self.lifecycle.item_state(item_id)? == ItemState::Wanted {
+        // An item that was unavailable already gets the reason too: it said why no release was
+        // allowed before, and now says that its grabs are paused and for how long.
+        if matches!(self.lifecycle.item_state(item_id)?, ItemState::Wanted | ItemState::Unavailable) {
             self.lifecycle.transition(item_id, ItemState::Unavailable, Some(&detail))?;
         }
         self.jobs.enqueue_at(JOB_SEARCH_ITEM, json!({"itemId": item_id, "attempt": attempt}), 0, until)?;

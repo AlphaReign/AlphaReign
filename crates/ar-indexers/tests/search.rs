@@ -1410,3 +1410,26 @@ async fn two_failed_downloads_within_an_hour_pause_the_grabs_of_an_item() {
     let outcome = w.indexers.search_item_with(w.item, 0, true).await.unwrap();
     assert!(matches!(outcome, SearchOutcome::Grabbed { .. }), "{outcome:?}");
 }
+
+#[tokio::test]
+async fn an_item_already_unavailable_shows_that_its_grabs_are_paused() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    w.db.write()
+        .execute("UPDATE item SET state = 'unavailable', state_detail = 'An older reason.' WHERE id = ?1", [w.item])
+        .unwrap();
+    for _ in 0..2 {
+        w.db.write()
+            .execute(
+                "INSERT INTO download (item_id, protocol, name, state, created_at, finished_at)
+                 VALUES (?1, 'usenet', 'Heat.1995.1080p.BluRay.x264-BAD', 'failed', ?2, ?2)",
+                params![w.item, now()],
+            )
+            .unwrap();
+    }
+    w.indexers.search_item(w.item, 0).await.unwrap();
+    let detail: String =
+        w.db.read().unwrap().query_row("SELECT state_detail FROM item WHERE id = ?1", [w.item], |r| r.get(0)).unwrap();
+    assert!(detail.starts_with("Two downloads failed within an hour"), "{detail}");
+    assert!(detail.contains("6 hours"), "{detail}");
+}
