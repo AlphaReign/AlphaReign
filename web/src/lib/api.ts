@@ -948,6 +948,43 @@ export interface PlaySession {
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
 
+/** A session as Now playing lists it. */
+export interface NowPlayingSession {
+  sessionId: string
+  userId: number
+  userName: string | null
+  itemId: number
+  titleId?: number
+  title?: string
+  season?: number | null
+  episode?: number | null
+  episodeName?: string | null
+  method: 'direct' | 'remux' | 'transcode'
+  reasons: string[]
+  hardware: string | null
+  position: number
+  duration: number
+  seconds: number
+  counters: {
+    ffmpegRuns: number
+    segmentsMade: number
+    speed: number | null
+    viewerAt: number
+    readyAhead: number
+    madeAhead: number
+    runs: number
+    runsWorking: number
+  }
+}
+
+/** The conversion work, in 1080p conversions. */
+export interface StreamingLoad {
+  budget: number
+  inUse: number
+  working: number
+  admitting: number
+}
+
 export interface ContinueItem {
   itemId: number
   position: number
@@ -1083,6 +1120,7 @@ export const api = {
   playProgress: (sessionId: string, body: { position: number; state: string; stalls?: number; stallMs?: number }) =>
     request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
   playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
+  playSessions: () => request<{ sessions: NowPlayingSession[]; load?: StreamingLoad }>('GET', '/play/sessions'),
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
@@ -1192,9 +1230,16 @@ export const api = {
   createUser: (body: { username: string; password: string; role: 'admin' | 'user' }) => request<{ users: Account[] }>('POST', '/users', body),
   updateUser: (
     id: number,
-    body: { role?: 'admin' | 'user'; disabled?: boolean; password?: string; titleLimit?: number; allLibraries?: boolean; libraries?: number[]; remoteMaxMbps?: number },
-  ) =>
-    request<{ users: Account[] }>('PUT', `/users/${id}`, body),
+    body: {
+      role?: 'admin' | 'user'
+      disabled?: boolean
+      password?: string
+      titleLimit?: number
+      allLibraries?: boolean
+      libraries?: number[]
+      remoteMaxMbps?: number
+    },
+  ) => request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
   me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),

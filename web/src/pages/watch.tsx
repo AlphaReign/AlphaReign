@@ -7,15 +7,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { Button } from '@/components/ui/button'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { api, type PlaySession, type PlayTrack } from '@/lib/api'
+import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverUrl } from '@/lib/server'
 import { drawSubtitles } from '@/lib/subtitle-renderers'
@@ -26,21 +20,6 @@ const QUALITIES = [
   { value: '720p', label: '720p' },
   { value: '480p', label: '480p' },
 ]
-
-/** The reasons the server gives, in words. */
-const REASONS: Record<string, string> = {
-  container_not_supported: 'this browser does not open the file type',
-  video_codec_not_supported: 'this browser cannot decode the picture',
-  video_bit_depth_not_supported: 'this browser cannot show 10-bit pictures',
-  hdr_not_supported: 'this screen does not show HDR',
-  video_resolution_not_supported: 'the picture is larger than this browser plays',
-  audio_codec_not_supported: 'this browser cannot play the sound',
-  audio_channels_not_supported: 'this browser cannot play that many sound channels',
-  bitrate_over_limit: 'the file is above the limit for this connection',
-  quality_chosen: 'a lower quality was chosen',
-  subtitle_burn_in: 'the subtitles are drawn into the picture',
-  keyframes_not_read: 'the file is not read yet',
-}
 
 function trackName(t: PlayTrack): string {
   const parts = [t.title ?? t.language ?? `Track ${t.index}`]
@@ -53,7 +32,7 @@ function trackName(t: PlayTrack): string {
 function describe(s: PlaySession): string {
   if (s.method === 'direct') return 'Playing the file as it is.'
   const what = s.method === 'remux' ? 'Repackaged on the fly' : 'Converted on the fly'
-  const why = s.reasons.map((r) => REASONS[r] ?? r).join('; ')
+  const why = reasonWords(s.reasons)
   return why ? `${what}: ${why}.` : `${what}.`
 }
 
@@ -355,7 +334,10 @@ export function WatchPage() {
             <p>{describe(session)}</p>
             {session.video && (
               <p className="text-white/70">
-                Picture: {session.video.action === 'copy' ? `${session.video.codec} as it is` : `${session.video.from} to ${session.video.codec} ${session.video.height}p, ${Math.round((session.video.bitrate ?? 0) / 1e5) / 10} Mb/s${session.video.toneMap ? ', HDR made SDR' : ''}`}
+                Picture:{' '}
+                {session.video.action === 'copy'
+                  ? `${session.video.codec} as it is`
+                  : `${session.video.from} to ${session.video.codec} ${session.video.height}p, ${Math.round((session.video.bitrate ?? 0) / 1e5) / 10} Mb/s${session.video.toneMap ? ', HDR made SDR' : ''}`}
               </p>
             )}
             {session.audio && (

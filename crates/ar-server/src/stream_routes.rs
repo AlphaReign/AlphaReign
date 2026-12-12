@@ -6,6 +6,7 @@
 //! stream breaks byte ranges) and outside the slow-request log (a segment request may wait for
 //! ffmpeg on purpose).
 
+use ar_db::rusqlite::OptionalExtension;
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -84,10 +85,44 @@ async fn start(
     Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
 }
 
-async fn list(State(state): State<AppState>, user: User) -> Json<Value> {
+async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
     let all = state.streaming.sessions();
     let mine: Vec<_> = all.into_iter().filter(|s| user.is_admin() || s.user_id == user.id).collect();
-    Json(json!({"sessions": mine}))
+    let db = state.db.read()?;
+    let mut sessions = Vec::with_capacity(mine.len());
+    for s in mine {
+        let mut v = serde_json::to_value(&s).unwrap_or(Value::Null);
+        // Who is watching and what, in words, for Now playing.
+        let who: Option<String> = db
+            .query_row("SELECT COALESCE(display_name, username) FROM user WHERE id = ?1", [s.user_id], |r| r.get(0))
+            .optional()?;
+        let what: Option<(String, Option<i64>, Option<i64>, Option<String>, i64)> = db
+            .query_row(
+                "SELECT t.name, i.season_number, i.episode_number, i.name, t.id
+                   FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                [s.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Value::Object(map) = &mut v {
+            map.insert("userName".into(), json!(who));
+            if let Some((title, season, episode, name, title_id)) = what {
+                map.insert("title".into(), json!(title));
+                map.insert("titleId".into(), json!(title_id));
+                map.insert("season".into(), json!(season));
+                map.insert("episode".into(), json!(episode));
+                map.insert("episodeName".into(), json!(name));
+            }
+        }
+        sessions.push(v);
+    }
+    let mut body = json!({"sessions": sessions});
+    if user.is_admin() {
+        let (budget, in_use, working) = state.streaming.load();
+        body["load"] =
+            json!({"budget": budget, "inUse": in_use, "working": working, "admitting": state.streaming.budget()});
+    }
+    Ok(Json(body))
 }
 
 fn owned(state: &AppState, user: &User, id: &str) -> ApiResult<std::sync::Arc<ar_stream::session::Session>> {
