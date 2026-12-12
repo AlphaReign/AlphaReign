@@ -896,6 +896,7 @@ export interface PlayProfile {
   audio: { codec: string; maxChannels?: number; atmos?: boolean }[]
   subtitles: { text: string[]; styled: string[]; image: string[] }
   maxBitrate: number
+  displayHeight?: number
 }
 
 export interface PlayStart {

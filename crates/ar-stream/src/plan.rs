@@ -17,6 +17,9 @@ pub struct Profile {
     pub subtitles: SubtitleSupport,
     /// Bits per second, 0 for no limit.
     pub max_bitrate: u64,
+    /// The height of the screen in device pixels, when the client knows it: a converted picture
+    /// is never made larger than the screen shows.
+    pub display_height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -189,6 +192,14 @@ pub fn pick_audio(facts: &MediaFacts, profile: &Profile) -> Option<u32> {
     atmos.or_else(|| facts.audio().find(|a| a.default)).or_else(|| facts.audio().next()).map(|a| a.index)
 }
 
+/// Picture heights a conversion makes, largest first.
+const RUNGS: [u32; 6] = [2160, 1440, 1080, 720, 480, 360];
+
+/// The smallest picture height that fills a screen this tall.
+fn screen_rung(screen: u32) -> u32 {
+    RUNGS.iter().rev().copied().find(|h| *h * 10 >= screen * 9).unwrap_or(2160)
+}
+
 /// The bitrate a converted picture of this height gets, in bits per second.
 pub fn bitrate_for(height: u32) -> u64 {
     match height {
@@ -293,8 +304,17 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
         let target = if hevc.is_some() { "hevc" } else { "h264" };
         let support = hevc.or_else(|| profile.video.iter().find(|s| s.codec == "h264"));
         let mut height = source_height.max(1);
-        for cap in [choice.max_height, support.and_then(|s| s.max_height)].into_iter().flatten() {
+        for cap in [choice.max_height, support.and_then(|s| s.max_height), profile.display_height.map(screen_rung)]
+            .into_iter()
+            .flatten()
+        {
             height = height.min(cap);
+        }
+        // No larger than the bitrate allowed can carry: 4K squeezed into 8 Mb/s looks worse and
+        // costs four times the work of 1080p at the same bitrate.
+        if limit > 0 {
+            let fits = RUNGS.iter().copied().find(|h| *h <= height && bitrate_for(*h) <= limit + limit / 4);
+            height = height.min(fits.unwrap_or(360));
         }
         let mut bitrate = bitrate_for(height);
         if limit > 0 {
@@ -611,6 +631,7 @@ pub mod devices {
             ],
             subtitles: SubtitleSupport { text: vec!["webvtt".into()], ..Default::default() },
             max_bitrate: 0,
+            display_height: None,
         }
     }
 
@@ -623,6 +644,7 @@ pub mod devices {
             audio: vec![audio("aac", 6, false), audio("ac3", 6, false)],
             subtitles: SubtitleSupport { text: vec!["webvtt".into()], ..Default::default() },
             max_bitrate: 0,
+            display_height: None,
         }
     }
 
@@ -644,6 +666,7 @@ pub mod devices {
                 image: vec!["pgs".into()],
             },
             max_bitrate: 0,
+            display_height: None,
         }
     }
 }
@@ -789,5 +812,39 @@ mod tests {
         hevc.profile = Some("Main 10".into());
         hevc.level = Some(153);
         assert_eq!(codecs_name(&hevc).unwrap(), "hvc1.2.4.L153.B0");
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    fn hdr_4k() -> MediaFacts {
+        let v = Stream {
+            kind: "video".into(),
+            codec: "hevc".into(),
+            height: Some(2160),
+            width: Some(3840),
+            bit_depth: Some(10),
+            hdr: Some("hdr10".into()),
+            ..Default::default()
+        };
+        MediaFacts { container: "matroska,webm".into(), duration: 60.0, streams: vec![v], ..Default::default() }
+    }
+
+    #[test]
+    fn a_converted_picture_fits_the_bitrate_and_the_screen() {
+        let mut p = devices::browser();
+        // 8 Mb/s carries 1080p, not 4K.
+        let d = decide(&hdr_4k(), &p, &Choice { max_bitrate: 7_600_000, ..Default::default() });
+        assert_eq!(d.video.unwrap().height, Some(1080));
+        // 4 Mb/s: 720p.
+        let d = decide(&hdr_4k(), &p, &Choice { max_bitrate: 4_000_000, ..Default::default() });
+        assert_eq!(d.video.unwrap().height, Some(720));
+        // No limit, a 1440-line screen: 1440p, not 4K.
+        p.display_height = Some(1440);
+        let d = decide(&hdr_4k(), &p, &Choice::default());
+        assert_eq!(d.video.unwrap().height, Some(1440));
+        assert_eq!(screen_rung(1117), 1080);
     }
 }

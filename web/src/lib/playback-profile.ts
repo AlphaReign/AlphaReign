@@ -70,5 +70,7 @@ async function build(): Promise<PlayProfile> {
     // subtitle makes the server burn it into the picture.
     subtitles: { text: ['webvtt'], styled: ['ass'], image: ['pgs'] },
     maxBitrate: 0,
+    // The screen in device pixels: a converted picture is not made larger than this shows.
+    displayHeight: Math.round(window.screen.height * (window.devicePixelRatio || 1)),
   }
 }
