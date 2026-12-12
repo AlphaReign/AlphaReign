@@ -48,16 +48,22 @@ its own; its button keeps to that season). `GET /api/v1/play/titles/{id}/play[?s
 
 A film's Play button says **Continue from 1:02:10** when there is a resume point.
 
-## Libraries left out of "All libraries"
+## Libraries left out of "All libraries", and the library selector
 
 Each person can switch a library they see out of "All libraries" and the home (My settings,
-Libraries; an admin can set it for a user under Settings, Users, Edit). The library still opens when
-chosen on the Library page, where a line says which are left out, with "Show them too".
+Libraries; an admin can set it for a user under Settings, Users, Edit).
 
-| Row | A left-out library |
-|---|---|
-| Continue watching, Next up, New episodes, Shows you started, On the way | **Kept**: these are what the person is watching or asked for themself |
-| Recently added, Not watched yet, Watch again, the library's own row | Left out |
+Both homes (the watch home and the server home) and the Library page have the same selector:
+**All libraries** (the default) and one button per library the person may see. A switched-off
+library has a crossed-out eye.
 
-The server's other home (requests, Recently added) leaves it out as well. Discover's "in the
-library" marks are unchanged: they say whether a title is here, which stays true.
+- On **All libraries**, a switched-off library adds nothing to any row: not Continue watching, Next
+  up, New episodes, Shows you started or On the way either (the owner's decision, 2026-12-12).
+- With **one library chosen** (a switched-off one too), every row keeps to that library.
+- The choice is kept **for the person**, in their account's preferences, and is the same on both
+  homes and the Library page: it follows them to every device, as their other choices do, and a
+  shared account (a family TV) still opens where it was left. An address that names a library
+  (`/library?library=…`) wins over it.
+- A user never sees a library they may not see in the selector, and the server refuses one (404).
+
+Discover's "in the library" marks are unchanged: they say whether a title is here, which stays true.

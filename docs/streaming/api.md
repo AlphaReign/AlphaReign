@@ -141,6 +141,8 @@ The event stream sends `playback` events when sessions start and end.
   `state` when not (`wanted`, `downloading`, `not_on_disk`, `unavailable`, `upcoming`) with
   `airDate`; `note` (a short line such as "Season 2 · 10 episodes") and `progress` (0 to 1). The rows
   are in `home.md`. A client that wants its own layout may pick rows by `id`.
+  `?library=ID` keeps every row to one library the person may see (404 otherwise); without it,
+  libraries the person switched off are left out of every row.
 - `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
   `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 
