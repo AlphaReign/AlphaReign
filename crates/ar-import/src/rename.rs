@@ -1,0 +1,322 @@
+//! "Rename to the current naming": move a title's folder and files on disk to the names
+//! AlphaReign gives them now, and update the records.
+//!
+//! Never automatic. A plan is shown first (old name, new name, and what would be skipped);
+//! applying it does each step on its own, so a step that cannot be done is reported and the
+//! others still happen. Nothing is deleted and nothing is overwritten: a step whose new name is
+//! taken on disk, or by another file of the plan, is skipped. Movies and episodes only: an
+//! album keeps the names of its tracks.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use ar_db::rusqlite::{self, params};
+use ar_lifecycle::JOB_LIBRARY_CHANGED;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{ImportError, ImportResult, Importer, folder_name, library_name, move_file};
+
+/// One move of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameStep {
+    /// "folder" for the title's folder, with everything in it; "file" for one video.
+    pub kind: &'static str,
+    /// Paths inside the library folder.
+    pub from: String,
+    pub to: String,
+    /// Why it would be skipped, when it would.
+    pub problem: Option<String>,
+}
+
+/// What renaming a title would do.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePlan {
+    pub title_id: i64,
+    pub title_name: String,
+    pub steps: Vec<RenameStep>,
+}
+
+/// What renaming a title did.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameReport {
+    pub done: Vec<RenameStep>,
+    /// Steps not done, each with its reason.
+    pub skipped: Vec<RenameStep>,
+}
+
+/// A live file of the title, with what names it.
+struct LiveFile {
+    path: String,
+    quality: Option<String>,
+    /// (season, episode, name) of each episode it holds; empty for a movie.
+    episodes: Vec<(i64, i64, Option<String>)>,
+}
+
+impl Importer {
+    fn live_files(&self, title_id: i64) -> ImportResult<Option<Vec<LiveFile>>> {
+        // (path, quality, item kind, season, episode, episode name)
+        type Row = (String, Option<String>, String, Option<i64>, Option<i64>, Option<String>);
+        let rows: Vec<Row> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT f.path, f.quality, i.kind, i.season_number, i.episode_number, i.name
+                   FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE i.title_id = ?1 AND f.deleted_at IS NULL ORDER BY f.path, i.season_number, i.episode_number",
+            )?;
+            stmt.query_map([title_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        if rows.iter().any(|row| !matches!(row.2.as_str(), "movie" | "episode")) {
+            return Ok(None);
+        }
+        let mut files: BTreeMap<String, LiveFile> = BTreeMap::new();
+        for (path, quality, kind, season, episode, name) in rows {
+            let file = files.entry(path.clone()).or_insert(LiveFile { path, quality: None, episodes: Vec::new() });
+            file.quality = file.quality.take().or(quality);
+            if kind == "episode"
+                && let (Some(season), Some(episode)) = (season, episode)
+            {
+                file.episodes.push((season, episode, name));
+            }
+        }
+        Ok(Some(files.into_values().collect()))
+    }
+
+    /// What renaming a title to the current naming would do: the folder first, then each file.
+    pub fn rename_plan(&self, title_id: i64) -> ImportResult<RenamePlan> {
+        let title = self.catalog.title(title_id)?;
+        let mut plan = RenamePlan { title_id, title_name: title.name.clone(), steps: Vec::new() };
+        let Some(library_id) = title.library_id else { return Ok(plan) };
+        let library = self.catalog.library(library_id)?;
+        let root = self.catalog.library_path(&library);
+        let Some(files) = self.live_files(title_id)? else { return Ok(plan) };
+        let new_folder = folder_name(&title.name, title.year);
+
+        // The title's folder moves as a whole (extras and pictures along) when the new name is
+        // free. Files in another folder, or when the new folder exists already, move one by one.
+        let mut old_folders: Vec<String> = Vec::new();
+        for file in &files {
+            if let Some((top, _)) = file.path.split_once('/')
+                && top != new_folder
+                && !old_folders.iter().any(|f| f == top)
+            {
+                old_folders.push(top.to_string());
+            }
+        }
+        let mut moved_folder: Option<String> = None;
+        // A folder that also holds another title's files is never moved as a whole.
+        let shared = |folder: &str| -> ImportResult<bool> {
+            let prefix = format!("{folder}/");
+            Ok(self.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE f.library_id = ?1 AND f.deleted_at IS NULL AND substr(f.path, 1, ?2) = ?3 AND i.title_id != ?4)",
+                params![library.id, prefix.len() as i64, prefix, title_id],
+                |r| r.get(0),
+            )?)
+        };
+        if let Some(first) = old_folders.first()
+            && !shared(first)?
+        {
+            if !root.join(&new_folder).exists() {
+                plan.steps.push(RenameStep {
+                    kind: "folder",
+                    from: first.clone(),
+                    to: new_folder.clone(),
+                    problem: None,
+                });
+                moved_folder = Some(first.clone());
+            } else if old_folders.len() == 1 && same_entry(&root.join(first), &root.join(&new_folder)) {
+                // Only the letter case differs, on a disk that does not tell case apart.
+                plan.steps.push(RenameStep {
+                    kind: "folder",
+                    from: first.clone(),
+                    to: new_folder.clone(),
+                    problem: None,
+                });
+                moved_folder = Some(first.clone());
+            }
+        }
+
+        let mut targets: HashSet<String> = HashSet::new();
+        for file in &files {
+            // Where the file is once the folder has moved.
+            let now = match (&moved_folder, file.path.split_once('/')) {
+                (Some(old), Some((top, rest))) if top == old => format!("{new_folder}/{rest}"),
+                _ => file.path.clone(),
+            };
+            let extension = Path::new(&file.path)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_else(|| "mkv".into());
+            let mut episodes = file.episodes.clone();
+            episodes.sort();
+            let (base, name) =
+                library_name(&new_folder, library.season_folders, &episodes, file.quality.as_deref(), &extension);
+            let wanted = format!("{base}/{name}");
+            if wanted == now {
+                continue;
+            }
+            let problem = if !targets.insert(wanted.to_lowercase()) {
+                Some("Another file of this title would get the same name.".to_string())
+            } else if root.join(&wanted).exists() && !same_entry(&root.join(&now), &root.join(&wanted)) {
+                Some("A file with the new name is there already.".to_string())
+            } else {
+                None
+            };
+            plan.steps.push(RenameStep { kind: "file", from: now, to: wanted, problem });
+        }
+        Ok(plan)
+    }
+
+    /// The titles of a library that renaming would change, each with its plan.
+    pub fn rename_plans_of_library(&self, library_id: i64) -> ImportResult<Vec<RenamePlan>> {
+        let titles: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT t.id FROM title t JOIN item i ON i.title_id = t.id JOIN media_file f ON f.item_id = i.id
+                  WHERE t.library_id = ?1 AND f.deleted_at IS NULL ORDER BY t.sort_name",
+            )?;
+            stmt.query_map([library_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut plans = Vec::new();
+        for title in titles {
+            let plan = self.rename_plan(title)?;
+            if !plan.steps.is_empty() {
+                plans.push(plan);
+            }
+        }
+        Ok(plans)
+    }
+
+    /// Rename a title's folder and files as [`Self::rename_plan`] says, now. Each step goes on its
+    /// own; a step with a problem, or one that fails, is reported and left.
+    pub fn rename_apply(&self, title_id: i64) -> ImportResult<RenameReport> {
+        let plan = self.rename_plan(title_id)?;
+        let mut report = RenameReport::default();
+        if plan.steps.is_empty() {
+            return Ok(report);
+        }
+        let title = self.catalog.title(title_id)?;
+        let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
+        let root = self.catalog.library_path(&library);
+        let mut old_folders: Vec<String> = Vec::new();
+        for step in plan.steps {
+            if step.problem.is_some() {
+                report.skipped.push(step);
+                continue;
+            }
+            let outcome = match step.kind {
+                "folder" => self.rename_folder(&root, library.id, title_id, &step.from, &step.to),
+                _ => self.rename_file(&root, library.id, title_id, &step.from, &step.to).inspect(|()| {
+                    if let Some((top, _)) = step.from.split_once('/')
+                        && !old_folders.iter().any(|f| f == top)
+                    {
+                        old_folders.push(top.to_string());
+                    }
+                }),
+            };
+            match outcome {
+                Ok(()) => {
+                    tracing::info!(from = %step.from, to = %step.to, "renamed to the current naming");
+                    report.done.push(step);
+                }
+                Err(why) => report.skipped.push(RenameStep { problem: Some(why), ..step }),
+            }
+        }
+        // Folders the files left behind, when nothing else is in them.
+        for folder in old_folders {
+            remove_empty_folders(&root.join(folder));
+        }
+        if !report.done.is_empty() {
+            self.jobs
+                .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title_id}), 15)
+                .map_err(ImportError::Db)?;
+        }
+        Ok(report)
+    }
+
+    fn rename_folder(&self, root: &Path, library_id: i64, title_id: i64, from: &str, to: &str) -> Result<(), String> {
+        let (old, new) = (root.join(from), root.join(to));
+        if !old.is_dir() {
+            return Err("The folder is not on disk.".into());
+        }
+        if new.exists() && !same_entry(&old, &new) {
+            return Err("A folder with the new name is there already.".into());
+        }
+        std::fs::rename(&old, &new).map_err(|e| format!("The folder could not be renamed: {e}"))?;
+        let prefix = format!("{from}/");
+        self.db
+            .write()
+            .execute(
+                "UPDATE media_file SET path = ?1 || substr(path, ?2)
+                  WHERE library_id = ?3 AND deleted_at IS NULL AND substr(path, 1, ?4) = ?5
+                    AND item_id IN (SELECT id FROM item WHERE title_id = ?6)",
+                params![format!("{to}/"), prefix.len() as i64 + 1, library_id, prefix.len() as i64, prefix, title_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn rename_file(&self, root: &Path, library_id: i64, title_id: i64, from: &str, to: &str) -> Result<(), String> {
+        let (old, new) = (root.join(from), root.join(to));
+        if !old.is_file() {
+            return Err("The file is not on disk.".into());
+        }
+        if new.exists() && !same_entry(&old, &new) {
+            return Err("A file with the new name is there already.".into());
+        }
+        if let Some(parent) = new.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("The folder could not be made: {e}"))?;
+        }
+        // Subtitles beside the video keep their endings (".en.srt") under the new name.
+        let old_stem = old.with_extension("").to_string_lossy().into_owned();
+        let new_stem = new.with_extension("").to_string_lossy().into_owned();
+        let subtitles = ar_catalog::subtitle_siblings(&old);
+        std::fs::rename(&old, &new)
+            .or_else(|_| move_file(&old, &new))
+            .map_err(|e| format!("The file could not be renamed: {e}"))?;
+        for subtitle in subtitles {
+            let name = subtitle.to_string_lossy().into_owned();
+            if let Some(ending) = name.strip_prefix(&old_stem) {
+                let target = std::path::PathBuf::from(format!("{new_stem}{ending}"));
+                if !target.exists() {
+                    let _ = std::fs::rename(&subtitle, &target);
+                }
+            }
+        }
+        self.db
+            .write()
+            .execute(
+                "UPDATE media_file SET path = ?1 WHERE library_id = ?2 AND path = ?3 AND deleted_at IS NULL
+                    AND item_id IN (SELECT id FROM item WHERE title_id = ?4)",
+                params![to, library_id, from, title_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Whether two paths are the same thing on disk: on a disk that does not tell case apart,
+/// "Show - A" and "show - a" are one folder.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Remove `folder` and every folder inside it that holds nothing, deepest first.
+fn remove_empty_folders(folder: &Path) {
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_folders(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(folder);
+}

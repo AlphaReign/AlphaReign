@@ -139,7 +139,11 @@ impl Importer {
     /// The folders of a title in its library: the one AlphaReign names it, then every other one
     /// its files are in already. Paths inside the library folder.
     fn title_folders(&self, title: &ar_catalog::TitleDetail) -> ImportResult<Vec<String>> {
-        let mut folders = vec![folder_name(&title.name, title.year)];
+        let mut folders = vec![self.title_folder(title.id, &title.name, title.year)?];
+        let named = folder_name(&title.name, title.year);
+        if !folders.contains(&named) {
+            folders.push(named);
+        }
         for file in title.files.iter().filter(|f| f.deleted_at.is_none()) {
             if let Some((top, _)) = file.path.split_once('/')
                 && !folders.iter().any(|f| f == top)
@@ -338,7 +342,7 @@ impl Importer {
                 parsed.map(|p| p.quality.to_string()).filter(|q| q != "Unknown")
             });
         let place = Place {
-            title_name: folder_name(&title.name, title.year),
+            title_name: folders[0].clone(),
             library_id: library.id,
             library_root: root.to_path_buf(),
             release_name: file_name.clone(),

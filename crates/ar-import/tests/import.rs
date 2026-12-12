@@ -151,7 +151,7 @@ async fn a_title_with_awkward_characters_and_an_unreadable_release_name() {
     let w = world("Mission: Impossible", "some obfuscated name");
     file(&w.folder.join("a1b2c3.mp4"), 700 * MB);
     let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
-    assert_eq!(imported.path, "Mission- Impossible (1995)/Mission- Impossible (1995).mp4");
+    assert_eq!(imported.path, "Mission - Impossible (1995)/Mission - Impossible (1995).mp4");
     assert_eq!(imported.quality, None);
 }
 
@@ -194,7 +194,7 @@ async fn an_episode_goes_into_its_season_folder() {
     file(&w.folder.join("dark.s01e02.mkv"), 40 * MB);
 
     let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
-    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E02 - Lies- Part 2 WEB-1080p.mkv");
+    assert_eq!(imported.path, "Dark (2017)/Season 01/Dark (2017) - S01E02 - Lies - Part 2 WEB-1080p.mkv");
     assert!(w.data_dir.join("libraries/Shows").join(&imported.path).is_file());
     assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::OnDisk);
 }
@@ -1148,4 +1148,35 @@ async fn one_episode_from_a_folder_of_many_videos_is_the_one_its_name_says() {
     let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
     assert_eq!(imported.size_bytes, 40 * MB);
     assert!(imported.path.contains("S02E13"), "{}", imported.path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_episode_goes_in_the_folder_the_series_has_even_in_the_old_naming() {
+    let w = world("Heat", "Beheneko.S01E02.1080p.WEB.H264-GRP");
+    let shows = w.catalog.create_library("Shows", "anime", "keep", 1).unwrap().id;
+    let old = "Beheneko- The Elf-Girl's Cat (2025)";
+    {
+        let conn = w.db.write();
+        conn.execute(
+            "UPDATE title SET kind = 'series', name = 'Beheneko: The Elf-Girl''s Cat', year = 2025, library_id = ?1 WHERE id = 1",
+            [shows],
+        )
+        .unwrap();
+        conn.execute("UPDATE item SET kind = 'episode', season_number = 1, episode_number = 2 WHERE id = 1", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at) VALUES (1, 'episode', 1, 1, 'on_disk', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, added_at)
+             VALUES (2, ?1, ?2, 1, 'WEB-1080p', 1)",
+            params![shows, format!("{old}/Season 01/{old} - S01E01 WEB-1080p.mkv")],
+        )
+        .unwrap();
+    }
+    file(&w.folder.join("beheneko.s01e02.mkv"), 40 * MB);
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(imported.path, format!("{old}/Season 01/{old} - S01E02 WEB-1080p.mkv"));
 }

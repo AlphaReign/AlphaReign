@@ -3,6 +3,7 @@
 pub mod convert;
 pub mod facts;
 pub mod manual;
+pub mod rename;
 
 use std::path::{Path, PathBuf};
 
@@ -103,6 +104,27 @@ pub fn requeue_stranded_imports(db: &Db, jobs: &Jobs) -> ImportResult<Vec<i64>> 
         jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15)?;
     }
     Ok(stranded)
+}
+
+impl Importer {
+    /// The folder a title's new files go in: the one its files on disk are in already (the one
+    /// most of them are in), so that a series is never split over two folders when the naming
+    /// changed since its first file; else the folder AlphaReign names it now. "Rename to the
+    /// current naming" moves an older folder to the new name.
+    pub fn title_folder(&self, title_id: i64, name: &str, year: Option<i64>) -> ImportResult<String> {
+        let existing: Option<String> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT substr(f.path, 1, instr(f.path, '/') - 1) AS top FROM media_file f JOIN item i ON i.id = f.item_id
+                  WHERE i.title_id = ?1 AND f.deleted_at IS NULL AND instr(f.path, '/') > 1
+                  GROUP BY top ORDER BY count(*) DESC, max(f.id) DESC LIMIT 1",
+                [title_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(existing.unwrap_or_else(|| folder_name(name, year)))
+    }
 }
 
 /// Job that reads the quality of files whose quality was never recorded, a batch at a time.
@@ -249,7 +271,7 @@ impl Importer {
             (None, _) => ar_parser::parse_movie(&release_name),
         };
         let place = Place {
-            title_name: folder_name(&title.name, title.year),
+            title_name: self.title_folder(title_id, &title.name, title.year)?,
             library_id: library.id,
             library_root: self.catalog.library_path(&library),
             release_name: release_name.clone(),
@@ -492,7 +514,7 @@ impl Importer {
             .collect();
 
         let year = released.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok());
-        let artist_folder = folder_name(&title.name, None);
+        let artist_folder = self.title_folder(title.id, &title.name, None)?;
         let album_folder = folder_name(album_name.as_deref().unwrap_or("Album"), year);
         let base = format!("{artist_folder}/{album_folder}");
         let library_root = self.catalog.library_path(library);
@@ -680,8 +702,6 @@ impl Importer {
     async fn place_file(&self, place: &Place, source: &Path, item_ids: &[i64]) -> ImportResult<(String, u64, String)> {
         let size_bytes = std::fs::metadata(source)?.len();
         let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mkv".into());
-        let quality_part = place.quality.as_deref().map(|q| format!(" {q}")).unwrap_or_default();
-
         let mut episodes: Vec<(i64, i64, Option<String>)> = Vec::new();
         for item_id in item_ids {
             let row: Option<(i64, i64, Option<String>)> = self
@@ -697,34 +717,8 @@ impl Importer {
         }
         episodes.sort();
 
-        // "Heat (1995)/Heat (1995) Bluray-1080p.mkv", or
-        // "Dark (2017)/Season 01/Dark (2017) - S01E02 - Lies Bluray-1080p.mkv", or for a file
-        // with two episodes "Dark (2017) - S01E02-E03 Bluray-1080p.mkv".
-        let series_or_movie = &place.title_name;
-        // Without season folders every episode is in the series folder; its name still has the season.
-        let season_folder = |season: &i64| {
-            if place.season_folders { format!("{series_or_movie}/Season {season:02}") } else { series_or_movie.clone() }
-        };
-        let tail = format!("{quality_part}.{extension}");
-        let (base, file_name) = match episodes.as_slice() {
-            [] => (series_or_movie.clone(), file_name_within(series_or_movie, "", None, &tail)),
-            [(season, number, name)] => {
-                let episode_name = name.as_deref().map(|n| movie_name(n, None)).filter(|n| n != "Untitled");
-                (
-                    season_folder(season),
-                    file_name_within(
-                        series_or_movie,
-                        &format!(" - S{season:02}E{number:02}"),
-                        episode_name.as_deref(),
-                        &tail,
-                    ),
-                )
-            }
-            [(season, first, _), .., (_, last, _)] => (
-                season_folder(season),
-                file_name_within(series_or_movie, &format!(" - S{season:02}E{first:02}-E{last:02}"), None, &tail),
-            ),
-        };
+        let (base, file_name) =
+            library_name(&place.title_name, place.season_folders, &episodes, place.quality.as_deref(), &extension);
         let relative = format!("{base}/{file_name}");
         let target = place.library_root.join(&base).join(&file_name);
         std::fs::create_dir_all(place.library_root.join(&base))?;
@@ -858,20 +852,89 @@ struct Place {
     keep_replaced: Option<PathBuf>,
 }
 
-/// "Heat (1995)", safe as a file or folder name on every platform.
+/// A name made safe as a file or folder name on every platform, and still easy to read:
+///
+/// - A colon between words is a dash with a space on each side: "Beheneko: The Elf-Girl's Cat"
+///   is "Beheneko - The Elf-Girl's Cat", "Title: Subtitle: More" is "Title - Subtitle - More".
+///   Between two digits it is a dash alone, as Sonarr and Radarr write it: "12:30" is "12-30",
+///   "1:1" is "1-1". Glued to words, as in "Re:Zero", also a dash alone: "Re-Zero".
+/// - A bar is a dash with spaces: "Title | Sub" is "Title - Sub".
+/// - A slash or backslash is a space: "Face/Off" is "Face Off".
+/// - A double quote is a single one: `The "Best" Show` is "The 'Best' Show".
+/// - An asterisk inside a word goes ("M*A*S*H" is "MASH"); elsewhere, like a question mark and
+///   angle brackets, it is a space.
+/// - Control characters are spaces; spaces never double; a dash left alone at the start or the
+///   end, or twice in a row, goes; dots and spaces at either end go (a leading dot would hide
+///   the folder, a trailing one is refused on Windows).
+pub fn clean_name(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let word = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, c) in chars.iter().enumerate() {
+        let (before, after) = (if i > 0 { chars.get(i - 1) } else { None }, chars.get(i + 1));
+        match c {
+            ':' if before.is_some_and(char::is_ascii_digit) && after.is_some_and(char::is_ascii_digit) => out.push('-'),
+            ':' if word(before) && word(after) => out.push('-'),
+            ':' | '|' => out.push_str(" - "),
+            '/' | '\\' | '?' | '<' | '>' => out.push(' '),
+            '*' if word(before) && word(after) => {}
+            '*' => out.push(' '),
+            '"' => out.push('\''),
+            c if c.is_control() => out.push(' '),
+            c => out.push(*c),
+        }
+    }
+    // Words, with a dash standing alone kept once and never at either end.
+    let mut words: Vec<&str> = Vec::new();
+    for word in out.split_whitespace() {
+        if word == "-" && words.last().is_none_or(|last| *last == "-") {
+            continue;
+        }
+        words.push(word);
+    }
+    while words.last() == Some(&"-") {
+        words.pop();
+    }
+    let joined = words.join(" ");
+    joined.trim_matches(|c: char| c == '.' || c == ' ').to_string()
+}
+
+/// Where a file goes in its library, as (folder, file name): "Heat (1995)" and
+/// "Heat (1995) Bluray-1080p.mkv"; "Dark (2017)/Season 01" and
+/// "Dark (2017) - S01E02 - Lies Bluray-1080p.mkv"; for a file of two episodes
+/// "Dark (2017) - S01E02-E03 Bluray-1080p.mkv". `title_folder` is the title's folder, which is
+/// also how each file name starts. Without season folders every episode is in the title's folder.
+pub fn library_name(
+    title_folder: &str,
+    season_folders: bool,
+    episodes: &[(i64, i64, Option<String>)],
+    quality: Option<&str>,
+    extension: &str,
+) -> (String, String) {
+    let quality_part = quality.map(|q| format!(" {q}")).unwrap_or_default();
+    let tail = format!("{quality_part}.{extension}");
+    let season_folder = |season: &i64| {
+        if season_folders { format!("{title_folder}/Season {season:02}") } else { title_folder.to_string() }
+    };
+    match episodes {
+        [] => (title_folder.to_string(), file_name_within(title_folder, "", None, &tail)),
+        [(season, number, name)] => {
+            let episode_name = name.as_deref().map(|n| movie_name(n, None)).filter(|n| n != "Untitled");
+            (
+                season_folder(season),
+                file_name_within(title_folder, &format!(" - S{season:02}E{number:02}"), episode_name.as_deref(), &tail),
+            )
+        }
+        [(season, first, _), .., (_, last, _)] => (
+            season_folder(season),
+            file_name_within(title_folder, &format!(" - S{season:02}E{first:02}-E{last:02}"), None, &tail),
+        ),
+    }
+}
+
+/// "Heat (1995)", safe as a file or folder name on every platform: see [`clean_name`].
 pub fn movie_name(title: &str, year: Option<i64>) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| match c {
-            ':' => '-',
-            '/' | '\\' => ' ',
-            '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    let cleaned = clean_name(title);
     let cleaned = if cleaned.is_empty() { "Untitled".to_string() } else { cleaned };
     match year {
         Some(y) => format!("{cleaned} ({y})"),
@@ -1123,11 +1186,62 @@ mod tests {
     #[test]
     fn names_are_safe_on_every_platform() {
         assert_eq!(movie_name("Heat", Some(1995)), "Heat (1995)");
-        assert_eq!(movie_name("Mission: Impossible", Some(1996)), "Mission- Impossible (1996)");
+        assert_eq!(movie_name("Mission: Impossible", Some(1996)), "Mission - Impossible (1996)");
         assert_eq!(movie_name("Face/Off", Some(1997)), "Face Off (1997)");
         assert_eq!(movie_name("What If...?", None), "What If");
         assert_eq!(movie_name("../../etc", Some(2000)), "etc (2000)");
         assert_eq!(movie_name("???", None), "Untitled");
+    }
+
+    #[test]
+    fn a_colon_and_the_other_unsafe_marks_read_well_in_a_name() {
+        let cases = [
+            (
+                "Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
+                "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
+            ),
+            ("Title: Subtitle: More", "Title - Subtitle - More"),
+            ("Star Wars: Episode IV - A New Hope", "Star Wars - Episode IV - A New Hope"),
+            ("Re:Zero kara Hajimeru Isekai Seikatsu", "Re-Zero kara Hajimeru Isekai Seikatsu"),
+            ("Re: Zero", "Re - Zero"),
+            ("Title :Odd", "Title - Odd"),
+            ("Ending:", "Ending"),
+            (": Opening", "Opening"),
+            ("Title: - Sub", "Title - Sub"),
+            ("3:10 to Yuma", "3-10 to Yuma"),
+            ("1:1 Scale", "1-1 Scale"),
+            ("Face/Off", "Face Off"),
+            ("Fate / Zero", "Fate Zero"),
+            ("AC\\DC", "AC DC"),
+            ("What If...?", "What If"),
+            ("Who? Me", "Who Me"),
+            ("M*A*S*H", "MASH"),
+            ("Star *", "Star"),
+            ("The \"Best\" Show", "The 'Best' Show"),
+            ("Left | Right", "Left - Right"),
+            ("<Infinite> Stratos", "Infinite Stratos"),
+            (".hack//Sign", "hack Sign"),
+            ("  Spaced   out  ", "Spaced out"),
+            ("Tab\tand\nline", "Tab and line"),
+        ];
+        for (title, wanted) in cases {
+            assert_eq!(clean_name(title), wanted, "{title}");
+        }
+        assert_eq!(
+            folder_name("Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!", Some(2025)),
+            "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster! (2025)"
+        );
+        // The 240-byte limit holds with the wider dashes.
+        let long = "Word: ".repeat(80);
+        assert!(folder_name(&long, Some(2020)).len() <= MAX_NAME_BYTES);
+        let (_, file) = library_name(
+            &folder_name(&long, Some(2020)),
+            true,
+            &[(1, 2, Some(long.clone()))],
+            Some("WEB-1080p"),
+            "mkv",
+        );
+        assert!(file.len() <= MAX_NAME_BYTES && file.ends_with(" WEB-1080p.mkv"), "{file}");
     }
 
     #[test]
