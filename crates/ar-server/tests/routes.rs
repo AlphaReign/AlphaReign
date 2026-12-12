@@ -443,3 +443,57 @@ async fn only_an_admin_may_list_or_import_a_titles_files() {
         .unwrap();
     assert_eq!(imported.status(), 403);
 }
+
+#[tokio::test]
+async fn renaming_to_the_current_naming_shows_its_plan_first_and_is_for_admins() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let films = server.catalog.create_library("Films", "movie", "keep", 1).unwrap();
+    let old = "Mission- Impossible (1996)/Mission- Impossible (1996) Bluray-1080p.mkv";
+    {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('movie', ?1, 'Mission: Impossible', 'mission impossible', 1996, 1)",
+            [films.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (1, 'movie', 'on_disk', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, added_at) VALUES (1, ?1, ?2, 1, 'Bluray-1080p', 1)",
+            ar_db::rusqlite::params![films.id, old],
+        )
+        .unwrap();
+    }
+    let root = server.catalog.library_path(&films);
+    std::fs::create_dir_all(root.join("Mission- Impossible (1996)")).unwrap();
+    std::fs::write(root.join(old), b"film").unwrap();
+
+    let preview = server.get(&admin, &format!("/libraries/{}/rename", films.id)).await;
+    assert_eq!(preview["plans"][0]["steps"][0]["to"], "Mission - Impossible (1996)");
+    assert!(root.join(old).is_file(), "a preview moves nothing");
+    let person = server.person("ana").await;
+    let refused = server
+        .http
+        .post(format!("{}/api/v1/titles/1/rename", server.base))
+        .header("cookie", &person)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let done: Value = server
+        .http
+        .post(format!("{}/api/v1/titles/1/rename", server.base))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["report"]["done"].as_array().unwrap().len(), 2, "{done}");
+    assert!(root.join("Mission - Impossible (1996)/Mission - Impossible (1996) Bluray-1080p.mkv").is_file());
+}

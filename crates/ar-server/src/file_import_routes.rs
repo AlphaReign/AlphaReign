@@ -1,5 +1,6 @@
-//! Files put in a title's folder by hand: what is there, with a best
-//! guess for each, and the import of what the admin chose. See [`ar_import::manual`].
+//! Files put in a title's folder by hand: what is there, with a best guess for each, and the
+//! import of what the admin chose (see [`ar_import::manual`]). And renaming a title or a whole
+//! library to the current naming, with a preview first (see [`ar_import::rename`]).
 
 use axum::extract::{Path, State};
 use axum::routing::get;
@@ -12,7 +13,10 @@ use crate::auth::Admin;
 use crate::error::{ApiError, ApiResult};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/titles/{id}/import-files", get(scan).post(import))
+    Router::new()
+        .route("/titles/{id}/import-files", get(scan).post(import))
+        .route("/titles/{id}/rename", get(rename_preview).post(rename_title))
+        .route("/libraries/{id}/rename", get(rename_library_preview).post(rename_library))
 }
 
 fn importer(state: &AppState) -> ar_import::Importer {
@@ -75,4 +79,50 @@ async fn import(
     tracing::info!(title = id, imported, of = outcomes.len(), by = %admin.username, "files imported by hand");
     state.publish("titles", json!({"id": id}));
     Ok(Json(json!({"outcomes": outcomes})))
+}
+
+/// What renaming the title's folder and files to the current naming would do. Nothing moves.
+async fn rename_preview(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"plan": importer(&state).rename_plan(id).map_err(import_error)?})))
+}
+
+/// Rename the title's folder and files to the current naming now; what was done and skipped.
+async fn rename_title(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let report = importer(&state).rename_apply(id).map_err(import_error)?;
+    tracing::info!(title = id, done = report.done.len(), skipped = report.skipped.len(), by = %admin.username, "renamed to the current naming");
+    state.publish("titles", json!({"id": id}));
+    Ok(Json(json!({"report": report})))
+}
+
+/// The titles of a library whose folder or files renaming would change, each with its plan.
+async fn rename_library_preview(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    state.catalog.library(id)?;
+    Ok(Json(json!({"plans": importer(&state).rename_plans_of_library(id).map_err(import_error)?})))
+}
+
+/// Rename every title of a library to the current naming, one title after another.
+async fn rename_library(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    state.catalog.library(id)?;
+    let importer = importer(&state);
+    let (mut done, mut skipped) = (Vec::new(), Vec::new());
+    for plan in importer.rename_plans_of_library(id).map_err(import_error)? {
+        let report = importer.rename_apply(plan.title_id).map_err(import_error)?;
+        done.extend(report.done);
+        skipped.extend(report.skipped);
+    }
+    tracing::info!(library = id, done = done.len(), skipped = skipped.len(), by = %admin.username, "a library renamed to the current naming");
+    state.publish("titles", json!({}));
+    Ok(Json(json!({"report": {"done": done, "skipped": skipped}})))
 }
