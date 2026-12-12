@@ -77,7 +77,9 @@ bitrate ladders. Seek-bar pictures come in 0.2.x.
 6. **0.2.0.** Native sign-in (device tokens, by password or a TV code) **built**; design tokens
    (`design-tokens.json`, made by `tools/design-tokens`) **built**; a watch-first home with every row a
    home should have and Play buttons for series and seasons (`home.md`) **built**. Contract version 1
-   ships not frozen (frozen after the Apple app has used it). Left: Quick Sync measured on the reference NAS (with
-   permission); HDR kept as HDR checked on an HDR screen.
+   ships not frozen (frozen after the Apple app has used it). Library access checked end to end,
+   libraries switched off for All libraries, a library selector on both homes and the Library page.
+   Left: Quick Sync measured on the reference NAS (with permission; pre.3 measures a budget of 3
+   there); HDR kept as HDR checked on an HDR screen.
 7. **First client:** `apple` (iPhone, iPad, Mac, Apple TV); its release is 1.0.0. Then the others in
    the order in `clients.md`.
