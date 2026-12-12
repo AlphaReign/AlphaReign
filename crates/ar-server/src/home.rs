@@ -52,9 +52,17 @@ pub struct Viewer {
     /// Unix seconds now, and today as YYYY-MM-DD (UTC).
     pub now: i64,
     pub today: String,
+    /// Libraries the person leaves out of "All libraries": what they watch themself from them
+    /// still shows; what is new or unwatched there does not.
+    pub hidden: Vec<i64>,
 }
 
 impl Viewer {
+    /// Whether the library is one to show new and unwatched things from.
+    fn browses(&self, library: Option<i64>) -> bool {
+        self.sees(library) && library.is_none_or(|l| !self.hidden.contains(&l))
+    }
+
     fn sees(&self, library: Option<i64>) -> bool {
         match (&self.libraries, library) {
             (Some(allowed), Some(l)) => allowed.contains(&l),
@@ -366,7 +374,7 @@ pub fn recently_added(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, _, count, first_season, last_season, first_item, watched_films) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) || (t.kind == "movie" && watched_films > 0) {
+        if !v.browses(t.library) || (t.kind == "movie" && watched_films > 0) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -440,7 +448,7 @@ pub fn unwatched(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.browses(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -470,7 +478,7 @@ pub fn watch_again(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.browses(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -588,7 +596,7 @@ pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Sql<_>>()?;
     for (id, name) in libraries {
-        if v.sees(Some(id)) {
+        if v.browses(Some(id)) {
             rows.push((format!("library-{id}"), name, library_row(conn, id)?));
         }
     }
@@ -682,7 +690,7 @@ mod tests {
         }
 
         fn viewer(&self, libraries: Option<Vec<i64>>) -> Viewer {
-            Viewer { user_id: 10, libraries, watched_share: 0.9, now: NOW, today: today(NOW) }
+            Viewer { user_id: 10, libraries, watched_share: 0.9, now: NOW, today: today(NOW), hidden: vec![] }
         }
     }
 
