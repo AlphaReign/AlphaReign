@@ -236,3 +236,77 @@ What this shows:
 
 Not yet measured: several streams at once, HDR kept as HDR on an HDR client, subtitles burned in,
 Quick Sync and VAAPI (they need the NAS or another Intel machine).
+
+## 11. Fourth run: seeks into transcodes, several streams, 4K (2026-12-11)
+
+Same harness and machine. AlphaReign native (VideoToolbox) and in its Docker image (software, the
+same jellyfin-ffmpeg 8.1.3 as Jellyfin), Jellyfin 12.4 in Docker with tone mapping on. Empty caches
+before every run.
+
+**Changes measured:** earlier ffmpeg runs go on after a seek (up to three per stream) and fill in;
+the run serving the viewer goes first while it has fewer than three segments ready for them;
+transcodes prepare ten minutes ahead while the machine has room; VideoToolbox without `-realtime`
+(it paced the encoder: 3 s of picture every 360 ms instead of every 210 ms).
+
+### Seeking in a transcode (HEVC 10-bit HDR to H.264 SDR, 3 minutes, seeks to 90, 30, 150, 60 s)
+
+| | First picture | Seek to picture, the 12 seeks (median) | Stalls |
+|---|---|---|---|
+| AlphaReign native, before this run | 539 ms | median 870 ms | 0 |
+| AlphaReign native, now | 419-541 ms | 785, 36, 598, 22 / 991, 22, 741, 22 / 798, 33, 734, 35 (median about 320 ms) | 0 |
+| AlphaReign Docker, now | 549-566 ms | 842, 21, 1169, 38 / 905, 22, 827, 22 / 922, 23, 837, 21 (median about 430 ms) | 0 |
+| Jellyfin | 950-972 ms | 1125, 43, 40, 37 / 1120, 42, 40, 41 / 1115, 37, 38, 50 (median about 42 ms) | 0 |
+
+Seeks back (to 30 and 60) now find their place made, as Jellyfin's do. The seek to 150, after the
+jump to 90, still misses for us (600 to 1200 ms) and hits for Jellyfin: on a three-minute file
+Jellyfin's single run from 90 is at 150 seven seconds later, ours shares the machine with the run
+filling in behind. Not level yet on this file; four ways of sharing were tried and measured, the one
+kept is the best of them.
+
+### Seeking in a long film being transcoded (20 minutes at 4 Mb/s, seeks to 600, 120, 1100, 300 s)
+
+The case of a real film, where no server has the place made ahead.
+
+| | First picture | Seeks (2 runs) | Stalls |
+|---|---|---|---|
+| AlphaReign Docker | 442-444 ms | 548, 478, 487, 400 / 539, 590, 598, 334 (median about 515 ms) | 0 |
+| AlphaReign native | 531-540 ms | 782, 838, 924, 523 / 856, 861, 929, 502 | 0 |
+| Jellyfin | 740-1017 ms | 960, 19, 630, 597 / 1355, 970, 1058, 902 (median about 930 ms) | 0 |
+
+(The harness labelled Jellyfin's runs "remux" by its reasons; its processor use, 860 to 1000 %, shows
+it was converting.)
+
+### 4K HDR (2 minutes, converted to 4K H.264 for the browser)
+
+| | First picture | Seeks | Stalls per run |
+|---|---|---|---|
+| AlphaReign native | 770-884 ms | 2.8 s, 3.9-6.0 s | 2 |
+| AlphaReign Docker | 1.18-1.20 s | 3.1-3.2 s, 1.8-3.8 s | 0-1 |
+| Jellyfin | 2.46-2.55 s | 3.2 s, 0.75-0.99 s | 0 |
+
+### Several viewers at once (`ar-bench load`, Docker, software, 60 s each)
+
+Each viewer has a slightly different bitrate limit, so each gets their own stream. Stall = a segment
+arrived after it was needed.
+
+| Viewers | AlphaReign: stalled viewers, total stall, slowest start | Jellyfin |
+|---|---|---|
+| 4 × 1080p HDR | 0, 0 s, 0.9 s | 0, 0 s, 2.4 s |
+| 8 × 1080p HDR | 8, 7.3 s, 2.0 s | 0, 0 s, 4.6 s |
+| 12 × 1080p HDR | 12, 35 s, 4.2 s (1 failed) | 10, 45 s, 11.5 s |
+| 16 × 1080p HDR | 16, 31 s, 8.4 s (5 failed) | 14, 163 s, 39 s (2 failed) |
+| 2 × 4K HDR | 2, 0.8 s | 0 |
+| 3 × 4K HDR | 3, 4.9 s | 0 |
+| 4 × 4K HDR | 4, 7.2 s | 0 |
+| 5 × 4K HDR | all failed (404) | 0, 5.8 s slowest start |
+
+When everyone watches the same file at the same quality, AlphaReign makes it once and shares it:
+8 viewers started in 370 ms each against Jellyfin's 4.5 s, without stalls on either.
+
+**This Mac holds, without a stall:** AlphaReign 4 different 1080p HDR conversions and no 4K at once;
+Jellyfin 8 and 5. Jellyfin is ahead here. Likely causes, to be confirmed next: every one of our
+streams prepares ten minutes ahead at full speed (the "room" test counts runs, not their cost), so
+the streams that are short wait behind streams that are far ahead; and the 4K output (H.264 at
+2160p, 20 Mb/s) is heavier than it needs to be for a browser. With admission switched on, every
+start was refused, because viewers of the run before that failed were still counted (the load client
+did not end a failed viewer's session): the admission test has to be done again.

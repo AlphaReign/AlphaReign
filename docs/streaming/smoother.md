@@ -53,3 +53,12 @@ Like for like in Docker: transcode start 559 ms against Jellyfin's 1067 ms; remu
 against 316 ms; transcode seek median 586 ms against 49 ms (Jellyfin had encoded ahead), worst
 1026 ms against 3329 ms; no stalls on either. Faster to start everything; behind on seeks into a
 transcode that Jellyfin has already made. That is the next thing to close.
+
+## Fourth run (2026-12-11, `measurements.md` section 11)
+
+- Better than Jellyfin: starting anything (transcode 0.4-0.6 s against 0.95-1.0 s; 4K 0.8-1.2 s
+  against 2.5 s), seeking in a long film being converted (median about 0.5 s against 0.9 s), the
+  worst seek, disk use, and many viewers of the same file (made once).
+- Not yet: the median seek on a short file Jellyfin has already converted ahead (about 0.3-0.4 s
+  against 0.04 s), and many different conversions at once (Jellyfin holds 8 × 1080p HDR and 5 × 4K
+  on this Mac without a stall, AlphaReign 4 and none). Those are the next things to close.
