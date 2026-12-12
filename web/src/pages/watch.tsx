@@ -8,7 +8,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { api, type PlaySession, type PlayTrack } from '@/lib/api'
+import { ApiError, api, type PlaySession, type PlayTrack } from '@/lib/api'
 import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverUrl } from '@/lib/server'
@@ -44,6 +44,8 @@ export function WatchPage() {
   const hls = useRef<Hls | null>(null)
   const [session, setSession] = useState<PlaySession | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // Turned away because the server converts as much as it can: the viewer may try again.
+  const [busy, setBusy] = useState(false)
   const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number; start?: number }>(() => {
     const t = Number(search.get('t'))
     return { quality: 'auto', start: Number.isFinite(t) && t > 0 ? t : undefined }
@@ -60,6 +62,7 @@ export function WatchPage() {
     const element = video.current
     if (!element || !Number.isFinite(id)) return
     setError(null)
+    setBusy(false)
     ;(async () => {
       try {
         const profile = await playbackProfile()
@@ -91,7 +94,9 @@ export function WatchPage() {
         }
         await element.play().catch(() => {})
       } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : String(e))
+        if (!alive) return
+        setError(e instanceof Error ? e.message : String(e))
+        setBusy(e instanceof ApiError && e.code === 'server_busy')
       }
     })()
     return () => {
@@ -314,7 +319,16 @@ export function WatchPage() {
           {session?.method === 'direct' && session.urls.subtitle && <track kind="subtitles" src={serverUrl(session.urls.subtitle)} default />}
         </video>
         {!session && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" />}
-        {error && <p className="absolute max-w-md rounded-lg bg-black/80 p-4 text-center text-sm">{error}</p>}
+        {error && (
+          <div className="absolute flex max-w-md flex-col items-center gap-3 rounded-lg bg-black/80 p-4 text-center text-sm">
+            <p>{busy ? 'The server is converting as many streams as it can. Try again when someone stops watching.' : error}</p>
+            {busy && (
+              <Button size="sm" variant="secondary" onClick={() => setChoice((c) => ({ ...c }))}>
+                Try again
+              </Button>
+            )}
+          </div>
+        )}
         {next && remaining !== null && remaining < 30 && (
           <div className="absolute right-4 bottom-20 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <div className="min-w-0">
