@@ -483,10 +483,31 @@ async fn calendar(
     Ok(Json(json!({"from": from, "to": to, "today": ar_catalog::today(), "entries": entries})))
 }
 
-async fn home(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+struct HomeQuery {
+    /// One library to show (a left-out one too); absent or 0: all libraries.
+    library: Option<i64>,
+}
+
+async fn home(State(state): State<AppState>, user: User, Query(q): Query<HomeQuery>) -> ApiResult<Json<Value>> {
+    // Only libraries this person may see; with none chosen, not the ones they leave out of "All
+    // libraries"; with one chosen, only that one.
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let hidden = crate::access::hidden_libraries(&state.db, user.id)?;
+    let only = q.library.filter(|id| *id > 0);
+    if let Some(id) = only {
+        crate::access::ensure_library(&state.db, &user, id)?;
+    }
+    let shown = |library: Option<i64>| match only {
+        Some(only) => library == Some(only),
+        None => library.is_none_or(|l| allowed.as_ref().is_none_or(|a| a.contains(&l)) && !hidden.contains(&l)),
+    };
     let (mut ready, mut arriving, mut unavailable) = (vec![], vec![], vec![]);
     for request in state.lifecycle.requests(Some(user.id))? {
         let title = state.catalog.title(request.title_id)?;
+        if !shown(title.library_id) {
+            continue;
+        }
         // A series is summarised by what matters most to its requester right now.
         let rank = |state: &str| match state {
             "on_disk" => 0,
@@ -524,12 +545,6 @@ async fn home(State(state): State<AppState>, user: User) -> ApiResult<Json<Value
     }
     let libraries = state.catalog.libraries()?;
     // What came in lately, for everyone: the titles with the newest files that are still there.
-    // Only libraries this person may see, and not the ones they leave out of "All libraries".
-    let allowed = crate::access::libraries_of(&state.db, &user)?;
-    let hidden = crate::access::hidden_libraries(&state.db, user.id)?;
-    let shown = |library: Option<i64>| {
-        library.is_none_or(|l| allowed.as_ref().is_none_or(|a| a.contains(&l)) && !hidden.contains(&l))
-    };
     let recent: Vec<Value> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(

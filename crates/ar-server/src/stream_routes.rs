@@ -506,12 +506,23 @@ fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
         now,
         today: crate::home::today(now),
         hidden: crate::access::hidden_libraries(&state.db, user.id)?,
+        only: None,
     })
 }
 
 /// The watch-first home: every row for this person, in order, empty rows left out.
-async fn home(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
-    let v = viewer(&state, &user)?;
+#[derive(Deserialize)]
+struct HomeQuery {
+    /// One library to show the home for (a left-out one too); absent or 0: all libraries.
+    library: Option<i64>,
+}
+
+async fn home(State(state): State<AppState>, user: User, Query(q): Query<HomeQuery>) -> ApiResult<Json<Value>> {
+    let mut v = viewer(&state, &user)?;
+    if let Some(id) = q.library.filter(|id| *id > 0) {
+        crate::access::ensure_library(&state.db, &user, id)?;
+        v.only = Some(id);
+    }
     let rows = {
         let conn = state.db.read()?;
         crate::home::rows(&conn, &v)?

@@ -52,21 +52,23 @@ pub struct Viewer {
     /// Unix seconds now, and today as YYYY-MM-DD (UTC).
     pub now: i64,
     pub today: String,
-    /// Libraries the person leaves out of "All libraries": what they watch themself from them
-    /// still shows; what is new or unwatched there does not.
+    /// Libraries the person leaves out of "All libraries": with no library chosen, nothing of them
+    /// shows on the home, not even what the person is watching.
     pub hidden: Vec<i64>,
+    /// The library chosen in the home's selector: every row keeps to it (a left-out one too).
+    pub only: Option<i64>,
 }
 
 impl Viewer {
-    /// Whether the library is one to show new and unwatched things from.
-    fn browses(&self, library: Option<i64>) -> bool {
-        self.sees(library) && library.is_none_or(|l| !self.hidden.contains(&l))
-    }
-
-    fn sees(&self, library: Option<i64>) -> bool {
-        match (&self.libraries, library) {
+    /// Whether things of this library belong on the home as it is shown now.
+    fn shows(&self, library: Option<i64>) -> bool {
+        let may = match (&self.libraries, library) {
             (Some(allowed), Some(l)) => allowed.contains(&l),
             _ => true,
+        };
+        may && match self.only {
+            Some(only) => library == Some(only),
+            None => library.is_none_or(|l| !self.hidden.contains(&l)),
         }
     }
 }
@@ -295,7 +297,7 @@ pub fn continue_watching(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (item_id, title_id, kind, position, duration) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -324,7 +326,7 @@ pub fn series_rows(conn: &Connection, v: &Viewer) -> Sql<(Vec<Tile>, Vec<Tile>)>
     let (mut ready, mut coming, mut started) = (Vec::new(), Vec::new(), Vec::new());
     for (title_id, _) in series_touched(conn, v)? {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         let all = episodes(conn, v, title_id)?;
@@ -374,7 +376,7 @@ pub fn recently_added(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, _, count, first_season, last_season, first_item, watched_films) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.browses(t.library) || (t.kind == "movie" && watched_films > 0) {
+        if !v.shows(t.library) || (t.kind == "movie" && watched_films > 0) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -410,7 +412,7 @@ pub fn new_episodes(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, _) in series_touched(conn, v)? {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         for e in episodes(conn, v, title_id)? {
@@ -448,7 +450,7 @@ pub fn unwatched(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.browses(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -478,7 +480,7 @@ pub fn watch_again(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.browses(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -535,7 +537,7 @@ pub fn on_the_way(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let mut tiles = Vec::new();
     for (title_id, downloading, wanted, _) in found {
         let Some(t) = title_facts(conn, title_id)? else { continue };
-        if !v.sees(t.library) {
+        if !v.shows(t.library) {
             continue;
         }
         let mut tile = title_tile(title_id, &t);
@@ -596,7 +598,7 @@ pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Sql<_>>()?;
     for (id, name) in libraries {
-        if v.browses(Some(id)) {
+        if v.shows(Some(id)) {
             rows.push((format!("library-{id}"), name, library_row(conn, id)?));
         }
     }
@@ -690,7 +692,15 @@ mod tests {
         }
 
         fn viewer(&self, libraries: Option<Vec<i64>>) -> Viewer {
-            Viewer { user_id: 10, libraries, watched_share: 0.9, now: NOW, today: today(NOW), hidden: vec![] }
+            Viewer {
+                user_id: 10,
+                libraries,
+                watched_share: 0.9,
+                now: NOW,
+                today: today(NOW),
+                hidden: vec![],
+                only: None,
+            }
         }
     }
 
@@ -797,5 +807,17 @@ mod tests {
             names,
             vec!["Continue watching", "Recently added", "Not watched yet", "Watch again", "Films", "Shows"]
         );
+        // Films left out of "All libraries": nothing of them on the home, not even what was
+        // started there.
+        let mut hiding = f.viewer(None);
+        hiding.hidden = vec![1];
+        let names: Vec<String> = rows(&conn, &hiding).unwrap().into_iter().map(|r| r.heading).collect();
+        assert_eq!(names, vec!["Recently added", "Not watched yet", "Shows"]);
+        assert!(continue_watching(&conn, &hiding).unwrap().is_empty());
+        // Films chosen in the selector, left out or not: every row keeps to them.
+        hiding.only = Some(1);
+        let names: Vec<String> = rows(&conn, &hiding).unwrap().into_iter().map(|r| r.heading).collect();
+        assert_eq!(names, vec!["Continue watching", "Recently added", "Not watched yet", "Watch again", "Films"]);
+        assert_eq!(ids(&recently_added(&conn, &hiding).unwrap()), vec![10]);
     }
 }

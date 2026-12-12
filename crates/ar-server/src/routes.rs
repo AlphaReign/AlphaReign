@@ -148,6 +148,9 @@ struct PreferencesBody {
     /// The page that opens first: `watch` (Continue watching, Next up, the libraries) or `server`
     /// (requests and what the server does).
     home: Option<String>,
+    /// The library chosen on Home and the Library page, kept for the person on every device; 0
+    /// is all libraries.
+    library: Option<i64>,
 }
 
 async fn set_preferences(
@@ -185,6 +188,14 @@ async fn set_preferences(
             return Err(ApiError::bad_request("The home page is watch or server."));
         }
         saved["home"] = json!(home);
+    }
+    if let Some(library) = body.library {
+        if library > 0 {
+            crate::access::ensure_library(&state.db, &user, library)?;
+            saved["library"] = json!(library);
+        } else if let Some(map) = saved.as_object_mut() {
+            map.remove("library");
+        }
     }
     state.db.write().execute(
         "UPDATE user SET preferences = ?1 WHERE id = ?2",
