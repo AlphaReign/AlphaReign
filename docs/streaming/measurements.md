@@ -310,3 +310,83 @@ the streams that are short wait behind streams that are far ahead; and the 4K ou
 2160p, 20 Mb/s) is heavier than it needs to be for a browser. With admission switched on, every
 start was refused, because viewers of the run before that failed were still counted (the load client
 did not end a failed viewer's session): the admission test has to be done again.
+
+## 12. Fifth run: load, admission, seeks (2026-12-11)
+
+Same Mac (12 cores; Docker given 12 CPUs and 7.7 GB), both servers in Docker with the same
+jellyfin-ffmpeg 8.1.3, software encoding, empty caches before every run. `ar-bench load` now also
+records when each viewer's last segment came (`endMs`), and counts viewers the server turned away
+(`refused`) apart from failed ones.
+
+### The cause of the load gap
+
+The guess from the fourth run (every stream races ten minutes ahead) was measured and rejected:
+with 8 viewers of the 1080p HDR file, preparing 600 s ahead and 0 s ahead gave the same result
+(8 of 8 stalled, 7.2 s and 7.3 s), and half way through no stream had anything ready ahead of
+its viewer. The causes found instead:
+
+1. **The x264 settings.** Jellyfin's ffmpeg log shows `-preset veryfast -crf 23 -maxrate -bufsize`
+   with `subme=0:me_range=16:rc_lookahead=10:me=hex:open_gop=0`. We used the plain `veryfast`
+   preset at a fixed bitrate. We now use the same settings.
+2. **The 4K picture size.** For an 8 Mb/s limit Jellyfin makes 1080p from a 4K file; we made
+   2160p. The size is now the largest step (2160, 1440, 1080, 720, 480, 360) whose bitrate fits
+   the limit, and no larger than the screen the player reports (`displayHeight`).
+3. **The opening segments.** After 1 and 2, both servers made 61 s of video for 8 viewers in
+   about the same time (ours 31-33 s, Jellyfin's 33-35 s), yet all our viewers still stalled once,
+   at the start: playing starts after the first segment (1 s), and the next one was 3 s long, so
+   it came in time only if the stream was made at three times real time. Converted streams now
+   open with four segments of 1 s and three of 2 s, then 3 s; 1.25 times real time is enough.
+
+Tried and dropped: under load, holding a segment a viewer waited for until 2 s more were ready.
+It made 7 × 4K worse (2.2 s of stall became 10.6 s), as every short wait became a long one.
+
+### Several viewers at once, now (60 s each, no admission)
+
+| Viewers | AlphaReign: stalled viewers, total stall, slowest start | Jellyfin |
+|---|---|---|
+| 8 × 1080p HDR | 0, 0 s, 1.5 s | 0, 0 s, 4.5 s |
+| 12 × 1080p HDR | 5, 1.2 s, 2.3 s | 2, 14.2 s, 37 s |
+| 5 × 4K HDR | 0, 0 s, 1.7 s | 0, 0 s, 4.5 s |
+| 7 × 4K HDR (two runs each) | 2, 0.7 s, 2.5 s / 1, 0.02 s, 2.7 s | 1, 0.06 s, 8.6 s / 0, 0 s, 7.7 s |
+
+**This Mac holds, without a stall:** AlphaReign 8 different 1080p HDR conversions and 5 to 7 4K
+at once; Jellyfin the same (8; 5 to 7). At 7 × 4K both are at the edge. Our first picture under
+load comes in a third of Jellyfin's time (7 × 4K: 2.25 s median against 6.9 s).
+
+### Admission (budget measured at start: 10 or 11 conversions of 1080p, it varies by one)
+
+The cost of a conversion was recalibrated from these measurements: the picture made counts 1 per
+1080p, and decoding and tone mapping 0.1 each per 1080p of source (4K HDR to 1080p = 1.8,
+1080p HDR = 1.2). Before, decoding counted 0.3 and tone mapping 0.2 (4K HDR = 3.0), which let in
+only 3 × 4K. Admission now also reserves the work at once: viewers who started together all saw
+the same room, and 8 × 4K were let in (and two ffmpeg runs died for memory).
+
+| Test | What the viewers got |
+|---|---|
+| 10 × 4K HDR, budget 10 | 5 played 1080p without a stall; 5 got 503 `server_busy` |
+| 12 × 1080p HDR, budget 10 | 8 played 1080p without a stall; 4 got 503 `server_busy` |
+| 3 × 1080p HDR, budget set to 2 | 1080p; 720p with the reason `server_busy`; 503 `server_busy` |
+
+A viewer over the budget gets a lower quality when one fits and the quality was left to the
+server (`auto`), else a 503 with the code `server_busy`. The web player now says so in words and
+offers "Try again".
+
+### Seeking in a transcode, again (the same tests as section 11)
+
+| | First picture | Seeks to 90, 30, 150, 60 s | Median |
+|---|---|---|---|
+| AlphaReign Docker, 3 runs | 449-452 ms | 691, 35, 46, 30 / 828, 20, 50, 41 / 929, 20, 43, 28 | about 40 ms |
+| Jellyfin, 2 runs | 930-1783 ms | 915, 33, 28, 38 / 1022, 35, 41, 34 | about 36 ms |
+
+The seek to 150 s now finds its place made, as Jellyfin's does: the lighter x264 settings make the
+run from 90 s fast enough. Level on this file; the first seek (beyond what is made) and the first
+picture are quicker here.
+
+| Long film at 4 Mb/s, seeks to 600, 120, 1100, 300 s | First picture | Seeks | Median |
+|---|---|---|---|
+| AlphaReign Docker, 2 runs | 445-446 ms | 399, 14, 594, 270 / 370, 13, 488, 286 | about 330 ms |
+| Jellyfin, 2 runs | 649-857 ms | 865, 18, 637, 332 / 933, 1498, 1134, 908 | about 890 ms |
+
+The long-film lead is kept (it was 515 against 930 ms). One of our long runs logged a 404 for one
+segment without a stall, at the end of the run; most likely a request still open when the harness
+ended the session, not yet confirmed.

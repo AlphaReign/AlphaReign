@@ -62,3 +62,14 @@ transcode that Jellyfin has already made. That is the next thing to close.
 - Not yet: the median seek on a short file Jellyfin has already converted ahead (about 0.3-0.4 s
   against 0.04 s), and many different conversions at once (Jellyfin holds 8 × 1080p HDR and 5 × 4K
   on this Mac without a stall, AlphaReign 4 and none). Those are the next things to close.
+
+## Fifth run (2026-12-11, `measurements.md` section 12)
+
+- Now level with Jellyfin on many different conversions at once (8 × 1080p HDR and 5 to 7 × 4K on
+  this Mac without a stall, as Jellyfin), with the first picture under load in a third of the time.
+  The causes were x264 settings, a 4K picture larger than a browser at 8 Mb/s needs, and opening
+  segments that needed three times real time, not racing ahead (measured and rejected).
+- Now level on the short-file seek median (about 40 ms against 36 ms), still ahead on the first seek
+  beyond what is made, on the long film (about 330 ms against 890 ms) and on every first picture.
+- New: a viewer over the budget gets a lower quality or a clear "busy, try again"; Jellyfin takes
+  everyone and all of them stall.

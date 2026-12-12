@@ -13,7 +13,7 @@ builds conversion profiles on the engine (`shared.md`).
 | Job `read_media_facts` | Every 10 minutes, 50 files a time, newest first: ffprobe (about 50 ms a file) and the keyframe index from the file's own index (milliseconds). A file without one (TS, AVI) is read whole | **Runs.** It is what the quality check needs |
 | Routes `/api/v1/play/...` | Start, progress, end, positions, continue, next up, capabilities, file facts | Start answers 403 `streaming_off`; the admin routes answer |
 | Routes `/stream/{token}/...` | Playlists, segments, subtitles, the file | No session can start, so no token exists |
-| Settings group "Streaming" | Nine settings, five of them under "Show advanced" | Shown in Settings, Streaming; "Watch in AlphaReign" is off |
+| Settings group "Streaming" | Ten settings, six of them under "Show advanced" (new in this run: `idle_ahead_seconds`, how far ahead a conversion prepares while the machine has room) | Shown in Settings, Streaming; "Watch in AlphaReign" is off |
 | Per-library access | Users screen: libraries a user sees, limit outside the home | Enforced, but every user starts with all libraries |
 | `/auth/me` | Also says whether watching is on | Play buttons and the watch-first home stay hidden |
 | Health page | What ffmpeg lacks, from the test | Nothing: the test runs only when watching is on (or at the first stream) |
@@ -58,3 +58,10 @@ After the release agent publishes the version (as usual), and before anyone swit
 
 Switching watching on there is a separate step, with Quick Sync passed into the container
 (`devices: /dev/dri`, `group_add` with the render group), and with iris's permission for the test runs.
+
+## Changes since this page was first written (fifth run)
+
+- The conversion settings for software H.264 are now Jellyfin's (`-crf 23` under a `-maxrate`,
+  light x264 options). This applies to streams only; the "convert new videos" job is unchanged.
+- The admin sees Now playing on the Activity page; it lists nothing while watching is off.
+- The migration is still 0052 and still only adds; nothing in this run changed the database.
