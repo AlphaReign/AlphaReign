@@ -678,9 +678,13 @@ fn hello() -> Value {
     json!({"type": "hello", "data": {"version": VERSION}})
 }
 
-async fn events(State(state): State<AppState>, _user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn events(State(state): State<AppState>, user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // A user kept to some libraries hears only what kind of thing changed, never which: the ids
+    // could name titles, requests or streams of libraries they do not see.
+    let limited = crate::access::libraries_of(&state.db, &user).map(|l| l.is_some()).unwrap_or(true);
     let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
-    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(|message| match message {
+    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(move |message| match message {
+        Ok(value) if limited => Some(Ok(Event::default().data(json!({"type": value["type"]}).to_string()))),
         Ok(value) => Some(Ok(Event::default().data(value.to_string()))),
         // A slow browser missed some messages; tell it to reload its data.
         Err(_) => Some(Ok(Event::default().data(json!({"type": "resync"}).to_string()))),

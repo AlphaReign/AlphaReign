@@ -87,7 +87,7 @@ const TMDB_PAGE: usize = 20;
 async fn search(State(state): State<AppState>, user: User, Query(query): Query<SearchQuery>) -> ApiResult<Json<Value>> {
     let kind = query.kind.as_deref().unwrap_or("movie");
     if kind == "music" {
-        return search_artists(&state, &query.q).await;
+        return search_artists(&state, &user, &query.q).await;
     }
     let series = match kind {
         "movie" => false,
@@ -761,11 +761,15 @@ pub(crate) async fn add_from_tmdb(
 }
 
 /// Artists at MusicBrainz. Each result says whether the artist is already in the catalogue.
-async fn search_artists(state: &AppState, query: &str) -> ApiResult<Json<Value>> {
+async fn search_artists(state: &AppState, user: &User, query: &str) -> ApiResult<Json<Value>> {
     let found = state.catalog.musicbrainz().search_artists(query).await?;
     let mut results = Vec::with_capacity(found.len());
     for artist in found {
         let title_id = state.catalog.title_id_for("musicbrainz_artist", &artist.id)?;
+        let title_id = match title_id {
+            Some(id) if !crate::access::may_see_title(&state.db, user, id)? => None,
+            other => other,
+        };
         // What tells artists of the same name apart, then what and where they are.
         let overview = [artist.disambiguation.clone(), artist.kind.clone(), artist.country.clone()]
             .into_iter()

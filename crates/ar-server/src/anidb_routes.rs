@@ -25,11 +25,7 @@ struct SearchQuery {
 
 /// The anime at AniDB whose names hold the words that were typed. Each says whether it is in
 /// the catalogue already.
-async fn search(
-    State(state): State<AppState>,
-    _user: User,
-    Query(query): Query<SearchQuery>,
-) -> ApiResult<Json<Value>> {
+async fn search(State(state): State<AppState>, user: User, Query(query): Query<SearchQuery>) -> ApiResult<Json<Value>> {
     if query.q.trim().chars().count() < 2 {
         return Ok(Json(json!({"results": []})));
     }
@@ -41,6 +37,10 @@ async fn search(
     let mut results = Vec::new();
     for found in titles.search(&query.q, 12) {
         let title_id = state.catalog.title_id_for("anidb", &found.aid.to_string())?;
+        let title_id = match title_id {
+            Some(id) if !crate::access::may_see_title(&state.db, &user, id)? => None,
+            other => other,
+        };
         results.push(json!({"aid": found.aid, "name": found.name, "english": found.english, "titleId": title_id}));
     }
     Ok(Json(json!({"results": results})))
@@ -71,11 +71,19 @@ async fn add(
         return Err(ApiError::bad_request("Request the anime; only an admin adds one without asking for it."));
     }
     let library = match body.library_id {
-        Some(id) => state.catalog.library(id)?,
+        Some(id) => {
+            crate::access::ensure_library(&state.db, &user, id)?;
+            state.catalog.library(id)?
+        }
         None => state.catalog.default_library("anime")?.ok_or_else(|| {
             ApiError::bad_request("There is no anime library yet. Make one under Settings, Libraries.")
         })?,
     };
+    crate::access::ensure_library(&state.db, &user, library.id)?;
+    // Already in the catalogue, in a library this person does not see.
+    if let Some(id) = state.catalog.title_id_for("anidb", &aid.to_string())? {
+        crate::access::ensure_title(&state.db, &user, id)?;
+    }
     if library.kind != "anime" {
         return Err(ApiError::bad_request(format!("{} is not an anime library.", library.name)));
     }
