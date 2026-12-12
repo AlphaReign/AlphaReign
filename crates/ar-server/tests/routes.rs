@@ -314,3 +314,89 @@ async fn a_file_that_cannot_be_read_shows_on_its_title_and_in_health() {
     let shown = server.get(&admin, &format!("/titles/{title}")).await;
     assert!(shown["title"]["items"][0]["unplayable"].is_null());
 }
+
+#[tokio::test]
+async fn a_file_sent_from_the_browser_is_listed_with_its_guess_and_imported() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let shows = server.catalog.create_library("Shows", "series", "keep", 1).unwrap();
+    let episode = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('series', ?1, 'Made Up Show', 'made up show', 2019, 1)",
+            [shows.id],
+        )
+        .unwrap();
+        let title = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at) VALUES (?1, 'episode', 1, 1, 'wanted', 1)",
+            [title],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let title: i64 = server
+        .db
+        .read()
+        .unwrap()
+        .query_row("SELECT title_id FROM item WHERE id = ?1", [episode], |r| r.get(0))
+        .unwrap();
+    // A real clip when ffmpeg is here, else bytes that only look like one by name.
+    let have_ffmpeg = std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
+    let video: Vec<u8> = if have_ffmpeg {
+        let dir = std::env::temp_dir().join(format!("ar-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=4"])
+            // Lossless, so the clip is over the 1 MB below which a video is not listed.
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let bytes = std::fs::read(&clip).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        bytes
+    } else {
+        vec![0; 2 * 1024 * 1024]
+    };
+    let upload = |name: &str, body: Vec<u8>| {
+        server
+            .http
+            .put(format!("{}/api/v1/titles/{title}/upload", server.base))
+            .query(&[("name", name)])
+            .header("cookie", &admin)
+            .body(body)
+            .send()
+    };
+    // A path in the name is dropped: the file lands in the title's folder.
+    let sent = upload("../../Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv", video.clone()).await.unwrap();
+    assert!(sent.status().is_success(), "{}", sent.status());
+    assert_eq!(upload("Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv", video.clone()).await.unwrap().status(), 409);
+    assert_eq!(upload("tool.exe", vec![1, 2, 3]).await.unwrap().status(), 400);
+
+    let found = server.get(&admin, &format!("/titles/{title}/import-files")).await;
+    let files = found["scan"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{found}");
+    assert_eq!(files[0]["name"], "Made.Up.Show.S01E01.1080p.WEB-DL.x264-GRP.mkv");
+    assert_eq!(files[0]["guess"], json!([episode]));
+    assert!(found["scan"]["folder"].as_str().unwrap().ends_with("Made Up Show (2019)"));
+
+    let answer = server
+        .http
+        .post(format!("{}/api/v1/titles/{title}/import-files", server.base))
+        .header("cookie", &admin)
+        .json(&json!({"files": [{"path": files[0]["path"], "itemIds": [episode]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(answer.status().is_success());
+    let outcomes: Value = answer.json().await.unwrap();
+    let outcome = &outcomes["outcomes"][0];
+    if have_ffmpeg {
+        assert_eq!(outcome["imported"], true, "{outcome}");
+        // The quality is read from the picture (640x360), the source from the name.
+        assert_eq!(outcome["placedAs"], "Made Up Show (2019)/Season 01/Made Up Show (2019) - S01E01 WEB-480p.mkv");
+    }
+}
