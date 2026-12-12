@@ -106,19 +106,41 @@ pub async fn shots(dir: &Path, base: &str, user: &str, password: &str, paths: &[
         if status != json!(200) {
             bail!("sign-in answered {status}");
         }
-        for (n, wanted) in paths.iter().enumerate() {
-            // "PATH|TEXT|N": open PATH, then click the Nth button that says TEXT.
+        let mut n = 0;
+        for wanted in paths {
+            // "@WxH": the screen from here on (below 800 wide: a phone, with touch).
+            if let Some(size) = wanted.strip_prefix('@') {
+                let (w, h) = size.split_once('x').context("@WIDTHxHEIGHT")?;
+                let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+                let phone = w < 800;
+                tab.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({"width": w, "height": h, "deviceScaleFactor": if phone { 2 } else { 1 }, "mobile": phone}),
+                )
+                .await?;
+                tab.call("Emulation.setTouchEmulationEnabled", json!({"enabled": phone})).await?;
+                continue;
+            }
+            // "PATH|TEXT|N": open PATH, then press the Nth button that says TEXT ("aria:LABEL" for a
+            // button by the start of its label), as a mouse or a finger would.
             let mut parts = wanted.split('|');
             let path = parts.next().unwrap_or("/");
             tab.open(&format!("{base}{path}")).await?;
             if let Some(text) = parts.next() {
                 let nth: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
-                let click = format!(
-                    "(() => {{ const b = [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === {}); b[{}]?.click(); return b.length }})()",
-                    json!(text),
+                let test = match text.strip_prefix("aria:") {
+                    Some(label) => format!("(b.getAttribute('aria-label') || '').startsWith({})", json!(label)),
+                    None => format!("b.textContent.trim() === {}", json!(text)),
+                };
+                let find = format!(
+                    "(() => {{ const b = [...document.querySelectorAll('button')].filter(b => {test})[{}]; if (!b) return null; b.scrollIntoView({{block: 'center'}}); const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2] }})()",
                     nth.saturating_sub(1)
                 );
-                tab.eval(&click).await?;
+                let at = tab.eval(&find).await?;
+                let (Some(x), Some(y)) = (at[0].as_f64(), at[1].as_f64()) else { bail!("no button {text} on {path}") };
+                for kind in ["mousePressed", "mouseReleased"] {
+                    tab.call("Input.dispatchMouseEvent", json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})).await?;
+                }
                 tokio::time::sleep(Duration::from_millis(1200)).await;
             }
             let shot = tab.call("Page.captureScreenshot", json!({"format": "png", "captureBeyondViewport": true})).await?;
@@ -126,6 +148,7 @@ pub async fn shots(dir: &Path, base: &str, user: &str, password: &str, paths: &[
             let file = dir.join(format!("shot-{n}.png"));
             std::fs::write(&file, decode_base64(data)?)?;
             println!("{path} -> {}", file.display());
+            n += 1;
         }
         Ok(())
     }
