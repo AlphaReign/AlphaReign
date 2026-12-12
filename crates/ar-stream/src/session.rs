@@ -39,6 +39,8 @@ pub const TIMELINE_OFFSET: f64 = 10.0;
 const WAIT: Duration = Duration::from_secs(30);
 /// A request this many segments past the running ffmpeg waits for it instead of starting anew.
 const NEAR: usize = 3;
+/// Segments the run serving the viewer must have ready before earlier runs go on filling in.
+const CUSHION: usize = 10;
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -516,7 +518,11 @@ impl Rendition {
                 let state = self.lock();
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
                 let mine = state.running.iter().any(|r| r.id == generation);
-                if !mine || self.unused() || n < state.wanted + ahead {
+                // An earlier run waits while the newest run (the one serving the viewer) has less than
+                // a cushion ahead of them: the viewer's run gets the machine first, the filling in after.
+                let newest = state.running.iter().max_by_key(|r| r.id).copied();
+                let behind_newest = newest.is_some_and(|r| r.id != generation && r.next < state.wanted + CUSHION);
+                if !mine || self.unused() || (n < state.wanted + ahead && !behind_newest) {
                     return Ok(());
                 }
             }
