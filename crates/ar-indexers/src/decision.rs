@@ -312,7 +312,17 @@ pub fn evaluate_episode(release_title: &str, size_bytes: i64, wanted: &WantedEpi
         (Some(day), None) => return reject(format!("It is named by its day ({day}) and the episode has no day")),
         (None, _) => false,
     };
-    if !by_day {
+    // "Made Up Show 05 S01 (29)": in an anime library the number from the first episode, written
+    // in brackets, tells the episode, whatever season the group counts it in.
+    let bracketed = wanted.absolute.zip(ar_parser::absolute_in_brackets(release_title));
+    if let Some((absolute, named)) = bracketed
+        && !by_day
+        && !parsed.full_season
+        && i64::from(named) != absolute
+    {
+        return reject(format!("It is episode {named}, not episode {absolute}"));
+    }
+    if !by_day && bracketed.is_none() {
         // The episode is judged in the numbering the title page shows: the other ordering of the
         // series when it has one (TMDB's one long season split as releases count it), else TMDB's.
         let (season, episode) = wanted.shown();
@@ -864,6 +874,45 @@ mod tests {
         // Another episode of that season, and a pack of it, are not taken this way.
         assert!(ok("The.Apothecary.Diaries.S02E08.1080p.WEB-DL.x264-GRP").is_some());
         assert!(ok("The.Apothecary.Diaries.S02.1080p.WEB-DL.x264-GRP").is_some());
+    }
+
+    #[test]
+    fn the_number_from_the_first_episode_in_brackets_tells_the_episode() {
+        // TMDB has one season of 36; releases count three of 12. Episode 29 is shown as season 3
+        // episode 5, and a group writes it as its own season 1 episode 5, with 29 in brackets.
+        let qualities = vec!["WEB-720p".to_string(), "WEB-1080p".to_string()];
+        let names = ["Made Up Show"];
+        let wanted = WantedEpisode {
+            names: &names,
+            year: None,
+            qualities: &qualities,
+            season: 1,
+            episode: 29,
+            runtime_minutes: None,
+            absolute: Some(29),
+            alt: Some((3, 5)),
+            air_date: None,
+        };
+        let why = |name: &str| evaluate_episode(name, 500 * 1024 * 1024, &wanted).rejected;
+        assert_eq!(why("[Group] Made Up Show 05 S01 (29) (WEB-DL 1280x720 x264 AAC)"), None);
+        assert_eq!(why("[Group] Made Up Show 05 S01 (29) (WEB-DL 1080p)"), None);
+        assert_eq!(
+            why("[Group] Made Up Show 06 S01 (30) (WEB-DL 1080p)").as_deref(),
+            Some("It is episode 30, not episode 29")
+        );
+        // Without the number in brackets it stays season 1 episode 5.
+        assert_eq!(
+            why("[Group] Made Up Show 05 S01 (WEB-DL 1080p)").as_deref(),
+            Some("It is season 1 episode 5, not season 3 episode 5")
+        );
+        // Outside an anime library the brackets change nothing.
+        let plain = WantedEpisode { absolute: None, alt: None, episode: 5, ..wanted };
+        assert!(
+            evaluate_episode("[Group] Made Up Show 05 S01 (29) (WEB-DL 1080p)", 500 * 1024 * 1024, &plain)
+                .rejected
+                .is_none()
+        );
+        assert_eq!(ar_parser::absolute_in_brackets("[Group] Made Up Show 05 S01 (WEB-DL 1080p)"), None);
     }
 
     #[test]

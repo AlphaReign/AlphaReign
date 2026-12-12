@@ -373,6 +373,18 @@ static NAME_SEASON: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+// "Title 05 S01 (29)": an episode, its season, and in brackets its number from the first episode.
+static ABSOLUTE_AFTER_SEASON: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[\s._#])\d{1,4}[\s._]+S\d{1,2}[\s._]+\((\d{1,4})\)"));
+
+/// The episode number counted from the first episode, when a release writes it in brackets after
+/// its season and episode: 29 in "[Group] Made Up Show 05 S01 (29) (WEB-DL 1080p)". Some groups
+/// count each part of a long season as its own season 1, and the number in brackets is the one
+/// that tells the episode.
+pub fn absolute_in_brackets(name: &str) -> Option<u32> {
+    ABSOLUTE_AFTER_SEASON.captures(name)?.get(1)?.as_str().parse().ok().filter(|n| *n > 0)
+}
+
 /// The season a release's series name stands for, when it is one of the series' names with a
 /// season marker at its end: "Made Up Show IV" is season 4 when "Made Up Show" is a name of the
 /// series. Anime is often posted under such a name with its episodes counted inside that season
