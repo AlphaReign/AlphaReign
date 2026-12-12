@@ -4,6 +4,7 @@ import {
   FilmIcon,
   FolderSearchIcon,
   ListOrderedIcon,
+  PenLineIcon,
   Loader2Icon,
   MusicIcon,
   PencilIcon,
@@ -21,6 +22,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { LibraryPreferences } from '@/components/release-preferences'
+import { RenamePanel } from '@/components/rename-panel'
 import { TYPE_SETTINGS_DEFAULT, TYPE_SETTINGS_TITLE, TypeSettingsFields } from '@/components/type-settings'
 import { api, type Library, type LibraryKind, type QualityProfile, type Retention, type TypeSettings } from '@/lib/api'
 import { formatRelative } from '@/lib/format'
@@ -106,6 +108,7 @@ function LibraryRow({
   const [assigning, setAssigning] = useState<string | null>(null)
   const [assigned, setAssigned] = useState<string[]>([])
   const [showPreferences, setShowPreferences] = useState(false)
+  const [showRename, setShowRename] = useState(false)
   const preferenceCount = library.preferences.length + library.required.length + library.indexers.length
   return (
     <li className="grid gap-3 py-4">
@@ -209,6 +212,17 @@ function LibraryRow({
           <Button variant="outline" size="sm" disabled={scanning} title="Look for files that are already in the folder" onClick={() => startScan.mutate()}>
             {scanning ? <Loader2Icon className="animate-spin" /> : <FolderSearchIcon />} Find files
           </Button>
+          {library.kind !== 'music' && (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-expanded={showRename}
+              title="Rename the folders and files of this library to the current naming, after a preview"
+              onClick={() => setShowRename(!showRename)}
+            >
+              <PenLineIcon /> Rename files
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"
@@ -233,6 +247,7 @@ function LibraryRow({
         </div>
       </div>
       {showPreferences && <LibraryPreferences library={library} advanced={advanced} />}
+      {showRename && <RenamePanel scope="library" id={library.id} />}
       {last?.state === 'failed' && <p className="text-xs text-destructive">The last look through the folder failed: {last.error}</p>}
       {last?.state === 'done' && last.report && (
         <div className="text-xs text-muted-foreground">

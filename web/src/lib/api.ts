@@ -1360,3 +1360,30 @@ export const importFilesApi = {
   run: (titleId: number, files: { path: string; itemIds: number[]; replace: boolean }[], stopDownloads: boolean) =>
     request<{ outcomes: ImportOutcome[] }>('POST', `/titles/${titleId}/import-files`, { files, stopDownloads }),
 }
+
+/** One move of "Rename to the current naming". Paths are inside the library folder. */
+export interface RenameStep {
+  kind: 'folder' | 'file'
+  from: string
+  to: string
+  /** Why it would be skipped, or was. */
+  problem: string | null
+}
+
+export interface RenamePlan {
+  titleId: number
+  titleName: string
+  steps: RenameStep[]
+}
+
+export interface RenameReport {
+  done: RenameStep[]
+  skipped: RenameStep[]
+}
+
+export const renameApi = {
+  titlePlan: (titleId: number) => request<{ plan: RenamePlan }>('GET', `/titles/${titleId}/rename`),
+  renameTitle: (titleId: number) => request<{ report: RenameReport }>('POST', `/titles/${titleId}/rename`),
+  libraryPlans: (libraryId: number) => request<{ plans: RenamePlan[] }>('GET', `/libraries/${libraryId}/rename`),
+  renameLibrary: (libraryId: number) => request<{ report: RenameReport }>('POST', `/libraries/${libraryId}/rename`),
+}
