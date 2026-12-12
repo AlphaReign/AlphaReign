@@ -193,7 +193,13 @@ function Season({
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className={`truncate ${aired ? '' : 'text-muted-foreground'}`}>{label}</p>
-                    {episode.stateDetail && <p className="truncate text-xs text-destructive">{episode.stateDetail}</p>}
+                    {episode.unplayable && (episode.state === 'on_disk' || episode.state === 'watched') ? (
+                      <p className="truncate text-xs text-destructive" title={episode.unplayable}>
+                        This file cannot be played: {episode.unplayable}
+                      </p>
+                    ) : (
+                      episode.stateDetail && <p className="truncate text-xs text-destructive">{episode.stateDetail}</p>
+                    )}
                   </div>
                   <span className="hidden shrink-0 text-xs text-muted-foreground tabular-nums sm:inline">{episode.airDate ?? 'No date yet'}</span>
                   {aired ? (

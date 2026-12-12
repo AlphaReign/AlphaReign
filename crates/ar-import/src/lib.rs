@@ -25,6 +25,9 @@ pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
 /// The reason a download is refused when it holds no video file.
 pub const NO_VIDEO_FILE: &str = "The download has no video file.";
 
+/// How the reason starts when a video in the download cannot be read: a broken or incomplete file.
+pub const VIDEO_UNREADABLE: &str = "The video cannot be read";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
     #[error(transparent)]
@@ -70,6 +73,8 @@ pub struct Importer {
     lifecycle: Lifecycle,
     /// Reads what a video file is. ffprobe for now; see [`facts`] for the shared reader that replaces it.
     read_facts: facts::ReadFacts,
+    /// Checks that a video can be read before it goes into a library.
+    check_video: facts::CheckVideo,
 }
 
 /// The job that imports a finished download; its payload is `{"downloadId": id}`.
@@ -100,13 +105,20 @@ pub const JOB_FILL_QUALITIES: &str = "fill_qualities";
 
 impl Importer {
     pub fn new(db: Db, jobs: Jobs, catalog: Catalog, lifecycle: Lifecycle) -> Self {
-        Self { db, jobs, catalog, lifecycle, read_facts: facts::ffprobe_reader() }
+        Self { db, jobs, catalog, lifecycle, read_facts: facts::ffprobe_reader(), check_video: facts::ffprobe_check() }
     }
 
     /// Read file facts with this reader instead of ffprobe: the shared file-facts reader once it
     /// is on main, or a made-up one in tests.
     pub fn with_facts_reader(mut self, read_facts: facts::ReadFacts) -> Self {
         self.read_facts = read_facts;
+        self
+    }
+
+    /// Check videos with this instead of the ffprobe on the path: the streaming ffprobe, or a
+    /// made-up check in tests.
+    pub fn with_video_check(mut self, check_video: facts::CheckVideo) -> Self {
+        self.check_video = check_video;
         self
     }
 
@@ -311,6 +323,28 @@ impl Importer {
             (Some(_), false) => vec![(find_video_file(folder, MIN_EPISODE_BYTES)?, vec![item_id])],
             (None, _) => vec![(find_video_file(folder, MIN_MOVIE_BYTES)?, vec![item_id])],
         };
+
+        // Each video is read before it goes in: a broken or incomplete file never reaches the
+        // library. One for the download's own item fails the download; another episode's in a
+        // pack is left out, and that episode is searched for on its own.
+        let mut checked = Vec::with_capacity(plan.len());
+        for (source, item_ids) in plan {
+            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match (self.check_video)(source.clone()).await {
+                facts::VideoCheck::Readable => checked.push((source, item_ids)),
+                facts::VideoCheck::CannotCheck(why) => {
+                    tracing::warn!(download = download_id, file = %name, %why, "the video could not be checked; it is imported unchecked");
+                    checked.push((source, item_ids));
+                }
+                facts::VideoCheck::Unreadable(why) if item_ids.contains(&item_id) => {
+                    return Err(ImportError::Unusable(format!("{VIDEO_UNREADABLE} ({name}): {why}.")));
+                }
+                facts::VideoCheck::Unreadable(why) => {
+                    tracing::warn!(download = download_id, file = %name, %why, "a video in the pack cannot be read; it is left out");
+                }
+            }
+        }
+        let plan = checked;
 
         let mut own: Option<Imported> = None;
         let mut names = Vec::new();
@@ -802,7 +836,7 @@ fn cut_to_bytes(text: &str, max: usize) -> &str {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].trim_end_matches(|c: char| c == ' ' || c == '.' || c == '-' || c == ',')
+    text[..end].trim_end_matches([' ', '.', '-', ','])
 }
 
 /// [`movie_name`] for a folder: the name is cut so that the folder name, year and all, fits.

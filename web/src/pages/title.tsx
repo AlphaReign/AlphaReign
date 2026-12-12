@@ -525,7 +525,9 @@ export function TitlePage({ user }: { user: User }) {
                       : 'Request the series to start downloading episodes.'
                     : mine && state === 'not_on_disk' && t.releaseDate && t.releaseDate > new Date().toISOString().slice(0, 10)
                       ? `Requested. It comes out on ${t.releaseDate}; AlphaReign starts looking for it then.`
-                      : (item?.stateDetail ?? STATE_HELP[state])}
+                      : item?.unplayable && (state === 'on_disk' || state === 'watched')
+                        ? `This file cannot be played: ${item.unplayable}. Delete it and search again under Manage the file.`
+                        : (item?.stateDetail ?? STATE_HELP[state])}
               </span>
             </div>
             <div className="mt-4 flex flex-wrap items-center gap-2">

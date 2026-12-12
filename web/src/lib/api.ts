@@ -479,6 +479,8 @@ export interface Item {
   /** The season and number in the ordering releases use, when TMDB lists the series as one long season. */
   altSeason: number | null
   altEpisode: number | null
+  /** Why the file on disk cannot be played (it could not be read), or null. */
+  unplayable: string | null
 }
 
 /** Something this install lacks or that is wrong, with what to do about it. */
@@ -488,6 +490,8 @@ export interface HealthProblem {
   fix: string
   /** The Settings tab where it is fixed, or empty. */
   settingsTab: string
+  /** A page of the app where it is fixed, when it is not in Settings. */
+  link?: string
 }
 
 /** A movie, an episode or an album AlphaReign is looking for and does not have. */

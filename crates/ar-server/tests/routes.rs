@@ -262,3 +262,55 @@ async fn a_collection_is_requested_into_a_movie_library_and_never_another_kind()
     let body: Value = answer.json().await.unwrap();
     assert!(body.to_string().contains("Shows is not a movie library"), "{body}");
 }
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_shows_on_its_title_and_in_health() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let movies = server.catalog.create_library("Movies", "movie", "keep", 1).unwrap();
+    server.own(&[7]);
+    let title: i64 = server.db.read().unwrap().query_row("SELECT id FROM title LIMIT 1", [], |r| r.get(0)).unwrap();
+    {
+        let conn = server.db.write();
+        conn.execute("UPDATE title SET library_id = ?1 WHERE id = ?2", [movies.id, title]).unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'on_disk', 1)",
+            [title],
+        )
+        .unwrap();
+        let item = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+             VALUES (?1, ?2, 'Made Up Film 7/Made Up Film 7 Bluray-1080p.mkv', 7000, 1)",
+            [item, movies.id],
+        )
+        .unwrap();
+        let file = conn.last_insert_rowid();
+        // The facts job read it, and ffprobe could not.
+        conn.execute(
+            "INSERT INTO media_facts (media_file_id, read_at, size_bytes, modified_at, facts, error)
+             VALUES (?1, 1, 7000, 1, NULL, 'the file cannot be read: Invalid data found when processing input')",
+            [file],
+        )
+        .unwrap();
+    }
+    let shown = server.get(&admin, &format!("/titles/{title}")).await;
+    assert_eq!(
+        shown["title"]["items"][0]["unplayable"],
+        "the file cannot be read: Invalid data found when processing input"
+    );
+    let health = server.get(&admin, "/system/health").await;
+    let problem = health["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["message"].as_str().unwrap().contains("cannot be played"))
+        .expect("health names the file");
+    assert_eq!(problem["message"], "A file in the library cannot be played: Made Up Film 7.");
+    assert_eq!(problem["link"], format!("/titles/{title}"));
+
+    // Once read well, it is no longer marked.
+    server.db.write().execute("UPDATE media_facts SET facts = '{}', error = NULL", []).unwrap();
+    let shown = server.get(&admin, &format!("/titles/{title}")).await;
+    assert!(shown["title"]["items"][0]["unplayable"].is_null());
+}

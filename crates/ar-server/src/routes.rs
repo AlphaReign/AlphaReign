@@ -421,6 +421,37 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
     if state.settings.get_bool("downloads.paused") {
         add("warning", "All downloads are paused.".into(), "Press Resume downloads on the Activity page.", "");
     }
+    // Files in the library that could not be read when their facts were taken: broken or
+    // incomplete, so they will not play. Each title page shows them, with Delete and search again.
+    let unplayable: Vec<(i64, String)> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.name || CASE WHEN i.kind = 'episode'
+                      THEN printf(' S%02dE%02d', i.season_number, i.episode_number) ELSE '' END
+               FROM media_facts m JOIN media_file f ON f.id = m.media_file_id JOIN item i ON i.id = f.item_id
+               JOIN title t ON t.id = i.title_id
+              WHERE m.facts IS NULL AND f.deleted_at IS NULL
+              ORDER BY t.sort_name, i.season_number, i.episode_number",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    if !unplayable.is_empty() {
+        let mut names: Vec<&str> = unplayable.iter().take(5).map(|(_, name)| name.as_str()).collect();
+        if unplayable.len() > 5 {
+            names.push("and more");
+        }
+        let message = match unplayable.len() {
+            1 => format!("A file in the library cannot be played: {}.", names[0]),
+            n => format!("{n} files in the library cannot be played: {}.", names.join(", ")),
+        };
+        problems.push(json!({
+            "level": "warning",
+            "message": message,
+            "fix": "Open the title, and use Delete and search again on the file.",
+            "settingsTab": "",
+            "link": format!("/titles/{}", unplayable[0].0),
+        }));
+    }
     Ok(Json(json!({"problems": problems})))
 }
 

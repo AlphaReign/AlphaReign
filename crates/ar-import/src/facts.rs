@@ -55,6 +55,52 @@ impl FileFacts {
     }
 }
 
+/// Whether a video file can be played, as far as reading it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoCheck {
+    /// It reads, and it has a picture.
+    Readable,
+    /// It does not read, or holds no picture: why, in ffprobe's words.
+    Unreadable(String),
+    /// The reader itself could not run (no ffprobe), so nothing is known about the file.
+    CannotCheck(String),
+}
+
+/// Checks one video file before it goes into a library.
+pub type CheckVideo = Arc<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = VideoCheck> + Send>> + Send + Sync>;
+
+/// The check with the ffprobe found on the path.
+pub fn ffprobe_check() -> CheckVideo {
+    Arc::new(|path: PathBuf| Box::pin(async move { check_with(Path::new("ffprobe"), &path).await }))
+}
+
+/// Read a file's streams with `ffprobe`: it must open, and have a video stream.
+pub async fn check_with(ffprobe: &Path, file: &Path) -> VideoCheck {
+    let output = match tokio::process::Command::new(ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_streams"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => return VideoCheck::CannotCheck(format!("ffprobe could not be started: {error}")),
+    };
+    if !output.status.success() {
+        let why = String::from_utf8_lossy(&output.stderr);
+        let why = why.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("ffprobe could not read it");
+        // ffprobe names the file first; the reason is what follows.
+        let why = why.rsplit_once(": ").map(|(_, reason)| reason).unwrap_or(why);
+        return VideoCheck::Unreadable(why.to_string());
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    let has_video = report["streams"].as_array().is_some_and(|streams| {
+        streams.iter().any(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+    });
+    if has_video { VideoCheck::Readable } else { VideoCheck::Unreadable("it holds no video".into()) }
+}
+
 /// Reads the facts of a file; `None` when it cannot be read.
 pub type ReadFacts = Arc<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = Option<FileFacts>> + Send>> + Send + Sync>;
 

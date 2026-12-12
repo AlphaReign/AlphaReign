@@ -22,7 +22,11 @@ export function HealthCard() {
             <Icon className={`mt-0.5 size-4 shrink-0 ${error ? 'text-destructive' : 'text-amber-600 dark:text-amber-400'}`} aria-hidden />
             <p className="min-w-0 flex-1">
               {problem.message}{' '}
-              {problem.settingsTab ? (
+              {problem.link ? (
+                <Link to={problem.link} className="font-medium underline-offset-4 hover:underline">
+                  {problem.fix}
+                </Link>
+              ) : problem.settingsTab ? (
                 <Link to={`/settings?tab=${problem.settingsTab}`} className="font-medium underline-offset-4 hover:underline">
                   {problem.fix}
                 </Link>

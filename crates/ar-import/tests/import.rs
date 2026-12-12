@@ -55,6 +55,19 @@ fn musicbrainz_with(tracks: usize) -> String {
     address
 }
 
+/// A made-up video check: a file whose name says "broken" cannot be read, any other can.
+fn check_by_name() -> ar_import::facts::CheckVideo {
+    std::sync::Arc::new(|path: PathBuf| {
+        Box::pin(async move {
+            if path.to_string_lossy().contains("broken") {
+                ar_import::facts::VideoCheck::Unreadable("Invalid data found when processing input".into())
+            } else {
+                ar_import::facts::VideoCheck::Readable
+            }
+        })
+    })
+}
+
 fn world(title: &str, release: &str) -> World {
     let db = Db::open_temp().unwrap();
     let data_dir = db.path().parent().unwrap().to_path_buf();
@@ -66,7 +79,9 @@ fn world(title: &str, release: &str) -> World {
     let catalog = Catalog::new(db.clone(), settings.clone(), &data_dir)
         .with_musicbrainz(ar_catalog::musicbrainz::MusicBrainz::with_base(&music, std::time::Duration::ZERO));
     let lifecycle = Lifecycle::new(db.clone(), settings, jobs.clone(), catalog.clone());
-    let importer = Importer::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone());
+    // The files here are sparse stand-ins: the video check is told by a file's name.
+    let importer =
+        Importer::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone()).with_video_check(check_by_name());
     let library = catalog.create_library("Movies", "movie", "keep", 1).unwrap().id;
     let download = {
         let conn = db.write();
@@ -990,4 +1005,77 @@ async fn a_download_left_importing_with_no_import_job_gets_one_at_start() {
     assert_eq!(ar_import::requeue_stranded_imports(&w.db, &w.jobs).unwrap(), vec![w.download]);
     // Once queued, it is not queued twice.
     assert!(ar_import::requeue_stranded_imports(&w.db, &w.jobs).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_that_cannot_be_read_is_not_imported() {
+    // The movie itself: the download is refused, and nothing reaches the library.
+    let w = world("Made Up Movie", "Made.Up.Movie.2004.MULTi.1080p.BluRay.x264-GRP");
+    file(&w.folder.join("Made.Up.Movie.2004.MULTi.1080p.BluRay.x264-GRP/broken.mkv"), 900 * MB);
+    let error = w.importer.import_download(w.download, &w.folder).await.unwrap_err();
+    assert!(
+        matches!(&error, ImportError::Unusable(why) if why.starts_with(ar_import::VIDEO_UNREADABLE)
+            && why.contains("Invalid data found when processing input")),
+        "{error}"
+    );
+    assert!(!w.data_dir.join("libraries/Movies/Made Up Movie (1995)").exists());
+    assert_eq!(w.lifecycle.item_state(1).unwrap(), ItemState::Downloading);
+
+    // Another episode's file in a pack: that episode is left out, the rest go in.
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    file(&w.folder.join("dark.s01e01.1080p.mkv"), 40 * MB);
+    file(&w.folder.join("dark.s01e02.1080p.broken.mkv"), 40 * MB);
+    file(&w.folder.join("dark.s01e03.1080p.mkv"), 40 * MB);
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!([1, 2, 3].map(|n| state_of(&w, n)), ["on_disk", "wanted", "on_disk"]);
+}
+
+/// With the real ffprobe: a clip reads; the same clip with its first bytes zeroed, as when its
+/// first articles never arrived, and random bytes do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn ffprobe_tells_a_video_from_a_broken_file() {
+    let have = |tool: &str| std::process::Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success());
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("ar-import-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.mkv");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=2"])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let check = ar_import::facts::ffprobe_check();
+    assert_eq!(check(clip.clone()).await, ar_import::facts::VideoCheck::Readable);
+
+    let mut bytes = std::fs::read(&clip).unwrap();
+    bytes[..4].copy_from_slice(&[0, 0, 0, 0]);
+    let zeroed = dir.join("zeroed.mkv");
+    std::fs::write(&zeroed, &bytes).unwrap();
+    assert!(matches!(check(zeroed).await, ar_import::facts::VideoCheck::Unreadable(_)));
+
+    // Random bytes, made from a simple sequence so the test needs nothing more.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let random: Vec<u8> = (0..2_000_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let noise = dir.join("noise.mkv");
+    std::fs::write(&noise, random).unwrap();
+    let outcome = check(noise).await;
+    assert!(matches!(outcome, ar_import::facts::VideoCheck::Unreadable(_)), "{outcome:?}");
+
+    // No ffprobe at all: nothing is known, and nothing is refused for it.
+    let missing = ar_import::facts::check_with(Path::new("/nonexistent/ffprobe"), &clip).await;
+    assert!(matches!(missing, ar_import::facts::VideoCheck::CannotCheck(_)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1726,7 +1726,15 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
                 jobs.clone(),
                 state.catalog.clone(),
                 state.lifecycle.clone(),
-            ),
+            )
+            // Videos are checked with the ffprobe streaming uses: the one its setting names.
+            .with_video_check({
+                let streaming = state.streaming.clone();
+                std::sync::Arc::new(move |path: std::path::PathBuf| {
+                    let ffprobe = streaming.ffprobe();
+                    Box::pin(async move { ar_import::facts::check_with(&ffprobe, &path).await })
+                })
+            }),
             usenet: state.usenet.clone(),
             torrents: state.torrents.clone(),
             indexers: state.indexers.clone(),

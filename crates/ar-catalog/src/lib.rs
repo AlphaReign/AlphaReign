@@ -394,6 +394,8 @@ pub struct Item {
     /// when that differs from TMDB's: a series TMDB lists as one long season.
     pub alt_season: Option<i64>,
     pub alt_episode: Option<i64>,
+    /// Why the item's file cannot be played, when reading it failed: a broken or incomplete file.
+    pub unplayable: Option<String>,
 }
 
 impl Item {
@@ -1313,7 +1315,10 @@ impl Catalog {
 
         let mut stmt = conn.prepare(
             "SELECT id, kind, season_number, episode_number, name, air_date, state, state_changed_at, state_detail,
-                    external_id, alt_season, alt_episode
+                    external_id, alt_season, alt_episode,
+                    (SELECT coalesce(m.error, 'it cannot be read') FROM media_file f JOIN media_facts m ON m.media_file_id = f.id
+                      WHERE f.item_id = item.id AND f.deleted_at IS NULL AND m.facts IS NULL
+                      ORDER BY f.id DESC LIMIT 1)
              FROM item WHERE title_id = ?1 ORDER BY season_number, episode_number, air_date, id",
         )?;
         detail.items = stmt
@@ -1331,6 +1336,7 @@ impl Catalog {
                     external_id: r.get(9)?,
                     alt_season: r.get(10)?,
                     alt_episode: r.get(11)?,
+                    unplayable: r.get(12)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
