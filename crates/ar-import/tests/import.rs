@@ -941,3 +941,53 @@ async fn a_pack_named_after_a_later_season_goes_to_that_season() {
     };
     assert_eq!([state(2, 1), state(2, 2), state(1, 1), state(1, 2)], ["on_disk", "on_disk", "wanted", "wanted"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_with_an_episode_name_too_long_for_a_file_name_puts_every_episode() {
+    let w = world("Heat", "Dark.S01.1080p.WEB.H264-GRP");
+    make_series(&w);
+    // Episode 2 has a name of 300 letters, some of them two bytes long: far over the 255 bytes a
+    // file system allows in one name.
+    let long = "Ein sehr langer Titel über alles, ".repeat(9);
+    w.db.write().execute("UPDATE item SET name = ?1 WHERE title_id = 1 AND episode_number = 2", [&long]).unwrap();
+    for number in 1..=3 {
+        file(&w.folder.join(format!("Dark.S01.1080p.WEB.H264-GRP/dark.s01e0{number}.1080p.web.h264-grp.mkv")), 40 * MB);
+    }
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    let season = w.data_dir.join("libraries/Shows/Dark (2017)/Season 01");
+    let mut files: Vec<String> =
+        std::fs::read_dir(&season).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    files.sort();
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert!(files[1].starts_with("Dark (2017) - S01E02 - Ein sehr langer Titel über alles"), "{}", files[1]);
+    assert!(files[1].ends_with(" WEB-1080p.mkv") && files[1].len() <= ar_import::MAX_NAME_BYTES, "{}", files[1]);
+    assert_eq!([1, 2, 3].map(|n| state_of(&w, n)), ["on_disk", "on_disk", "on_disk"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_left_importing_with_no_import_job_gets_one_at_start() {
+    let w = world("Heat", "Heat.1995.1080p.BluRay.x264-GRP");
+    // Its import failed for good under an older version: the job is failed, the download importing.
+    w.db.write()
+        .execute(
+            "INSERT INTO job (kind, payload, state, priority, run_at, created_at, attempts)
+             VALUES ('import_download', ?1, 'failed', 15, 0, 0, 3)",
+            [format!(r#"{{"downloadId":{}}}"#, w.download)],
+        )
+        .unwrap();
+    // Another download waits with its import job still queued: it is left alone.
+    let other = {
+        let conn = w.db.write();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, folder, created_at) VALUES (1, 'usenet', 'Heat.1995.720p.WEB-X', 'importing', '2-y', 0)",
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    w.jobs.enqueue(ar_import::JOB_IMPORT, serde_json::json!({"downloadId": other}), 15).unwrap();
+
+    assert_eq!(ar_import::requeue_stranded_imports(&w.db, &w.jobs).unwrap(), vec![w.download]);
+    // Once queued, it is not queued twice.
+    assert!(ar_import::requeue_stranded_imports(&w.db, &w.jobs).unwrap().is_empty());
+}

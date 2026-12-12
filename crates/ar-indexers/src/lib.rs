@@ -2923,6 +2923,25 @@ impl Indexers {
         Ok(released)
     }
 
+    /// The import of a finished download failed its last attempt with `error` (a file system
+    /// error, say). The download is marked failed with a reason a person can read, and its items
+    /// are freed as after any failed download: nothing stays "Downloading" for ever. The release
+    /// is kept off for a while only, since the fault may be AlphaReign's. Its files are left
+    /// where they are. A download that is no longer importing is left alone.
+    pub fn import_failed_for_good(&self, download_id: i64, error: &str) -> IndexerResult<bool> {
+        let reason = format!("The download could not be put in the library: {error}");
+        let changed = self.db.write().execute(
+            "UPDATE download SET state = 'failed', error = ?2, finished_at = coalesce(finished_at, ?3)
+              WHERE id = ?1 AND state = 'importing'",
+            params![download_id, reason, now()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.download_failed(download_id, &reason, Blame::Moment)?;
+        Ok(true)
+    }
+
     /// A download failed or was stopped: put its release on the blocklist as `blame` says, and
     /// move to the next best release, or search again when none is left.
     pub fn download_failed(&self, download_id: i64, reason: &str, blame: Blame) -> IndexerResult<()> {

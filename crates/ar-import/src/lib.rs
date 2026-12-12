@@ -72,6 +72,29 @@ pub struct Importer {
     read_facts: facts::ReadFacts,
 }
 
+/// The job that imports a finished download; its payload is `{"downloadId": id}`.
+pub const JOB_IMPORT: &str = "import_download";
+
+/// Downloads that wait to be imported with no import job queued or running for them: an import
+/// that was given up on (an older version left such a download "importing" for ever), or one
+/// whose job was lost. Each gets a new import job. Run at start-up; returns their ids.
+pub fn requeue_stranded_imports(db: &Db, jobs: &Jobs) -> ImportResult<Vec<i64>> {
+    let stranded: Vec<i64> = {
+        let conn = db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.id FROM download d WHERE d.state = 'importing'
+                AND NOT EXISTS (SELECT 1 FROM job j WHERE j.kind = ?1 AND j.state IN ('queued', 'running')
+                                  AND json_extract(j.payload, '$.downloadId') = d.id)
+              ORDER BY d.id",
+        )?;
+        stmt.query_map([JOB_IMPORT], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    for id in &stranded {
+        jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15)?;
+    }
+    Ok(stranded)
+}
+
 /// Job that reads the quality of files whose quality was never recorded, a batch at a time.
 pub const JOB_FILL_QUALITIES: &str = "fill_qualities";
 
@@ -209,7 +232,7 @@ impl Importer {
             (None, _) => ar_parser::parse_movie(&release_name),
         };
         let place = Place {
-            title_name: movie_name(&title.name, title.year),
+            title_name: folder_name(&title.name, title.year),
             library_id: library.id,
             library_root: self.catalog.library_path(&library),
             release_name: release_name.clone(),
@@ -398,8 +421,8 @@ impl Importer {
             .collect();
 
         let year = released.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse::<i64>().ok());
-        let artist_folder = movie_name(&title.name, None);
-        let album_folder = movie_name(album_name.as_deref().unwrap_or("Album"), year);
+        let artist_folder = folder_name(&title.name, None);
+        let album_folder = folder_name(album_name.as_deref().unwrap_or("Album"), year);
         let base = format!("{artist_folder}/{album_folder}");
         let library_root = self.catalog.library_path(library);
         let target_folder = library_root.join(&artist_folder).join(&album_folder);
@@ -611,19 +634,24 @@ impl Importer {
         let season_folder = |season: &i64| {
             if place.season_folders { format!("{series_or_movie}/Season {season:02}") } else { series_or_movie.clone() }
         };
+        let tail = format!("{quality_part}.{extension}");
         let (base, file_name) = match episodes.as_slice() {
-            [] => (series_or_movie.clone(), format!("{series_or_movie}{quality_part}.{extension}")),
+            [] => (series_or_movie.clone(), file_name_within(series_or_movie, "", None, &tail)),
             [(season, number, name)] => {
                 let episode_name = name.as_deref().map(|n| movie_name(n, None)).filter(|n| n != "Untitled");
-                let name_part = episode_name.map(|n| format!(" - {n}")).unwrap_or_default();
                 (
                     season_folder(season),
-                    format!("{series_or_movie} - S{season:02}E{number:02}{name_part}{quality_part}.{extension}"),
+                    file_name_within(
+                        series_or_movie,
+                        &format!(" - S{season:02}E{number:02}"),
+                        episode_name.as_deref(),
+                        &tail,
+                    ),
                 )
             }
             [(season, first, _), .., (_, last, _)] => (
                 season_folder(season),
-                format!("{series_or_movie} - S{season:02}E{first:02}-E{last:02}{quality_part}.{extension}"),
+                file_name_within(series_or_movie, &format!(" - S{season:02}E{first:02}-E{last:02}"), None, &tail),
             ),
         };
         let relative = format!("{base}/{file_name}");
@@ -758,6 +786,45 @@ pub fn movie_name(title: &str, year: Option<i64>) -> String {
         Some(y) => format!("{cleaned} ({y})"),
         None => cleaned,
     }
+}
+
+/// The longest a file or folder name made by AlphaReign may be, in bytes. File systems allow
+/// 255; the rest leaves room for a subtitle beside the video (".en.forced.srt").
+pub const MAX_NAME_BYTES: usize = 240;
+
+/// `text` cut to at most `max` bytes, never inside a character, without spaces, dots or dashes
+/// left dangling at the end.
+fn cut_to_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end_matches(|c: char| c == ' ' || c == '.' || c == '-' || c == ',')
+}
+
+/// [`movie_name`] for a folder: the name is cut so that the folder name, year and all, fits.
+pub fn folder_name(title: &str, year: Option<i64>) -> String {
+    let year_part = year.map(|y| format!(" ({y})")).unwrap_or_default();
+    let full = movie_name(title, None);
+    let name = cut_to_bytes(&full, MAX_NAME_BYTES - year_part.len());
+    format!("{name}{year_part}")
+}
+
+/// "Series (2017) - S01E02 - Episode name Bluray-1080p.mkv" within [`MAX_NAME_BYTES`]. The
+/// episode name is cut first, then the series name; the episode number and `tail` (quality and
+/// extension) always stay whole.
+fn file_name_within(series: &str, code: &str, episode_name: Option<&str>, tail: &str) -> String {
+    let series = cut_to_bytes(series, MAX_NAME_BYTES.saturating_sub(code.len() + tail.len()));
+    let room = MAX_NAME_BYTES.saturating_sub(series.len() + code.len() + tail.len() + " - ".len());
+    let name_part = episode_name
+        .map(|name| cut_to_bytes(name, room))
+        .filter(|name| !name.is_empty())
+        .map(|name| format!(" - {name}"))
+        .unwrap_or_default();
+    format!("{series}{code}{name_part}{tail}")
 }
 
 fn walk(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -946,6 +1013,33 @@ mod tests {
         assert_eq!(movie_name("What If...?", None), "What If");
         assert_eq!(movie_name("../../etc", Some(2000)), "etc (2000)");
         assert_eq!(movie_name("???", None), "Untitled");
+    }
+
+    #[test]
+    fn a_long_episode_name_is_cut_to_fit_the_file_system() {
+        let tail = " Bluray-1080p.mkv";
+        // 300 letters, and the same with letters of two and three bytes.
+        for word in ["Word ", "Wört ", "言葉 "] {
+            let long = word.repeat(300 / word.chars().count());
+            let name = file_name_within("Made Up Show (2019)", " - S01E10", Some(&long), tail);
+            assert!(name.len() <= MAX_NAME_BYTES, "{} bytes", name.len());
+            assert!(name.starts_with("Made Up Show (2019) - S01E10 - "), "{name}");
+            assert!(name.ends_with(tail), "{name}");
+            assert!(!name.contains(" .mkv") && !name.contains("  "), "{name}");
+        }
+        // A short name is left whole.
+        assert_eq!(
+            file_name_within("Dark (2017)", " - S01E02", Some("Lies"), tail),
+            "Dark (2017) - S01E02 - Lies Bluray-1080p.mkv"
+        );
+        // A series name too long on its own keeps the episode number and the tail.
+        let name = file_name_within(&folder_name(&"Long ".repeat(80), Some(2001)), " - S01E02-E03", None, tail);
+        assert!(name.len() <= MAX_NAME_BYTES && name.ends_with(" - S01E02-E03 Bluray-1080p.mkv"), "{name}");
+        let folder = folder_name(&"Ünïcode ".repeat(60), Some(2001));
+        assert!(
+            folder.len() <= MAX_NAME_BYTES && folder.starts_with("Ünïcode") && folder.ends_with(" (2001)"),
+            "{folder}"
+        );
     }
 }
 

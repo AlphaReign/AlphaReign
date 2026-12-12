@@ -35,6 +35,12 @@ pub trait JobHandler: Send + Sync + 'static {
         let _ = running;
         true
     }
+
+    /// Called once when a job of this kind failed its last attempt, with the error it ended with:
+    /// for leaving what the job was about in a state a person can see, instead of half done.
+    async fn failed_for_good(&self, payload: Value, error: &str) {
+        let _ = (payload, error);
+    }
 }
 
 /// The priority of a job that runs on a schedule. Higher than any job started another way.
@@ -363,7 +369,8 @@ impl Jobs {
     async fn execute(&self, job: Claimed) {
         self.emit(job.id, &job.kind, "running");
         let handler = self.handlers.read().unwrap_or_else(|p| p.into_inner()).get(&job.kind).cloned();
-        let payload = serde_json::from_str(&job.payload).unwrap_or(Value::Null);
+        let payload: Value = serde_json::from_str(&job.payload).unwrap_or(Value::Null);
+        let kept = (handler.clone(), payload.clone());
 
         let outcome = match handler {
             Some(handler) => {
@@ -400,6 +407,11 @@ impl Jobs {
             }
             Err(error) => {
                 tracing::error!(job = job.id, kind = %job.kind, %error, "job failed for the last time");
+                if let (Some(handler), payload) = kept {
+                    // In a task of its own, so that a panic there cannot leave the job running.
+                    let why = error.clone();
+                    let _ = tokio::spawn(async move { handler.failed_for_good(payload, &why).await }).await;
+                }
                 self.emit(job.id, &job.kind, "failed");
                 self.db.write().execute(
                     "UPDATE job SET state = 'failed', finished_at = ?1, error = ?2 WHERE id = ?3",
@@ -537,6 +549,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("the failed job was never requeued");
+    }
+
+    /// Fails every time and notes each payload it was given up on.
+    struct FailsAndNotes(Arc<std::sync::Mutex<Vec<(Value, String)>>>);
+    #[async_trait]
+    impl JobHandler for FailsAndNotes {
+        async fn run(&self, _payload: Value) -> Result<Value, String> {
+            Err("the name is too long".into())
+        }
+        async fn failed_for_good(&self, payload: Value, error: &str) {
+            self.0.lock().unwrap().push((payload, error.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_fails_its_last_attempt_tells_its_handler_once() {
+        let db = Db::open_temp().unwrap();
+        let jobs = Jobs::new(db.clone(), 1);
+        let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        jobs.register("fail", FailsAndNotes(noted.clone()));
+        let id = jobs.enqueue("fail", json!({"downloadId": 621}), 0).unwrap();
+        // Two attempts were used up already; this is the last.
+        db.write().execute("UPDATE job SET attempts = 2 WHERE id = ?1", [id]).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+        wait_for(&jobs, id, "failed").await;
+        stop.send(true).unwrap();
+        runner.await.unwrap();
+        assert_eq!(*noted.lock().unwrap(), vec![(json!({"downloadId": 621}), "the name is too long".to_string())]);
     }
 
     #[tokio::test]

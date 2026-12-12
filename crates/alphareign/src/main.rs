@@ -125,7 +125,7 @@ impl JobHandler for SearchItem {
 }
 
 /// Job that moves a finished download into its library.
-const JOB_IMPORT: &str = "import_download";
+const JOB_IMPORT: &str = ar_import::JOB_IMPORT;
 
 /// Job that runs one torrent download. Torrents can take hours, so they have their own job
 /// and do not hold up the Usenet queue.
@@ -956,6 +956,17 @@ impl JobHandler for ImportDownload {
             Err(other) => Err(other.to_string()),
         }
     }
+
+    /// The import failed every attempt: the download is marked failed with the reason, and its
+    /// episodes go back to being searched for. Its files stay where they are.
+    async fn failed_for_good(&self, payload: Value, error: &str) {
+        let Some(id) = payload["downloadId"].as_i64() else { return };
+        match self.indexers.import_failed_for_good(id, error) {
+            Ok(true) => tracing::warn!(download = id, %error, "the import was given up; the download is marked failed"),
+            Ok(false) => {}
+            Err(problem) => tracing::error!(download = id, %problem, "a given-up import could not be marked failed"),
+        }
+    }
 }
 
 /// Fetches running series again and makes wanted what new episodes are owed.
@@ -1485,6 +1496,12 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     )?;
     if moved > 0 {
         tracing::info!(count = moved, "torrents waiting in the Usenet line moved to their own");
+    }
+    // A download whose import was given up on, or lost, is imported again: an older version left
+    // such a download "importing" for ever.
+    let stranded = ar_import::requeue_stranded_imports(&db, &jobs)?;
+    if !stranded.is_empty() {
+        tracing::info!(downloads = ?stranded, "downloads left waiting for their import are imported again");
     }
     let queue = tokio::spawn({
         let jobs = jobs.clone();

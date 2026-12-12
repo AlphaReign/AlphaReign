@@ -1433,3 +1433,46 @@ async fn an_item_already_unavailable_shows_that_its_grabs_are_paused() {
     assert!(detail.starts_with("Two downloads failed within an hour"), "{detail}");
     assert!(detail.contains("6 hours"), "{detail}");
 }
+
+#[tokio::test]
+async fn an_import_that_failed_for_good_fails_its_download_and_frees_its_episodes() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    let aired = |n| (1, n, None, "2016-03-01");
+    let episodes = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
+    let SearchOutcome::Grabbed { download_id: pack, .. } = w.indexers.search_item(episodes[0], 0).await.unwrap() else {
+        panic!("expected a grab")
+    };
+    // The pack arrived, and its import failed three times on a name too long for the disk.
+    w.db.write().execute("UPDATE download SET state = 'importing' WHERE id = ?1", [pack]).unwrap();
+    let error = "file error: File name too long (os error 36)";
+    assert!(w.indexers.import_failed_for_good(pack, error).unwrap());
+
+    let (state, reason): (String, String) =
+        w.db.read()
+            .unwrap()
+            .query_row("SELECT state, error FROM download WHERE id = ?1", [pack], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(reason, "The download could not be put in the library: file error: File name too long (os error 36)");
+    // No episode is left downloading on the failed pack.
+    let tied: i64 = w
+        .db
+        .read()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM item WHERE state = 'downloading' AND (pack_download_id = ?1
+               OR id IN (SELECT item_id FROM download WHERE id = ?1))
+               AND id NOT IN (SELECT item_id FROM download WHERE id != ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))",
+            [pack],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tied, 0);
+    // The release is kept off for a while only, not for good.
+    let blame: Option<i64> =
+        w.db.read().unwrap().query_row("SELECT until FROM blocklist LIMIT 1", [], |r| r.get(0)).unwrap_or(None);
+    assert!(blame.is_some(), "a failure of the moment has an end");
+    // A second call finds nothing importing and changes nothing.
+    assert!(!w.indexers.import_failed_for_good(pack, error).unwrap());
+}
