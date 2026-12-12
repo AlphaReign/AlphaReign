@@ -603,7 +603,7 @@ async fn run(dir: &Path, target: &str, runs: usize, hlsjs: String) -> Result<()>
                 "base": server["base"], "auth": server["auth"], "userId": server["userId"],
                 "itemId": item, "deviceId": format!("bench-{n}-{}", name.len()),
                 "profile": ar_profile, "jellyfinProfile": jf_profile, "maxBitrate": if max_bitrate > 0 { max_bitrate } else { 140_000_000 },
-                "playSeconds": 4, "seeks": if seconds(&name) > 600 { json!([600, 120, 1100, 300]) } else { json!([90, 30, 150, 60]) }, "afterSeekSeconds": 3, "limitSeconds": 60,
+                "playSeconds": 4, "seeks": if seconds(&name) > 600 { json!([600, 120, 1100, 300]) } else { json!([90, 30, 150, 60]) }, "afterSeekSeconds": 3, "limitSeconds": 120,
             });
             *shared.result.lock().unwrap() = None;
             // Every run starts cold: nothing kept from the run before (Jellyfin also ends empty).

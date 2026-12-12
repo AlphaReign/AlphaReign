@@ -73,7 +73,11 @@ async function run() {
     await fetch('/result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(res) });
   };
   // A run that hangs still reports how far it got.
-  setTimeout(() => { res.errors.push('watchdog at ' + res.stage); send(); }, c.limitSeconds * 1000);
+  setTimeout(async () => {
+    res.errors.push('watchdog at ' + res.stage);
+    try { if (session) await session.stop(); } catch (_) {}
+    send();
+  }, c.limitSeconds * 1000);
   res.stage = 'start';
   try {
     const t0 = now();
