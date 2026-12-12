@@ -1299,6 +1299,10 @@ impl Lifecycle {
              ON CONFLICT(user_id, item_id) DO NOTHING",
             params![user_id, item_id, played_at, media_server_id],
         )? > 0;
+        // A watched item has no "Continue from" any more: the resume point goes, unless it is newer
+        // than the viewing marked here (a media server reporting an old viewing while the person
+        // watches it again here).
+        self.clear_resume(user_id, item_id, Some(played_at))?;
         if first_time {
             self.record(
                 "watched",
@@ -1370,6 +1374,7 @@ impl Lifecycle {
                 params![user_id, item.id, now()],
             )? > 0;
             changed += usize::from(first_time);
+            self.clear_resume(user_id, item.id, None)?;
             // As when a media server says so: the requester's viewing starts the delete delay.
             let is_owner = self.owner_of(item.id)?.is_some_and(|(_, owner)| owner == user_id);
             if jit && is_owner && item.state == "on_disk" {
@@ -1402,12 +1407,23 @@ impl Lifecycle {
         Ok(changed)
     }
 
+    /// Forget where a person stopped in an item (all of it, or only a point older than `before`).
+    fn clear_resume(&self, user_id: i64, item_id: i64, before: Option<i64>) -> LifecycleResult<()> {
+        self.db.write().execute(
+            "DELETE FROM play_position WHERE user_id = ?1 AND item_id = ?2 AND (?3 IS NULL OR updated_at <= ?3)",
+            params![user_id, item_id, before],
+        )?;
+        Ok(())
+    }
+
     /// A media server no longer shows the item as played for this user.
     pub fn record_unwatched(&self, user_id: i64, item_id: i64) -> LifecycleResult<()> {
         let removed = self
             .db
             .write()
             .execute("DELETE FROM watch_state WHERE user_id = ?1 AND item_id = ?2", params![user_id, item_id])?;
+        // Not watched means from the start: no resume point either.
+        self.clear_resume(user_id, item_id, None)?;
         let is_owner = self.owner_of(item_id)?.is_some_and(|(_, owner)| owner == user_id);
         if removed > 0 && is_owner && self.item_state(item_id)? == ItemState::Watched {
             self.transition(item_id, ItemState::OnDisk, None)?;

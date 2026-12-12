@@ -22,7 +22,8 @@ export function WatchedButton({ itemId, watched, label }: { itemId: number; watc
   const toggle = useMutation({
     mutationFn: () => (watched ? api.markUnwatched(itemId) : api.markWatched(itemId)),
     onSuccess: () => {
-      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['title-play'], ['watch-home']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['title-play'], ['watch-home'], ['play-position'], ['watched']])
+        void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })
@@ -289,7 +290,7 @@ export function Episodes({ titleId, titleName, items, isAdmin }: { titleId: numb
     onSuccess: (data, { itemIds, on }) => {
       queryClient.setQueryData(['watched', titleId], { itemIds: data.itemIds })
       if (itemIds.length > 1) toast.success(on ? `Marked ${data.changed} as watched` : `Took the mark off ${data.changed}`)
-      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['requests'], ['title-play'], ['watch-home']])
+      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['requests'], ['title-play'], ['watch-home'], ['play-position']])
         void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),

@@ -1114,3 +1114,48 @@ fn an_episode_left_downloading_with_nothing_on_its_way_is_searched_for_again() {
         .unwrap();
     assert_eq!(searched, 1);
 }
+
+#[test]
+fn marking_watched_or_not_clears_the_resume_point() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.catalog.create_library("Series", "series", "keep", 1).unwrap().id;
+    let (title, aired) = w.series("Severance", library, 4, "Returning Series");
+    let stop = |item: i64, at: i64| {
+        w.db.write()
+            .execute(
+                "INSERT OR REPLACE INTO play_position (user_id, item_id, position, duration, updated_at) VALUES (?1, ?2, 300, 3000, ?3)",
+                params![ana, item, at],
+            )
+            .unwrap();
+    };
+    let resume = |item: i64| -> bool {
+        w.db.read()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM play_position WHERE user_id = ?1 AND item_id = ?2",
+                params![ana, item],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0
+    };
+    let now = ar_db::now();
+    // A season marked at once: none of its episodes keeps a resume point.
+    stop(aired[0], now);
+    stop(aired[1], now);
+    w.lifecycle.mark_watched_many(ana, title, &aired[..2], true).unwrap();
+    assert!(!resume(aired[0]) && !resume(aired[1]));
+    // Marked not watched: from the start again.
+    stop(aired[0], now);
+    w.lifecycle.mark_watched_many(ana, title, &aired[..1], false).unwrap();
+    assert!(!resume(aired[0]));
+    // One item marked by hand (played now).
+    stop(aired[2], now);
+    w.lifecycle.record_watched(ana, aired[2], now + 1, None).unwrap();
+    assert!(!resume(aired[2]));
+    // A media server reporting an older viewing leaves a newer resume point alone.
+    stop(aired[3], now);
+    w.lifecycle.record_watched(ana, aired[3], now - 86_400, None).unwrap();
+    assert!(resume(aired[3]));
+}
