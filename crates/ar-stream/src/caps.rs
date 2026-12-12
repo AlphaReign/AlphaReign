@@ -212,7 +212,16 @@ async fn throughput(ffmpeg: &Path, hardware: Option<&str>) -> Option<f64> {
     let timed = |frames: u32| {
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
         args.extend(before.iter().map(|s| s.to_string()));
-        args.extend(["-f".into(), "lavfi".into(), "-i".into(), "testsrc2=size=1920x1080:rate=30".into()]);
+        // For a hardware encoder six frames are drawn once and looped from memory: drawing every
+        // frame on a small processor (a Celeron) was slower than its encoder, and a real conversion
+        // on that path decodes and scales on the GPU too. The processor test keeps the drawn
+        // source its budget was measured with.
+        let source = if hardware.is_some() {
+            "testsrc2=size=1920x1080:rate=30:duration=0.2,format=nv12,loop=loop=-1:size=6:start=0"
+        } else {
+            "testsrc2=size=1920x1080:rate=30"
+        };
+        args.extend(["-f".into(), "lavfi".into(), "-i".into(), source.into()]);
         args.extend(["-frames:v".into(), frames.to_string()]);
         args.extend(after.iter().map(|s| s.to_string()));
         args.extend([

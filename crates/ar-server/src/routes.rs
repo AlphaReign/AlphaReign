@@ -638,6 +638,18 @@ async fn update_setting(
     };
     state.settings.set(&key, value)?;
     tracing::info!(setting = %key, by = %admin.username, "setting changed");
+    // Watching switched on: test ffmpeg now, in the background, not in front of the first viewer.
+    if (key == "streaming.enabled" && state.settings.get_bool("streaming.enabled"))
+        || key == "streaming.hardware"
+        || key == "streaming.ffmpeg_path"
+    {
+        let streaming = state.streaming.clone();
+        tokio::spawn(async move {
+            if streaming.enabled() {
+                streaming.detect_capabilities().await;
+            }
+        });
+    }
     state.publish("settings", json!({"key": key}));
     Ok(Json(json!({"settings": state.settings.list()})))
 }
