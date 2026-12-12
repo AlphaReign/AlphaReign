@@ -428,3 +428,29 @@ conversion costs 4.8 against a budget of 2, and admission went straight to 720p.
 steps down one size at a time (1440, 1080, 720) and takes the first that fits: on this Mac, with
 the budget set to 2, the 4K HDR test file now gets 1080p (before: 720p); with room it still gets
 2160p. Whether a budget of 2 is right for the J4125 is still to be measured there.
+
+## 15. Quick Sync on the reference NAS (Celeron J4125, 2026-12-12)
+
+Run by iris in the container, nobody watching, jellyfin-ffmpeg 8.1.3, everything to null:
+
+| Test | Frames a second | Speed |
+|---|---|---|
+| Encoder test as in pre.4 (1080p frames drawn on the processor), 600 frames | 130 | |
+| Encoder test as on main (six frames looped), 600 frames | 138 | |
+| Real 1080p HEVC 10-bit to H.264, all on the GPU, 60 s | 127 | 5.3x |
+| Real 4K HDR10 to 1080p SDR with tone mapping, all on the GPU, 60 s | 55 | 2.3x |
+
+What follows from it:
+
+- The test is not far from the real path (127 against 138, 0.92). The budget swung between 2 and 3
+  because the start-up test was short (180 frames, 1.4 s, with a start-up of about a second taken
+  off) and ran beside downloads and imports; the line between 2 and 3 was at 144 frames a second.
+- Old rule: frames a second / 24 / 2, half kept for decoding: 2 (or 3). On an Intel GPU decoding is
+  on the GPU and already in the real figure, so the rule there is now: test × 0.92 / (24 × 1.2), a
+  fifth to spare so a stream keeps ahead of its viewer: 138 → **4**. Other machines keep the old rule.
+- The test now runs 600 frames twice on a hardware encoder, and the best of the last five tests with
+  the same ffmpeg and hardware is used (`streaming-throughput.json` in the data folder): a busy start
+  only slows a test down, so it no longer lowers the budget.
+- Cost on an Intel GPU: 1 for each 1080p made, 0.3 for each 1080p of source past the first, 0.1 for
+  each 1080p tone mapped: 4K HDR to 1080p = 2.3 (127 / 55 measured), to 1440p 3.08, to 2160p 5.3,
+  to 720p 1.74; 1080p to 1080p 1.0. Elsewhere the Docker-measured cost stays (4K HDR to 1080p 1.8).

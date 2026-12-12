@@ -240,8 +240,17 @@ async fn throughput(ffmpeg: &Path, hardware: Option<&str>) -> Option<f64> {
             Some(started.elapsed().as_secs_f64())
         }
     };
+    // A hardware encoder: 600 frames, twice, the faster kept. 180 frames took 1.4 s on a Celeron
+    // with Quick Sync, so the start-up subtracted and anything else running moved the result by a
+    // quarter (budget 2 or 3 from one start to the next). The processor test keeps its 180 frames,
+    // which the software budget was measured with.
+    let (frames, runs) = if hardware.is_some() { (600, 2) } else { (180, 1) };
     let start_up = timed(1).await?;
-    let full = timed(181).await?;
-    let work = (full - start_up).max(0.01);
-    Some(180.0 / work)
+    let mut best: Option<f64> = None;
+    for _ in 0..runs {
+        let Some(full) = timed(frames + 1).await else { continue };
+        let fps = f64::from(frames) / (full - start_up).max(0.01);
+        best = Some(best.map_or(fps, |b| b.max(fps)));
+    }
+    best
 }

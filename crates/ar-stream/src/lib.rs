@@ -273,7 +273,8 @@ impl Streaming {
 
     async fn run_test(&self) -> Capabilities {
         let wanted = self.inner.settings.get_text("streaming.hardware");
-        let caps = caps::detect(&self.ffmpeg(), &self.ffprobe(), wanted.trim()).await;
+        let mut caps = caps::detect(&self.ffmpeg(), &self.ffprobe(), wanted.trim()).await;
+        caps.fps_1080 = self.remember_throughput(&caps);
         if let Some(version) = &caps.ffmpeg {
             let working: Vec<&str> = caps.encoders.iter().filter(|e| e.works).map(|e| e.encoder.as_str()).collect();
             tracing::info!(ffmpeg = %version, hardware = caps.hardware.as_deref().unwrap_or("none"), encoders = %working.join(", "), "streaming: ffmpeg tested");
@@ -286,6 +287,30 @@ impl Streaming {
         self.inner.load.budget.store(self.measured_budget().max(1) * 100, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(budget, "streaming: 1080p conversions this machine keeps up with");
         caps
+    }
+
+    /// The encoder test's frames a second, kept over the last five tests with the same ffmpeg and
+    /// hardware (in the data folder), and the best of them used: whatever else the machine does
+    /// at a start only slows a test down, so one busy start no longer lowers the budget.
+    fn remember_throughput(&self, caps: &Capabilities) -> Option<f64> {
+        let file = self.inner.data_dir.join("streaming-throughput.json");
+        let key = format!("{}|{}", caps.ffmpeg.as_deref().unwrap_or(""), caps.hardware.as_deref().unwrap_or("none"));
+        let saved: serde_json::Value =
+            std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut runs: Vec<f64> = if saved["key"] == key.as_str() {
+            saved["fps"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(fps) = caps.fps_1080 {
+            runs.push(fps);
+        }
+        let keep = runs.len().saturating_sub(5);
+        runs.drain(..keep);
+        let _ = std::fs::write(&file, serde_json::json!({"key": key, "fps": runs}).to_string());
+        let best = runs.iter().copied().fold(None, |b: Option<f64>, f| Some(b.map_or(f, |b| b.max(f))));
+        tracing::info!(now = caps.fps_1080, best, tests = runs.len(), "streaming: encoder frames a second at 1080p");
+        best
     }
 
     pub fn capabilities(&self) -> Option<Capabilities> {
@@ -434,7 +459,7 @@ impl Streaming {
             let budget = self.budget() as f64;
             let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
             let used = self.units_in_use() + *reserved;
-            let fits = |d: &Decision| used + cost(&facts, d) <= budget + 0.01;
+            let fits = |d: &Decision| used + self.cost(&facts, d) <= budget + 0.01;
             if !fits(&decision) {
                 let auto = choice.max_height.is_none();
                 // One size down at a time, the first that fits: a 4K film on a small server becomes
@@ -459,7 +484,7 @@ impl Streaming {
                     return Err(Error::Busy);
                 }
             }
-            let units = cost(&facts, &decision);
+            let units = self.cost(&facts, &decision);
             *reserved += units;
             _reservation = Some(Reservation { reserved: self.inner.reserved.clone(), units });
         }
@@ -509,7 +534,7 @@ impl Streaming {
                 },
                 max_runs: 3,
                 load: self.inner.load.clone(),
-                cost: if encode { (cost(&facts, &decision) * 100.0) as usize } else { 0 },
+                cost: if encode { (self.cost(&facts, &decision) * 100.0) as usize } else { 0 },
             }
         };
 
@@ -649,7 +674,7 @@ impl Streaming {
             last_seen: Mutex::new(Instant::now()),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
-            cost: cost(&facts, &decision),
+            cost: self.cost(&facts, &decision),
         });
         if let Some(hw) = &hardware_used {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
@@ -977,14 +1002,31 @@ fn folder_size(path: &Path) -> u64 {
 /// Docker on 12 cores (docs/streaming/measurements.md): the encoder is most of the work, and
 /// 6 conversions of a 4K HDR file to 1080p (7 is the edge) cost about what 9 of a 1080p HDR file do.
 pub fn cost(facts: &MediaFacts, decision: &Decision) -> f64 {
+    cost_on(facts, decision, false)
+}
+
+/// The same on an Intel GPU (Quick Sync, VA-API), where decoding a large source and tone mapping
+/// run on the same engine as the encoder and weigh more. Measured on a Celeron J4125 (section 15):
+/// 1080p HEVC to H.264 127 frames a second, 4K HDR10 to 1080p SDR with tone mapping 55, so a 4K
+/// HDR conversion costs 127 / 55 = 2.3: 1 for the picture made, 0.3 for each 1080p of source past
+/// the first, 0.1 for each 1080p of source tone mapped.
+pub fn cost_on(facts: &MediaFacts, decision: &Decision, intel_gpu: bool) -> f64 {
     if decision.method != Method::Transcode {
         return 0.0;
     }
     let pixels = |h: u32| (h as f64 / 1080.0).powi(2);
     let out = decision.video.as_ref().and_then(|v| v.height).unwrap_or(1080);
     let source = facts.video().and_then(|v| v.height).unwrap_or(1080);
+    let tone_map = decision.video.as_ref().is_some_and(|v| v.tone_map);
+    if intel_gpu {
+        let mut units = pixels(out).max(0.3) + 0.3 * (pixels(source) - 1.0).max(0.0);
+        if tone_map {
+            units += 0.1 * pixels(source);
+        }
+        return units;
+    }
     let mut units = pixels(out).max(0.3) + 0.1 * pixels(source);
-    if decision.video.as_ref().is_some_and(|v| v.tone_map) {
+    if tone_map {
         units += 0.1 * pixels(source);
     }
     units
@@ -1001,10 +1043,27 @@ impl Streaming {
         self.measured_budget()
     }
 
+    /// Whether conversions run on an Intel GPU (Quick Sync or VA-API): decoding, scaling, tone
+    /// mapping and encoding all on the GPU.
+    fn intel_gpu(&self) -> bool {
+        self.capabilities().and_then(|c| c.hardware).is_some_and(|h| h == "qsv" || h == "vaapi")
+    }
+
+    /// What a session costs here (see `cost` and `cost_on`).
+    fn cost(&self, facts: &MediaFacts, decision: &Decision) -> f64 {
+        cost_on(facts, decision, self.intel_gpu())
+    }
+
     /// 1080p conversions this machine keeps up with, from the encoder test.
+    ///
+    /// On an Intel GPU, from what the real path does: a real 1080p HEVC conversion ran at 0.92 of
+    /// the test's frames a second on a J4125 (127 against 138), and each conversion needs 24
+    /// frames a second with a fifth to spare, so it keeps ahead of the viewer. Elsewhere, 24 frames
+    /// a second each with half of the machine kept for decoding and the rest (measured in Docker).
     pub fn measured_budget(&self) -> usize {
         let fps = self.capabilities().and_then(|c| c.fps_1080).unwrap_or(48.0);
-        ((fps / 24.0 / 2.0).floor() as usize).max(1)
+        let budget = if self.intel_gpu() { fps * 0.92 / (24.0 * 1.2) } else { fps / 24.0 / 2.0 };
+        (budget.floor() as usize).max(1)
     }
 
     /// The conversion work of the sessions now playing, in 1080p conversions.
@@ -1059,5 +1118,44 @@ impl Streaming {
             .optional()
             .map_err(ar_db::DbError::from)?;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use crate::facts::Stream;
+    use crate::plan::{Choice, devices};
+
+    fn film(height: u32, hdr: bool) -> MediaFacts {
+        let v = Stream {
+            kind: "video".into(),
+            codec: "hevc".into(),
+            height: Some(height),
+            width: Some(height * 16 / 9),
+            bit_depth: Some(10),
+            hdr: hdr.then(|| "hdr10".to_string()),
+            ..Default::default()
+        };
+        MediaFacts { container: "matroska,webm".into(), duration: 60.0, streams: vec![v], ..Default::default() }
+    }
+
+    /// The costs on an Intel GPU, against what a J4125 measured (section 15).
+    #[test]
+    fn intel_gpu_costs() {
+        let mut browser = devices::browser();
+        browser.display_height = Some(2160);
+        let at = |facts: &MediaFacts, height: Option<u32>| {
+            let d = plan::decide(facts, &browser, &Choice { max_height: height, ..Default::default() });
+            (d.video.as_ref().and_then(|v| v.height), (cost_on(facts, &d, true) * 100.0).round() / 100.0)
+        };
+        let hdr4k = film(2160, true);
+        assert_eq!(at(&hdr4k, None), (Some(2160), 5.3));
+        assert_eq!(at(&hdr4k, Some(1440)), (Some(1440), 3.08));
+        // 127 / 55 frames a second, measured.
+        assert_eq!(at(&hdr4k, Some(1080)), (Some(1080), 2.3));
+        assert_eq!(at(&hdr4k, Some(720)), (Some(720), 1.74));
+        // The unit: 1080p HEVC to 1080p H.264.
+        assert_eq!(at(&film(1080, false), None), (Some(1080), 1.0));
     }
 }
