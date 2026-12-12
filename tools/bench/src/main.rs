@@ -811,6 +811,7 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
     ar_profile["maxBitrate"] = json!(limit);
     jf_profile["MaxStreamingBitrate"] = json!(limit);
     let started = std::time::Instant::now();
+    let mut got = json!({});
     let (master, stop): (String, Box<dyn Fn() -> reqwest::RequestBuilder + Send>) = if target.starts_with("alphareign")
     {
         let r: Value = client
@@ -822,6 +823,7 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
             .json()
             .await?;
         let hls = r["urls"]["hls"].as_str().with_context(|| format!("no stream: {r}"))?.to_string();
+        got = json!({"method": r["method"], "height": r["video"]["height"], "reasons": r["reasons"]});
         let id = r["sessionId"].as_str().unwrap_or_default().to_string();
         let (c, b, a) = (client.clone(), base.clone(), auth.clone());
         (
@@ -846,6 +848,7 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
             .json()
             .await?;
         let url = r["MediaSources"][0]["TranscodingUrl"].as_str().context("no transcoding url")?.to_string();
+        got = json!({"reasons": url.split("TranscodeReasons=").nth(1).and_then(|s| s.split('&').next())});
         let session = r["PlaySessionId"].as_str().unwrap_or_default().to_string();
         let (c, b) = (client.clone(), base.clone());
         (
@@ -856,22 +859,34 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
             }),
         )
     };
+    // Whatever happens while playing, the session is ended: a viewer that fails must not hold
+    // the server's room.
+    let outcome = play(&client, &master, seconds, started).await;
+    let _ = stop().send().await;
+    let mut result = outcome?;
+    result["viewer"] = json!(n);
+    result["got"] = got;
+    Ok(result)
+}
+
+/// Fetch a stream as a player does, from its master playlist.
+async fn play(client: &reqwest::Client, master: &str, seconds: f64, started: std::time::Instant) -> Result<Value> {
     // The master playlist: the video playlist, and an audio playlist when sound is separate.
-    let text = client.get(&master).send().await?.text().await?;
+    let text = client.get(master).send().await?.text().await?;
     let video_url = text
         .lines()
         .find(|l| !l.starts_with('#') && !l.trim().is_empty())
-        .map(|l| join_url(&master, l.trim()))
+        .map(|l| join_url(master, l.trim()))
         .context("no variant")?;
     let audio_url = text
         .lines()
         .find(|l| l.starts_with("#EXT-X-MEDIA:TYPE=AUDIO") && l.contains("DEFAULT=YES"))
         .and_then(|l| l.split("URI=\"").nth(1))
         .and_then(|u| u.split('"').next())
-        .map(|u| join_url(&master, u));
-    let (video_init, video) = media_playlist(&client, &video_url).await?;
+        .map(|u| join_url(master, u));
+    let (video_init, video) = media_playlist(client, &video_url).await?;
     let audio = match &audio_url {
-        Some(u) => Some(media_playlist(&client, u).await?),
+        Some(u) => Some(media_playlist(client, u).await?),
         None => None,
     };
     let get = |url: String| {
@@ -922,8 +937,7 @@ async fn viewer(server: &Value, target: &str, item: &Value, n: usize, seconds: f
         }
         due += length;
     }
-    let _ = stop().send().await;
-    Ok(json!({"viewer": n, "firstMs": first_ms, "stalls": stalls, "stallMs": stall.as_millis() as u64, "played": due}))
+    Ok(json!({"firstMs": first_ms, "stalls": stalls, "stallMs": stall.as_millis() as u64, "played": due}))
 }
 
 /// `viewers` people start the same file at once and watch `seconds` of it.
@@ -943,6 +957,37 @@ async fn load(dir: &Path, target: &str, file: &str, viewers: usize, seconds: f64
         let (server, target, item) = (server.clone(), target.to_string(), item.clone());
         tasks.push(tokio::spawn(async move { viewer(&server, &target, &item, n, seconds).await }));
     }
+    // Half way through, what the server says about each stream (AlphaReign only): how far ahead of
+    // its viewer it is ready, how far it raced, how many runs work.
+    let sample = {
+        let (server, target) = (server.clone(), target.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs_f64(seconds / 2.0)).await;
+            if !target.starts_with("alphareign") {
+                return Value::Null;
+            }
+            let url = format!("{}/api/v1/play/sessions", server["base"].as_str().unwrap_or_default());
+            let r = reqwest::Client::new()
+                .get(url)
+                .header("X-Api-Key", server["auth"].as_str().unwrap_or_default())
+                .send()
+                .await;
+            match r {
+                Ok(r) => r
+                    .json::<Value>()
+                    .await
+                    .map(|v| {
+                        json!(
+                            v["sessions"]
+                                .as_array()
+                                .map(|s| s.iter().map(|x| x["counters"].clone()).collect::<Vec<_>>())
+                        )
+                    })
+                    .unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            }
+        })
+    };
     let mut results = Vec::new();
     for t in tasks {
         results.push(match t.await? {
@@ -952,7 +997,8 @@ async fn load(dir: &Path, target: &str, file: &str, viewers: usize, seconds: f64
     }
     let stalled = results.iter().filter(|r| r["stalls"].as_u64().unwrap_or(0) > 0 || r.get("error").is_some()).count();
     let stall_ms: u64 = results.iter().filter_map(|r| r["stallMs"].as_u64()).sum();
-    let line = json!({"target": target, "file": name, "viewers": viewers, "stalledViewers": stalled, "stallMs": stall_ms, "results": results});
+    let sample = sample.await.unwrap_or(Value::Null);
+    let line = json!({"target": target, "file": name, "viewers": viewers, "stalledViewers": stalled, "stallMs": stall_ms, "results": results, "sample": sample});
     println!("{line}");
     use std::io::Write;
     let mut out = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("load.jsonl"))?;
