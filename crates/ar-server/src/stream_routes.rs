@@ -1,0 +1,493 @@
+//! Watching in AlphaReign: `/api/v1/play/...` to start, report on and end a session, and
+//! `/stream/{token}/...` for the playlists, segments and the file itself. The contract is in
+//! docs/streaming/api.md.
+//!
+//! The media routes sit outside the compression layer (video does not compress, and a gzip
+//! stream breaks byte ranges) and outside the slow-request log (a segment request may wait for
+//! ffmpeg on purpose).
+
+use ar_db::rusqlite::OptionalExtension;
+use axum::body::Body;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::AppState;
+use crate::auth::{Admin, User};
+use crate::error::{ApiError, ApiResult};
+use crate::login_guard::ClientIp;
+
+impl From<ar_stream::Error> for ApiError {
+    fn from(e: ar_stream::Error) -> Self {
+        use ar_stream::Error as E;
+        match e {
+            E::Db(inner) => inner.into(),
+            E::NotFound => Self::not_found("That item has no file to play."),
+            E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
+            E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
+            E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
+            E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
+            E::Tool(why) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg_missing", why),
+            other => {
+                tracing::warn!(error = %other, "a stream failed");
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "stream_failed", other.to_string())
+            }
+        }
+    }
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/play/sessions", post(start).get(list))
+        .route("/play/sessions/{id}", axum::routing::delete(end))
+        .route("/play/sessions/{id}/progress", post(progress))
+        .route("/play/positions/{item_id}", get(position).put(set_position))
+        .route("/play/continue", get(continue_watching))
+        .route("/play/next-up", get(next_up))
+        .route("/play/capabilities", get(capabilities).post(test_again))
+        .route("/play/files/{id}/facts", get(file_facts).post(read_file_facts))
+}
+
+/// The media routes, to be merged outside the compression layer.
+pub fn media() -> Router<AppState> {
+    Router::new()
+        .route("/stream/{token}/file", get(file))
+        .route("/stream/{token}/master.m3u8", get(master))
+        .route("/stream/{token}/v/index.m3u8", get(video_playlist))
+        .route("/stream/{token}/v/init.mp4", get(video_init))
+        .route("/stream/{token}/v/{segment}", get(video_segment))
+        .route("/stream/{token}/a/{track}/index.m3u8", get(audio_playlist))
+        .route("/stream/{token}/a/{track}/init.mp4", get(audio_init))
+        .route("/stream/{token}/a/{track}/{segment}", get(audio_segment))
+        .route("/stream/{token}/s/{track}/index.m3u8", get(subtitle_playlist))
+        .route("/stream/{token}/s/{file}", get(subtitle_file))
+}
+
+async fn start(
+    State(state): State<AppState>,
+    user: User,
+    ClientIp(peer): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<ar_stream::StartRequest>,
+) -> ApiResult<Json<Value>> {
+    if !crate::access::may_see_item(&state.db, &user, body.item_id)? {
+        return Err(ApiError::not_found("That item has no file to play."));
+    }
+    let remote = crate::access::is_remote(peer, &headers);
+    let limit = crate::access::stream_limit(&state.db, &state.settings, &user, remote)?;
+    let started = state.streaming.start(user.id, body, limit).await?;
+    state.publish("playback", json!({"sessionId": started.session_id, "state": "started"}));
+    Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
+}
+
+/// A title's name, season, episode, episode name and id, for Now playing.
+type Watched = (String, Option<i64>, Option<i64>, Option<String>, i64);
+
+async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let all = state.streaming.sessions();
+    let mine: Vec<_> = all.into_iter().filter(|s| user.is_admin() || s.user_id == user.id).collect();
+    let db = state.db.read()?;
+    let mut sessions = Vec::with_capacity(mine.len());
+    for s in mine {
+        let mut v = serde_json::to_value(&s).unwrap_or(Value::Null);
+        // Who is watching and what, in words, for Now playing.
+        let who: Option<String> = db
+            .query_row("SELECT COALESCE(display_name, username) FROM user WHERE id = ?1", [s.user_id], |r| r.get(0))
+            .optional()?;
+        let what: Option<Watched> = db
+            .query_row(
+                "SELECT t.name, i.season_number, i.episode_number, i.name, t.id
+                   FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                [s.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Value::Object(map) = &mut v {
+            map.insert("userName".into(), json!(who));
+            if let Some((title, season, episode, name, title_id)) = what {
+                map.insert("title".into(), json!(title));
+                map.insert("titleId".into(), json!(title_id));
+                map.insert("season".into(), json!(season));
+                map.insert("episode".into(), json!(episode));
+                map.insert("episodeName".into(), json!(name));
+            }
+        }
+        sessions.push(v);
+    }
+    let mut body = json!({"sessions": sessions});
+    if user.is_admin() {
+        let (budget, in_use, working) = state.streaming.load();
+        body["load"] =
+            json!({"budget": budget, "inUse": in_use, "working": working, "admitting": state.streaming.budget()});
+    }
+    Ok(Json(body))
+}
+
+fn owned(state: &AppState, user: &User, id: &str) -> ApiResult<std::sync::Arc<ar_stream::session::Session>> {
+    let session = state.streaming.by_id(id).ok_or_else(|| ApiError::not_found("That session has ended."))?;
+    if session.user_id != user.id && !user.is_admin() {
+        return Err(ApiError::not_found("That session has ended."));
+    }
+    Ok(session)
+}
+
+async fn end(State(state): State<AppState>, user: User, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    owned(&state, &user, &id)?;
+    state.streaming.end(&id);
+    state.publish("playback", json!({"sessionId": id, "state": "ended"}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    position: f64,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    stalls: Option<u32>,
+    #[serde(default)]
+    stall_ms: Option<u64>,
+}
+
+async fn progress(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Json(body): Json<Progress>,
+) -> ApiResult<Json<Value>> {
+    let session = owned(&state, &user, &id)?;
+    if !body.position.is_finite() || body.position < 0.0 {
+        return Err(ApiError::bad_request("The position must be a number of seconds."));
+    }
+    let watched = state.streaming.progress(&session, body.position)?;
+    if watched {
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        if let Err(e) = state.lifecycle.record_watched(session.user_id, session.item_id, now, None) {
+            tracing::warn!(error = %e, item = session.item_id, "could not mark an item watched after playing it");
+        }
+        state.publish("titles", json!({}));
+    }
+    if body.stalls.unwrap_or(0) > 0 {
+        tracing::debug!(session = %id, stalls = body.stalls, stall_ms = body.stall_ms, state = ?body.state, "playback stalled");
+    }
+    Ok(Json(json!({"watched": watched})))
+}
+
+async fn position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"position": state.streaming.position(user.id, item_id)?})))
+}
+
+#[derive(Deserialize)]
+struct SetPosition {
+    position: f64,
+    duration: Option<f64>,
+}
+
+async fn set_position(
+    State(state): State<AppState>,
+    user: User,
+    Path(item_id): Path<i64>,
+    Json(body): Json<SetPosition>,
+) -> ApiResult<StatusCode> {
+    if !body.position.is_finite() || body.position < 0.0 {
+        return Err(ApiError::bad_request("The position must be a number of seconds."));
+    }
+    state.streaming.save_position(user.id, item_id, body.position, body.duration)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let positions = state.streaming.in_progress(user.id, 30)?;
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let conn = state.db.read()?;
+    let mut items = Vec::new();
+    for p in positions {
+        // With the title, for the row of posters; items the user may no longer see are left out.
+        let row = conn.query_row(
+            "SELECT t.id, t.name, t.poster_path, t.backdrop_path, t.library_id, i.name, i.season_number, i.episode_number
+               FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+            [p.item_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        );
+        let Ok((title_id, name, poster, backdrop, library, item_name, season, episode)) = row else { continue };
+        if let (Some(allowed), Some(library)) = (&allowed, library)
+            && !allowed.contains(&library)
+        {
+            continue;
+        }
+        items.push(json!({
+            "itemId": p.item_id, "position": p.position, "duration": p.duration, "updatedAt": p.updated_at,
+            "titleId": title_id, "titleName": name, "posterPath": poster, "backdropPath": backdrop,
+            "itemName": item_name, "seasonNumber": season, "episodeNumber": episode,
+        }));
+    }
+    Ok(Json(json!({"items": items})))
+}
+
+async fn capabilities(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
+    Json(json!({"capabilities": state.streaming.capabilities(), "ffmpeg": state.streaming.ffmpeg()}))
+}
+
+async fn test_again(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
+    Json(json!({"capabilities": state.streaming.detect_capabilities().await}))
+}
+
+async fn file_facts(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let stored =
+        ar_stream::facts::load(&state.db, id)?.ok_or_else(|| ApiError::not_found("That file was not read yet."))?;
+    Ok(Json(json!({
+        "facts": stored.facts,
+        "keyframes": stored.keyframes.len(),
+        "keyframesFrom": stored.keyframes_from,
+        "error": stored.error,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ReadFacts {
+    #[serde(default)]
+    packets: bool,
+}
+
+async fn read_file_facts(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(q): Query<ReadFacts>,
+) -> ApiResult<Json<Value>> {
+    let stored = state.streaming.read_facts(id, q.packets).await?;
+    Ok(Json(
+        json!({"keyframes": stored.keyframes.len(), "keyframesFrom": stored.keyframes_from, "error": stored.error}),
+    ))
+}
+
+// ----- media ---------------------------------------------------------------------------------
+
+fn session(state: &AppState, token: &str) -> Result<std::sync::Arc<ar_stream::session::Session>, StatusCode> {
+    state.streaming.by_token(token).ok_or(StatusCode::NOT_FOUND)
+}
+
+fn playlist(text: String) -> Response {
+    ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl"), (header::CACHE_CONTROL, "no-cache")], text)
+        .into_response()
+}
+
+async fn send_file(path: std::path::PathBuf, kind: &'static str) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "private, max-age=3600")], Body::from(bytes))
+                .into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn failed(e: ar_stream::Error) -> Response {
+    ApiError::from(e).into_response()
+}
+
+/// The original file, with byte ranges, for direct play.
+async fn file(State(state): State<AppState>, Path(token): Path<String>, request: Request) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    match tower_http::services::ServeFile::new(&s.path).oneshot(request).await {
+        Ok(response) => {
+            let mut response = response.map(Body::new);
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            response
+        }
+        Err(e) => match e {},
+    }
+}
+
+async fn master(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    if s.master.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    playlist(s.master.clone())
+}
+
+async fn video_playlist(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    match session(&state, &token) {
+        Ok(s) if s.video.is_some() => playlist(ar_stream::plan::media_playlist(&s.grid)),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+async fn audio_playlist(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    match session(&state, &token) {
+        Ok(s) if s.rendition_for(false, track).is_some() => playlist(ar_stream::plan::media_playlist(&s.grid)),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+async fn init_of(state: &AppState, token: &str, video: bool, track: u32) -> Response {
+    let s = match session(state, token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
+    match r.init(s.first_segment()).await {
+        Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }).await,
+        Err(e) => failed(e),
+    }
+}
+
+async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name: &str) -> Response {
+    let s = match session(state, token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let Some(n) = name.strip_suffix(".m4s").and_then(|n| n.parse::<usize>().ok()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
+    match r.segment(n).await {
+        Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }).await,
+        Err(e) => failed(e),
+    }
+}
+
+async fn video_init(State(state): State<AppState>, Path(token): Path<String>) -> Response {
+    init_of(&state, &token, true, 0).await
+}
+
+async fn video_segment(State(state): State<AppState>, Path((token, name)): Path<(String, String)>) -> Response {
+    segment_of(&state, &token, true, 0, &name).await
+}
+
+async fn audio_init(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    init_of(&state, &token, false, track).await
+}
+
+async fn audio_segment(
+    State(state): State<AppState>,
+    Path((token, track, name)): Path<(String, u32, String)>,
+) -> Response {
+    segment_of(&state, &token, false, track, &name).await
+}
+
+/// A WebVTT rendition for HLS players: the whole subtitle as one segment.
+async fn subtitle_playlist(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
+    match session(&state, &token) {
+        Ok(s) => playlist(ar_stream::plan::subtitle_playlist(s.duration, &format!("../{track}.hls.vtt"))),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// A subtitle as a file: `3.vtt` (WebVTT), `3.hls.vtt` (WebVTT timed for the stream), `3.ass`,
+/// `3.sup` (PGS pictures).
+async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<(String, String)>) -> Response {
+    use ar_stream::command::SubtitleFormat;
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let (stem, format, kind, for_hls) = if let Some(stem) = file.strip_suffix(".hls.vtt") {
+        (stem, SubtitleFormat::WebVtt, "text/vtt", true)
+    } else if let Some(stem) = file.strip_suffix(".vtt") {
+        (stem, SubtitleFormat::WebVtt, "text/vtt", false)
+    } else if let Some(stem) = file.strip_suffix(".ass") {
+        (stem, SubtitleFormat::Ass, "text/x-ssa", false)
+    } else if let Some(stem) = file.strip_suffix(".sup") {
+        (stem, SubtitleFormat::Sup, "application/octet-stream", false)
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(index) = stem.parse::<u32>() else { return StatusCode::NOT_FOUND.into_response() };
+    if !s.decision_has_subtitle(index) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.streaming.subtitle(&s, index, format, for_hls).await {
+        Ok(path) => send_file(path, kind).await,
+        Err(e) => failed(e),
+    }
+}
+
+/// For the home page: for each series the person watched lately, the next episode with a file
+/// that they have not watched and are not in the middle of.
+async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
+    let finished: Vec<(i64, i64)> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.title_id, i.id FROM (
+                 SELECT item_id, played_at AS at FROM watch_state WHERE user_id = ?1
+                 UNION ALL
+                 SELECT item_id, updated_at AS at FROM play_position
+                  WHERE user_id = ?1 AND duration > 0 AND position >= duration * 0.9
+             ) w JOIN item i ON i.id = w.item_id
+             WHERE i.kind = 'episode'
+             ORDER BY w.at DESC LIMIT 300",
+        )?;
+        stmt.query_map([user.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for (title_id, item_id) in finished {
+        if !seen.insert(title_id) || items.len() >= 20 {
+            continue;
+        }
+        let Some(next) = state.streaming.next_item(item_id)? else { continue };
+        let conn = state.db.read()?;
+        let watched: bool = conn
+            .query_row("SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2", [user.id, next.item_id], |_| {
+                Ok(())
+            })
+            .is_ok();
+        let started: bool = conn
+            .query_row(
+                "SELECT 1 FROM play_position WHERE user_id = ?1 AND item_id = ?2 AND position >= 1",
+                [user.id, next.item_id],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if watched || started {
+            continue;
+        }
+        let Ok((name, poster, library)) =
+            conn.query_row("SELECT name, poster_path, library_id FROM title WHERE id = ?1", [title_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<i64>>(2)?))
+            })
+        else {
+            continue;
+        };
+        if let (Some(allowed), Some(library)) = (&allowed, library)
+            && !allowed.contains(&library)
+        {
+            continue;
+        }
+        items.push(json!({
+            "itemId": next.item_id, "titleId": title_id, "titleName": name, "posterPath": poster,
+            "itemName": next.name, "seasonNumber": next.season_number, "episodeNumber": next.episode_number,
+            "position": 0, "duration": null,
+        }));
+    }
+    Ok(Json(json!({"items": items})))
+}

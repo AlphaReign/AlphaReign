@@ -1,0 +1,171 @@
+# Session and segment API: contract draft 1
+
+Status: draft 1, 2026-12-11. The parts marked **built** run on branch `streaming` and are measured;
+the rest is settled design, built in the phases in `README.md`. Every client follows this. Once
+version 1 is frozen (at 0.2.0), fields are only added, never renamed or removed.
+
+Errors keep the server's shape: `{"error": {"code": "...", "message": "..."}}`. Every control answer
+that starts or changes a session carries `"contract": 1`; a client that finds a higher number tells
+the person to update the app.
+
+## Sign-in
+
+- The web app uses the session cookie, as the rest of the app does. **Built.**
+- Scripts and tests use the `X-Api-Key` header. **Built.**
+- Native apps: a device token, made by signing in with name and password or by a code shown on a TV
+  and confirmed on a phone, sent as `Authorization: Bearer <token>`. One token per device, listed and
+  revoked in the account page. Phase 6.
+
+Remote use is through the owner's own reverse proxy or VPN; there is no relay service.
+
+## Control: `/api/v1/play/...`
+
+### Start: `POST /api/v1/play/sessions` **built**
+
+```json
+{
+  "itemId": 123,
+  "mediaFileId": 456,
+  "audioTrack": 1,
+  "subtitleTrack": 3,
+  "start": 1312.5,
+  "quality": "auto",
+  "profile": {
+    "containers": ["mp4"],
+    "video": [{ "codec": "h264" }, { "codec": "hevc", "bitDepth": [8, 10], "hdr": ["hdr10", "hlg"], "maxWidth": 3840, "maxHeight": 2160 }],
+    "audio": [{ "codec": "aac", "maxChannels": 6 }, { "codec": "eac3", "maxChannels": 8, "atmos": true }],
+    "subtitles": { "text": ["webvtt"], "styled": ["ass"], "image": ["pgs"] },
+    "maxBitrate": 0
+  }
+}
+```
+
+`mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
+server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
+as Atmos (`"atmos": true` on that codec), else the file's default. `quality` is `auto` (the best the
+limits allow) or a height: `2160p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
+user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
+`tracks`.
+
+Answer:
+
+```json
+{
+  "contract": 1,
+  "sessionId": "8f2c...",
+  "method": "remux",
+  "reasons": ["container_not_supported", "audio_codec_not_supported"],
+  "video": { "action": "copy", "index": 0, "codec": "h264" },
+  "audio": { "action": "convert", "index": 1, "codec": "aac", "from": "dts", "channels": 2 },
+  "duration": 180.0,
+  "start": 0.0,
+  "urls": { "hls": "/stream/6b1e.../master.m3u8", "file": null },
+  "tracks": {
+    "audio": [{ "index": 1, "language": "eng", "title": "Surround", "codec": "dts", "channels": 6, "default": true, "forced": false }],
+    "subtitles": [{ "index": 2, "language": "eng", "title": null, "codec": "subrip", "default": false, "forced": false }]
+  }
+}
+```
+
+- `method`: `direct` (play `urls.file`), `remux` or `transcode` (play `urls.hls`).
+- `reasons` (fixed codes): `container_not_supported`, `video_codec_not_supported`,
+  `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
+  `audio_codec_not_supported`, `audio_channels_not_supported`, `bitrate_over_limit`., `quality_chosen`,
+  `subtitle_burn_in`, `keyframes_not_read`. New codes may be added; a client shows an unknown code as
+  it is.
+- `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the
+  client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
+  playlist and at `urls.subtitle`) or `burn` (in the picture). Tracks have `atmos` when the file's
+  track carries it.
+- `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
+  A client shows Up next near the end and starts it when the episode ends.
+- `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
+- Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
+  `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
+  converting as much as it can; try a lower quality or later).
+
+### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
+
+Body: any of `audioTrack`, `subtitleTrack`, `quality`. Same answer as Start. In draft 1 every audio
+track is already in the master playlist, so a client switches audio itself without asking.
+
+### Report: `POST /api/v1/play/sessions/{id}/progress` **built**
+
+Every 10 s while playing, and at pause, seek, stop and leaving:
+
+```json
+{ "position": 1350.2, "state": "playing", "stalls": 0, "stallMs": 0 }
+```
+
+Keeps the session alive (a session with no request or report for 90 s is ended), saves the resume
+position, and marks the item watched at the "Watched after" setting (90 percent by default) through
+the same path as a watch on Plex or Jellyfin, so delete-after-watching applies. Answer:
+`{"watched": true}` the first time the mark is passed.
+
+### End: `DELETE /api/v1/play/sessions/{id}` **built**
+
+Stops ffmpeg and removes the session's pieces.
+
+### Now playing: `GET /api/v1/play/sessions` **built**
+
+An admin sees every session, a user their own: `sessionId`, `userId`, `itemId`, `mediaFileId`,
+`method`, `reasons`, `position`, `duration`, `seconds`, `counters` (`ffmpegRuns`, `segmentsMade`).
+The event stream sends `playback` events when sessions start and end.
+
+### Resume: **built**
+
+- `GET /api/v1/play/positions/{itemId}`: `{"position": {"itemId", "position", "duration", "updatedAt"}}`,
+  or `null` when not started or already watched.
+- `PUT /api/v1/play/positions/{itemId}` with `{"position", "duration"}`: for clients that play a file
+  some other way.
+- `GET /api/v1/play/continue`: the person's items in progress, newest first. Each has the title's
+  `titleId`, `titleName`, `posterPath`, and `itemName`, `seasonNumber`, `episodeNumber`.
+- `GET /api/v1/play/next-up`: for each series watched lately, the next episode with a file that
+  the person has not watched or started, in the same shape.
+
+### Admin: **built**
+
+- `GET /api/v1/play/capabilities`: what ffmpeg can do here (version, tested encoders with frames per
+  second, filters, the hardware chosen). `POST` tests again.
+- `GET /api/v1/play/files/{id}/facts`: what was read from a file. `POST` reads it now (`?packets=true`
+  reads every packet when the file has no index).
+
+## Media: `/stream/{token}/...` **built**
+
+The token is random (128 bits), belongs to one session, and stops working when the session ends.
+It is in the path because AVPlayer, Roku, Cast receivers and TV players cannot be relied on to send
+cookies or headers. These responses are never compressed and never logged as slow.
+
+| URL | What |
+|---|---|
+| `/stream/{t}/file` | The original file with byte ranges (direct play) |
+| `/stream/{t}/master.m3u8` | Master playlist: one video variant and every audio track as a rendition |
+| `/stream/{t}/v/index.m3u8` | Video playlist |
+| `/stream/{t}/v/init.mp4`, `/stream/{t}/v/{n}.m4s` | Video init segment and segment `n` |
+| `/stream/{t}/a/{track}/index.m3u8`, `.../init.mp4`, `.../{n}.m4s` | One audio track |
+| `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it |
+| `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
+| `/stream/{t}/trickplay/...` | Seek-bar pictures (0.2.x) |
+
+Playlists are complete VOD playlists from the first request (`#EXT-X-PLAYLIST-TYPE:VOD`,
+`#EXT-X-ENDLIST`), version 7, fMP4 segments, so every player can seek anywhere at once.
+
+- **Segments.** A remux cuts on the file's own keyframes, read from its index (Matroska Cues, MP4
+  sample tables), grouped to at least 3 s. A transcode cuts on a fixed grid (a 1 s first segment, then
+  3 s) with keyframes forced on it. Segment `n` always covers the same time, whichever ffmpeg run made it: this is
+  checked by a test that compares a seek's segments with a run from the start.
+- **Audio** is its own rendition on the same boundaries; switching tracks never touches the video.
+- **Timestamps** are the file's own, moved 10 s forward (no time may be below zero, which browsers
+  misread). Players place segments by the playlist, so the shift is not seen.
+- **Asking for segment `n`:** made already: sent at once. Up to 3 segments past the running ffmpeg:
+  waits for it, woken the moment the segment is complete (up to 20 s). Anything else is a seek: a new
+  ffmpeg starts at that segment's keyframe; what was made stays.
+- **Throttling:** the server prepares up to "Prepare ahead of the viewer" (120 s by default) past the
+  last segment asked for, then stops reading ffmpeg, which then waits without using the processor.
+
+## What a client must do
+
+1. Build the capability profile from what the platform says it decodes, not from a fixed list.
+2. Start, play `urls.file` or `urls.hls`, report progress every 10 s, end the session when done.
+3. Offer the audio tracks of the master playlist, and the subtitles in `tracks`.
+4. Show the method and reasons in an info view.

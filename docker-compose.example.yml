@@ -15,6 +15,14 @@ services:
       - "6881:6881/udp"
     # The user that owns the two folders below on the host. Find yours with `id -u` and `id -g`.
     user: "1000:1000"
+    # The graphics device, for converting video with Intel Quick Sync, VAAPI or (with the NVIDIA
+    # container toolkit) NVENC while people watch. The user above must be in the group that owns
+    # /dev/dri/renderD128 on the host (`stat -c %g /dev/dri/renderD128`): put that number under
+    # group_add. Remove both on a machine without /dev/dri (macOS, Windows), or it will not start.
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "105"
     volumes:
       # Everything AlphaReign keeps is in these two folders on the host, so the container can be
       # removed and the image updated without losing anything.

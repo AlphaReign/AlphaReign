@@ -1,0 +1,20 @@
+# The measuring harness for streaming: makes test files, starts AlphaReign and Jellyfin on this
+# machine, plays the same files in a headless browser against each, and reports the numbers.
+# Its own project, outside the server's workspace, so it is never part of a release.
+[package]
+name = "ar-bench"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8.9"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54.1", features = ["full"] }

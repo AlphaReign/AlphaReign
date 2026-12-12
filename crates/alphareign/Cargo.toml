@@ -17,6 +17,7 @@ ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
 ar-mediaservers = { version = "0.1.0", path = "../ar-mediaservers" }
 ar-server = { version = "0.1.0", path = "../ar-server" }
 ar-sources = { version = "0.1.0", path = "../ar-sources" }
+ar-stream = { version = "0.1.0", path = "../ar-stream" }
 ar-subtitles = { version = "0.1.0", path = "../ar-subtitles" }
 ar-torrent = { version = "0.1.0", path = "../ar-torrent" }
 ar-usenet = { version = "0.1.0", path = "../ar-usenet" }

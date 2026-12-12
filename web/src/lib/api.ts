@@ -1,5 +1,7 @@
 // Typed client for the AlphaReign API. Every error has the shape {error: {code, message}}.
 
+import { serverBase } from './server'
+
 export class ApiError extends Error {
   status: number
   code: string
@@ -11,7 +13,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, {
+  const response = await fetch(`${serverBase()}/api/v1${path}`, {
     method,
     credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
@@ -112,6 +114,11 @@ export interface Account {
   hasPassword: boolean
   activeTitles: number
   linkedAccounts: string | null
+  /** Sees every library (the default); otherwise only those in `libraries`. */
+  allLibraries: boolean
+  libraries: number[]
+  /** Most Mb/s outside the home: null follows the setting, 0 is no limit. */
+  remoteMaxMbps: number | null
 }
 
 export interface Preferences {
@@ -119,6 +126,8 @@ export interface Preferences {
   colorScheme?: string
   /** Discover shows titles already in a library in its lists. Left out means no. */
   discoverShowOwned?: boolean
+  /** The page that opens first: watch (what to watch) or server (requests and what the server does). */
+  home?: 'watch' | 'server'
 }
 
 export interface SetupStatus {
@@ -881,6 +890,120 @@ export function imageUrl(path: string | null, size: 'w185' | 'w342' | 'w500' | '
   return path ? `/api/v1/images/tmdb/${size}${path}` : undefined
 }
 
+export interface PlayProfile {
+  containers: string[]
+  video: { codec: string; bitDepth?: number[]; hdr?: string[]; maxWidth?: number; maxHeight?: number }[]
+  audio: { codec: string; maxChannels?: number; atmos?: boolean }[]
+  subtitles: { text: string[]; styled: string[]; image: string[] }
+  maxBitrate: number
+  displayHeight?: number
+}
+
+export interface PlayStart {
+  itemId: number
+  mediaFileId?: number
+  audioTrack?: number
+  subtitleTrack?: number
+  start?: number
+  quality?: string
+  profile: PlayProfile
+}
+
+export interface StreamPlan {
+  action: 'copy' | 'convert' | 'client' | 'burn'
+  index: number
+  codec: string
+  from?: string
+  channels?: number
+  atmos?: boolean
+  height?: number
+  bitrate?: number
+  toneMap?: boolean
+}
+
+export interface PlayTrack {
+  index: number
+  language: string | null
+  title: string | null
+  codec: string
+  channels?: number
+  default: boolean
+  forced: boolean
+  atmos?: boolean
+}
+
+export interface PlaySession {
+  contract: number
+  sessionId: string
+  method: 'direct' | 'remux' | 'transcode'
+  reasons: string[]
+  video: StreamPlan | null
+  audio: StreamPlan | null
+  subtitle?: StreamPlan | null
+  duration: number
+  start: number
+  urls: { hls: string | null; file: string | null; subtitle: string | null }
+  tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
+  /** The next episode, for Up next. */
+  next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
+}
+
+/** A session as Now playing lists it. */
+export interface NowPlayingSession {
+  sessionId: string
+  userId: number
+  userName: string | null
+  itemId: number
+  titleId?: number
+  title?: string
+  season?: number | null
+  episode?: number | null
+  episodeName?: string | null
+  method: 'direct' | 'remux' | 'transcode'
+  reasons: string[]
+  hardware: string | null
+  position: number
+  duration: number
+  seconds: number
+  counters: {
+    ffmpegRuns: number
+    segmentsMade: number
+    speed: number | null
+    viewerAt: number
+    readyAhead: number
+    madeAhead: number
+    runs: number
+    runsWorking: number
+  }
+}
+
+/** The conversion work, in 1080p conversions. */
+export interface StreamingLoad {
+  budget: number
+  inUse: number
+  working: number
+  admitting: number
+}
+
+export interface ContinueItem {
+  itemId: number
+  position: number
+  duration: number | null
+  titleId: number
+  titleName: string
+  posterPath: string | null
+  itemName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+}
+
+export interface PlayPosition {
+  itemId: number
+  position: number
+  duration: number | null
+  updatedAt: number
+}
+
 export const api = {
   search: (kind: MediaKind, q: string, page = 1) => request<SearchPage>('GET', `/search?kind=${kind}&q=${encodeURIComponent(q)}&page=${page}`),
   /** A list to browse when nothing is searched for. With a genre, every title of that genre in the order of `sort`. */
@@ -992,6 +1115,15 @@ export const api = {
   /** Take back the open requests on a title: every one for an admin, else the caller's own. */
   cancelTitleRequests: (titleId: number) => request<{ cancelled: number }>('DELETE', `/titles/${titleId}/requests`),
   playLinks: (titleId: number) => request<{ links: { server: string; kind: MediaServerKind; url: string }[] }>('GET', `/titles/${titleId}/play`),
+  /** Start watching an item in AlphaReign (contract draft 1, docs/streaming/api.md). */
+  playStart: (body: PlayStart) => request<PlaySession>('POST', '/play/sessions', body),
+  playProgress: (sessionId: string, body: { position: number; state: string; stalls?: number; stallMs?: number }) =>
+    request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
+  playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
+  playSessions: () => request<{ sessions: NowPlayingSession[]; load?: StreamingLoad }>('GET', '/play/sessions'),
+  playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
+  continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
+  nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
   followState: (titleId: number) => request<{ following: boolean; by: string | null }>('GET', `/titles/${titleId}/follow`),
   setFollow: (titleId: number, follow: boolean) => request<{ following: boolean; by: string | null }>('PUT', `/titles/${titleId}/follow`, { follow }),
   setRequestScope: (id: number, scope: RequestScope) => request<{ request: MediaRequest }>('PUT', `/requests/${id}/scope`, scope),
@@ -1096,10 +1228,20 @@ export const api = {
   changePassword: (current: string, next: string) => request<{ ok: boolean }>('PUT', '/auth/password', { current, new: next }),
   users: () => request<{ users: Account[] }>('GET', '/users'),
   createUser: (body: { username: string; password: string; role: 'admin' | 'user' }) => request<{ users: Account[] }>('POST', '/users', body),
-  updateUser: (id: number, body: { role?: 'admin' | 'user'; disabled?: boolean; password?: string; titleLimit?: number }) =>
-    request<{ users: Account[] }>('PUT', `/users/${id}`, body),
+  updateUser: (
+    id: number,
+    body: {
+      role?: 'admin' | 'user'
+      disabled?: boolean
+      password?: string
+      titleLimit?: number
+      allLibraries?: boolean
+      libraries?: number[]
+      remoteMaxMbps?: number
+    },
+  ) => request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
-  me: () => request<{ user: User }>('GET', '/auth/me'),
+  me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),
   siteDefinitions: () => request<{ definitions: SiteDefinition[] }>('GET', '/indexers/definitions'),
   updateSiteDefinitions: () => request<{ count: number }>('POST', '/indexers/definitions'),

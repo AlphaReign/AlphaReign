@@ -30,14 +30,24 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
   const [asking, setAsking] = useState(false)
   const [password, setPassword] = useState('')
   const [limit, setLimit] = useState(account.titleLimit ? String(account.titleLimit) : '')
-  const ids = { password: useId(), limit: useId() }
+  const [allLibraries, setAllLibraries] = useState(account.allLibraries)
+  const [chosen, setChosen] = useState<number[]>(account.libraries)
+  const [remote, setRemote] = useState(account.remoteMaxMbps === null ? '' : String(account.remoteMaxMbps))
+  const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries, enabled: editing })
+  const ids = { password: useId(), limit: useId(), remote: useId() }
   const mine = account.id === me.id
   const name = account.displayName && account.displayName !== account.username ? `${account.displayName} (${account.username})` : account.username
 
   function save(event: FormEvent) {
     event.preventDefault()
     update.mutate(
-      { password: password || undefined, titleLimit: limit.trim() === '' ? 0 : Number(limit) },
+      {
+        password: password || undefined,
+        titleLimit: limit.trim() === '' ? 0 : Number(limit),
+        allLibraries,
+        libraries: chosen,
+        remoteMaxMbps: remote.trim() === '' ? -1 : Number(remote),
+      },
       {
         onSuccess: () => {
           toast.success(`Saved ${account.username}`)
@@ -127,6 +137,30 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
             <Label htmlFor={ids.limit}>Titles in progress at most (empty: as everyone)</Label>
             <Input id={ids.limit} type="number" min={1} max={100000} value={limit} onChange={(e) => setLimit(e.target.value)} />
           </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor={ids.remote}>Watching from outside the home, Mb/s at most (empty: the setting; 0: no limit)</Label>
+            <Input id={ids.remote} type="number" min={0} max={1000} value={remote} onChange={(e) => setRemote(e.target.value)} />
+          </div>
+          <fieldset className="grid gap-2 sm:col-span-3">
+            <legend className="mb-1 text-sm font-medium">Libraries {account.username} sees and watches</legend>
+            <label className="flex items-center gap-2 text-sm">
+              <Switch checked={allLibraries} onCheckedChange={setAllLibraries} /> All libraries, also ones made later
+            </label>
+            {!allLibraries && (
+              <div className="flex flex-wrap gap-x-5 gap-y-2">
+                {(libraries.data?.libraries ?? []).map((library) => (
+                  <label key={library.id} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={chosen.includes(library.id)}
+                      onChange={(e) => setChosen(e.target.checked ? [...chosen, library.id] : chosen.filter((id) => id !== library.id))}
+                    />
+                    {library.name}
+                  </label>
+                ))}
+              </div>
+            )}
+          </fieldset>
           <Button type="submit" disabled={update.isPending}>
             {update.isPending && <Loader2Icon className="animate-spin" />} Save
           </Button>

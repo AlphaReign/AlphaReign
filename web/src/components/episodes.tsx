@@ -1,6 +1,8 @@
+import { useStreaming } from '@/hooks/use-streaming'
 import { ReportProblem } from '@/components/report-problem'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronDownIcon, EyeIcon, EyeOffIcon, ListIcon, Loader2Icon, SearchIcon, Trash2Icon } from 'lucide-react'
+import { ChevronDownIcon, EyeIcon, EyeOffIcon, ListIcon, Loader2Icon, PlayIcon, SearchIcon, Trash2Icon } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { ReleasesPanel } from '@/components/releases-panel'
@@ -109,6 +111,7 @@ function counts(episodes: Item[]) {
 
 function Season({
   titleId,
+  titleName,
   number,
   episodes,
   open,
@@ -121,6 +124,7 @@ function Season({
   /** The seasons shown are not TMDB's own: actions that go by TMDB's season are left out. */
   split: boolean
   titleId: number
+  titleName: string
   number: number
   episodes: Item[]
   open: boolean
@@ -130,6 +134,7 @@ function Season({
   mark: (itemIds: number[], watched: boolean) => void
   marking: boolean
 }) {
+  const streaming = useStreaming()
   const [expanded, setExpanded] = useState(open)
   const [releasesFor, setReleasesFor] = useState<number | null>(null)
   const onDisk = episodes.filter((e) => e.state === 'on_disk' || e.state === 'watched').length
@@ -196,6 +201,17 @@ function Season({
                   ) : (
                     <span className="shrink-0 text-xs text-muted-foreground">Not aired</span>
                   )}
+                  {streaming && (episode.state === 'on_disk' || episode.state === 'watched') && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Play ${label}`}
+                      title="Play"
+                      render={<Link to={`/watch/${episode.id}?name=${encodeURIComponent(`${titleName} · ${label}`)}`} />}
+                    >
+                      <PlayIcon />
+                    </Button>
+                  )}
                   {aired && (
                     <Button
                       variant="ghost"
@@ -239,7 +255,7 @@ function Season({
 }
 
 /** The seasons of a series, each a list of episodes with its file state. */
-export function Episodes({ titleId, items, isAdmin }: { titleId: number; items: Item[]; isAdmin: boolean }) {
+export function Episodes({ titleId, titleName, items, isAdmin }: { titleId: number; titleName: string; items: Item[]; isAdmin: boolean }) {
   const queryClient = useQueryClient()
   const watchedQuery = useQuery({ queryKey: ['watched', titleId], queryFn: () => api.watchedItems(titleId) })
   const watched = new Set(watchedQuery.data?.itemIds ?? [])
@@ -309,6 +325,7 @@ export function Episodes({ titleId, items, isAdmin }: { titleId: number; items: 
           <Season
             key={number}
             titleId={titleId}
+            titleName={titleName}
             number={number}
             episodes={seasons.get(number)!}
             open={number === openSeason}

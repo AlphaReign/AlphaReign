@@ -10,6 +10,7 @@ import { DownloadsCard } from '@/components/downloads-card'
 import { BlocklistCard } from '@/components/blocklist-card'
 import { EmptyState, PageHeader } from '@/components/page'
 import { MissingCard } from '@/components/missing-card'
+import { NowPlaying } from '@/components/now-playing'
 import { PendingRequests } from '@/components/pending-requests'
 import { ProblemsCard } from '@/components/report-problem'
 import { Badge } from '@/components/ui/badge'
@@ -126,6 +127,7 @@ export function ActivityPage() {
       </div>
       {tab === 'now' && (
         <>
+          <NowPlaying />
           <NowDownloading downloads={downloadList} loading={downloads.isPending} />
           <NowWorking jobs={jobList} loading={jobs.isPending} />
         </>

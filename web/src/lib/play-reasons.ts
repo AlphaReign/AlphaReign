@@ -1,0 +1,19 @@
+/** The reasons the server gives for repackaging or converting, in words. */
+export const PLAY_REASONS: Record<string, string> = {
+  container_not_supported: 'this browser does not open the file type',
+  video_codec_not_supported: 'this browser cannot decode the picture',
+  video_bit_depth_not_supported: 'this browser cannot show 10-bit pictures',
+  hdr_not_supported: 'this screen does not show HDR',
+  video_resolution_not_supported: 'the picture is larger than this browser plays',
+  audio_codec_not_supported: 'this browser cannot play the sound',
+  audio_channels_not_supported: 'this browser cannot play that many sound channels',
+  bitrate_over_limit: 'the file is above the limit for this connection',
+  quality_chosen: 'a lower quality was chosen',
+  subtitle_burn_in: 'the subtitles are drawn into the picture',
+  keyframes_not_read: 'the file is not read yet',
+  server_busy: 'the server is busy, so a lighter picture is made',
+}
+
+export function reasonWords(reasons: string[]): string {
+  return reasons.map((r) => PLAY_REASONS[r] ?? r).join('; ')
+}

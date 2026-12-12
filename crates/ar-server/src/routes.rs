@@ -50,6 +50,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::user_routes::routes())
         .merge(crate::notify::routes())
         .merge(crate::notice_routes::routes())
+        .merge(crate::stream_routes::routes())
 }
 
 async fn health() -> Json<Value> {
@@ -121,8 +122,9 @@ async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<(Coo
     Ok((jar.add(auth::expired_cookie()), Json(json!({"ok": true}))))
 }
 
-async fn me(user: User) -> Json<Value> {
-    Json(json!({"user": user}))
+async fn me(State(state): State<AppState>, user: User) -> Json<Value> {
+    // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
+    Json(json!({"user": user, "streaming": state.settings.get_bool("streaming.enabled")}))
 }
 
 /// What the signed-in person chose for themself: light or dark, the colour scheme, and whether
@@ -141,6 +143,9 @@ struct PreferencesBody {
     color_scheme: Option<String>,
     /// Discover shows titles already in a library in the lists to browse.
     discover_show_owned: Option<bool>,
+    /// The page that opens first: `watch` (Continue watching, Next up, the libraries) or `server`
+    /// (requests and what the server does).
+    home: Option<String>,
 }
 
 async fn set_preferences(
@@ -172,6 +177,12 @@ async fn set_preferences(
     }
     if let Some(show) = body.discover_show_owned {
         saved["discoverShowOwned"] = json!(show);
+    }
+    if let Some(home) = body.home {
+        if !matches!(home.as_str(), "watch" | "server") {
+            return Err(ApiError::bad_request("The home page is watch or server."));
+        }
+        saved["home"] = json!(home);
     }
     state.db.write().execute(
         "UPDATE user SET preferences = ?1 WHERE id = ?2",
@@ -341,13 +352,11 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "",
         );
     }
-    if !tool(&["ffprobe"]) {
-        add(
-            "warning",
-            "ffprobe is not installed, so AlphaReign cannot read what is in a video file.".into(),
-            "Install ffmpeg on this computer.",
-            "",
-        );
+    // What ffmpeg can do, as tested at start.
+    if let Some(caps) = state.streaming.capabilities() {
+        for (level, message, fix) in caps.health() {
+            add(level, message, fix, "streaming");
+        }
     }
     if libraries.iter().any(|library| library.convert.is_some()) && !tool(&["ffmpeg"]) {
         add(

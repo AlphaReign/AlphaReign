@@ -15,6 +15,7 @@ ar-jobs = { version = "0.1.0", path = "../ar-jobs" }
 ar-lifecycle = { version = "0.1.0", path = "../ar-lifecycle" }
 ar-mediaservers = { version = "0.1.0", path = "../ar-mediaservers" }
 ar-sources = { version = "0.1.0", path = "../ar-sources" }
+ar-stream = { version = "0.1.0", path = "../ar-stream" }
 ar-subtitles = { version = "0.1.0", path = "../ar-subtitles" }
 ar-torrent = { version = "0.1.0", path = "../ar-torrent" }
 ar-usenet = { version = "0.1.0", path = "../ar-usenet" }
@@ -34,5 +35,6 @@ thiserror = "2.0.21"
 time = "0.3.55"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "net"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
-tower-http = { version = "0.7.1", features = ["trace", "compression-gzip"] }
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["trace", "compression-gzip", "fs"] }
 tracing = "0.1.44"

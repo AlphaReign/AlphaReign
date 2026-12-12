@@ -1,3 +1,4 @@
+import { useStreaming } from '@/hooks/use-streaming'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowLeftIcon,
@@ -5,6 +6,7 @@ import {
   FileIcon,
   FolderInputIcon,
   Loader2Icon,
+  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SlidersHorizontalIcon,
@@ -444,6 +446,7 @@ export function TitlePage({ user }: { user: User }) {
   const pending = useQuery({ queryKey: ['requests', 'pending'], queryFn: api.pendingRequests })
   const request = useRequestTitle()
   const cancel = useCancelRequest()
+  const streaming = useStreaming()
   // The quality profile the title is searched by, shown beside the other facts.
   const qualityProfiles = useQuery({ queryKey: ['quality-profiles'], queryFn: api.qualityProfiles, staleTime: 60_000 })
 
@@ -549,6 +552,11 @@ export function TitlePage({ user }: { user: User }) {
                 <WatchedButton itemId={item.id} watched={item.state === 'watched'} label={t.name} />
               )}
               {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+                <Button render={<Link to={`/watch/${item.id}?name=${encodeURIComponent(t.name)}`} />}>
+                  <PlayIcon /> Play
+                </Button>
+              )}
               {t.items.some((i) => i.state === 'on_disk' || i.state === 'watched') && <PlayLinks titleId={t.id} />}
               {tmdbId > 0 && <SaveForLater result={{ kind: extrasKind, tmdbId, name: t.name, year: t.year, posterPath: t.posterPath }} />}
               {user.role === 'admin' && (
@@ -574,7 +582,7 @@ export function TitlePage({ user }: { user: User }) {
       {(user.role === 'admin' || (mine && isSeries)) && (
         <TitleSettings key={t.id} title={t} startOpen={setup} isAdmin={user.role === 'admin'} request={mine && isSeries ? mine : undefined} />
       )}
-      {isSeries && <Episodes titleId={t.id} items={t.items} isAdmin={user.role === 'admin'} />}
+      {isSeries && <Episodes titleId={t.id} titleName={t.name} items={t.items} isAdmin={user.role === 'admin'} />}
       {isArtist && <Albums titleId={t.id} items={t.items} />}
 
       {!isSeries && !isArtist && item && user.role === 'admin' && <ManageFile itemId={item.id} state={item.state} />}

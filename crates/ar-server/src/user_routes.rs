@@ -38,7 +38,9 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                 u.password_hash IS NOT NULL,
                 (SELECT count(DISTINCT r.title_id) FROM request r WHERE r.user_id = u.id AND r.state = 'active'),
                 (SELECT group_concat(m.name || ' (' || coalesce(a.server_username, 'linked') || ')', ', ')
-                   FROM linked_account a JOIN media_server m ON m.id = a.media_server_id WHERE a.user_id = u.id)
+                   FROM linked_account a JOIN media_server m ON m.id = a.media_server_id WHERE a.user_id = u.id),
+                u.all_libraries, u.remote_max_mbps,
+                (SELECT group_concat(ul.library_id) FROM user_library ul WHERE ul.user_id = u.id)
          FROM user u ORDER BY u.role = 'admin' DESC, u.username COLLATE NOCASE",
     )?;
     let rows = stmt
@@ -55,6 +57,9 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                 "hasPassword": r.get::<_, bool>(8)?,
                 "activeTitles": r.get::<_, i64>(9)?,
                 "linkedAccounts": r.get::<_, Option<String>>(10)?,
+                "allLibraries": r.get::<_, bool>(11)?,
+                "remoteMaxMbps": r.get::<_, Option<i64>>(12)?,
+                "libraries": r.get::<_, Option<String>>(13)?.map(|l| l.split(',').filter_map(|x| x.parse::<i64>().ok()).collect::<Vec<_>>()).unwrap_or_default(),
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -108,6 +113,12 @@ struct UserChange {
     password: Option<String>,
     /// The user's own limit of titles in progress. 0 or less goes back to the limit for everyone.
     title_limit: Option<i64>,
+    /// The libraries the user may see: null or absent leaves them; an empty list with
+    /// `allLibraries` false shows none.
+    libraries: Option<Vec<i64>>,
+    all_libraries: Option<bool>,
+    /// Most Mb/s outside the home: 0 no limit, below 0 follows the setting.
+    remote_max_mbps: Option<i64>,
 }
 
 async fn update(
@@ -141,6 +152,25 @@ async fn update(
     }
     if let Some(password) = body.password.as_deref().filter(|p| !p.is_empty()) {
         set_password(&state, id, password)?;
+    }
+    if let Some(all) = body.all_libraries {
+        state.db.write().execute("UPDATE user SET all_libraries = ?1 WHERE id = ?2", params![all, id])?;
+    }
+    if let Some(libraries) = &body.libraries {
+        let db = state.db.write();
+        db.execute("DELETE FROM user_library WHERE user_id = ?1", [id])?;
+        for library in libraries {
+            db.execute(
+                "INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?1, id FROM library WHERE id = ?2",
+                params![id, library],
+            )?;
+        }
+    }
+    if let Some(mbps) = body.remote_max_mbps {
+        state.db.write().execute(
+            "UPDATE user SET remote_max_mbps = ?1 WHERE id = ?2",
+            params![(mbps >= 0).then_some(mbps.min(1000)), id],
+        )?;
     }
     if new_disabled {
         // A user who is switched off is signed out everywhere.

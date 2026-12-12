@@ -1,0 +1,217 @@
+//! With the real ffmpeg: the keyframe indexes read from MKV and MP4 files match the packets, and
+//! a stream started in the middle (a seek) gives the same segments as one started at the
+//! beginning, each starting exactly on its keyframe.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use ar_stream::command::{AudioOp, Hardware, Map, VideoCodec, VideoEncode, VideoOp};
+use ar_stream::facts;
+use ar_stream::keyframes;
+use ar_stream::plan::Grid;
+use ar_stream::session::{Rendition, Spec};
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+fn dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ar-stream-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 30 seconds of H.264 with B-frames and keyframes at irregular places, and AAC sound.
+fn make(dir: &Path, name: &str, extra: &[&str]) -> PathBuf {
+    let out = dir.join(name);
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=640x360:rate=24000/1001:duration=30,noise=alls=8:allf=t")
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=30"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "3",
+            "-x264-params",
+            "keyint=96:min-keyint=12:scenecut=40",
+        ])
+        .args(["-force_key_frames", "2.5,7.1,11.9,13.0,20.3"])
+        .args(["-c:a", "aac", "-b:a", "96k"])
+        .args(extra)
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    out
+}
+
+fn packets(file: &Path) -> Vec<(f64, bool)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let mut list: Vec<(f64, bool)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (t, f) = l.split_once(',')?;
+            Some((t.parse().ok()?, f.starts_with('K')))
+        })
+        .collect();
+    list.sort_by(|a, b| a.0.total_cmp(&b.0));
+    list
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let dir = dir("real");
+    let mkv = make(&dir, "a.mkv", &[]);
+    let mp4 = make(&dir, "b.mp4", &["-movflags", "+faststart"]);
+    let mp4_end = make(&dir, "c.mp4", &[]);
+
+    for file in [&mkv, &mp4, &mp4_end] {
+        let index = keyframes::read_index(file).expect("an index");
+        let from_packets: Vec<f64> = packets(file).into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        assert_eq!(
+            index.times.len(),
+            from_packets.len(),
+            "{}: {:?} vs {:?}",
+            file.display(),
+            index.times,
+            from_packets
+        );
+        for (a, b) in index.times.iter().zip(&from_packets) {
+            assert!((a - b).abs() < 0.002, "{}: {a} vs {b}", file.display());
+        }
+    }
+
+    // Remux the MKV from the start, then again from segment 3 as a seek would.
+    let ffprobe = PathBuf::from("ffprobe");
+    let probed = facts::probe(&ffprobe, &mkv).await.unwrap();
+    let source = probed.video().cloned().unwrap();
+    let index = keyframes::read_index(&mkv).unwrap();
+    let grid = Arc::new(Grid::from_keyframes(&index.times, probed.duration, 3.0));
+    assert!(grid.len() >= 6, "{grid:?}");
+    let rendition_runs = |name: &str, grid: &Arc<Grid>, map: Map, max_runs: usize| {
+        let r = Arc::new(Rendition::new(
+            name.into(),
+            dir.join(name),
+            Spec {
+                input: mkv.clone(),
+                ffmpeg: PathBuf::from("ffmpeg"),
+                grid: grid.clone(),
+                map,
+                fallback: None,
+                ahead: 100,
+                ahead_idle: 100,
+                max_runs,
+                load: ar_stream::session::Load::new(4),
+                cost: 100,
+            },
+        ));
+        r.attach();
+        r
+    };
+    let rendition = |name: &str, grid: &Arc<Grid>, map: Map| rendition_runs(name, grid, map, 1);
+    let copy = || Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(source.clone()) };
+    let whole = rendition("whole", &grid, copy());
+    let seek = rendition("seek", &grid, copy());
+    let last = grid.len() - 1;
+    whole.segment(last).await.unwrap();
+    for n in 0..=last {
+        whole.segment(n).await.unwrap();
+    }
+    // A player asks for the init segment first.
+    tokio::time::timeout(std::time::Duration::from_secs(5), seek.init(3)).await.expect("init in time").unwrap();
+    for n in 3..=last {
+        seek.segment(n).await.unwrap();
+    }
+    assert!(!seek.segment_path(2).exists(), "a seek does not make what lies before it");
+    let pts_of = |r: &Rendition, n: usize| -> Vec<f64> {
+        let joined = dir.join(format!("joined-{}-{n}.mp4", r.key));
+        let mut bytes = std::fs::read(r.init_path()).unwrap();
+        bytes.extend(std::fs::read(r.segment_path(n)).unwrap());
+        std::fs::write(&joined, bytes).unwrap();
+        packets(&joined).into_iter().map(|p| p.0).collect()
+    };
+    for n in 3..=last {
+        let a = pts_of(&whole, n);
+        let b = pts_of(&seek, n);
+        assert_eq!(a, b, "segment {n} differs after a seek");
+        assert!(
+            (a[0] - grid.starts[n] - ar_stream::session::TIMELINE_OFFSET).abs() < 0.002,
+            "segment {n} starts at {} not {}",
+            a[0],
+            grid.starts[n]
+        );
+    }
+    // Sound is cut on the same grid.
+    let sound = rendition("sound", &grid, Map::Audio { index: 1, op: AudioOp::Copy, default: true });
+    sound.segment(4).await.unwrap();
+    assert!(std::fs::metadata(sound.segment_path(4)).unwrap().len() > 0);
+
+    // A transcode on a fixed grid: each segment starts with a forced keyframe at its time, and a
+    // seek gives the same frame times as a run from the start.
+    let fixed = Arc::new(Grid::fixed(0.0, probed.duration, 3.0));
+    let encode = || Map::Video {
+        index: 0,
+        op: VideoOp::Encode(Box::new(VideoEncode {
+            codec: VideoCodec::H264,
+            hardware: Hardware::None,
+            max_height: Some(240),
+            bitrate: Some(500_000),
+            quality: None,
+            tone_map: None,
+            ten_bit: false,
+            keyframes_at: fixed.starts.clone(),
+            burn: None,
+            slow: false,
+        })),
+        source: Box::new(source.clone()),
+    };
+    let t_whole = rendition("t-whole", &fixed, encode());
+    let t_seek = rendition("t-seek", &fixed, encode());
+    for n in 0..fixed.len() {
+        t_whole.segment(n).await.unwrap();
+    }
+    for n in 4..fixed.len() {
+        t_seek.segment(n).await.unwrap();
+    }
+    for n in 4..fixed.len() {
+        let a = pts_of(&t_whole, n);
+        let b = pts_of(&t_seek, n);
+        assert_eq!(a, b, "transcoded segment {n} has other frame times after a seek");
+        assert!(
+            (a[0] - fixed.starts[n] - ar_stream::session::TIMELINE_OFFSET).abs() < 0.05,
+            "segment {n} starts at {}",
+            a[0]
+        );
+    }
+    // With room for two runs, the first run (near the end) goes on while a second fills in from
+    // segment 1, and stops where the first one's segments begin: nothing is made twice.
+    let both = rendition_runs("both", &grid, copy(), 2);
+    both.segment(last - 1).await.unwrap();
+    both.segment(1).await.unwrap();
+    for n in 1..=last {
+        both.segment(n).await.unwrap();
+    }
+    assert_eq!(
+        both.ffmpeg_runs(),
+        2,
+        "the second run filled the gap up to what the first made; no third run was needed"
+    );
+    both.detach();
+    for r in [whole, seek, sound, t_whole, t_seek] {
+        r.detach();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
