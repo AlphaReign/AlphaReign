@@ -151,7 +151,7 @@ function Home({ user, admin }: { user: User; admin: boolean }) {
 
 function FirstRun({ user }: { user: User }) {
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
-  const home = useQuery({ queryKey: ['home'], queryFn: api.home })
+  const home = useQuery({ queryKey: ['home'], queryFn: () => api.home() })
   if (settings.data && home.data) {
     const done = settings.data.settings.some((s) => s.key === 'general.onboarding_done' && s.value === true)
     const setup = home.data.setup

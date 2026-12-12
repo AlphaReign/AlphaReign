@@ -5,21 +5,27 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { HomeTileRow } from '@/components/home-tile'
+import { LibrarySelector } from '@/components/library-selector'
+import { useChosenLibrary } from '@/hooks/use-chosen-library'
 import { EmptyState, PageHeader } from '@/components/page'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type User } from '@/lib/api'
 import { TvIcon } from 'lucide-react'
 
 export function WatchHomePage({ user }: { user: User }) {
-  const home = useQuery({ queryKey: ['watch-home'], queryFn: api.watchHome })
+  const { libraries, chosen, choose } = useChosenLibrary()
+  const home = useQuery({ queryKey: ['watch-home', chosen?.id ?? null], queryFn: () => api.watchHome(chosen?.id) })
   const rows = home.data?.rows ?? []
   return (
     <>
       <PageHeader title={`Welcome, ${user.displayName ?? user.username}`} />
+      <div className="mb-6">
+        <LibrarySelector libraries={libraries} chosen={chosen} choose={choose} />
+      </div>
       {home.isPending && <Skeleton className="h-64 w-full" />}
       {!home.isPending && rows.length === 0 && (
         <EmptyState icon={TvIcon} title="Nothing to watch yet">
-          Films and series show here once their files are in a library.
+          {chosen ? `Nothing in ${chosen.name} yet.` : 'Films and series show here once their files are in a library.'}
         </EmptyState>
       )}
       {rows.map((row) => (

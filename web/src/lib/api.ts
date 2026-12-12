@@ -130,6 +130,8 @@ export interface Preferences {
   discoverShowOwned?: boolean
   /** The page that opens first: watch (what to watch) or server (requests and what the server does). */
   home?: 'watch' | 'server'
+  /** The library chosen on Home and the Library page (absent: all libraries). Kept for the person. */
+  library?: number
 }
 
 export interface SetupStatus {
@@ -1175,7 +1177,7 @@ export const api = {
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
-  watchHome: () => request<{ rows: HomeRow[] }>('GET', '/play/home'),
+  watchHome: (library?: number | null) => request<{ rows: HomeRow[] }>('GET', `/play/home${library ? `?library=${library}` : ''}`),
   devices: () => request<{ devices: Device[] }>('GET', '/auth/devices'),
   revokeDevice: (id: number) => request<{ ok: boolean }>('DELETE', `/auth/devices/${id}`),
   confirmDeviceCode: (code: string) => request<{ name: string }>('POST', '/auth/devices/code/confirm', { code }),
@@ -1192,7 +1194,7 @@ export const api = {
   missing: () => request<{ items: MissingItem[] }>('GET', '/missing'),
   calendarFeed: () => request<{ path: string }>('GET', '/calendar/feed'),
   calendar: () => request<{ from: string; to: string; today: string; entries: CalendarEntry[] }>('GET', '/calendar'),
-  home: () => request<HomeSummary>('GET', '/home'),
+  home: (library?: number | null) => request<HomeSummary>('GET', `/home${library ? `?library=${library}` : ''}`),
   mediaServers: () => request<{ mediaServers: MediaServer[] }>('GET', '/media-servers'),
   importSources: () => request<{ sources: ImportSource[] }>('GET', '/import/sources'),
   testImportSource: (body: ImportSourceInput) => request<{ version: string }>('POST', '/import/sources/test', body),

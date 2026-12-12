@@ -1,4 +1,6 @@
 import { ContinueWatching } from '@/components/continue-watching'
+import { LibrarySelector } from '@/components/library-selector'
+import { useChosenLibrary } from '@/hooks/use-chosen-library'
 import { SavedShelf } from '@/components/save-for-later'
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2Icon, CircleDashedIcon, ClockIcon, CompassIcon, DatabaseIcon, HardDriveIcon, TagIcon } from 'lucide-react'
@@ -81,7 +83,8 @@ function SetupChecklist({ setup }: { setup: HomeSummary['setup'] }) {
 }
 
 export function HomePage({ user }: { user: User }) {
-  const home = useQuery({ queryKey: ['home'], queryFn: api.home })
+  const { libraries, chosen, choose } = useChosenLibrary()
+  const home = useQuery({ queryKey: ['home', chosen?.id ?? null], queryFn: () => api.home(chosen?.id) })
   const status = useQuery({ queryKey: ['system-status'], queryFn: api.systemStatus, refetchInterval: 30_000 })
   const s = status.data
   const h = home.data
@@ -93,7 +96,10 @@ export function HomePage({ user }: { user: User }) {
   return (
     <>
       <PageHeader title={`Welcome, ${user.displayName ?? user.username}`} />
-      <ContinueWatching />
+      <div className="mb-6">
+        <LibrarySelector libraries={libraries} chosen={chosen} choose={choose} />
+      </div>
+      <ContinueWatching library={chosen?.id ?? null} />
       <PendingRequests isAdmin={user.role === 'admin'} />
       {user.role === 'admin' && <ProblemsCard />}
 

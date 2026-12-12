@@ -3,6 +3,8 @@ import { EyeOffIcon, ListChecksIcon, LibraryIcon, SearchIcon } from 'lucide-reac
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { LibraryBulkBar } from '@/components/library-bulk'
+import { LibrarySelector } from '@/components/library-selector'
+import { useChosenLibrary } from '@/hooks/use-chosen-library'
 import { MediaCard, MediaGrid } from '@/components/media'
 import { EmptyState, PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
@@ -90,14 +92,22 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   const setFilter = (next: Filter) => show({ filter: next })
   const setWords = (next: string) => show({ words: next })
   // Choosing a library is a step of its own: Back goes to the one before.
-  const setLibraryId = (id: number | null) => show({ library: libraries.find((library) => library.id === id)?.folder ?? null }, true)
+  const remembered = useChosenLibrary()
+  // The choice is also kept for the person: Home and this page open on the same library.
+  const setLibraryId = (id: number | null) => {
+    show({ library: libraries.find((library) => library.id === id)?.folder ?? null }, true)
+    remembered.choose(id)
+  }
   const [split, setSplit] = useState(readSplit)
   const all = titles.data?.titles ?? []
   const libraries: Library[] = [...(libraryList.data?.libraries ?? [])].sort(
     (a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind) || a.name.localeCompare(b.name),
   )
   // A library that was removed meanwhile is not a filter any more.
-  const chosen = libraries.find((library) => library.folder === view.library) ?? null
+  // An address that names a library wins; else the library the person chose last.
+  const chosen = view.library
+    ? (libraries.find((library) => library.folder === view.library) ?? null)
+    : (libraries.find((library) => library.id === remembered.chosen?.id) ?? null)
   // Libraries this person leaves out of "All libraries" (My settings): they open when chosen.
   const leftOut = libraries.filter((library) => library.shownInAll === false)
   const [withLeftOut, setWithLeftOut] = useState(false)
@@ -180,24 +190,12 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
             />
           </div>
           {several && (
-            <div role="group" aria-label="Show one library" className="flex flex-wrap gap-1">
-              <Button size="sm" variant={chosen === null ? 'secondary' : 'ghost'} aria-pressed={chosen === null} onClick={() => setLibraryId(null)}>
-                All libraries
-              </Button>
-              {libraries.map((library) => (
-                <Button
-                  key={library.id}
-                  size="sm"
-                  variant={chosen?.id === library.id ? 'secondary' : 'ghost'}
-                  aria-pressed={chosen?.id === library.id}
-                  onClick={() => setLibraryId(library.id)}
-                >
-                  {library.shownInAll === false && <EyeOffIcon aria-label="left out of All libraries" className="size-3.5 text-muted-foreground" />}
-                  {library.name}
-                  <span className="text-xs text-muted-foreground">{all.filter((t) => t.libraryId === library.id).length}</span>
-                </Button>
-              ))}
-            </div>
+            <LibrarySelector
+              libraries={libraries}
+              chosen={chosen}
+              choose={setLibraryId}
+              count={(library) => all.filter((t) => t.libraryId === library.id).length}
+            />
           )}
           {several && chosen === null && (
             <div role="group" aria-label="How the libraries are shown" className="ml-auto flex gap-1 rounded-xl bg-muted/60 p-1">
