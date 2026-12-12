@@ -1,3 +1,4 @@
+import { SeriesPlayButton } from '@/components/series-play'
 import { useStreaming } from '@/hooks/use-streaming'
 import { ReportProblem } from '@/components/report-problem'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -21,7 +22,7 @@ export function WatchedButton({ itemId, watched, label }: { itemId: number; watc
   const toggle = useMutation({
     mutationFn: () => (watched ? api.markUnwatched(itemId) : api.markWatched(itemId)),
     onSuccess: () => {
-      for (const queryKey of [['title'], ['titles'], ['home'], ['history']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['title-play'], ['watch-home']]) void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })
@@ -160,6 +161,7 @@ function Season({
       </button>
       {/* The season's actions show also while it is folded: it can be searched, emptied or marked without opening it. */}
       <div className="flex flex-wrap items-center gap-2 px-2 pb-2">
+        {streaming && number > 0 && onDisk > 0 && <SeriesPlayButton titleId={titleId} season={number} size="sm" />}
         {isAdmin && !split && <BulkActions titleId={titleId} season={number} {...counts(episodes)} what={number === 0 ? 'the specials' : `season ${number}`} />}
         {airedIds.length > 0 && (
           <Button
@@ -270,7 +272,8 @@ export function Episodes({ titleId, titleName, items, isAdmin }: { titleId: numb
     onSuccess: (data, { itemIds, on }) => {
       queryClient.setQueryData(['watched', titleId], { itemIds: data.itemIds })
       if (itemIds.length > 1) toast.success(on ? `Marked ${data.changed} as watched` : `Took the mark off ${data.changed}`)
-      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['requests']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['title'], ['titles'], ['home'], ['history'], ['requests'], ['title-play'], ['watch-home']])
+        void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })
