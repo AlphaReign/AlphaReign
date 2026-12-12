@@ -2,6 +2,7 @@
 
 pub mod convert;
 pub mod facts;
+pub mod manual;
 
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,10 @@ const MIN_MOVIE_BYTES: u64 = 50 * 1024 * 1024;
 const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
 /// How the reason starts when a release taken as a pack holds no file of its own episode.
 pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
+
+/// The folder inside a library where a file replaced by one imported by hand is kept: hidden, so
+/// that media servers leave it out. AlphaReign never looks inside it for new files.
+pub const REPLACED_FOLDER: &str = ".alphareign-replaced";
 
 /// The reason a download is refused when it holds no video file.
 pub const NO_VIDEO_FILE: &str = "The download has no video file.";
@@ -254,6 +259,7 @@ impl Importer {
             keep_source: protocol == "torrent",
             only_video: video_files(folder, MIN_EPISODE_BYTES).len() == 1,
             season_folders: library.season_folders,
+            keep_replaced: None,
         };
 
         // What goes where: each video file with the items it holds.
@@ -733,7 +739,17 @@ impl Importer {
         }
         // Subtitles the download brought go beside the video, under its new name.
         let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
-        if place.keep_source {
+        let same_file = source == target.as_path();
+        // Another file already where this one goes is kept aside, when files are kept.
+        if let Some(aside) = &place.keep_replaced
+            && !same_file
+            && target.is_file()
+        {
+            set_aside(&place.library_root, &relative, aside)?;
+        }
+        if same_file {
+            // Named as AlphaReign names it already: it stays where it is.
+        } else if place.keep_source {
             link_or_copy(source, &target)?;
         } else {
             move_file(source, &target)?;
@@ -751,6 +767,14 @@ impl Importer {
             // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
             if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
                 let old_file = place.library_root.join(old);
+                if let Some(aside) = &place.keep_replaced {
+                    if old_file.is_file()
+                        && let Err(error) = set_aside(&place.library_root, old, aside)
+                    {
+                        tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
+                    }
+                    continue;
+                }
                 for subtitle in ar_catalog::subtitle_siblings(&old_file) {
                     let _ = std::fs::remove_file(subtitle);
                 }
@@ -830,6 +854,8 @@ struct Place {
     only_video: bool,
     /// Episodes go in "Season 01" folders.
     season_folders: bool,
+    /// Where a file this one replaces is moved to, kept. `None`: it is deleted, as after a download.
+    keep_replaced: Option<PathBuf>,
 }
 
 /// "Heat (1995)", safe as a file or folder name on every platform.
@@ -981,6 +1007,30 @@ fn readable_by_all(path: &Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Move the library file at `relative`, and the subtitles beside it, into `aside` under the same
+/// path, instead of deleting it. A name already taken there gets the time added.
+fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<()> {
+    let file = library_root.join(relative);
+    let mut to = aside.join(relative);
+    if to.exists() {
+        let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let extension = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        to.set_file_name(format!("{stem} (replaced {}){extension}", now()));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_stem = file.with_extension("");
+    let to_stem = to.with_extension("");
+    for subtitle in ar_catalog::subtitle_siblings(&file) {
+        let name = subtitle.to_string_lossy().into_owned();
+        if let Some(ending) = name.strip_prefix(&*file_stem.to_string_lossy()) {
+            let _ = move_file(&subtitle, &PathBuf::from(format!("{}{ending}", to_stem.display())));
+        }
+    }
+    move_file(&file, &to)
 }
 
 /// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
@@ -1176,6 +1226,9 @@ impl Importer {
             report.files += 1;
             let Ok(inside) = file.strip_prefix(&root) else { continue };
             let relative = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            if relative.split('/').any(|part| part == REPLACED_FOLDER) {
+                continue;
+            }
             if known.contains(&relative) {
                 report.known += 1;
                 continue;

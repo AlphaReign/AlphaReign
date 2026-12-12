@@ -297,6 +297,7 @@ dependencies = [
  "ar-cardigann",
  "ar-catalog",
  "ar-db",
+ "ar-import",
  "ar-indexers",
  "ar-jobs",
  "ar-lifecycle",

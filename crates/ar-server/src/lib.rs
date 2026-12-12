@@ -8,6 +8,7 @@ mod catalog_routes;
 pub mod devices;
 pub mod download_routes;
 pub mod error;
+mod file_import_routes;
 pub mod home;
 mod import_routes;
 mod indexer_routes;

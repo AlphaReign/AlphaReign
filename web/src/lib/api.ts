@@ -1312,3 +1312,64 @@ export const api = {
   regenerateApiKey: () => request<{ apiKey: string }>('POST', '/settings/api-key'),
   jobs: () => request<{ jobs: Job[]; schedules: Schedule[] }>('GET', '/jobs'),
 }
+
+/** A video in a title's folder that AlphaReign does not know yet, with its best guess. */
+export interface ImportFile {
+  /** Its path inside the library folder: what the import is told. */
+  path: string
+  /** Its path inside the title's folder, to show. */
+  name: string
+  sizeBytes: number
+  quality: string | null
+  /** Why it cannot be played, when it cannot be read as a video. */
+  unreadable: string | null
+  /** The items it holds, best guess. */
+  guess: number[]
+  /** How the guess was made. */
+  how: 'name' | 'number' | 'folder' | 'order' | 'none'
+  note: string | null
+  /** Subtitle files beside it that go along. */
+  subtitles: number
+}
+
+export interface ImportScan {
+  /** Where to copy files for this title. */
+  folder: string
+  folders: string[]
+  files: ImportFile[]
+}
+
+export interface ImportOutcome {
+  path: string
+  imported: boolean
+  message: string
+  placedAs: string | null
+}
+
+export const importFilesApi = {
+  scan: (titleId: number) => request<{ scan: ImportScan; uploadMaxGb: number }>('GET', `/titles/${titleId}/import-files`),
+  run: (titleId: number, files: { path: string; itemIds: number[]; replace: boolean }[], stopDownloads: boolean) =>
+    request<{ outcomes: ImportOutcome[] }>('POST', `/titles/${titleId}/import-files`, { files, stopDownloads }),
+  /** Send one file into the title's folder, telling how far it is (0 to 1). */
+  upload: (titleId: number, file: File, progress: (done: number) => void) =>
+    new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('PUT', `${serverBase()}/api/v1/titles/${titleId}/upload?name=${encodeURIComponent(file.name)}`)
+      xhr.withCredentials = true
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) progress(event.loaded / event.total)
+      }
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) return resolve()
+        let message = `The server answered ${xhr.status}.`
+        try {
+          message = (JSON.parse(xhr.responseText) as { error?: { message?: string } }).error?.message ?? message
+        } catch {
+          // The answer was not JSON; the status says enough.
+        }
+        reject(new ApiError(xhr.status, 'upload', message))
+      }
+      xhr.onerror = () => reject(new ApiError(0, 'upload', 'The upload broke off.'))
+      xhr.send(file)
+    }),
+}
