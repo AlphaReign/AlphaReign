@@ -56,7 +56,7 @@ export function DevicesCard({ isAdmin }: { isAdmin: boolean }) {
             <Input
               id={codeId}
               required
-              placeholder="ABCD-2345"
+              placeholder="For example ABCD-2345"
               autoComplete="off"
               autoCapitalize="characters"
               value={code}
