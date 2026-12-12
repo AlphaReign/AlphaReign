@@ -240,7 +240,8 @@ impl Streaming {
         }
         *self.inner.caps.write().unwrap_or_else(|p| p.into_inner()) = Some(caps.clone());
         let budget = self.budget();
-        self.inner.load.budget.store(budget.max(1), std::sync::atomic::Ordering::SeqCst);
+        // Room to spare is judged by what the machine keeps up with, whatever the admission setting.
+        self.inner.load.budget.store(self.measured_budget().max(1) * 100, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(budget, "streaming: 1080p conversions this machine keeps up with");
         caps
     }
@@ -383,7 +384,7 @@ impl Streaming {
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
         if decision.method == Method::Transcode {
-            let budget = self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst) as f64;
+            let budget = self.budget() as f64;
             let used = self.units_in_use();
             let fits = |d: &Decision| used + cost(&facts, d) <= budget + 0.01;
             if !fits(&decision) {
@@ -424,6 +425,7 @@ impl Streaming {
         let id = hex::encode(rand::random::<[u8; 12]>());
         let token = hex::encode(rand::random::<[u8; 16]>());
         let base = format!("{media_file_id}-{}-{}-{:x}", stamp.0, stamp.1, grid.fingerprint());
+        let idle_seconds = self.inner.settings.get_int("streaming.idle_ahead_seconds").max(0) as f64;
         let spec = |map: Map, fallback: Option<Map>| {
             let encode = matches!(map, Map::Video { op: VideoOp::Encode(_), .. });
             Spec {
@@ -435,9 +437,14 @@ impl Streaming {
                 ahead: ahead.max(3),
                 // Transcodes reach ten minutes ahead while the machine has room: seeks then find their
                 // place made. Remuxes stay close: they are cheap to restart and large on disk.
-                ahead_idle: if encode { ((600.0 / grid.average()).ceil() as usize).max(ahead) } else { ahead.max(3) },
+                ahead_idle: if encode {
+                    ((idle_seconds / grid.average()).ceil() as usize).max(ahead)
+                } else {
+                    ahead.max(3)
+                },
                 max_runs: 3,
                 load: self.inner.load.clone(),
+                cost: if encode { (cost(&facts, &decision) * 100.0) as usize } else { 0 },
             }
         };
 
@@ -905,6 +912,11 @@ impl Streaming {
         if set > 0 {
             return set as usize;
         }
+        self.measured_budget()
+    }
+
+    /// 1080p conversions this machine keeps up with, from the encoder test.
+    pub fn measured_budget(&self) -> usize {
         let fps = self.capabilities().and_then(|c| c.fps_1080).unwrap_or(48.0);
         ((fps / 24.0 / 2.0).floor() as usize).max(1)
     }
@@ -914,12 +926,13 @@ impl Streaming {
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.cost).sum()
     }
 
-    /// For Now playing and the harness: the budget and what is in use.
-    pub fn load(&self) -> (usize, f64, usize) {
+    /// For Now playing and the harness, in 1080p conversions: the budget, what the sessions playing
+    /// cost, and what the runs working right now cost.
+    pub fn load(&self) -> (f64, f64, f64) {
         (
-            self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst),
+            self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst) as f64 / 100.0,
             self.units_in_use(),
-            self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst),
+            self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst) as f64 / 100.0,
         )
     }
 }

@@ -115,6 +115,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
                 ahead_idle: 100,
                 max_runs,
                 load: ar_stream::session::Load::new(4),
+                cost: 100,
             },
         ));
         r.attach();

@@ -41,6 +41,8 @@ const WAIT: Duration = Duration::from_secs(30);
 const NEAR: usize = 3;
 /// While the run serving the viewer is fewer segments than this ahead of them, other runs wait.
 const CUSHION: usize = 3;
+/// Seconds a stream prepares ahead of its viewer while the machine has no room to spare.
+const BUSY_AHEAD: f64 = 30.0;
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -62,10 +64,13 @@ pub struct Spec {
     pub max_runs: usize,
     /// Work across the whole server, to know when it has room to spare.
     pub load: Arc<Load>,
+    /// What a working run of this rendition costs, in hundredths of a 1080p conversion.
+    pub cost: usize,
 }
 
-/// How busy the server is with making streams: runs that are working (not waiting for a viewer)
-/// against the budget this machine keeps up with.
+/// How busy the server is with making streams: the cost of the runs that are working (not waiting
+/// for a viewer) against the budget this machine keeps up with, both in hundredths of a 1080p
+/// conversion.
 #[derive(Debug, Default)]
 pub struct Load {
     pub working: AtomicUsize,
@@ -74,28 +79,28 @@ pub struct Load {
 
 impl Load {
     pub fn new(budget: usize) -> Arc<Load> {
-        Arc::new(Load { working: AtomicUsize::new(0), budget: AtomicUsize::new(budget.max(1)) })
+        Arc::new(Load { working: AtomicUsize::new(0), budget: AtomicUsize::new(budget.max(1) * 100) })
     }
 
-    /// Fewer runs working than the machine keeps up with.
+    /// The working runs cost less than the machine keeps up with.
     pub fn has_room(&self) -> bool {
         self.working.load(Ordering::SeqCst) < self.budget.load(Ordering::SeqCst)
     }
 }
 
 /// Counts a run as working while it lives.
-struct Working<'a>(&'a Load);
+struct Working<'a>(&'a Load, usize);
 
 impl<'a> Working<'a> {
-    fn new(load: &'a Load) -> Self {
-        load.working.fetch_add(1, Ordering::SeqCst);
-        Working(load)
+    fn new(load: &'a Load, cost: usize) -> Self {
+        load.working.fetch_add(cost, Ordering::SeqCst);
+        Working(load, cost)
     }
 }
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
-        self.0.working.fetch_sub(1, Ordering::SeqCst);
+        self.0.working.fetch_sub(self.1, Ordering::SeqCst);
     }
 }
 
@@ -143,6 +148,15 @@ pub struct Counters {
     pub segments_made: usize,
     /// Media seconds made per second of work, over the session's renditions.
     pub speed: Option<f64>,
+    /// Where the viewer is (the last segment asked for), in seconds of the file.
+    pub viewer_at: f64,
+    /// Seconds ready without a gap after the viewer: what they can play before waiting.
+    pub ready_ahead: f64,
+    /// All seconds made after the viewer, gaps or not: how far ahead the stream raced.
+    pub made_ahead: f64,
+    /// ffmpeg runs making the picture now, and how many of them are working (not waiting).
+    pub runs: usize,
+    pub runs_working: usize,
 }
 
 impl Rendition {
@@ -402,7 +416,7 @@ impl Rendition {
         if let Some(run) = self.lock().running.iter_mut().find(|run| run.id == generation) {
             run.pid = child.id();
         }
-        let _working = Working::new(&spec.load);
+        let _working = Working::new(&spec.load, spec.cost);
         loop {
             if stale(self) {
                 return Ok(());
@@ -518,7 +532,10 @@ impl Rendition {
             notified.as_mut().enable();
             {
                 let state = self.lock();
-                let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { spec.ahead };
+                // With room to spare, far ahead; without, only BUSY_AHEAD seconds: a stream that has that
+                // much ready steps aside for the streams whose viewers need a segment sooner.
+                let busy = ((BUSY_AHEAD / spec.grid.average()).ceil() as usize).clamp(2, spec.ahead.max(2));
+                let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { busy };
                 let mine = state.running.iter().any(|r| r.id == generation);
                 // The run serving the viewer is the one that makes what they need next (the nearest at or
                 // after where they are; else the newest). While it is less than CUSHION segments ahead of
@@ -541,7 +558,7 @@ impl Rendition {
                 }
             }
             if waiting.is_none() {
-                waiting = Some(WaitingGuard::new(&spec.load));
+                waiting = Some(WaitingGuard::new(&spec.load, spec.cost));
                 self.set_waiting(generation, true);
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
@@ -599,6 +616,14 @@ impl Session {
             c.segments_made += segments;
         }
         c.speed = (spent > 0.0).then(|| made / spent);
+        if let Some(v) = &self.video {
+            let (at, ready, made, runs, working) = v.readiness();
+            c.viewer_at = at;
+            c.ready_ahead = ready;
+            c.made_ahead = made;
+            c.runs = runs;
+            c.runs_working = working;
+        }
         c
     }
 
@@ -634,18 +659,18 @@ impl Session {
 }
 
 /// A run that waits for its viewer is not working: counted off while it waits.
-struct WaitingGuard(Arc<Load>);
+struct WaitingGuard(Arc<Load>, usize);
 
 impl WaitingGuard {
-    fn new(load: &Arc<Load>) -> Self {
-        load.working.fetch_sub(1, Ordering::SeqCst);
-        WaitingGuard(load.clone())
+    fn new(load: &Arc<Load>, cost: usize) -> Self {
+        load.working.fetch_sub(cost, Ordering::SeqCst);
+        WaitingGuard(load.clone(), cost)
     }
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
-        self.0.working.fetch_add(1, Ordering::SeqCst);
+        self.0.working.fetch_add(self.1, Ordering::SeqCst);
     }
 }
 
@@ -674,5 +699,24 @@ impl Rendition {
             r.waiting = waiting;
         }
         self.changed.notify_waiters();
+    }
+}
+
+impl Rendition {
+    /// Where the viewer is, what is ready for them without a gap, all that is made after them
+    /// (seconds), and the runs going and working.
+    pub fn readiness(&self) -> (f64, f64, f64, usize, usize) {
+        let grid = self.spec().grid;
+        let state = self.lock();
+        let wanted = state.wanted.min(grid.len().saturating_sub(1));
+        let mut ready = 0.0;
+        let mut n = wanted + 1;
+        while n < grid.len() && state.done.contains(&n) {
+            ready += grid.duration_of(n);
+            n += 1;
+        }
+        let made: f64 = state.done.range(wanted + 1..).map(|&n| grid.duration_of(n)).sum();
+        let working = state.running.iter().filter(|r| !r.waiting).count();
+        (grid.starts.get(wanted).copied().unwrap_or(0.0), ready, made, state.running.len(), working)
     }
 }
