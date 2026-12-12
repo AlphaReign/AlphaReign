@@ -890,6 +890,16 @@ impl Streaming {
         Ok(false)
     }
 
+    /// Forget where a person stopped in an item: it leaves Continue watching.
+    pub fn clear_position(&self, user_id: i64, item_id: i64) -> Result<()> {
+        self.inner
+            .db
+            .write()
+            .execute("DELETE FROM play_position WHERE user_id = ?1 AND item_id = ?2", params![user_id, item_id])
+            .map_err(ar_db::DbError::from)?;
+        Ok(())
+    }
+
     pub fn save_position(&self, user_id: i64, item_id: i64, position: f64, duration: Option<f64>) -> Result<()> {
         self.inner
             .db

@@ -46,7 +46,7 @@ pub fn routes() -> Router<AppState> {
         .route("/play/sessions", post(start).get(list))
         .route("/play/sessions/{id}", axum::routing::delete(end))
         .route("/play/sessions/{id}/progress", post(progress))
-        .route("/play/positions/{item_id}", get(position).put(set_position))
+        .route("/play/positions/{item_id}", get(position).put(set_position).delete(clear_position))
         .route("/play/continue", get(continue_watching))
         .route("/play/next-up", get(next_up))
         .route("/play/home", get(home))
@@ -552,4 +552,11 @@ async fn title_play(
         crate::home::series_play(&conn, &v, id, q.season)?
     };
     Ok(Json(json!({"play": play})))
+}
+
+/// Forget the person's resume point in an item ("Remove from Continue watching").
+async fn clear_position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<StatusCode> {
+    crate::access::ensure_item(&state.db, &user, item_id)?;
+    state.streaming.clear_position(user.id, item_id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
