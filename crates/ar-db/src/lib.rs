@@ -217,7 +217,9 @@ impl Db {
         };
         let readers = r2d2::Pool::builder().max_size(8).build(manager())?;
         // Opened as they are needed: a test or a short command never starts background work.
-        let background_readers = r2d2::Pool::builder().max_size(8).min_idle(Some(0)).build(manager())?;
+        // Sized above the 16 job workers plus downloader and streaming tasks so background
+        // threads do not stall waiting on reader slots.
+        let background_readers = r2d2::Pool::builder().max_size(24).min_idle(Some(0)).build(manager())?;
 
         let writer = Arc::new(Mutex::new(writer));
         start_checkpoints(path, Arc::downgrade(&writer));
@@ -238,6 +240,14 @@ impl Db {
         let conn = Connection::open(self.path.as_ref())?;
         conn.busy_timeout(Duration::from_secs(5))?;
         Ok(checkpoint(&conn)?)
+    }
+
+    /// Copy the write-ahead log into the database and truncate the `-wal` file back to zero bytes.
+    /// Used on clean shutdown so an inflated `-wal` file does not stay on disk.
+    pub fn checkpoint_truncate(&self) -> DbResult<(i64, i64)> {
+        let conn = Connection::open(self.path.as_ref())?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?)
     }
 
     /// Open a fresh database in a new temporary folder. For tests.
@@ -318,8 +328,17 @@ impl Db {
         }
         // The day and the time, so that names sort by age and two copies of one day do not collide.
         let stamp: String = self.read()?.query_row("SELECT strftime('%Y-%m-%d-%H%M%S', 'now')", [], |r| r.get(0))?;
-        let target = folder.join(format!("alphareign-{stamp}.db"));
-        self.write().execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+        let mut target = folder.join(format!("alphareign-{stamp}.db"));
+        let mut suffix = 2u32;
+        while target.exists() {
+            target = folder.join(format!("alphareign-{stamp}-{suffix}.db"));
+            suffix += 1;
+        }
+        // In WAL mode VACUUM INTO only needs a consistent read snapshot: running it on its own
+        // connection avoids holding the single global WriteGate across multi-second disk syncs.
+        let reader = Connection::open(self.path.as_ref())?;
+        reader.busy_timeout(Duration::from_secs(10))?;
+        reader.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
         copies.push(target.clone());
         while copies.len() > keep {
             let _ = std::fs::remove_file(copies.remove(0));
@@ -359,15 +378,23 @@ fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
             }
             let started = Instant::now();
             match checkpoint(&conn) {
-                Ok((log, copied)) if started.elapsed() > SLOW_HOLD => {
-                    tracing::info!(
-                        ms = started.elapsed().as_millis() as u64,
-                        log,
-                        copied,
-                        "the database log was copied in"
-                    );
+                Ok((log, copied)) => {
+                    if started.elapsed() > SLOW_HOLD {
+                        tracing::info!(
+                            ms = started.elapsed().as_millis() as u64,
+                            log,
+                            copied,
+                            "the database log was copied in"
+                        );
+                    }
+                    // PASSIVE never shrinks the -wal file. Once the log has grown past ~16 MB and
+                    // all pages are copied in, try a fast TRUNCATE when no writer/reader blocks it.
+                    if log > 4_000 && copied >= log {
+                        let _ = conn.busy_timeout(Duration::from_millis(50));
+                        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                        let _ = conn.busy_timeout(Duration::from_secs(5));
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "the database log could not be copied in"),
             }
         }
@@ -771,5 +798,25 @@ mod tests {
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), migrate::latest_version());
+    }
+
+    #[test]
+    fn alias_source_and_season_search_strict_are_present_after_migration() {
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'series', 'Show', 'show', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO title_alias (title_id, name) VALUES (1, 'Show Alias')", []).unwrap();
+        let source: String =
+            conn.query_row("SELECT source FROM title_alias WHERE title_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(source, "tmdb");
+
+        // STRICT rejects non-integer values in an INTEGER column.
+        let bad =
+            conn.execute("INSERT INTO season_search (title_id, season, searched_at) VALUES (1, 'not-a-number', 1)", []);
+        assert!(bad.is_err());
     }
 }

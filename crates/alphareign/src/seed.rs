@@ -31,6 +31,10 @@ pub struct Library {
     /// New titles of this kind go here when no library is named.
     #[serde(default)]
     pub default: bool,
+    pub by_season: Option<bool>,
+    pub keep_ahead: Option<i64>,
+    pub season_folders: Option<bool>,
+    pub type_settings: Option<ar_catalog::TypeSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,7 +119,10 @@ impl Seed {
             let options = ar_catalog::LibraryOptions {
                 folder: library.folder.clone(),
                 make_default: library.default,
-                ..Default::default()
+                by_season: library.by_season,
+                keep_ahead: library.keep_ahead,
+                season_folders: library.season_folders,
+                type_settings: library.type_settings.clone(),
             };
             state
                 .catalog

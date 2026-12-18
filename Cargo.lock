@@ -396,7 +396,6 @@ name = "ar-usenet"
 version = "0.2.0-pre.5"
 dependencies = [
  "ar-db",
- "ar-jobs",
  "ar-parser",
  "async-trait",
  "axum",

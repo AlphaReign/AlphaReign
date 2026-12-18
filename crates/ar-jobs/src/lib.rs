@@ -134,16 +134,36 @@ impl Jobs {
     }
 
     pub fn enqueue_at(&self, kind: &str, payload: Value, priority: i64, run_at: i64) -> DbResult<i64> {
-        let id = {
+        let payload_text = payload.to_string();
+        let (id, created) = {
             let conn = self.db.write();
-            conn.execute(
-                "INSERT INTO job (kind, payload, state, priority, run_at, created_at)
-                 VALUES (?1, ?2, 'queued', ?3, ?4, ?5)",
-                params![kind, payload.to_string(), priority, run_at, now()],
-            )?;
-            conn.last_insert_rowid()
+            // If an identical job is already waiting in the queue, keep one row with the higher
+            // priority and earlier run time instead of piling up duplicates.
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM job WHERE kind = ?1 AND payload = ?2 AND state = 'queued' ORDER BY id LIMIT 1",
+                    params![kind, payload_text],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                conn.execute(
+                    "UPDATE job SET priority = max(priority, ?1), run_at = min(run_at, ?2) WHERE id = ?3",
+                    params![priority, run_at, id],
+                )?;
+                (id, false)
+            } else {
+                conn.execute(
+                    "INSERT INTO job (kind, payload, state, priority, run_at, created_at)
+                     VALUES (?1, ?2, 'queued', ?3, ?4, ?5)",
+                    params![kind, payload_text, priority, run_at, now()],
+                )?;
+                (conn.last_insert_rowid(), true)
+            }
         };
-        self.emit(id, kind, "queued");
+        if created {
+            self.emit(id, kind, "queued");
+        }
         self.wake.notify_one();
         Ok(id)
     }
@@ -167,10 +187,15 @@ impl Jobs {
 
     /// Run `kind` every `interval_secs`. Calling it again changes the interval.
     pub fn schedule(&self, kind: &str, interval_secs: i64) -> DbResult<()> {
+        self.schedule_with_delay(kind, interval_secs, 0)
+    }
+
+    /// Run `kind` every `interval_secs`, starting `first_delay_secs` from now when first added.
+    pub fn schedule_with_delay(&self, kind: &str, interval_secs: i64, first_delay_secs: i64) -> DbResult<()> {
         self.db.write().execute(
             "INSERT INTO schedule (kind, interval_secs, next_run_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(kind) DO UPDATE SET interval_secs = excluded.interval_secs",
-            params![kind, interval_secs.max(1), now()],
+            params![kind, interval_secs.max(1), now() + first_delay_secs.max(0)],
         )?;
         Ok(())
     }
@@ -230,8 +255,12 @@ impl Jobs {
 
     /// Run the queue until `shutdown` turns true, then wait for running jobs to end.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
-        // Jobs that were running when the process last stopped go back in the queue.
-        match self.db.write().execute("UPDATE job SET state = 'queued', started_at = NULL WHERE state = 'running'", [])
+        // Jobs that were running when the process last stopped go back in the queue without
+        // counting the interrupted run against max_attempts.
+        match self.db.write().execute(
+            "UPDATE job SET state = 'queued', started_at = NULL, attempts = max(0, attempts - 1) WHERE state = 'running'",
+            [],
+        )
         {
             Ok(n) if n > 0 => tracing::warn!(count = n, "requeued jobs interrupted by the last shutdown"),
             Ok(_) => {}
@@ -272,8 +301,10 @@ impl Jobs {
             stmt.query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (kind, interval) in due {
+            // Only another scheduled batch run (empty `{}` payload) suppresses the schedule;
+            // a single-item job of the same kind (`{"itemId": ...}`) must not skip the batch sweep.
             let active: i64 = self.db.read()?.query_row(
-                "SELECT count(*) FROM job WHERE kind = ?1 AND state IN ('queued', 'running')",
+                "SELECT count(*) FROM job WHERE kind = ?1 AND payload = '{}' AND state IN ('queued', 'running')",
                 [&kind],
                 |r| r.get(0),
             )?;
@@ -605,6 +636,61 @@ mod tests {
         let schedule = &jobs.schedules().unwrap()[0];
         assert!(schedule.next_run_at > now() + 3000);
 
+        stop.send(true).unwrap();
+        runner.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_queued_jobs_merge_and_interrupted_jobs_keep_their_attempts() {
+        let db = Db::open_temp().unwrap();
+        let jobs = Jobs::new(db.clone(), 1);
+        let t = now();
+        let first = jobs.enqueue_at("work", json!({"id": 7}), 5, t + 60).unwrap();
+        let second = jobs.enqueue_at("work", json!({"id": 7}), 20, t + 10).unwrap();
+        assert_eq!(first, second);
+        let rows = jobs.list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].priority, 20);
+        assert_eq!(rows[0].run_at, t + 10);
+
+        // Simulate a job that was on its first attempt when the process stopped.
+        db.write()
+            .execute("UPDATE job SET state = 'running', attempts = 1, run_at = ?1 WHERE id = ?2", params![t, first])
+            .unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        jobs.register("work", Count(counter.clone()));
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+        wait_for(&jobs, first, "done").await;
+        stop.send(true).unwrap();
+        runner.await.unwrap();
+        assert_eq!(jobs.list(10).unwrap()[0].attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn single_item_job_does_not_suppress_due_schedule() {
+        let db = Db::open_temp().unwrap();
+        let jobs = Jobs::new(db.clone(), 2);
+        // Queue a single-item job far in the future so it stays queued.
+        jobs.enqueue_at("sweep", json!({"itemId": 42}), 10, now() + 3600).unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        jobs.register("sweep", Count(counter.clone()));
+        jobs.schedule("sweep", 3600).unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let runner = tokio::spawn({
+            let jobs = jobs.clone();
+            async move { jobs.run(shutdown).await }
+        });
+        for _ in 0..200 {
+            if counter.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
         stop.send(true).unwrap();
         runner.await.unwrap();
     }

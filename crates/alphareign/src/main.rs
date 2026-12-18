@@ -34,6 +34,7 @@ struct Housekeeping {
 impl JobHandler for Housekeeping {
     async fn run(&self, _payload: Value) -> Result<Value, String> {
         let sessions = ar_server::auth::prune_sessions(&self.db).map_err(|e| e.message)?;
+        let _ = self.db.write().execute("DELETE FROM device_code WHERE expires_at < ?1", [ar_db::now()]);
         let jobs = self.jobs.prune(self.settings.get_int("jobs.history_days").max(1)).map_err(|e| e.to_string())?;
         // The notes on how indexers were asked are kept for a month.
         let _ = self.db.write().execute("DELETE FROM indexer_query WHERE at < ?1", [ar_db::now() - 30 * 86_400]);
@@ -46,14 +47,46 @@ impl JobHandler for Housekeeping {
                 None
             }
         };
-        // Files replaced by an import by hand are kept for a while, then go.
+        // Files replaced by an import by hand, and half-written conversion files left by a stop, go after a day.
         let mut replaced_removed = 0;
+        let mut stale_conversions = 0;
+        let now = ar_db::now();
         for library in self.catalog.libraries().map_err(|e| e.to_string())? {
             let root = self.catalog.library_path(&library);
-            replaced_removed += ar_import::manual::clear_replaced(&root, ar_db::now()).len();
+            replaced_removed += ar_import::manual::clear_replaced(&root, now).len();
+            stale_conversions += clear_stale_conversions(&root);
         }
-        Ok(json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup, "replacedRemoved": replaced_removed}))
+        Ok(
+            json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup, "replacedRemoved": replaced_removed, "staleConversionsRemoved": stale_conversions}),
+        )
     }
+}
+
+/// Remove `.converting.` temporary video files left behind when a conversion was interrupted over a day ago.
+fn clear_stale_conversions(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_dir() {
+            removed += clear_stale_conversions(&path);
+        } else if ft.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".converting.") {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age.as_secs() > 86_400);
+                if stale && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// Deletes watched files whose delay has passed.
@@ -148,17 +181,7 @@ struct Download {
     indexers: ar_indexers::Indexers,
     jobs: Jobs,
     db: ar_db::Db,
-}
-
-/// True while the admin has paused all downloads.
-fn downloads_paused(db: &ar_db::Db) -> bool {
-    db.read()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row("SELECT value FROM setting WHERE key = 'downloads.paused'", [], |r| r.get::<_, String>(0))
-                .ok()
-        })
-        .is_some_and(|value| value == "true")
+    settings: ar_db::Settings,
 }
 
 /// False when the download is not there any more: its title was removed while the job waited.
@@ -187,6 +210,7 @@ struct TorrentDownload {
     indexers: ar_indexers::Indexers,
     jobs: Jobs,
     db: ar_db::Db,
+    settings: ar_db::Settings,
 }
 
 #[async_trait]
@@ -195,11 +219,6 @@ impl JobHandler for TorrentDownload {
         let id = payload["downloadId"].as_i64().ok_or("the job has no downloadId")?;
         if !download_exists(&self.db, id)? {
             return Ok(json!({"outcome": "nothing to do: the download was removed"}));
-        }
-        if downloads_paused(&self.db) {
-            // Nothing starts while downloads are paused: look again in a while.
-            self.jobs.enqueue_at(JOB_TORRENT, payload, 10, ar_db::now() + 30).map_err(|e| e.to_string())?;
-            return Ok(json!({"outcome": "waiting: downloads are paused"}));
         }
         // Some sites give only the page of a release; the download link is looked up now.
         if let Err(error) = self.indexers.resolve_download(id).await {
@@ -243,6 +262,10 @@ impl JobHandler for TorrentDownload {
     fn concurrency(&self) -> usize {
         // Torrents share the line well; a slow one must not hold up the others.
         4
+    }
+
+    fn ready(&self, _running: usize) -> bool {
+        !self.settings.get_bool("downloads.paused")
     }
 }
 
@@ -296,7 +319,19 @@ impl JobHandler for IdentifyAnime {
             let Ok(size) = std::fs::metadata(&file).map(|m| m.len()) else { continue };
             let hash = match saved_hash {
                 Some(hash) => hash,
-                None => ar_anidb::ed2k::hash_file(&file).await.map_err(|e| format!("{}: {e}", file.display()))?,
+                None => {
+                    let computed =
+                        ar_anidb::ed2k::hash_file(&file).await.map_err(|e| format!("{}: {e}", file.display()))?;
+                    // Save the hash before asking AniDB so a UDP timeout never re-hashes a large file.
+                    self.db
+                        .write()
+                        .execute(
+                            "UPDATE media_file SET ed2k = ?1 WHERE id = ?2",
+                            ar_db::rusqlite::params![computed, file_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    computed
+                }
             };
             // A refusal or a ban holds for the next file too: stop and let the next run try.
             let info = self.anidb.file(size, &hash).await.map_err(|e| e.to_string())?;
@@ -375,8 +410,9 @@ fn add_alias(conn: &ar_db::rusqlite::Connection, title_id: i64, name: &str) -> R
         return Ok(0);
     }
     conn.execute(
-        "INSERT OR IGNORE INTO title_alias (title_id, name)
-         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM title WHERE id = ?1 AND (name = ?2 OR original_name = ?2))",
+        "INSERT INTO title_alias (title_id, name, source)
+         SELECT ?1, ?2, 'anidb' WHERE NOT EXISTS (SELECT 1 FROM title WHERE id = ?1 AND (name = ?2 OR original_name = ?2))
+         ON CONFLICT(title_id, name) DO UPDATE SET source = 'anidb'",
         ar_db::rusqlite::params![title_id, name],
     )
     .map_err(|e| e.to_string())
@@ -664,11 +700,10 @@ impl LibraryScan {
                 still.push((relative, format!("{reason}; AniDB says it is the special {}", info.episode_number)));
                 continue;
             };
-            let known: Option<i64> = {
+            let (known, anidb_only): (Option<i64>, bool) = {
                 use ar_db::rusqlite::OptionalExtension;
-                self.db
-                    .read()
-                    .map_err(|e| e.to_string())?
+                let conn = self.db.read().map_err(|e| e.to_string())?;
+                let found: Option<i64> = conn
                     .query_row(
                         "SELECT t.id FROM title t JOIN external_id e ON e.title_id = t.id
                           WHERE t.library_id = ?1 AND e.source = 'anidb' AND e.value = ?2 LIMIT 1",
@@ -676,16 +711,27 @@ impl LibraryScan {
                         |r| r.get(0),
                     )
                     .optional()
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                let anidb_only = match found {
+                    Some(id) => !conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM external_id WHERE title_id = ?1 AND source = 'tmdb_tv')",
+                            [id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(true),
+                    None => false,
+                };
+                (found, anidb_only)
             };
             let place = list.place(info.aid);
             let (season, number_in_season) = match place {
-                Some(place) => match place.season {
+                Some(place) if !anidb_only => match place.season {
                     ar_anidb::mapping::Season::Number(season) => (Some(season), number + place.offset),
                     ar_anidb::mapping::Season::FromFirst => (None, number + place.offset),
                 },
-                // Without the list the anime is taken as the first season of its series.
-                None => (Some(1), number),
+                // Without the list (or for a title added from AniDB alone) the anime is season 1.
+                _ => (Some(1), number),
             };
             let names = [info.anime_english.clone(), info.anime_romaji.clone()];
             let placed = self
@@ -693,8 +739,8 @@ impl LibraryScan {
                 .place_identified(
                     library_id,
                     &relative,
-                    // A series known by this AniDB anime is the right one only when the list agrees or says nothing.
-                    known.filter(|_| place.is_none()),
+                    // A series known by this AniDB anime is used when the list says nothing or it is an AniDB-only series.
+                    known.filter(|_| place.is_none() || anidb_only),
                     place.map(|p| p.tvdb_id.as_str()),
                     &names,
                     season,
@@ -765,6 +811,7 @@ impl JobHandler for FindSubtitles {
                 .map_err(|e| e.to_string())?,
         };
         let (mut written, mut missing) = (0, 0);
+        let mut changed_libraries = std::collections::BTreeSet::new();
         for item in items {
             match self.subtitles.find_for_item(item).await {
                 Ok(found) => {
@@ -779,20 +826,25 @@ impl JobHandler for FindSubtitles {
                             .ok()
                         });
                         if let Some(library_id) = library {
-                            let _ = self.jobs.enqueue(
-                                ar_lifecycle::JOB_LIBRARY_CHANGED,
-                                json!({"libraryId": library_id}),
-                                5,
-                            );
+                            changed_libraries.insert(library_id);
                         }
                     }
                     written += found.written.len();
                     missing += found.missing.len();
                 }
                 // A limit or a refusal applies to the next item too: stop, and try at the next round.
-                Err(ar_subtitles::SubtitleError::Refused(reason)) => return Err(reason),
+                Err(ar_subtitles::SubtitleError::Refused(reason)) => {
+                    for library_id in changed_libraries {
+                        let _ =
+                            self.jobs.enqueue(ar_lifecycle::JOB_LIBRARY_CHANGED, json!({"libraryId": library_id}), 5);
+                    }
+                    return Err(reason);
+                }
                 Err(error) => tracing::warn!(item, %error, "subtitles could not be looked up"),
             }
+        }
+        for library_id in changed_libraries {
+            let _ = self.jobs.enqueue(ar_lifecycle::JOB_LIBRARY_CHANGED, json!({"libraryId": library_id}), 5);
         }
         Ok(json!({"written": written, "missing": missing}))
     }
@@ -845,12 +897,6 @@ impl JobHandler for Download {
             self.jobs.enqueue(JOB_TORRENT, json!({"downloadId": id}), 10).map_err(|e| e.to_string())?;
             return Ok(json!({"outcome": "passed to the torrent downloader"}));
         }
-        if downloads_paused(&self.db) {
-            self.jobs
-                .enqueue_at(ar_indexers::JOB_DOWNLOAD, payload, 10, ar_db::now() + 30)
-                .map_err(|e| e.to_string())?;
-            return Ok(json!({"outcome": "waiting: downloads are paused"}));
-        }
         // A failed release is not retried as a job: the next release is tried instead.
         match self.usenet.run(id).await.map_err(|e| e.to_string())? {
             ar_usenet::Outcome::Ready { .. } => {
@@ -881,7 +927,7 @@ impl JobHandler for Download {
     fn ready(&self, running: usize) -> bool {
         // A download that started while another fetches would only wait for its turn, holding a
         // worker. It stays queued, in its place, until the one before it has its articles.
-        self.usenet.can_start(running)
+        !self.settings.get_bool("downloads.paused") && self.usenet.can_start(running)
     }
 }
 
@@ -1007,6 +1053,11 @@ impl JobHandler for RefreshSeries {
                     // A followed artist's new albums are asked for.
                     self.lifecycle.request_new_albums(title_id).map_err(|e| e.to_string())?;
                 }
+                Err(ar_catalog::CatalogError::Upstream(error)) => {
+                    failed += 1;
+                    tracing::warn!(title = title_id, %error, "could not reach metadata service while refreshing; will retry next run");
+                    break;
+                }
                 Err(error) => {
                     failed += 1;
                     tracing::warn!(title = title_id, %error, "could not refresh a title");
@@ -1105,9 +1156,13 @@ impl JobHandler for ConvertFiles {
         for item in items {
             match self.0.convert_item(item).await {
                 Ok(outcome) => done.push(json!({"itemId": item, "outcome": outcome})),
-                // ffmpeg is missing: the same would happen with the next file. They wait.
+                // ffmpeg is missing or failed: report the error when nothing converted yet; else
+                // stop here and let the next run try the remaining files.
                 Err(error) => {
-                    done.push(json!({"itemId": item, "outcome": error.to_string()}));
+                    if done.is_empty() {
+                        return Err(error.to_string());
+                    }
+                    done.push(json!({"itemId": item, "error": error.to_string()}));
                     break;
                 }
             }
@@ -1185,14 +1240,19 @@ fn main() -> Result<()> {
     if let Some(username) = reset_password {
         return reset_password_of(&config, &username);
     }
-    use_proxy(&config);
 
-    // Keep the guard alive so buffered log lines are written on exit.
+    // Keep the guard alive so buffered log lines are written on exit. Logging and the data-folder
+    // lock come before opening SQLite so migrations never run against a second live instance and
+    // their log lines are never lost.
     let _log_guard = init_logging(&config)?;
+    let lock = lock_data_dir(&config.data_dir)?;
+    let db = Db::open(&config.database_path()).context("cannot open the database")?;
+    let settings = config.settings(db.clone()).context("cannot load the settings")?;
+    use_proxy(&settings);
 
     let (page, work) = runtimes()?;
     let page_threads = page.handle().clone();
-    drive(&work, run(config, page_threads))
+    drive(&work, run(config, db, settings, lock, page_threads))
 }
 
 /// Two sets of threads. The page and its API are answered by the first ("ar-page"); jobs,
@@ -1322,21 +1382,21 @@ fn admin_from_env(db: &Db, config: &Config) -> Result<()> {
 }
 
 /// Send web requests through the proxy from the settings, when one is set. The web library
-/// reads these variables when it makes a client, so they are set before anything else starts.
-fn use_proxy(config: &Config) {
-    let Ok(db) = Db::open(&config.database_path()) else { return };
-    let Ok(settings) = config.settings(db) else { return };
+/// reads these variables when it makes a client, so they are set before the worker runtimes start.
+fn use_proxy(settings: &Settings) {
     let proxy = settings.get_text("network.proxy_url").trim().to_string();
     if proxy.is_empty() {
         return;
     }
     if !["http://", "https://", "socks5://", "socks5h://"].iter().any(|start| proxy.starts_with(start)) {
-        eprintln!("The proxy address in the settings is not used: it must start with http://, https:// or socks5://.");
+        tracing::warn!(
+            "the proxy address in the settings is not used: it must start with http://, https:// or socks5://"
+        );
         return;
     }
     // Machines of the home network are reached directly: a media server, FlareSolverr, a local indexer.
     let direct = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local,.lan,.home";
-    // SAFETY: nothing else runs yet. This is the first thing the program does, on its only thread.
+    // SAFETY: no worker threads have been spawned yet; this runs on the sole main thread.
     unsafe {
         std::env::set_var("ALL_PROXY", &proxy);
         std::env::set_var("HTTPS_PROXY", &proxy);
@@ -1417,6 +1477,10 @@ fn reset_password_of(config: &Config, username: &str) -> Result<()> {
         "DELETE FROM session WHERE user_id = (SELECT id FROM user WHERE username = ?1 COLLATE NOCASE)",
         [username],
     )?;
+    conn.execute(
+        "DELETE FROM device WHERE user_id = (SELECT id FROM user WHERE username = ?1 COLLATE NOCASE)",
+        [username],
+    )?;
     println!("The new password of {username} is: {password}");
     println!("Sign in with it and change it under My settings.");
     Ok(())
@@ -1450,7 +1514,7 @@ fn init_logging(config: &Config) -> Result<tracing_appender::non_blocking::Worke
 /// Only one AlphaReign may use a data folder: two would each run the same jobs and downloads.
 /// The lock is held for as long as the returned file lives. A start waits a short time,
 /// so that a restart can begin while the old program is still finishing.
-async fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
+fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
     std::fs::create_dir_all(data_dir).with_context(|| format!("cannot create {}", data_dir.display()))?;
     let path = data_dir.join("alphareign.lock");
     let file = std::fs::OpenOptions::new()
@@ -1466,7 +1530,7 @@ async fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
                 if waited == 0 {
                     tracing::info!("another AlphaReign uses this data folder; waiting up to a minute for it to stop");
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
             // A file system with no locks (some network shares) must not stop AlphaReign from starting.
             Err(std::fs::TryLockError::Error(error)) => {
@@ -1480,12 +1544,15 @@ async fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
 
 /// Start everything and run until a stop signal. This runs on the threads of background work;
 /// the web server is started on `page`, the threads that answer the page.
-async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
+async fn run(
+    config: Config,
+    db: Db,
+    settings: Settings,
+    _lock: std::fs::File,
+    page: tokio::runtime::Handle,
+) -> Result<()> {
     tracing::info!(data_dir = %config.data_dir.display(), "starting AlphaReign {}", ar_server::VERSION);
 
-    let _lock = lock_data_dir(&config.data_dir).await?;
-    let db = Db::open(&config.database_path()).context("cannot open the database")?;
-    let settings = config.settings(db.clone()).context("cannot load the settings")?;
     admin_from_env(&db, &config)?;
 
     // Each kind of job has its own limit (one Usenet download, a few torrents, two searches), so
@@ -1493,7 +1560,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     // It must be well above the long-running kinds, or downloads would hold up the short jobs.
     let jobs = Jobs::new(db.clone(), 16);
     // Housekeeping is registered once the libraries are known, below; it is due every hour.
-    jobs.schedule("housekeeping", 3600)?;
+    jobs.schedule_with_delay("housekeeping", 3600, 30)?;
 
     let (stop, shutdown) = watch::channel(false);
     // Torrents that an earlier version queued in the Usenet line move to their own: there a
@@ -1512,11 +1579,6 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     if !stranded.is_empty() {
         tracing::info!(downloads = ?stranded, "downloads left waiting for their import are imported again");
     }
-    let queue = tokio::spawn({
-        let jobs = jobs.clone();
-        let shutdown = shutdown.clone();
-        async move { jobs.run(shutdown).await }
-    });
 
     let state = AppState::new(
         db,
@@ -1546,10 +1608,10 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
         ar_indexers::JOB_POLL_FEEDS,
         PollFeeds { indexers: state.indexers.clone(), settings: state.settings.clone() },
     );
-    jobs.schedule(ar_indexers::JOB_POLL_FEEDS, 900)?;
+    jobs.schedule_with_delay(ar_indexers::JOB_POLL_FEEDS, 900, 15)?;
     jobs.register(ar_server::download_routes::JOB_RESUME, ResumeDownloads(state.settings.clone()));
     jobs.register(ar_lifecycle::JOB_CHECK_FILES, CheckFiles(state.lifecycle.clone()));
-    jobs.schedule(ar_lifecycle::JOB_CHECK_FILES, 3600)?;
+    jobs.schedule_with_delay(ar_lifecycle::JOB_CHECK_FILES, 3600, 45)?;
     jobs.register(ar_lifecycle::JOB_SEARCH_ITEM, SearchItem(state.indexers.clone(), state.settings.clone()));
     jobs.register(
         ar_indexers::JOB_DOWNLOAD,
@@ -1558,6 +1620,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
             indexers: state.indexers.clone(),
             jobs: jobs.clone(),
             db: state.db.clone(),
+            settings: state.settings.clone(),
         },
     );
     // Each library has its folder, also after the media folder was set or moved.
@@ -1628,6 +1691,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
             indexers: state.indexers.clone(),
             jobs: jobs.clone(),
             db: state.db.clone(),
+            settings: state.settings.clone(),
         },
     );
     jobs.register(JOB_SEEDING, TorrentSeeding(state.torrents.clone()));
@@ -1642,9 +1706,9 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
             data_dir: config.data_dir.clone(),
         },
     );
-    jobs.schedule("anidb_identify", 600)?;
+    jobs.schedule_with_delay("anidb_identify", 600, 20)?;
     jobs.register("definitions_update", UpdateDefinitions(state.indexers.clone()));
-    jobs.schedule("definitions_update", 7 * 86_400)?;
+    jobs.schedule_with_delay("definitions_update", 7 * 86_400, 120)?;
     for kind in [ar_subtitles::JOB_SUBTITLES, ar_subtitles::JOB_SUBTITLE_RETRY] {
         jobs.register(
             kind,
@@ -1656,7 +1720,7 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
             },
         );
     }
-    jobs.schedule(ar_subtitles::JOB_SUBTITLE_RETRY, 6 * 3600)?;
+    jobs.schedule_with_delay(ar_subtitles::JOB_SUBTITLE_RETRY, 6 * 3600, 90)?;
     jobs.register(
         ar_import::JOB_LIBRARY_SCAN,
         LibraryScan {
@@ -1764,6 +1828,13 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
     // pieces of an earlier run removed, and sessions nobody uses ended.
     jobs.register(ar_stream::JOB_READ_FACTS, ReadFacts(state.streaming.clone()));
     jobs.schedule(ar_stream::JOB_READ_FACTS, 600)?;
+    // Start the job queue only after every handler is registered and interrupted downloads have
+    // been restored to `queued`.
+    let queue = tokio::spawn({
+        let jobs = jobs.clone();
+        let shutdown = shutdown.clone();
+        async move { jobs.run(shutdown).await }
+    });
     state.streaming.clear_cache();
     tokio::spawn({
         let streaming = state.streaming.clone();
@@ -1781,25 +1852,31 @@ async fn run(config: Config, page: tokio::runtime::Handle) -> Result<()> {
         async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                streaming.housekeeping();
+                let s = streaming.clone();
+                let _ = tokio::task::spawn_blocking(move || s.housekeeping()).await;
             }
         }
     });
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
-    let server = page.spawn(ar_server::serve(state, addr, shutdown));
+    let server = page.spawn(ar_server::serve(state.clone(), addr, shutdown));
 
     tokio::select! {
         _ = stop_signal() => tracing::info!("stop signal received, shutting down"),
         result = server => {
             // The server only ends by itself when it could not start or it failed.
+            state.streaming.end_all();
             let _ = stop.send(true);
             let _ = queue.await;
+            let _ = state.db.checkpoint_truncate();
             return result.context("server task failed")?.with_context(|| format!("cannot listen on {addr}"));
         }
     }
 
+    state.streaming.end_all();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.anidb.sign_out()).await;
     let _ = stop.send(true);
     let _ = queue.await;
+    let _ = state.db.checkpoint_truncate();
     tracing::info!("stopped");
     Ok(())
 }

@@ -104,14 +104,22 @@ pub struct Config {
 impl Config {
     pub fn load(cli: Cli) -> Result<Self> {
         let program_dir = program_dir()?;
-        // A file that was named must be there; the usual one may be missing.
-        let file = match &cli.config {
-            Some(path) => read_file(path)?.with_context(|| format!("{} is not there", path.display()))?,
-            None => read_file(&program_dir.join("alphareign.yaml"))?.unwrap_or_default(),
+        // A file that was named must be there; the usual one may be missing. Relative paths inside
+        // the file are resolved against the folder the file itself sits in.
+        let (file, file_dir) = match &cli.config {
+            Some(path) => {
+                let full = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+                let dir = full.parent().map(Path::to_path_buf).unwrap_or_else(|| program_dir.clone());
+                (read_file(path)?.with_context(|| format!("{} is not there", path.display()))?, dir)
+            }
+            None => (read_file(&program_dir.join("alphareign.yaml"))?.unwrap_or_default(), program_dir.clone()),
         };
-        let data_dir = cli.data_dir.or(file.data_dir).unwrap_or_else(|| program_dir.join("data"));
-        // A folder given as "data" means the one in the folder AlphaReign was started from. Everything
-        // that shows or stores a path works with the full one.
+        let resolve_file_path = |dir: PathBuf| if dir.is_relative() { file_dir.join(dir) } else { dir };
+        let data_dir = cli
+            .data_dir
+            .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+            .or_else(|| file.data_dir.map(resolve_file_path))
+            .unwrap_or_else(|| program_dir.join("data"));
         let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("cannot create the data folder {}", data_dir.display()))?;
@@ -145,7 +153,11 @@ impl Config {
         Ok(Self {
             host: cli.host.or(file.host).unwrap_or(IpAddr::from([0, 0, 0, 0])),
             log_level: cli.log_level.or(file.log_level).unwrap_or_else(|| "info".into()),
-            media_dir: cli.media_dir.or(file.media_dir).map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
+            media_dir: cli
+                .media_dir
+                .map(|dir| std::path::absolute(&dir).unwrap_or(dir))
+                .or_else(|| file.media_dir.map(resolve_file_path))
+                .map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
             default_media_dir: program_dir.join("media"),
             data_dir,
             admin,
@@ -229,11 +241,24 @@ mod tests {
         }
     }
 
-    fn temp(name: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn temp(name: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!("alphareign-config-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     fn port_of(config: &Config) -> i64 {

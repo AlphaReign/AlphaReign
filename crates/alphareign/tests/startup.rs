@@ -10,24 +10,31 @@ use std::time::{Duration, Instant};
 
 /// A folder with the program in it, as a person who downloaded it would have.
 struct Install {
+    root: PathBuf,
     dir: PathBuf,
+    cwd: PathBuf,
 }
 
 impl Install {
     fn new(name: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("alphareign-e2e-{name}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::env::temp_dir().join(format!("alphareign-e2e-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
         // The real path, so that it can be compared with what the program reports.
-        let dir = dir.canonicalize().unwrap();
+        let root = root.canonicalize().unwrap();
+        let dir = app.canonicalize().unwrap();
+        let cwd = cwd.canonicalize().unwrap();
         let built = Path::new(env!("CARGO_BIN_EXE_alphareign"));
         let program = dir.join("alphareign");
         if std::fs::hard_link(built, &program).is_err() {
             std::fs::copy(built, &program).unwrap();
         }
-        Self { dir }
+        Self { root, dir, cwd }
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -47,7 +54,8 @@ impl Install {
             }
         }
         // Started from another folder: where the program is counts, not where it is started from.
-        command.current_dir(std::env::temp_dir()).args(args).envs(env.iter().copied());
+        // Each test gets its own folder instead of the shared system temp folder.
+        command.current_dir(&self.cwd).args(args).envs(env.iter().copied());
         command
     }
 
@@ -77,7 +85,7 @@ impl Install {
 
 impl Drop for Install {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

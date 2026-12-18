@@ -32,6 +32,8 @@ pub const ADVANCED: &[&str] = &[
     "streaming.max_conversions",
     "general.api_key",
     "auth.session_days",
+    "network.trusted_proxies",
+    "network.local_networks",
     "storage.min_free_gb",
     "torrents.listen_port",
     "torrents.announce_port",
@@ -138,6 +140,26 @@ pub fn definitions() -> &'static [SettingDef] {
             default: || json!(true),
             min: None,
             max: None,
+        },
+        SettingDef {
+            key: "network.trusted_proxies",
+            kind: SettingKind::Text,
+            group: "Security",
+            label: "Trusted reverse proxies",
+            help: "IP addresses or CIDR ranges (comma-separated, such as 127.0.0.1, 172.16.0.0/12) of reverse proxies you run in front of AlphaReign. Forwarded client addresses (X-Forwarded-For, X-Real-IP) are trusted from these proxies; empty trusts local and private addresses.",
+            default: || json!(""),
+            min: None,
+            max: Some(500),
+        },
+        SettingDef {
+            key: "network.local_networks",
+            kind: SettingKind::Text,
+            group: "Security",
+            label: "Extra home network ranges",
+            help: "Additional IP addresses or CIDR ranges (comma-separated, such as a home IPv6 /64 prefix) that count as inside the home and are not held to the outside streaming bitrate limit.",
+            default: || json!(""),
+            min: None,
+            max: Some(500),
         },
         SettingDef {
             key: "jit.enabled",
@@ -940,12 +962,15 @@ impl Settings {
         }
         validate(def, &value)?;
         let raw = serde_json::to_string(&value)?;
-        self.db.write().execute(
-            "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            rusqlite::params![key, raw, now()],
-        )?;
-        self.cache.write().unwrap_or_else(|p| p.into_inner()).insert(key.to_string(), value);
+        {
+            let conn = self.db.write();
+            conn.execute(
+                "INSERT INTO setting (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![key, raw, now()],
+            )?;
+            self.cache.write().unwrap_or_else(|p| p.into_inner()).insert(key.to_string(), value);
+        }
         Ok(())
     }
 

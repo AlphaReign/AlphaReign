@@ -6,9 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono = "0.4.45"
-async-trait = "0.1.92"
 ar-db = { path = "../ar-db" }
-ar-jobs = { path = "../ar-jobs" }
 ar-parser = { path = "../ar-parser" }
 crc32fast = "1.5.6"
 fs4 = "1.1.0"

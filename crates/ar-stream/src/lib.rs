@@ -825,6 +825,15 @@ impl Streaming {
         true
     }
 
+    /// End every active session at once, releasing all running ffmpeg streams (for shutdown).
+    pub fn end_all(&self) {
+        let ids: Vec<String> =
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.id.clone()).collect();
+        for id in ids {
+            self.end(&id);
+        }
+    }
+
     /// End sessions nobody has used for a while, and keep the cache under its cap. Called every
     /// few seconds.
     pub fn housekeeping(&self) {

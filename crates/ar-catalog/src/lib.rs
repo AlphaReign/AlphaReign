@@ -936,28 +936,30 @@ impl Catalog {
         }
         std::fs::create_dir_all(self.libraries_root().join(&folder))?;
         let id = {
-            let conn = self.db.write();
-            conn.execute(
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute(
                 "INSERT INTO library (name, kind, folder, retention, quality_profile_id, created_at, same_group, is_default)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NOT EXISTS (SELECT 1 FROM library WHERE kind = ?2))",
                 // Anime groups release a whole season in one style, so an anime library keeps to one group.
                 // The first library of a kind is where requests of that kind go.
                 params![name, kind, folder, retention, quality_profile_id, now(), kind == "anime"],
             )?;
-            let id = conn.last_insert_rowid();
-            conn.execute(
+            let id = tx.last_insert_rowid();
+            tx.execute(
                 "UPDATE library SET type_settings = ?1 WHERE id = ?2",
                 params![serde_json::to_string(&type_settings).unwrap_or_else(|_| "{}".into()), id],
             )?;
             if let Some(season_folders) = options.season_folders.filter(|_| episodes) {
-                conn.execute("UPDATE library SET season_folders = ?1 WHERE id = ?2", params![season_folders, id])?;
+                tx.execute("UPDATE library SET season_folders = ?1 WHERE id = ?2", params![season_folders, id])?;
             }
             if let Some(by_season) = options.by_season {
-                conn.execute("UPDATE library SET by_season = ?1 WHERE id = ?2", params![by_season, id])?;
+                tx.execute("UPDATE library SET by_season = ?1 WHERE id = ?2", params![by_season, id])?;
             }
             if options.keep_ahead.is_some() {
-                conn.execute("UPDATE library SET keep_ahead = ?1 WHERE id = ?2", params![options.keep_ahead, id])?;
+                tx.execute("UPDATE library SET keep_ahead = ?1 WHERE id = ?2", params![options.keep_ahead, id])?;
             }
+            tx.commit()?;
             id
         };
         if options.make_default {
@@ -1498,20 +1500,26 @@ impl Catalog {
         if numbers.is_empty() {
             return;
         }
-        let conn = self.db.write();
-        for ((season, episode), (alt_season, alt_episode)) in numbers {
-            // Only where the two differ: the same numbers need no second look.
-            let (alt_season, alt_episode) = if (season, episode) == (alt_season, alt_episode) {
-                (None, None)
-            } else {
-                (Some(alt_season), Some(alt_episode))
-            };
-            let _ = conn.execute(
+        let mut conn = self.db.write();
+        let Ok(tx) = conn.transaction() else { return };
+        {
+            let Ok(mut stmt) = tx.prepare(
                 "UPDATE item SET alt_season = ?1, alt_episode = ?2
                   WHERE title_id = ?3 AND kind = 'episode' AND season_number = ?4 AND episode_number = ?5",
-                params![alt_season, alt_episode, title_id, season, episode],
-            );
+            ) else {
+                return;
+            };
+            for ((season, episode), (alt_season, alt_episode)) in numbers {
+                // Only where the two differ: the same numbers need no second look.
+                let (alt_season, alt_episode) = if (season, episode) == (alt_season, alt_episode) {
+                    (None, None)
+                } else {
+                    (Some(alt_season), Some(alt_episode))
+                };
+                let _ = stmt.execute(params![alt_season, alt_episode, title_id, season, episode]);
+            }
         }
+        let _ = tx.commit();
     }
 
     /// Titles whose details are due to be fetched again, the longest ago first. A running series
@@ -1800,10 +1808,13 @@ impl Catalog {
                 ],
             )?;
         }
-        // The other names of the show, as TMDB has them now.
-        tx.execute("DELETE FROM title_alias WHERE title_id = ?1", [id])?;
+        // The other names of the show, as TMDB has them now. Names learned from AniDB stay.
+        tx.execute("DELETE FROM title_alias WHERE title_id = ?1 AND source = 'tmdb'", [id])?;
         for alias in show.aliases() {
-            tx.execute("INSERT OR IGNORE INTO title_alias (title_id, name) VALUES (?1, ?2)", params![id, alias])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO title_alias (title_id, name, source) VALUES (?1, ?2, 'tmdb')",
+                params![id, alias],
+            )?;
         }
         // The number of each episode counted from the first one of the series, specials left
         // out. Anime releases name episodes this way.
