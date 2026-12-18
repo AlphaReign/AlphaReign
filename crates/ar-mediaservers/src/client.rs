@@ -105,7 +105,7 @@ impl Client {
     ) -> Result<Option<String>, MediaServerError> {
         match self.kind {
             Kind::Plex => {
-                let path = format!("/library/sections/{library_key}/all");
+                let path = format!("/library/sections/{}/all", encode_segment(library_key));
                 let kind = if series { "2" } else { "1" };
                 let list = self.get(&path, &[("type", kind), ("includeGuids", "1")]).await?;
                 let found = list["MediaContainer"]["Metadata"].as_array().into_iter().flatten().find(|entry| {
@@ -119,7 +119,9 @@ impl Client {
                 let machine = self.plex_machine_id().await?;
                 // Plex's own web app finds the server by its identifier, from inside or outside the house.
                 Ok(Some(format!(
-                    "https://app.plex.tv/desktop/#!/server/{machine}/details?key=%2Flibrary%2Fmetadata%2F{key}"
+                    "https://app.plex.tv/desktop/#!/server/{}/details?key=%2Flibrary%2Fmetadata%2F{}",
+                    encode_segment(&machine),
+                    encode_segment(&key)
                 )))
             }
             Kind::Jellyfin => {
@@ -145,7 +147,12 @@ impl Client {
                     }
                 }
                 let Some((id, server)) = found.filter(|(id, _)| !id.is_empty()) else { return Ok(None) };
-                Ok(Some(format!("{}/web/index.html#!/details?id={id}&serverId={server}", self.base)))
+                Ok(Some(format!(
+                    "{}/web/index.html#!/details?id={}&serverId={}",
+                    self.base,
+                    encode_segment(&id),
+                    encode_segment(&server)
+                )))
             }
         }
     }
@@ -194,10 +201,11 @@ impl Client {
             return Err(MediaServerError::BadAnswer("the server gave no user".into()));
         }
         if let Some(token) = answer["AccessToken"].as_str() {
+            let safe_token: String = token.chars().filter(|c| !c.is_control() && *c != '"').collect();
             let _ = self
                 .http
                 .post(format!("{}/Sessions/Logout", self.base))
-                .header("authorization", format!("{identity}, Token=\"{token}\""))
+                .header("authorization", format!("{identity}, Token=\"{safe_token}\""))
                 .send()
                 .await;
         }
@@ -315,7 +323,7 @@ impl Client {
     pub async fn played_movies(&self, library_key: &str, user_id: &str) -> Result<Vec<Played>, MediaServerError> {
         match self.kind {
             Kind::Plex => {
-                let path = format!("/library/sections/{library_key}/all");
+                let path = format!("/library/sections/{}/all", encode_segment(library_key));
                 let answer = self.get(&path, &[("type", "1"), ("unwatched", "0"), ("includeGuids", "1")]).await?;
                 Ok(answer["MediaContainer"]["Metadata"]
                     .as_array()
@@ -342,7 +350,7 @@ impl Client {
                     .unwrap_or_default())
             }
             Kind::Jellyfin => {
-                let path = format!("/Users/{user_id}/Items");
+                let path = format!("/Users/{}/Items", encode_segment(user_id));
                 let answer = self
                     .get(
                         &path,
@@ -382,7 +390,7 @@ impl Client {
         match self.kind {
             Kind::Plex => {
                 // Episodes carry episode ids only, so the series ids come from the list of shows.
-                let path = format!("/library/sections/{library_key}/all");
+                let path = format!("/library/sections/{}/all", encode_segment(library_key));
                 let shows = self.get(&path, &[("type", "2"), ("includeGuids", "1")]).await?;
                 let mut by_show: std::collections::HashMap<String, Played> = std::collections::HashMap::new();
                 for show in shows["MediaContainer"]["Metadata"].as_array().into_iter().flatten() {
@@ -418,7 +426,7 @@ impl Client {
                     .collect())
             }
             Kind::Jellyfin => {
-                let path = format!("/Users/{user_id}/Items");
+                let path = format!("/Users/{}/Items", encode_segment(user_id));
                 let series = self
                     .get(
                         &path,
@@ -475,8 +483,11 @@ impl Client {
     pub async fn scan(&self, library_key: &str) -> Result<(), MediaServerError> {
         match self.kind {
             Kind::Plex => {
-                self.send(self.request(reqwest::Method::GET, &format!("/library/sections/{library_key}/refresh")))
-                    .await?;
+                self.send(self.request(
+                    reqwest::Method::GET,
+                    &format!("/library/sections/{}/refresh", encode_segment(library_key)),
+                ))
+                .await?;
             }
             // Jellyfin scans all libraries with one call; it skips what did not change.
             Kind::Jellyfin => {
@@ -485,6 +496,18 @@ impl Client {
         }
         Ok(())
     }
+}
+
+fn encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A JSON string or number as text. Plex sends some keys as either.

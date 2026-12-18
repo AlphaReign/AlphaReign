@@ -337,3 +337,30 @@ async fn watched_episodes_are_matched_by_series_id_season_and_number() {
     assert_eq!(w.lifecycle.item_state(e1).unwrap(), ItemState::Watched);
     assert_eq!(w.lifecycle.item_state(e2).unwrap(), ItemState::OnDisk);
 }
+
+#[tokio::test]
+async fn historical_pre_import_plex_play_does_not_wipe_newly_imported_file() {
+    let fake = Fake::default();
+    fake.played.lock().unwrap().push("100");
+    let url = plex(fake).await;
+    let w = world();
+
+    // Record a newly imported media_file on disk whose added_at is newer than Plex's 2023 lastViewedAt.
+    w.servers_db()
+        .write()
+        .execute(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (?1, ?2, 'A.mkv', 1024, ?3)",
+            params![w.items.0, w.library, now()],
+        )
+        .unwrap();
+
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, w.library, Some("3")).unwrap();
+    // Linking a non-owner Plex user without a personal token is refused.
+    assert!(w.servers.link_account(server.id, w.ana, Some(("guest", "Guest"))).is_err());
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+
+    let report = w.servers.sync_watched().await.unwrap();
+    assert_eq!(report.newly_watched, 0);
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::OnDisk);
+}

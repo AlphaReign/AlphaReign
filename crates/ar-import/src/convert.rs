@@ -123,20 +123,30 @@ async fn run_ffmpeg(source: &Path, arguments: &[String], target: &Path) -> Resul
 }
 
 impl Importer {
-    /// The items with a file that waits to be converted, oldest first.
+    /// The items with a file that waits to be converted, oldest first, skipping items currently playing.
     pub fn items_to_convert(&self, limit: i64) -> ImportResult<Vec<i64>> {
-        let conn = self.db.read()?;
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT f.item_id FROM media_file f JOIN library l ON l.id = f.library_id
-              WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
-              ORDER BY f.id LIMIT ?1",
-        )?;
-        Ok(stmt.query_map([limit], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        let candidates: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT f.item_id FROM media_file f JOIN library l ON l.id = f.library_id
+                  WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
+                  ORDER BY f.id LIMIT ?1",
+            )?;
+            stmt.query_map([limit.saturating_mul(2).max(limit)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(candidates
+            .into_iter()
+            .filter(|id| !self.lifecycle.is_item_active(*id))
+            .take(limit.max(0) as usize)
+            .collect())
     }
 
     /// Convert the video files of an item, when its library asks for it. Returns what was done,
     /// in words for the job list.
     pub async fn convert_item(&self, item_id: i64) -> ImportResult<String> {
+        if self.lifecycle.is_item_active(item_id) {
+            return Ok("someone is watching this item right now; it will be converted later".into());
+        }
         // (file id, library id, path)
         let files: Vec<(i64, i64, String)> = {
             let conn = self.db.read()?;
@@ -214,6 +224,18 @@ impl Importer {
         if still_there.is_none() || !source.exists() {
             let _ = std::fs::remove_file(&working);
             return Ok("the file was removed while it was converted".into());
+        }
+        // If someone started watching while ffmpeg worked, leave the source file untouched for now.
+        let shared_items: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT item_id FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL",
+            )?;
+            stmt.query_map(params![library.id, relative], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        if shared_items.iter().any(|id| self.lifecycle.is_item_active(*id)) {
+            let _ = std::fs::remove_file(&working);
+            return Ok("someone started watching while it was converted; left for later".into());
         }
         let new_size = std::fs::metadata(&working)?.len();
         let old_size = std::fs::metadata(&source)?.len();

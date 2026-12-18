@@ -1159,3 +1159,76 @@ fn marking_watched_or_not_clears_the_resume_point() {
     w.lifecycle.record_watched(ana, aired[3], now - 86_400, None).unwrap();
     assert!(resume(aired[3]));
 }
+
+#[test]
+fn multi_user_jit_requests_wait_for_every_requester_and_close_all_when_done() {
+    let w = world(true);
+    let (ana, ben, cam) = (w.user("ana", "user"), w.user("ben", "user"), w.user("cam", "user"));
+    let library = w.library("Now", "jit");
+    let (title, item) = w.movie("Heat", library);
+
+    let req_ana = w.lifecycle.request_title(ana, false, title).unwrap();
+    let req_ben = w.lifecycle.request_title(ben, false, title).unwrap();
+    let file = w.import(item, "Now", library, "Heat (1995)/Heat.mkv");
+
+    // Ana watches: Ben still has an active request and has not watched yet, so it stays OnDisk.
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk);
+
+    // Ben watches too: every active requester has seen it, so it becomes Watched.
+    w.lifecycle.record_watched(ben, item, now(), None).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Watched);
+
+    // Cam requests it before the delete delay expires: it reverts to OnDisk so Cam does not lose it.
+    let req_cam = w.lifecycle.request_title(cam, false, title).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk);
+
+    // Cam cancels: Ana and Ben already watched, so it returns to Watched.
+    w.lifecycle.cancel_request(cam, false, req_cam.id).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Watched);
+
+    // While an active stream plays the item, sweep leaves the file alone even with 0h delay.
+    let playing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guarded = w.lifecycle.clone().with_active_check({
+        let playing = playing.clone();
+        std::sync::Arc::new(move |id| id == item && playing.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    assert_eq!(guarded.sweep().unwrap().deleted_files, 0);
+    assert!(file.exists());
+
+    // Stream ends: sweep deletes the file and closes both Ana's and Ben's requests.
+    playing.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(guarded.sweep().unwrap().deleted_files, 1);
+    assert!(!file.exists());
+    assert_eq!(w.lifecycle.request(req_ana.id).unwrap().state, "done");
+    assert_eq!(w.lifecycle.request(req_ben.id).unwrap().state, "done");
+    assert_eq!(w.lifecycle.active_jit_titles(ana).unwrap(), 0);
+    assert_eq!(w.lifecycle.active_jit_titles(ben).unwrap(), 0);
+}
+
+#[test]
+fn re_requesting_a_finished_ended_series_fetches_it_again_and_specials_follow_regular_episodes() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "jit");
+    let (title, e) = w.series("Dark", library, 3, "Ended");
+    w.settings.set("jit.keep_ahead", json!(2)).unwrap();
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+
+    // First run through the ended series.
+    let first = w.lifecycle.request_title(ana, false, title).unwrap();
+    for (n, item) in e.iter().enumerate() {
+        w.import(*item, "Shows", library, &format!("Dark/Season 01/Dark - S01E0{}.mkv", n + 1));
+        w.lifecycle.record_watched(ana, *item, now(), None).unwrap();
+    }
+    w.lifecycle.sweep().unwrap();
+    assert_eq!(w.lifecycle.request(first.id).unwrap().state, "done");
+    assert_eq!(w.states(&e), ["deleted"; 3]);
+
+    // Re-requesting with specials enabled starts fresh at S01E01 and S01E02 (not Season 0 and not 'done').
+    let scope = ar_lifecycle::RequestScope { specials: true, ..Default::default() };
+    let rewatch = w.lifecycle.request_title_scoped(ana, false, title, Some(&scope)).unwrap();
+    assert_eq!(rewatch.state, "active");
+    assert_eq!(w.states(&e), ["wanted", "wanted", "deleted"]);
+}

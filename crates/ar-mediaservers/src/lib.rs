@@ -179,9 +179,21 @@ impl MediaServers {
         Ok(kind)
     }
 
+    fn check_token(token: &str) -> MediaServerResult<()> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(MediaServerError::Invalid("The server needs a token or API key.".into()));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c == '"') {
+            return Err(MediaServerError::Invalid("The token contains invalid characters.".into()));
+        }
+        Ok(())
+    }
+
     /// Ask a server for its name, libraries and users without saving anything.
     pub async fn probe(&self, kind: &str, url: &str, token: &str) -> MediaServerResult<ServerInfo> {
         let kind = Self::check(kind, "probe", url)?;
+        Self::check_token(token)?;
         Client::new(kind, url, token).info().await
     }
 
@@ -318,6 +330,9 @@ impl MediaServers {
 
     /// Tie an identity to an AlphaReign user, with its token. An older link of that user to the server is replaced.
     pub fn link_identity(&self, user_id: i64, identity: &ServerIdentity) -> MediaServerResult<()> {
+        if let Some(token) = &identity.token {
+            Self::check_token(token)?;
+        }
         let conn = self.db.write();
         conn.execute(
             "DELETE FROM linked_account WHERE media_server_id = ?1 AND (user_id = ?2 OR server_user_id = ?3)",
@@ -338,9 +353,7 @@ impl MediaServers {
 
     pub fn create(&self, kind: &str, name: &str, url: &str, token: &str) -> MediaServerResult<MediaServer> {
         Self::check(kind, name, url)?;
-        if token.trim().is_empty() {
-            return Err(MediaServerError::Invalid("The server needs a token or API key.".into()));
-        }
+        Self::check_token(token)?;
         let inserted = {
             let conn = self.db.write();
             // Names are unique whatever the case.
@@ -380,7 +393,13 @@ impl MediaServers {
     ) -> MediaServerResult<MediaServer> {
         let current = self.get(id)?;
         Self::check(&current.kind, name, url)?;
-        let token = token.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&current.token);
+        let token = match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(given) => {
+                Self::check_token(given)?;
+                given
+            }
+            None => &current.token,
+        };
         self.db.write().execute(
             "UPDATE media_server SET name = ?1, url = ?2, token = ?3, enabled = ?4, last_error = NULL WHERE id = ?5",
             params![name.trim(), url.trim().trim_end_matches('/'), token, enabled, id],
@@ -414,7 +433,15 @@ impl MediaServers {
 
     /// Say which account on the server is an AlphaReign user. `None` removes the link.
     pub fn link_account(&self, id: i64, user_id: i64, account: Option<(&str, &str)>) -> MediaServerResult<()> {
-        self.get(id)?;
+        let server = self.get(id)?;
+        if server.kind == "plex"
+            && let Some((server_user_id, _)) = account
+            && server_user_id != "owner"
+        {
+            return Err(MediaServerError::Invalid(
+                "Only the Plex server owner can be linked here; other Plex users link their own account.".into(),
+            ));
+        }
         let mut conn = self.db.write();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM linked_account WHERE media_server_id = ?1 AND user_id = ?2", params![id, user_id])?;
@@ -591,24 +618,40 @@ impl MediaServers {
                         played_items.insert(item, entry.played_at.unwrap_or_else(now));
                     }
                 }
-                // What AlphaReign already recorded for this user from this server, among these items.
-                let known: HashSet<i64> = {
+                // What AlphaReign already recorded for this user (from any source), and from this server.
+                let (known_any, known_here): (HashSet<i64>, HashSet<i64>) = {
                     let conn = self.db.read()?;
                     let mut stmt =
-                        conn.prepare("SELECT item_id FROM watch_state WHERE user_id = ?1 AND media_server_id = ?2")?;
-                    stmt.query_map(params![account.user_id, server.id], |r| r.get(0))?
-                        .collect::<rusqlite::Result<HashSet<i64>>>()?
-                        .intersection(&item_ids)
-                        .copied()
-                        .collect()
+                        conn.prepare("SELECT item_id, media_server_id FROM watch_state WHERE user_id = ?1")?;
+                    let mut any = HashSet::new();
+                    let mut here = HashSet::new();
+                    let rows =
+                        stmt.query_map([account.user_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+                    for row in rows {
+                        let (item, from_server) = row?;
+                        if item_ids.contains(&item) {
+                            any.insert(item);
+                            if from_server == Some(server.id) {
+                                here.insert(item);
+                            }
+                        }
+                    }
+                    (any, here)
                 };
                 for (&item, &played_at) in &played_items {
-                    if !known.contains(&item) {
+                    if !known_any.contains(&item) {
                         self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
-                        report.newly_watched += 1;
+                        let recorded: bool = self.db.read()?.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2)",
+                            params![account.user_id, item],
+                            |r| r.get(0),
+                        )?;
+                        if recorded {
+                            report.newly_watched += 1;
+                        }
                     }
                 }
-                for item in known.difference(&played_items.keys().copied().collect()) {
+                for item in known_here.difference(&played_items.keys().copied().collect()) {
                     self.lifecycle.record_unwatched(account.user_id, *item)?;
                     report.no_longer_watched += 1;
                 }

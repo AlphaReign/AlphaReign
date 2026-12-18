@@ -130,22 +130,35 @@ impl Jobs {
 
     /// Add a job to run as soon as a worker is free. Higher priority runs first.
     pub fn enqueue(&self, kind: &str, payload: Value, priority: i64) -> DbResult<i64> {
-        self.enqueue_at(kind, payload, priority, now())
+        self.insert_job(kind, payload, priority, now(), false)
+    }
+
+    /// Add a job if an identical `(kind, payload)` is not already waiting in `queued` state.
+    pub fn enqueue_unique(&self, kind: &str, payload: Value, priority: i64) -> DbResult<i64> {
+        self.insert_job(kind, payload, priority, now(), true)
     }
 
     pub fn enqueue_at(&self, kind: &str, payload: Value, priority: i64, run_at: i64) -> DbResult<i64> {
+        // Delayed future jobs coalesce with an already-queued identical job so retry/poll loops
+        // never pile up duplicate future rows.
+        let t = now();
+        self.insert_job(kind, payload, priority, run_at, run_at > t)
+    }
+
+    fn insert_job(&self, kind: &str, payload: Value, priority: i64, run_at: i64, deduplicate: bool) -> DbResult<i64> {
         let payload_text = payload.to_string();
         let (id, created) = {
             let conn = self.db.write();
-            // If an identical job is already waiting in the queue, keep one row with the higher
-            // priority and earlier run time instead of piling up duplicates.
-            let existing: Option<i64> = conn
-                .query_row(
+            let existing: Option<i64> = if deduplicate {
+                conn.query_row(
                     "SELECT id FROM job WHERE kind = ?1 AND payload = ?2 AND state = 'queued' ORDER BY id LIMIT 1",
                     params![kind, payload_text],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+            } else {
+                None
+            };
             if let Some(id) = existing {
                 conn.execute(
                     "UPDATE job SET priority = max(priority, ?1), run_at = min(run_at, ?2) WHERE id = ?3",

@@ -90,7 +90,17 @@ impl AppState {
         if let Some(media) = &media_dir {
             catalog = catalog.with_libraries_root(media.clone());
         }
-        let lifecycle = Lifecycle::new(db.clone(), settings.clone(), jobs.clone(), catalog.clone());
+        let streaming = ar_stream::Streaming::new(
+            db.clone(),
+            settings.clone(),
+            data_dir.clone(),
+            file_resolver(db.clone(), catalog.clone()),
+        );
+        let lifecycle =
+            Lifecycle::new(db.clone(), settings.clone(), jobs.clone(), catalog.clone()).with_active_check({
+                let streaming = streaming.clone();
+                Arc::new(move |item_id: i64| streaming.has_active_session_for_item(item_id))
+            });
         let indexers = Indexers::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone())
             .with_definitions(ar_cardigann::Store::new(&data_dir.join("definitions")));
         let anidb = ar_anidb::AniDb::new(settings.clone());
@@ -129,12 +139,6 @@ impl AppState {
         }
         let media_servers = MediaServers::new(db.clone(), lifecycle.clone());
         let import_sources = ar_sources::Connections::new(db.clone());
-        let streaming = ar_stream::Streaming::new(
-            db.clone(),
-            settings.clone(),
-            data_dir.clone(),
-            file_resolver(db.clone(), catalog.clone()),
-        );
         Self {
             db,
             settings,

@@ -809,6 +809,11 @@ impl Streaming {
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().find(|s| s.id == id).cloned()
     }
 
+    /// True while anyone has an open play session for `item_id`.
+    pub fn has_active_session_for_item(&self, item_id: i64) -> bool {
+        self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().any(|s| s.item_id == item_id)
+    }
+
     pub fn end(&self, id: &str) -> bool {
         let session = {
             let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
