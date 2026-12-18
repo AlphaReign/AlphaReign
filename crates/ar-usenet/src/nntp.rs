@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -11,6 +11,8 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_ARTICLE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Server {
@@ -98,6 +100,9 @@ impl Connection {
             return Err(NntpError::Refused(text));
         }
         if !server.username.is_empty() {
+            if server.username.contains(['\r', '\n', '\0']) || server.password.contains(['\r', '\n', '\0']) {
+                return Err(NntpError::BadLogin);
+            }
             let (code, text) = connection.command(&format!("AUTHINFO USER {}", server.username)).await?;
             match code {
                 281 => {}
@@ -116,9 +121,22 @@ impl Connection {
         Ok(connection)
     }
 
-    async fn status(&mut self) -> Result<(u16, String), NntpError> {
+    async fn read_line(&mut self, what: &str) -> Result<usize, NntpError> {
         self.line.clear();
-        let read = timed(READ_TIMEOUT, "waiting for the server", self.stream.read_until(b'\n', &mut self.line)).await?;
+        let read = timed(
+            READ_TIMEOUT,
+            what,
+            (&mut self.stream).take(MAX_LINE_BYTES as u64 + 1).read_until(b'\n', &mut self.line),
+        )
+        .await?;
+        if self.line.len() > MAX_LINE_BYTES {
+            return Err(NntpError::Io("the server sent an oversized line".into()));
+        }
+        Ok(read)
+    }
+
+    async fn status(&mut self) -> Result<(u16, String), NntpError> {
+        let read = self.read_line("waiting for the server").await?;
         if read == 0 {
             return Err(NntpError::Io("the server closed the connection".into()));
         }
@@ -128,6 +146,9 @@ impl Connection {
     }
 
     async fn command(&mut self, line: &str) -> Result<(u16, String), NntpError> {
+        if line.contains(['\r', '\n', '\0']) {
+            return Err(NntpError::Io("invalid control characters in NNTP command".into()));
+        }
         timed(READ_TIMEOUT, "sending a command", async {
             self.stream.get_mut().write_all(line.as_bytes()).await?;
             self.stream.get_mut().write_all(b"\r\n").await?;
@@ -139,6 +160,9 @@ impl Connection {
 
     /// Fetch the body of an article, with the NNTP dot-stuffing removed.
     pub async fn body(&mut self, message_id: &str) -> Result<Vec<u8>, NntpError> {
+        if message_id.is_empty() || message_id.contains(['\r', '\n', '\0', '<', '>']) {
+            return Err(NntpError::Missing);
+        }
         let (code, text) = self.command(&format!("BODY <{message_id}>")).await?;
         match code {
             222 => {}
@@ -147,8 +171,7 @@ impl Connection {
         }
         let mut body = Vec::with_capacity(800 * 1024);
         loop {
-            self.line.clear();
-            let read = timed(READ_TIMEOUT, "reading an article", self.stream.read_until(b'\n', &mut self.line)).await?;
+            let read = self.read_line("reading an article").await?;
             if read == 0 {
                 return Err(NntpError::Io("the server closed the connection inside an article".into()));
             }
@@ -157,6 +180,9 @@ impl Connection {
             }
             // A line that starts with a dot is sent with a second dot in front.
             let line = if self.line.starts_with(b"..") { &self.line[1..] } else { &self.line[..] };
+            if body.len().saturating_add(line.len()) > MAX_ARTICLE_BYTES {
+                return Err(NntpError::Io("the article exceeds the maximum allowed size".into()));
+            }
             body.extend_from_slice(line);
         }
     }

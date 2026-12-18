@@ -345,10 +345,8 @@ impl Streaming {
     /// Remove pieces left by an earlier run of the program.
     pub fn clear_cache(&self) {
         let dir = self.cache_dir();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+        for sub in ["r", "subs", "fonts"] {
+            let _ = std::fs::remove_dir_all(dir.join(sub));
         }
     }
 

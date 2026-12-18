@@ -617,6 +617,40 @@ fn checked_trackers(value: &Value) -> ApiResult<String> {
 /// Check a media folder a person chose and make it ready: it must be a full path that AlphaReign can
 /// write to. The folders of the libraries and of the downloads are made in it. Empty means
 /// "back to the data folder".
+/// Canonicalize `path`, or its deepest existing ancestor joined with the remaining tail, so
+/// folder containment checks cannot be tricked by symlinks or `..` segments.
+fn resolve_folder(path: &std::path::Path) -> std::path::PathBuf {
+    let mut cleaned = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut cursor = cleaned.as_path();
+    let mut tail = Vec::new();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else { break };
+        cursor = parent;
+    }
+    let mut out = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    out
+}
+
+fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let a = resolve_folder(a);
+    let b = resolve_folder(b);
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
 fn prepare_media_folder(state: &AppState, value: &Value) -> ApiResult<String> {
     if state.catalog.media_folder_is_fixed() {
         return Err(ApiError::bad_request(
@@ -630,6 +664,15 @@ fn prepare_media_folder(state: &AppState, value: &Value) -> ApiResult<String> {
     let folder = std::path::PathBuf::from(&text);
     if !folder.is_absolute() {
         return Err(ApiError::bad_request("Give the full path of the folder, such as /srv/media or D:\\Media."));
+    }
+    let resolved = resolve_folder(&folder);
+    let data_dir = resolve_folder(state.data_dir.as_path());
+    if resolved == data_dir || data_dir.starts_with(&resolved) {
+        return Err(ApiError::bad_request("The media folder must be separate from AlphaReign's data folder."));
+    }
+    let custom_cache = state.settings.get_text("streaming.cache_dir");
+    if !custom_cache.trim().is_empty() && paths_overlap(&folder, std::path::Path::new(custom_cache.trim())) {
+        return Err(ApiError::bad_request("The media folder must not overlap with the streaming cache folder."));
     }
     let mut wanted = vec![folder.join("downloads").join("usenet"), folder.join("downloads").join("torrents")];
     for library in state.catalog.libraries()? {
@@ -647,6 +690,98 @@ fn prepare_media_folder(state: &AppState, value: &Value) -> ApiResult<String> {
     Ok(text)
 }
 
+fn prepare_cache_folder(state: &AppState, value: &Value) -> ApiResult<String> {
+    let text = value.as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Ok(text);
+    }
+    let folder = std::path::PathBuf::from(&text);
+    if !folder.is_absolute() {
+        return Err(ApiError::bad_request(
+            "Give the full path of a dedicated cache folder, or leave it blank for the default.",
+        ));
+    }
+    let resolved = resolve_folder(&folder);
+    let data_dir = resolve_folder(state.data_dir.as_path());
+    if resolved == data_dir || data_dir.starts_with(&resolved) {
+        return Err(ApiError::bad_request(
+            "The streaming cache must be a dedicated folder, not AlphaReign's data folder or a folder above it.",
+        ));
+    }
+    for protected in [
+        state.catalog.libraries_root(),
+        state.usenet.downloads_root(),
+        state.torrents.downloads_root(),
+        state.data_dir.join("downloads"),
+        state.data_dir.join("backups"),
+        state.data_dir.join("definitions"),
+    ] {
+        if paths_overlap(&resolved, &protected) {
+            return Err(ApiError::bad_request(
+                "The streaming cache folder must be separate from your media, downloads, and backup folders.",
+            ));
+        }
+    }
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| ApiError::bad_request(format!("AlphaReign cannot create {}: {e}.", folder.display())))?;
+    Ok(text)
+}
+
+fn checked_ffmpeg_path(state: &AppState, value: &Value) -> ApiResult<String> {
+    let text = value.as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Ok(text);
+    }
+    let given = std::path::PathBuf::from(&text);
+    if !given.is_absolute() {
+        return Err(ApiError::bad_request(
+            "Give the full path of the ffmpeg program or its folder, or leave it blank to use the system PATH.",
+        ));
+    }
+    let canonical = std::fs::canonicalize(&given)
+        .map_err(|e| ApiError::bad_request(format!("AlphaReign cannot find {}: {e}.", given.display())))?;
+    for untrusted in [
+        state.catalog.libraries_root(),
+        state.usenet.downloads_root(),
+        state.torrents.downloads_root(),
+        state.data_dir.join("downloads"),
+    ] {
+        let root = resolve_folder(&untrusted);
+        if canonical.starts_with(&root) {
+            return Err(ApiError::bad_request("ffmpeg cannot be run from inside the media or downloads folders."));
+        }
+    }
+    let exe_name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    let binary = if canonical.is_dir() {
+        let candidate = canonical.join(&exe_name);
+        if !candidate.is_file() {
+            return Err(ApiError::bad_request(format!("No {exe_name} binary was found inside {}.", given.display())));
+        }
+        candidate
+    } else if canonical.is_file() {
+        let matches_name = |p: &std::path::Path| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("ffmpeg") || n.eq_ignore_ascii_case("ffmpeg.exe"))
+        };
+        if !matches_name(&given) && !matches_name(&canonical) {
+            return Err(ApiError::bad_request("The path must name the ffmpeg binary or the folder holding it."));
+        }
+        canonical
+    } else {
+        return Err(ApiError::bad_request("The path must name the ffmpeg binary or the folder holding it."));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&binary).map(|m| m.permissions().mode()).unwrap_or(0);
+        if mode & 0o111 == 0 {
+            return Err(ApiError::bad_request(format!("{} is not executable.", binary.display())));
+        }
+    }
+    Ok(text)
+}
+
 async fn update_setting(
     State(state): State<AppState>,
     Admin(admin): Admin,
@@ -658,6 +793,8 @@ async fn update_setting(
     }
     let value = match key.as_str() {
         "storage.media_dir" => json!(prepare_media_folder(&state, &body.value)?),
+        "streaming.cache_dir" => json!(prepare_cache_folder(&state, &body.value)?),
+        "streaming.ffmpeg_path" => json!(checked_ffmpeg_path(&state, &body.value)?),
         "torrents.trackers" => json!(checked_trackers(&body.value)?),
         _ => body.value,
     };

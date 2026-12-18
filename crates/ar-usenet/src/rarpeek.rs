@@ -62,7 +62,7 @@ fn peek_rar4(file: &mut File) -> Peek {
             0x74 if rest.len() >= 25 => {
                 data = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as u64;
                 let name_size = u16::from_le_bytes([rest[19], rest[20]]) as usize;
-                let mut name_at = 25;
+                let mut name_at = 25usize;
                 if flags & 0x0100 != 0 && rest.len() >= 33 {
                     data |= (u32::from_le_bytes([rest[25], rest[26], rest[27], rest[28]]) as u64) << 32;
                     name_at = 33;
@@ -70,7 +70,9 @@ fn peek_rar4(file: &mut File) -> Peek {
                 if flags & 0x0004 != 0 {
                     peek.encrypted = true;
                 }
-                if let Some(raw) = rest.get(name_at..name_at + name_size) {
+                if let Some(end_name) = name_at.checked_add(name_size)
+                    && let Some(raw) = rest.get(name_at..end_name)
+                {
                     // A name in two forms has the plain one first, up to a zero byte.
                     let plain = raw.split(|b| *b == 0).next().unwrap_or(raw);
                     peek.names.push(String::from_utf8_lossy(plain).replace('\\', "/"));
@@ -83,7 +85,10 @@ fn peek_rar4(file: &mut File) -> Peek {
             }
             _ => {}
         }
-        if file.seek(SeekFrom::Start(at + size + data)).is_err() {
+        let Some(next_pos) = at.checked_add(size).and_then(|pos| pos.checked_add(data)) else {
+            break;
+        };
+        if next_pos <= at || file.seek(SeekFrom::Start(next_pos)).is_err() {
             break;
         }
     }
@@ -96,7 +101,10 @@ fn vint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     for shift in (0..70).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
-        value |= ((byte & 0x7f) as u64).checked_shl(shift).unwrap_or(0);
+        if shift == 63 && (byte & 0x7e) != 0 {
+            return None;
+        }
+        value |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Some(value);
         }
@@ -119,7 +127,7 @@ fn peek_rar5(file: &mut File) -> Peek {
         if size == 0 || size > 2 * 1024 * 1024 {
             break;
         }
-        let body_at = at + cursor as u64;
+        let Some(body_at) = at.checked_add(cursor as u64) else { break };
         let mut body = vec![0u8; size as usize];
         if file.seek(SeekFrom::Start(body_at)).is_err() || file.read_exact(&mut body).is_err() {
             break;
@@ -139,33 +147,45 @@ fn peek_rar5(file: &mut File) -> Peek {
                 let _unpacked = vint(&body, &mut p);
                 let _attributes = vint(&body, &mut p);
                 if file_flags & 2 != 0 {
-                    p += 4;
+                    p = p.saturating_add(4);
                 }
                 if file_flags & 4 != 0 {
-                    p += 4;
+                    p = p.saturating_add(4);
                 }
                 let _compression = vint(&body, &mut p);
                 let _host = vint(&body, &mut p);
                 if let Some(length) = vint(&body, &mut p)
-                    && let Some(raw) = body.get(p..p + length as usize)
+                    && let Ok(len) = usize::try_from(length)
+                    && let Some(end_name) = p.checked_add(len)
+                    && let Some(raw) = body.get(p..end_name)
                 {
-                    peek.names.push(String::from_utf8_lossy(raw).into_owned());
+                    peek.names.push(String::from_utf8_lossy(raw).replace('\\', "/"));
                 }
                 // The extra area is the end of the header: records of a size, a type and data.
-                let mut e = body.len().saturating_sub(extra as usize);
-                while e < body.len() {
-                    let Some(record) = vint(&body, &mut e) else { break };
-                    let next = e + record as usize;
-                    if vint(&body, &mut e) == Some(1) {
-                        peek.encrypted = true;
+                if extra > 0 {
+                    let extra_len = usize::try_from(extra).unwrap_or(body.len()).min(body.len());
+                    let mut e = body.len() - extra_len;
+                    while e < body.len() {
+                        let Some(record) = vint(&body, &mut e) else { break };
+                        let Ok(rec_len) = usize::try_from(record) else { break };
+                        let Some(next) = e.checked_add(rec_len) else { break };
+                        if next <= e || next > body.len() {
+                            break;
+                        }
+                        if vint(&body, &mut e) == Some(1) {
+                            peek.encrypted = true;
+                        }
+                        e = next;
                     }
-                    e = next;
                 }
             }
             5 => break,
             _ => {}
         }
-        if file.seek(SeekFrom::Start(body_at + size + data)).is_err() {
+        let Some(next_pos) = body_at.checked_add(size).and_then(|pos| pos.checked_add(data)) else {
+            break;
+        };
+        if next_pos <= at || file.seek(SeekFrom::Start(next_pos)).is_err() {
             break;
         }
     }
@@ -271,5 +291,38 @@ mod tests {
         assert_eq!(problem(&peek(false, &["Heat.mkv", "codec.exe"]), false), None);
         assert_eq!(problem(&peek(false, &["Heat.mkv"]), false), None);
         assert_eq!(problem(&peek(false, &[]), false), None);
+    }
+
+    #[test]
+    fn crafted_rar5_wrapping_extra_record_does_not_loop_or_panic() {
+        fn push_vint(out: &mut Vec<u8>, mut n: u64) {
+            loop {
+                let mut byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        let mut bytes = RAR5.to_vec();
+        let name = b"bad.mkv";
+        // Craft an extra area whose record size wraps 64-bit arithmetic (u64::MAX - 9).
+        let mut extra_area = Vec::new();
+        push_vint(&mut extra_area, u64::MAX - 9);
+        extra_area.push(1);
+        let mut body = vec![2, 1, extra_area.len() as u8, 0, 0, 0, 0, 0, name.len() as u8];
+        body.extend_from_slice(name);
+        body.extend_from_slice(&extra_area);
+        bytes.extend_from_slice(&[0, 0, 0, 0, body.len() as u8]);
+        bytes.extend_from_slice(&body);
+
+        let path = write("wrap-rar5.rar", &bytes);
+        let got = peek(&path).unwrap();
+        assert_eq!(got.names, ["bad.mkv"]);
+        std::fs::remove_file(path).unwrap();
     }
 }

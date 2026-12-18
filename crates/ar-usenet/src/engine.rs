@@ -596,10 +596,18 @@ impl Usenet {
         if !response.status().is_success() {
             return Err(UsenetError::Nzb(format!("the indexer answered {}", response.status())));
         }
-        let bytes =
-            response.bytes().await.map_err(|e| UsenetError::Nzb(format!("could not be read: {}", e.without_url())))?;
-        if bytes.len() > MAX_NZB_BYTES {
+        if response.content_length().is_some_and(|len| len > MAX_NZB_BYTES as u64) {
             return Err(UsenetError::Nzb("it is too large".into()));
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) =
+            response.chunk().await.map_err(|e| UsenetError::Nzb(format!("could not be read: {}", e.without_url())))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_NZB_BYTES {
+                return Err(UsenetError::Nzb("it is too large".into()));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         nzb::parse(&String::from_utf8_lossy(&bytes))
     }
@@ -740,6 +748,7 @@ impl Usenet {
             allowance: Some(recovery.iter().map(NzbFile::bytes).sum()),
             inspect_archive: true,
             has_password: nzb.password.is_some(),
+            keep_note_on_finish: true,
         };
         let fetched = crate::fetch::fetch_checked(&main, &servers, &folder, &progress, cancel.clone(), &checks).await;
         // The articles are here: the next download can start while this one is repaired and unpacked.
@@ -870,6 +879,7 @@ impl Usenet {
             }
         }
         post::remove_par2(folder);
+        crate::fetch::clear_resume_note(folder);
         Ok(())
     }
 
@@ -1010,6 +1020,7 @@ mod recovery_tests {
         NzbFile {
             subject: format!("\"{name}\" yEnc (1/1)"),
             name: name.to_string(),
+            named_by_subject: true,
             groups: vec!["alt.binaries.test".into()],
             segments: vec![Segment { number: 1, bytes, message_id: format!("{name}@test") }],
         }

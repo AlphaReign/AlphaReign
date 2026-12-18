@@ -59,10 +59,60 @@ async fn run(mut command: Command) -> Result<(), String> {
 
 fn files_in(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
-        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+                .collect()
+        })
         .unwrap_or_default();
     files.sort();
     files
+}
+
+/// Every regular file in `folder` and non-symlink subdirectories (up to 4 levels deep).
+fn all_files_in(folder: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                out.push(path);
+            } else if ft.is_dir() && depth < 4 {
+                walk(&path, depth + 1, out);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(folder, 0, &mut files);
+    files.sort();
+    files
+}
+
+/// Remove any symlinks an archive tool extracted inside `folder`.
+fn remove_symlinks(folder: &Path) {
+    fn sweep(dir: &Path, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                if std::fs::remove_file(&path).is_err() {
+                    let _ = std::fs::remove_dir(&path);
+                }
+            } else if ft.is_dir() && depth < 8 {
+                sweep(&path, depth + 1);
+            }
+        }
+    }
+    sweep(folder, 0);
 }
 
 fn lower_name(path: &Path) -> String {
@@ -113,7 +163,7 @@ pub async fn repair(folder: &Path) -> Result<(), String> {
     // a path relative to AlphaReign's own folder would not be found from there.
     let name = index.file_name().ok_or("the post has no par2 files")?;
     let mut command = Command::new(tool);
-    command.arg("r").arg("-q").arg(name).current_dir(folder);
+    command.arg("r").arg("-q").arg("--").arg(name).current_dir(folder);
     run(command).await.map_err(|e| format!("par2 could not repair the files: {e}"))
 }
 
@@ -147,9 +197,9 @@ fn repair_built_in(folder: &Path, index: &Path) -> Result<(), RepairFailure> {
     }
 }
 
-/// The first volume of every archive set in `folder`.
+/// The first volume of every archive set in `folder` (and any non-symlink subfolders).
 pub fn archives(folder: &Path) -> Vec<PathBuf> {
-    files_in(folder)
+    all_files_in(folder)
         .into_iter()
         .filter(|path| {
             let name = lower_name(path);
@@ -279,26 +329,32 @@ async fn unpack_once(folder: &Path, password: Option<&str>) -> Result<usize, Str
     if sets.is_empty() {
         return Ok(0);
     }
+    // Snapshot the archive volumes that exist before this pass so any nested archives extracted
+    // during this pass survive to be unpacked on the next pass instead of being wiped early.
+    let pre_existing_volumes: Vec<PathBuf> =
+        all_files_in(folder).into_iter().filter(|path| is_archive_volume(path)).collect();
     let unrar = find_tool(&["unrar"]);
     let seven_zip = find_tool(&["7zz", "7z", "7za"]);
     let bsdtar = find_tool(&["bsdtar"]);
 
     for archive in &sets {
+        let safe_archive = if archive.is_relative() { Path::new(".").join(archive) } else { archive.clone() };
+        let safe_folder = if folder.is_relative() { Path::new(".").join(folder) } else { folder.to_path_buf() };
         let is_rar = lower_name(archive).ends_with(".rar");
         let command = if let (true, Some(tool)) = (is_rar, &unrar) {
             let mut c = Command::new(tool);
             // -o+ overwrite, -y yes to all, -p- never ask for a password on the terminal.
             c.arg("x").arg("-o+").arg("-y").arg(password.map(|p| format!("-p{p}")).unwrap_or_else(|| "-p-".into()));
-            c.arg(archive).arg(folder);
+            c.arg("--").arg(&safe_archive).arg(&safe_folder);
             c
         } else if let Some(tool) = &seven_zip {
             let mut c = Command::new(tool);
             c.arg("x").arg("-y").arg(format!("-p{}", password.unwrap_or("")));
-            c.arg(format!("-o{}", folder.display())).arg(archive);
+            c.arg(format!("-o{}", safe_folder.display())).arg("--").arg(&safe_archive);
             c
         } else if let (Some(tool), None) = (&bsdtar, password) {
             let mut c = Command::new(tool);
-            c.arg("-xf").arg(archive).arg("-C").arg(folder);
+            c.arg("-C").arg(&safe_folder).arg("-xf").arg(&safe_archive);
             c
         } else {
             return Err(if password.is_some() {
@@ -308,12 +364,12 @@ async fn unpack_once(folder: &Path, password: Option<&str>) -> Result<usize, Str
             });
         };
         let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        run(command).await.map_err(|e| format!("{name} could not be unpacked: {e}"))?;
+        let result = run(command).await;
+        remove_symlinks(folder);
+        result.map_err(|e| format!("{name} could not be unpacked: {e}"))?;
     }
-    for path in files_in(folder) {
-        if is_archive_volume(&path) {
-            let _ = std::fs::remove_file(path);
-        }
+    for path in pre_existing_volumes {
+        let _ = std::fs::remove_file(path);
     }
     Ok(sets.len())
 }
@@ -475,5 +531,25 @@ mod tests {
         let dir = folder_with(&["movie.mkv", "movie.nfo"]);
         assert_eq!(unpack(&dir, None).await, Ok(0));
         assert_eq!(files_in(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_archives_are_found_and_symlinks_are_removed() {
+        let dir = folder_with(&["note.nfo"]);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner.part1.rar"), b"part1").unwrap();
+        std::fs::write(sub.join("inner.part2.rar"), b"part2").unwrap();
+        assert_eq!(names(archives(&dir)), ["inner.part1.rar"]);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", sub.join("escaped.mkv")).unwrap();
+            assert!(std::fs::symlink_metadata(sub.join("escaped.mkv")).is_ok());
+            remove_symlinks(&dir);
+            assert!(std::fs::symlink_metadata(sub.join("escaped.mkv")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

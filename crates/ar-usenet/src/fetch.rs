@@ -115,7 +115,12 @@ pub struct Checks {
     pub inspect_archive: bool,
     /// The release gave a password, so an archive that needs one is fine.
     pub has_password: bool,
+    /// Keep the progress note on disk when article fetching finishes so a restart during repair
+    /// or unpacking does not wipe the already-downloaded articles.
+    pub keep_note_on_finish: bool,
 }
+
+const MAX_PART_FILE_SIZE: u64 = 500 * 1024 * 1024 * 1024;
 
 fn write_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -176,6 +181,16 @@ impl Shared<'_> {
     }
 
     fn store(&self, task: Task, part: &yenc::Part) -> std::io::Result<()> {
+        let end_offset = part
+            .offset
+            .checked_add(part.data.len() as u64)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "yEnc part offset overflows"))?;
+        if part.file_size > MAX_PART_FILE_SIZE || end_offset > MAX_PART_FILE_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "yEnc part claims an unreasonably large file size",
+            ));
+        }
         let slot = &self.slots[task.file];
         let file = {
             let mut guard = slot.file.lock().unwrap_or_else(|p| p.into_inner());
@@ -338,6 +353,11 @@ fn signature(files: &[NzbFile]) -> String {
     format!("{}:{segments}:{first}", files.len())
 }
 
+/// Remove the progress note once repair and unpacking have finished.
+pub fn clear_resume_note(folder: &Path) {
+    let _ = std::fs::remove_file(folder.join(PROGRESS_NOTE));
+}
+
 /// True when `folder` holds the note of a cut-off download of `files`, so it can go on.
 pub fn can_resume(files: &[NzbFile], folder: &Path) -> bool {
     read_note(files, folder).is_some()
@@ -449,10 +469,9 @@ async fn fetch_with(
     std::fs::create_dir_all(folder)?;
     let slots: Vec<Slot> = files
         .iter()
-        .enumerate()
-        .map(|(index, file)| Slot {
+        .map(|file| Slot {
             fallback_name: file.name.clone(),
-            named_by_nzb: !file.name.starts_with("file-") || file.name != format!("file-{}", index + 1),
+            named_by_nzb: file.named_by_subject,
             file: Mutex::new(None),
             missing: AtomicUsize::new(0),
             damaged: AtomicUsize::new(0),
@@ -529,7 +548,14 @@ async fn fetch_with(
                 _ = look.tick(), if to_inspect.is_some() => {
                     if let Some(path) = to_inspect.and_then(|index| shared.finished_path(index)) {
                         to_inspect = None;
-                        let found = crate::rarpeek::peek(&path).and_then(|peek| crate::rarpeek::problem(&peek, checks.has_password));
+                        let has_password = checks.has_password;
+                        let found = tokio::task::spawn_blocking(move || {
+                            crate::rarpeek::peek(&path)
+                                .and_then(|peek| crate::rarpeek::problem(&peek, has_password))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         if let Some(reason) = found {
                             *shared.stopped.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
                             shared.cancelled.store(true, Ordering::Relaxed);
@@ -559,9 +585,13 @@ async fn fetch_with(
         queue.extend(leftover.drain(..));
     }
 
-    // The download ran to its end: the note has done its work.
+    // The download ran to its end: keep the note when repair/unpack still follow, else remove it.
     if resumable {
-        let _ = std::fs::remove_file(folder.join(PROGRESS_NOTE));
+        if checks.keep_note_on_finish {
+            write_note(&shared);
+        } else {
+            clear_resume_note(folder);
+        }
     }
     // Whatever is still queued could not be had from any server.
     let unfetched: Vec<Task> = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect();

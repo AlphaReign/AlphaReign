@@ -433,8 +433,9 @@ impl Rendition {
                 }
                 Some(Piece::Fragment { time, duration, bytes }) => {
                     let time = time - TIMELINE_OFFSET;
-                    let segment_of =
-                        |t: f64| if video { grid.segment_of_video(t) } else { grid.segment_at(t) }.min(grid.len() - 1);
+                    // `fmp4` reports presentation time (tfdt + first sample composition offset);
+                    // allow a few milliseconds for container timescale rounding on video cuts.
+                    let segment_of = |t: f64| grid.segment_at(if video { t + 0.015 } else { t }).min(grid.len() - 1);
                     let n = segment_of(time);
                     if n < start {
                         continue;

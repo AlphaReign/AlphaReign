@@ -58,9 +58,19 @@ impl Store {
         if !response.status().is_success() {
             return Err(CardigannError::Unreachable(format!("the download answered {}", response.status())));
         }
-        let packed = response.bytes().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?;
-        if packed.len() > 200 * 1024 * 1024 {
+        const MAX_ARCHIVE_BYTES: usize = 200 * 1024 * 1024;
+        if response.content_length().is_some_and(|len| len > MAX_ARCHIVE_BYTES as u64) {
             return Err(CardigannError::Unreachable("the download is far larger than it should be".into()));
+        }
+        let mut response = response;
+        let mut packed = Vec::new();
+        while let Some(chunk) =
+            response.chunk().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?
+        {
+            if packed.len().saturating_add(chunk.len()) > MAX_ARCHIVE_BYTES {
+                return Err(CardigannError::Unreachable("the download is far larger than it should be".into()));
+            }
+            packed.extend_from_slice(&chunk);
         }
         let folder = self.folder.clone();
         let written = tokio::task::spawn_blocking(move || unpack(&packed, &folder))
@@ -96,7 +106,7 @@ fn unpack(packed: &[u8], folder: &Path) -> Result<usize, CardigannError> {
             continue;
         }
         let mut text = String::new();
-        if entry.read_to_string(&mut text).is_err() {
+        if (&mut entry).take(2 * 1024 * 1024 + 1).read_to_string(&mut text).is_err() || text.len() > 2 * 1024 * 1024 {
             continue;
         }
         // Only what AlphaReign can read as a definition is kept.

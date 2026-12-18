@@ -18,6 +18,8 @@ pub struct NzbFile {
     pub subject: String,
     /// File name taken from the subject. The yEnc header may correct it later.
     pub name: String,
+    /// True when `name` came from the subject rather than a generated `file-N` placeholder.
+    pub named_by_subject: bool,
     pub groups: Vec<String>,
     /// In article order.
     pub segments: Vec<Segment>,
@@ -88,8 +90,10 @@ pub fn parse(xml: &str) -> Result<Nzb, UsenetError> {
         }
         segments.sort_by_key(|s| s.number);
         segments.dedup_by_key(|s| s.number);
-        let name = name_from_subject(&subject).unwrap_or_else(|| format!("file-{}", nzb.files.len() + 1));
-        nzb.files.push(NzbFile { subject, name, groups, segments });
+        let parsed_name = name_from_subject(&subject);
+        let named_by_subject = parsed_name.is_some();
+        let name = parsed_name.unwrap_or_else(|| format!("file-{}", nzb.files.len() + 1));
+        nzb.files.push(NzbFile { subject, name, named_by_subject, groups, segments });
     }
     merge_repeated_files(&mut nzb.files);
     if nzb.files.is_empty() {
@@ -106,7 +110,7 @@ fn merge_repeated_files(files: &mut Vec<NzbFile>) {
     let mut kept: Vec<NzbFile> = Vec::with_capacity(files.len());
     for file in files.drain(..) {
         // A file whose subject named nothing has a made-up name, which says nothing about others.
-        let named = !file.name.starts_with("file-");
+        let named = file.named_by_subject;
         match kept.iter_mut().find(|k| named && k.name.eq_ignore_ascii_case(&file.name)) {
             Some(first) => {
                 for segment in file.segments {

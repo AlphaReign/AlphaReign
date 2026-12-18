@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub enum Piece {
     /// Everything before the first fragment: ftyp, moov.
     Init(Vec<u8>),
-    /// One fragment: its decode start time and its length in seconds, and its bytes (moof and mdat).
+    /// One fragment: its presentation start time and its length in seconds, and its bytes (moof and mdat).
     Fragment { time: f64, duration: f64, bytes: Vec<u8> },
 }
 
@@ -25,7 +25,9 @@ pub struct Splitter<R> {
     pending_span: (f64, f64),
 }
 
-const MAX_BOX: u64 = 1 << 31;
+const MAX_BOX: u64 = 128 << 20;
+const MAX_INIT: usize = 32 << 20;
+const READ_CHUNK: usize = 64 * 1024;
 
 impl<R: AsyncRead + Unpin> Splitter<R> {
     pub fn new(reader: R) -> Self {
@@ -57,17 +59,38 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
             bytes.extend_from_slice(&large);
         }
         if size == 0 {
-            // To the end of the stream.
-            self.reader.read_to_end(&mut bytes).await?;
+            // To the end of the stream, bounded by MAX_BOX.
+            let allowed = MAX_BOX.saturating_sub(bytes.len() as u64);
+            (&mut self.reader).take(allowed + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() as u64 > MAX_BOX {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unbounded box exceeds maximum size"));
+            }
             return Ok(Some((kind, bytes)));
         }
         if size < bytes.len() as u64 || size > MAX_BOX {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("box of {size} bytes")));
         }
-        let have = bytes.len();
-        bytes.resize(size as usize, 0);
-        self.reader.read_exact(&mut bytes[have..]).await?;
+        let mut left = (size as usize) - bytes.len();
+        bytes.reserve(left.min(READ_CHUNK));
+        let mut chunk = [0u8; READ_CHUNK];
+        while left > 0 {
+            let want = left.min(READ_CHUNK);
+            let got = self.reader.read(&mut chunk[..want]).await?;
+            if got == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated mp4 box"));
+            }
+            bytes.extend_from_slice(&chunk[..got]);
+            left -= got;
+        }
         Ok(Some((kind, bytes)))
+    }
+
+    fn push_init(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.init.len().saturating_add(bytes.len()) > MAX_INIT {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "init segment exceeds maximum size"));
+        }
+        self.init.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// The next init segment or fragment, the moment it is complete. `None` at the end.
@@ -98,127 +121,161 @@ impl<R: AsyncRead + Unpin> Splitter<R> {
                 }
                 b"moov" => {
                     self.tracks = tracks(&bytes);
-                    self.init.extend_from_slice(&bytes);
+                    self.push_init(&bytes)?;
                 }
                 // Index boxes are not needed: the playlist is ours.
                 b"sidx" | b"mfra" | b"styp" => {}
-                _ if !self.init_sent => self.init.extend_from_slice(&bytes),
+                _ if !self.init_sent => self.push_init(&bytes)?,
                 _ => {}
             }
         }
     }
 
-    /// The decode time and the length of the fragment's first track, from tfhd, tfdt and trun.
+    /// The presentation start time and length of the fragment's first track, from tfhd, tfdt and trun.
     fn fragment_span(&self, moof: &[u8]) -> Option<(f64, f64)> {
-        let traf = child(&moof[8..], b"traf")?;
+        let moof_body = box_payload(moof)?;
+        let traf = child(moof_body, b"traf")?;
         let tfhd = child(traf, b"tfhd")?;
         let flags = u32::from_be_bytes(tfhd.get(0..4)?.try_into().ok()?) & 0x00ff_ffff;
         let track = u32::from_be_bytes(tfhd.get(4..8)?.try_into().ok()?);
         let (scale, mut default_duration) =
             self.tracks.iter().find(|(id, _, _)| *id == track).map(|(_, s, d)| (*s, *d)).unwrap_or((1000, 0));
-        let mut at = 8;
+        let mut at = 8usize;
         if flags & 0x01 != 0 {
-            at += 8;
+            at = at.checked_add(8)?;
         }
         if flags & 0x02 != 0 {
-            at += 4;
+            at = at.checked_add(4)?;
         }
         if flags & 0x08 != 0 {
-            default_duration = u32::from_be_bytes(tfhd.get(at..at + 4)?.try_into().ok()?);
+            default_duration = u32::from_be_bytes(tfhd.get(at..at.checked_add(4)?)?.try_into().ok()?);
         }
         let tfdt = child(traf, b"tfdt")?;
-        // With B-frames the first decode time is below zero; ffmpeg writes it as a wrapped number.
-        let time = if tfdt[0] == 1 {
+        // With B-frames the first decode time may be below zero; ffmpeg writes it as a wrapped number.
+        let dts = if *tfdt.first()? == 1 {
             i64::from_be_bytes(tfdt.get(4..12)?.try_into().ok()?)
         } else {
             u32::from_be_bytes(tfdt.get(4..8)?.try_into().ok()?) as i32 as i64
         };
         let mut length: u64 = 0;
-        if let Some(trun) = child(traf, b"trun") {
+        let mut first_cto: Option<i64> = None;
+        for trun in children(traf, b"trun") {
+            let version = *trun.first()?;
             let flags = u32::from_be_bytes(trun.get(0..4)?.try_into().ok()?) & 0x00ff_ffff;
             let count = u32::from_be_bytes(trun.get(4..8)?.try_into().ok()?) as usize;
-            let mut at = 8;
+            let mut at = 8usize;
             if flags & 0x001 != 0 {
-                at += 4;
+                at = at.checked_add(4)?;
             }
             if flags & 0x004 != 0 {
-                at += 4;
+                at = at.checked_add(4)?;
             }
             let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
-            for i in 0..count {
-                let sample = at + i * per_sample;
-                length += if flags & 0x100 != 0 {
-                    u32::from_be_bytes(trun.get(sample..sample + 4)?.try_into().ok()?) as u64
+            let table_bytes = count.checked_mul(per_sample)?;
+            let table_end = at.checked_add(table_bytes)?;
+            if table_end > trun.len() {
+                return None;
+            }
+            if first_cto.is_none() && count > 0 {
+                if flags & 0x800 != 0 {
+                    let cto_off = at + [0x100, 0x200, 0x400].iter().filter(|f| flags & **f != 0).count() * 4;
+                    let raw = u32::from_be_bytes(trun.get(cto_off..cto_off + 4)?.try_into().ok()?);
+                    first_cto = Some(if version == 1 { raw as i32 as i64 } else { raw as i64 });
                 } else {
-                    default_duration as u64
-                };
+                    first_cto = Some(0);
+                }
+            }
+            if flags & 0x100 != 0 {
+                for i in 0..count {
+                    let sample = at + i * per_sample;
+                    let d = u32::from_be_bytes(trun.get(sample..sample + 4)?.try_into().ok()?) as u64;
+                    length = length.saturating_add(d);
+                }
+            } else {
+                length = length.saturating_add((count as u64).saturating_mul(default_duration as u64));
             }
         }
+        let pts = dts.saturating_add(first_cto.unwrap_or(0));
         let scale = scale.max(1) as f64;
-        Some((time as f64 / scale, length as f64 / scale))
+        Some((pts as f64 / scale, length as f64 / scale))
     }
+}
+
+/// Parse one box at the start of `buf`, returning `(kind, payload, rest)`.
+fn split_box(buf: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes(buf[0..4].try_into().ok()?) as u64;
+    let kind: [u8; 4] = buf[4..8].try_into().ok()?;
+    let (header_len, size) = if raw_size == 1 {
+        if buf.len() < 16 {
+            return None;
+        }
+        let large = u64::from_be_bytes(buf[8..16].try_into().ok()?);
+        (16usize, usize::try_from(large).ok()?)
+    } else if raw_size == 0 {
+        (8usize, buf.len())
+    } else {
+        (8usize, raw_size as usize)
+    };
+    if size < header_len || size > buf.len() {
+        return None;
+    }
+    Some((kind, &buf[header_len..size], &buf[size..]))
+}
+
+fn box_payload(whole_box: &[u8]) -> Option<&[u8]> {
+    split_box(whole_box).map(|(_, payload, _)| payload)
+}
+
+fn children<'a>(mut body: &'a [u8], wanted: &[u8; 4]) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let wanted = *wanted;
+    std::iter::from_fn(move || {
+        while !body.is_empty() {
+            let (kind, payload, rest) = split_box(body)?;
+            body = rest;
+            if kind == wanted {
+                return Some(payload);
+            }
+        }
+        None
+    })
 }
 
 /// The body of the first child box of `kind` in `body` (a list of boxes).
 fn child<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut at = 0usize;
-    while at + 8 <= body.len() {
-        let size = u32::from_be_bytes(body[at..at + 4].try_into().ok()?) as usize;
-        if size < 8 || at + size > body.len() {
-            return None;
-        }
-        if &body[at + 4..at + 8] == kind {
-            return Some(&body[at + 8..at + size]);
-        }
-        at += size;
-    }
-    None
+    children(body, kind).next()
 }
 
 /// Each track's id, media timescale and default sample length (from mvex/trex), from a moov box.
 fn tracks(moov: &[u8]) -> Vec<(u32, u32, u32)> {
-    let defaults: Vec<(u32, u32)> = child(&moov[8..], b"mvex")
+    let Some(moov_body) = box_payload(moov) else { return Vec::new() };
+    let defaults: Vec<(u32, u32)> = child(moov_body, b"mvex")
         .map(|mvex| {
-            let mut out = Vec::new();
-            let mut body = mvex;
-            while body.len() >= 8 {
-                let size = u32::from_be_bytes(body[..4].try_into().unwrap_or_default()) as usize;
-                if size < 8 || size > body.len() {
-                    break;
-                }
-                if &body[4..8] == b"trex" && size >= 28 {
-                    let id = u32::from_be_bytes(body[12..16].try_into().unwrap_or_default());
-                    let duration = u32::from_be_bytes(body[20..24].try_into().unwrap_or_default());
-                    out.push((id, duration));
-                }
-                body = &body[size..];
-            }
-            out
+            children(mvex, b"trex")
+                .filter_map(|trex| {
+                    let id = u32::from_be_bytes(trex.get(4..8)?.try_into().ok()?);
+                    let duration = u32::from_be_bytes(trex.get(12..16)?.try_into().ok()?);
+                    Some((id, duration))
+                })
+                .collect()
         })
         .unwrap_or_default();
     let mut out = Vec::new();
-    let mut body = &moov[8..];
-    while body.len() >= 8 {
-        let size = u32::from_be_bytes(body[..4].try_into().unwrap_or_default()) as usize;
-        if size < 8 || size > body.len() {
-            break;
+    for trak in children(moov_body, b"trak") {
+        let id = child(trak, b"tkhd").and_then(|tkhd| {
+            let at = if *tkhd.first()? == 1 { 20 } else { 12 };
+            Some(u32::from_be_bytes(tkhd.get(at..at + 4)?.try_into().ok()?))
+        });
+        let scale = child(trak, b"mdia").and_then(|mdia| child(mdia, b"mdhd")).and_then(|mdhd| {
+            let at = if *mdhd.first()? == 1 { 20 } else { 12 };
+            Some(u32::from_be_bytes(mdhd.get(at..at + 4)?.try_into().ok()?))
+        });
+        if let (Some(id), Some(scale)) = (id, scale) {
+            let duration = defaults.iter().find(|(t, _)| *t == id).map(|(_, d)| *d).unwrap_or(0);
+            out.push((id, scale, duration));
         }
-        if &body[4..8] == b"trak" {
-            let trak = &body[8..size];
-            let id = child(trak, b"tkhd").and_then(|tkhd| {
-                let at = if tkhd[0] == 1 { 20 } else { 12 };
-                Some(u32::from_be_bytes(tkhd.get(at..at + 4)?.try_into().ok()?))
-            });
-            let scale = child(trak, b"mdia").and_then(|mdia| child(mdia, b"mdhd")).and_then(|mdhd| {
-                let at = if mdhd[0] == 1 { 20 } else { 12 };
-                Some(u32::from_be_bytes(mdhd.get(at..at + 4)?.try_into().ok()?))
-            });
-            if let (Some(id), Some(scale)) = (id, scale) {
-                let duration = defaults.iter().find(|(t, _)| *t == id).map(|(_, d)| *d).unwrap_or(0);
-                out.push((id, scale, duration));
-            }
-        }
-        body = &body[size..];
     }
     out
 }
@@ -284,5 +341,31 @@ mod tests {
             times.push(time);
         }
         assert_eq!(times, vec![0.0, 5.005, 10.01, -0.083_411_111_111_111_11]);
+    }
+
+    #[tokio::test]
+    async fn composition_offset_and_default_duration_run_in_constant_time() {
+        let ftyp = boxed(b"ftyp", b"iso5\0\0\0\0");
+        // tfhd with default_sample_duration (0x08) = 1001; tfdt = -7507; trun v0 with CTO (0x800) = +7507
+        let mut tfhd_body = vec![0u8, 0, 0, 0x08];
+        tfhd_body.extend_from_slice(&1u32.to_be_bytes());
+        tfhd_body.extend_from_slice(&1001u32.to_be_bytes());
+        let tfhd = boxed(b"tfhd", &tfhd_body);
+        let tfdt = boxed(b"tfdt", &full(1, &((-7_507i64) as u64).to_be_bytes()));
+        let mut trun_body = vec![0u8, 0, 0x08, 0x00];
+        trun_body.extend_from_slice(&2u32.to_be_bytes());
+        trun_body.extend_from_slice(&7_507u32.to_be_bytes());
+        trun_body.extend_from_slice(&0u32.to_be_bytes());
+        let trun = boxed(b"trun", &trun_body);
+        let frag = [boxed(b"moof", &boxed(b"traf", &[tfhd, tfdt, trun].concat())), boxed(b"mdat", b"ok")].concat();
+        let stream = [ftyp, moov(1, 90_000), frag].concat();
+
+        let mut split = Splitter::new(stream.as_slice());
+        assert!(matches!(split.next().await.unwrap(), Some(Piece::Init(_))));
+        let Some(Piece::Fragment { time, duration, .. }) = split.next().await.unwrap() else {
+            panic!("expected fragment");
+        };
+        assert!(time.abs() < 1e-9, "DTS -7507 + CTO +7507 = PTS 0, got {time}");
+        assert!((duration - 2002.0 / 90_000.0).abs() < 1e-9, "{duration}");
     }
 }
