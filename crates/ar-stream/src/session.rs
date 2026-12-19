@@ -13,10 +13,10 @@
 //!   request, so ffmpeg blocks on its full pipe and uses nothing until the viewer catches up.
 //! - A hardware run that fails before it made anything is started again in software.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,9 +131,12 @@ struct RenditionState {
     generation: u64,
     /// The ffmpeg runs going now. A run that is no longer listed stops.
     running: Vec<Run>,
-    /// The last segment asked for: the viewer is about here.
+    /// The last segment asked for (most recent viewer, fallback when `viewers` is empty).
     wanted: usize,
-    error: Option<String>,
+    /// Each active session's current segment index, so shared renditions never thrash or prune one another.
+    viewers: HashMap<String, usize>,
+    /// Most recent fatal error and the generation that produced it, visible to all concurrent waiters.
+    error: Option<(u64, String)>,
     runs: u32,
     /// Seconds of media made and seconds spent making it, for the speed in Now playing.
     made_seconds: f64,
@@ -218,9 +221,19 @@ impl Rendition {
     /// One user fewer. With none left, the running ffmpeg stops; what was made stays on disk.
     /// Returns true when nobody uses it any more.
     pub fn detach(&self) -> bool {
+        self.detach_viewer(None)
+    }
+
+    pub fn detach_viewer(&self, viewer: Option<&str>) -> bool {
+        if let Some(v) = viewer {
+            self.lock().viewers.remove(v);
+        }
         let left = self.users.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
         if left == 0 {
-            self.lock().running.clear();
+            let mut state = self.lock();
+            state.running.clear();
+            state.viewers.clear();
+            drop(state);
             self.changed.notify_waiters();
         }
         left == 0
@@ -239,18 +252,24 @@ impl Rendition {
         (state.runs, state.done.len(), state.made_seconds, state.spent_seconds)
     }
 
-    /// Remove segments more than `behind` before the viewer and more than `ahead` past them, to
-    /// keep the cache under its cap. Returns the bytes freed.
+    /// Remove segments more than `behind` before every viewer and more than `ahead` past every
+    /// viewer, to keep the cache under its cap. Returns the bytes freed.
     pub fn prune(&self, behind: usize, ahead: usize) -> u64 {
         let mut freed = 0;
         let mut state = self.lock();
-        let wanted = state.wanted;
+        let positions: Vec<usize> =
+            if state.viewers.is_empty() { vec![state.wanted] } else { state.viewers.values().copied().collect() };
         let running: Vec<usize> = state.running.iter().map(|r| r.next).collect();
+        let ahead_cap = ahead.max(1);
         let drop: Vec<usize> = state
             .done
             .iter()
             .copied()
-            .filter(|n| *n + behind < wanted || *n > wanted + ahead.max(1) && running.iter().all(|r| *n + 2 < *r))
+            .filter(|n| {
+                let needed_by_viewer = positions.iter().any(|w| *n + behind >= *w && *n <= *w + ahead_cap);
+                let near_runner = running.iter().any(|r| *n + 2 >= *r && *n <= *r + 2);
+                !needed_by_viewer && !near_runner
+            })
             .collect();
         for n in drop {
             let path = self.segment_path(n);
@@ -264,45 +283,67 @@ impl Rendition {
 
     /// The init segment, starting ffmpeg at segment `first` when nothing runs.
     pub async fn init(self: &Arc<Self>, first: usize) -> Result<PathBuf> {
-        self.wait_for(first, true).await?;
+        self.init_for("", first).await
+    }
+
+    pub async fn init_for(self: &Arc<Self>, viewer: &str, first: usize) -> Result<PathBuf> {
+        self.wait_for(viewer, first, true).await?;
         Ok(self.init_path())
     }
 
     /// Segment `n`, made if need be.
     pub async fn segment(self: &Arc<Self>, n: usize) -> Result<PathBuf> {
+        self.segment_for("", n).await
+    }
+
+    pub async fn segment_for(self: &Arc<Self>, viewer: &str, n: usize) -> Result<PathBuf> {
         if n >= self.spec().grid.len() {
             return Err(Error::NotFound);
         }
-        self.wait_for(n, false).await?;
+        self.wait_for(viewer, n, false).await?;
         Ok(self.segment_path(n))
     }
 
-    async fn wait_for(self: &Arc<Self>, n: usize, init_only: bool) -> Result<()> {
+    async fn wait_for(self: &Arc<Self>, viewer: &str, n: usize, init_only: bool) -> Result<()> {
         let deadline = Instant::now() + WAIT;
         let ready = |state: &RenditionState| if init_only { state.init } else { state.done.contains(&n) };
+        let observed_gen = self.lock().generation;
+        let mut spawned = false;
         loop {
             if self.unused() {
                 return Err(Error::NotFound);
             }
             let moved = {
                 let mut state = self.lock();
-                if let Some(error) = state.error.take() {
-                    return Err(Error::Ffmpeg(error));
+                if ready(&state) {
+                    if !init_only {
+                        state.wanted = n;
+                        state.viewers.insert(viewer.to_string(), n);
+                    }
+                    return Ok(());
+                }
+                if let Some((failed_gen, err)) = &state.error
+                    && (spawned || *failed_gen > observed_gen)
+                    && state.running.is_empty()
+                {
+                    return Err(Error::Ffmpeg(err.clone()));
                 }
                 // The viewer is here now: the running ffmpeg may go on (or must wait).
-                let moved = !init_only && state.wanted != n;
+                let prev = if viewer.is_empty() { Some(state.wanted) } else { state.viewers.get(viewer).copied() };
+                let moved = !init_only && prev != Some(n);
                 if !init_only {
                     state.wanted = n;
+                    state.viewers.insert(viewer.to_string(), n);
                 }
-                if !ready(&state) {
-                    let near = if init_only {
-                        !state.running.is_empty()
-                    } else {
-                        state.running.iter().any(|r| n >= r.next && n <= r.next + NEAR)
-                    };
-                    if !near {
-                        self.spawn_run(&mut state, n);
-                    }
+                let near = if init_only {
+                    !state.running.is_empty()
+                } else {
+                    state.running.iter().any(|r| n >= r.next && n <= r.next + NEAR)
+                };
+                if !near {
+                    state.error = None;
+                    self.spawn_run(&mut state, n);
+                    spawned = true;
                 }
                 moved
             };
@@ -313,8 +354,17 @@ impl Rendition {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if ready(&self.lock()) {
-                return Ok(());
+            {
+                let state = self.lock();
+                if ready(&state) {
+                    return Ok(());
+                }
+                if let Some((failed_gen, err)) = &state.error
+                    && (spawned || *failed_gen > observed_gen)
+                    && state.running.is_empty()
+                {
+                    return Err(Error::Ffmpeg(err.clone()));
+                }
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
@@ -328,6 +378,7 @@ impl Rendition {
     /// waits for: the others go to the background priority.
     fn spawn_run(self: &Arc<Self>, state: &mut RenditionState, n: usize) {
         let max_runs = self.spec().max_runs.max(1);
+        let mut evicted = false;
         while state.running.len() >= max_runs {
             let farthest = state
                 .running
@@ -337,6 +388,10 @@ impl Rendition {
                 .map(|(i, _)| i)
                 .expect("not empty");
             state.running.remove(farthest);
+            evicted = true;
+        }
+        if evicted {
+            self.changed.notify_waiters();
         }
         for run in &state.running {
             if let Some(pid) = run.pid {
@@ -349,23 +404,29 @@ impl Rendition {
         let generation = state.generation;
         let rendition = self.clone();
         tokio::spawn(async move {
-            let made_before = rendition.lock().done.len();
-            let result = rendition.produce(generation, n).await;
+            let made_this_run = Arc::new(AtomicUsize::new(0));
+            let result = rendition.produce(generation, n, made_this_run.clone()).await;
             let mut state = rendition.lock();
             if let Some(i) = state.running.iter().position(|r| r.id == generation) {
                 state.running.remove(i);
                 if let Err(e) = result {
-                    let made_nothing = state.done.len() == made_before;
+                    let made_nothing = made_this_run.load(Ordering::SeqCst) == 0;
                     let mut spec = rendition.spec.lock().unwrap_or_else(|p| p.into_inner());
                     match spec.fallback.take() {
-                        // The hardware failed before anything came out: the same in software.
+                        // The hardware failed before making a segment: replace with software and
+                        // discard any hardware init.mp4 so headers match the software encoder.
                         Some(software) if made_nothing => {
                             tracing::warn!(rendition = %rendition.key, error = %e, "hardware run failed; trying the processor");
                             spec.map = software;
+                            state.init = false;
+                            let _ = std::fs::remove_file(rendition.init_path());
+                            for old in std::mem::take(&mut state.done) {
+                                let _ = std::fs::remove_file(rendition.segment_path(old));
+                            }
                         }
                         _ => {
                             tracing::warn!(rendition = %rendition.key, error = %e, "a stream run failed");
-                            state.error = Some(e.to_string());
+                            state.error = Some((generation, e.to_string()));
                         }
                     }
                 }
@@ -376,7 +437,7 @@ impl Rendition {
     }
 
     /// One ffmpeg run from segment `start` on.
-    async fn produce(self: &Arc<Self>, generation: u64, start: usize) -> Result<()> {
+    async fn produce(self: &Arc<Self>, generation: u64, start: usize, made_this_run: Arc<AtomicUsize>) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::Io(e.to_string()))?;
         let spec = self.spec();
         let grid = spec.grid.clone();
@@ -418,10 +479,23 @@ impl Rendition {
         }
         let _working = Working::new(&spec.load, spec.cost);
         loop {
-            if stale(self) {
-                return Ok(());
-            }
-            let piece = split.next().await.map_err(|e| Error::Ffmpeg(e.to_string()))?;
+            let wait_stale = async {
+                loop {
+                    let notified = self.changed.notified();
+                    if stale(self) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            let piece = tokio::select! {
+                biased;
+                _ = wait_stale => {
+                    let _ = child.start_kill();
+                    return Ok(());
+                }
+                res = split.next() => res.map_err(|e| Error::Ffmpeg(e.to_string()))?,
+            };
             match piece {
                 Some(Piece::Init(bytes)) => {
                     let first = !self.lock().init;
@@ -434,14 +508,25 @@ impl Rendition {
                 Some(Piece::Fragment { time, duration, bytes }) => {
                     let time = time - TIMELINE_OFFSET;
                     // `fmp4` reports presentation time (tfdt + first sample composition offset);
-                    // allow a few milliseconds for container timescale rounding on video cuts.
-                    let segment_of = |t: f64| grid.segment_at(if video { t + 0.015 } else { t }).min(grid.len() - 1);
+                    // allow a few milliseconds for container timescale rounding on video cuts, and
+                    // keep up to 40 ms of audio pre-roll at the seek target so opening audio is not lost.
+                    let segment_of = |t: f64| {
+                        let adjusted = if video {
+                            t + 0.015
+                        } else if start > 0 && t + 0.040 >= grid.starts[start] && t < grid.starts[start] {
+                            grid.starts[start]
+                        } else {
+                            t
+                        };
+                        grid.segment_at(adjusted).min(grid.len() - 1)
+                    };
                     let n = segment_of(time);
                     if n < start {
                         continue;
                     }
                     // Reached what another run made already: this run has filled its gap.
                     if current.is_none() && n > start && self.lock().done.contains(&n) {
+                        let _ = child.start_kill();
                         return Ok(());
                     }
                     if current.is_some_and(|c| c != n) {
@@ -449,9 +534,11 @@ impl Rendition {
                         working += since.elapsed();
                         self.record_speed(&grid, finished, working);
                         working = Duration::ZERO;
+                        made_this_run.fetch_add(1, Ordering::SeqCst);
                         self.finish(generation, finished, &mut buffer).await?;
                         since = Instant::now();
-                        if stale(self) {
+                        if stale(self) || self.lock().done.contains(&n) {
+                            let _ = child.start_kill();
                             return Ok(());
                         }
                     }
@@ -464,20 +551,27 @@ impl Rendition {
                         working += since.elapsed();
                         self.record_speed(&grid, n, working);
                         working = Duration::ZERO;
+                        made_this_run.fetch_add(1, Ordering::SeqCst);
                         self.finish(generation, n, &mut buffer).await?;
                         since = Instant::now();
-                        if stale(self) {
+                        if stale(self) || (n + 1 < grid.len() && self.lock().done.contains(&(n + 1))) {
+                            let _ = child.start_kill();
                             return Ok(());
                         }
                     }
                 }
                 None => {
                     if let Some(finished) = current.take() {
+                        made_this_run.fetch_add(1, Ordering::SeqCst);
                         self.finish(generation, finished, &mut buffer).await?;
                     }
                     break;
                 }
             }
+        }
+        // Clear `run.pid` before reaping the child so `background()` can never signal a recycled PID.
+        if let Some(run) = self.lock().running.iter_mut().find(|r| r.id == generation) {
+            run.pid = None;
         }
         let status = child.wait().await.map_err(|e| Error::Ffmpeg(e.to_string()))?;
         let errors = errors.await.unwrap_or_default();
@@ -538,19 +632,27 @@ impl Rendition {
                 let busy = ((BUSY_AHEAD / spec.grid.average()).ceil() as usize).clamp(2, spec.ahead.max(2));
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { busy };
                 let mine = state.running.iter().any(|r| r.id == generation);
-                // The run serving the viewer is the one that makes what they need next (the nearest at or
-                // after where they are; else the newest). While it is less than CUSHION segments ahead of
-                // them, the other runs wait; past that all runs share the machine.
+                // Track whichever active viewer this run is feeding (closest viewer at or behind `n + 1`,
+                // falling back to `state.wanted`).
+                let target_wanted = state
+                    .viewers
+                    .values()
+                    .copied()
+                    .filter(|&w| w <= n + 1)
+                    .max()
+                    .or_else(|| state.viewers.values().copied().min())
+                    .unwrap_or(state.wanted);
+                // The run serving that viewer is the one that makes what they need next.
                 let serving = state
                     .running
                     .iter()
-                    .filter(|r| r.next >= state.wanted)
-                    .min_by_key(|r| r.next - state.wanted)
+                    .filter(|r| r.next >= target_wanted)
+                    .min_by_key(|r| r.next - target_wanted)
                     .or_else(|| state.running.iter().max_by_key(|r| r.id))
                     .copied();
                 let behind_newest =
-                    serving.is_some_and(|r| r.id != generation && !r.waiting && r.next < state.wanted + CUSHION);
-                if !mine || self.unused() || (n < state.wanted + ahead && !behind_newest) {
+                    serving.is_some_and(|r| r.id != generation && !r.waiting && r.next < target_wanted + CUSHION);
+                if !mine || self.unused() || (n < target_wanted + ahead && !behind_newest) {
                     drop(state);
                     if waiting.is_some() {
                         self.set_waiting(generation, false);
@@ -578,14 +680,18 @@ pub struct Session {
     pub decision: Decision,
     pub grid: Arc<Grid>,
     pub start: f64,
+    pub start_time: f64,
     pub duration: f64,
     pub master: String,
     /// The file's subtitle streams.
     pub subtitle_indexes: Vec<u32>,
+    /// The file's embedded font attachments `(stream_index, safe_filename)`.
+    pub fonts: Vec<(u32, String)>,
     pub video: Option<Arc<Rendition>>,
     pub audio: Vec<Arc<Rendition>>,
     pub created: Instant,
     pub last_seen: Mutex<Instant>,
+    pub paused: AtomicBool,
     pub position: Mutex<f64>,
     pub watched_marked: Mutex<bool>,
     /// What it costs the machine, in 1080p conversions (see `cost`).
@@ -595,6 +701,14 @@ pub struct Session {
 impl Session {
     pub fn touch(&self) {
         *self.last_seen.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -618,7 +732,7 @@ impl Session {
         }
         c.speed = (spent > 0.0).then(|| made / spent);
         if let Some(v) = &self.video {
-            let (at, ready, made, runs, working) = v.readiness();
+            let (at, ready, made, runs, working) = v.readiness_for(Some(&self.id));
             c.viewer_at = at;
             c.ready_ahead = ready;
             c.made_ahead = made;
@@ -645,10 +759,17 @@ impl Session {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("part");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let tmp = path.with_file_name(format!(".{name}.{seq}.part"));
     std::fs::write(&tmp, bytes).map_err(|e| Error::Io(e.to_string()))?;
-    std::fs::rename(&tmp, path).map_err(|e| Error::Io(e.to_string()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(e.to_string()));
+    }
     Ok(())
 }
 
@@ -707,9 +828,14 @@ impl Rendition {
     /// Where the viewer is, what is ready for them without a gap, all that is made after them
     /// (seconds), and the runs going and working.
     pub fn readiness(&self) -> (f64, f64, f64, usize, usize) {
+        self.readiness_for(None)
+    }
+
+    pub fn readiness_for(&self, viewer: Option<&str>) -> (f64, f64, f64, usize, usize) {
         let grid = self.spec().grid;
         let state = self.lock();
-        let wanted = state.wanted.min(grid.len().saturating_sub(1));
+        let raw_wanted = viewer.and_then(|v| state.viewers.get(v).copied()).unwrap_or(state.wanted);
+        let wanted = raw_wanted.min(grid.len().saturating_sub(1));
         let mut ready = 0.0;
         let mut n = wanted + 1;
         while n < grid.len() && state.done.contains(&n) {

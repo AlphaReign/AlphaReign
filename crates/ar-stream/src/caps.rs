@@ -79,38 +79,30 @@ impl Capabilities {
 }
 
 /// An encoder to test: its name, the hardware it uses, arguments before the input and after it.
-type Candidate = (&'static str, Option<&'static str>, Vec<&'static str>, Vec<&'static str>);
+type Candidate = (&'static str, Option<&'static str>, Vec<String>, Vec<&'static str>);
 
 /// Encoders to test, with the hardware they use and the arguments they need.
 fn candidates() -> Vec<Candidate> {
+    let vaapi = crate::command::vaapi_device();
     vec![
         ("libx264", None, vec![], vec!["-preset", "veryfast"]),
+        ("libx265", None, vec![], vec!["-preset", "veryfast", "-x265-params", "log-level=error"]),
         ("h264_videotoolbox", Some("videotoolbox"), vec![], vec![]),
         ("hevc_videotoolbox", Some("videotoolbox"), vec![], vec![]),
         (
             "h264_qsv",
             Some("qsv"),
-            vec!["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"],
+            vec!["-init_hw_device".into(), "qsv=hw".into(), "-filter_hw_device".into(), "hw".into()],
             vec!["-vf", "format=nv12,hwupload=extra_hw_frames=64"],
         ),
         (
             "hevc_qsv",
             Some("qsv"),
-            vec!["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"],
+            vec!["-init_hw_device".into(), "qsv=hw".into(), "-filter_hw_device".into(), "hw".into()],
             vec!["-vf", "format=nv12,hwupload=extra_hw_frames=64"],
         ),
-        (
-            "h264_vaapi",
-            Some("vaapi"),
-            vec!["-vaapi_device", "/dev/dri/renderD128"],
-            vec!["-vf", "format=nv12,hwupload"],
-        ),
-        (
-            "hevc_vaapi",
-            Some("vaapi"),
-            vec!["-vaapi_device", "/dev/dri/renderD128"],
-            vec!["-vf", "format=nv12,hwupload"],
-        ),
+        ("h264_vaapi", Some("vaapi"), vec!["-vaapi_device".into(), vaapi.clone()], vec!["-vf", "format=nv12,hwupload"]),
+        ("hevc_vaapi", Some("vaapi"), vec!["-vaapi_device".into(), vaapi], vec!["-vf", "format=nv12,hwupload"]),
         ("h264_nvenc", Some("nvenc"), vec![], vec![]),
         ("hevc_nvenc", Some("nvenc"), vec![], vec![]),
     ]
@@ -175,7 +167,7 @@ pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str) -> Capabilities
         }
         let frames = 60;
         let mut args: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
-        args.extend(&before);
+        args.extend(before.iter().map(String::as_str));
         let size = format!("testsrc2=size=1280x720:rate=30:duration={}", frames / 30);
         args.extend(["-f", "lavfi", "-i", &size]);
         args.extend(&after);
@@ -211,7 +203,7 @@ async fn throughput(ffmpeg: &Path, hardware: Option<&str>) -> Option<f64> {
     let (_, _, before, after) = candidates().into_iter().find(|(e, ..)| *e == encoder)?;
     let timed = |frames: u32| {
         let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
-        args.extend(before.iter().map(|s| s.to_string()));
+        args.extend(before.iter().cloned());
         // For a hardware encoder six frames are drawn once and looped from memory: drawing every
         // frame on a small processor (a Celeron) was slower than its encoder, and a real conversion
         // on that path decodes and scales on the GPU too. The processor test keeps the drawn

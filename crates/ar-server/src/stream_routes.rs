@@ -68,6 +68,7 @@ pub fn media() -> Router<AppState> {
         .route("/stream/{token}/a/{track}/{segment}", get(audio_segment))
         .route("/stream/{token}/s/{track}/index.m3u8", get(subtitle_playlist))
         .route("/stream/{token}/s/{file}", get(subtitle_file))
+        .route("/stream/{token}/fonts/{file}", get(font_file))
 }
 
 async fn start(
@@ -150,6 +151,8 @@ async fn end(State(state): State<AppState>, user: User, Path(id): Path<String>) 
 struct Progress {
     position: f64,
     #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
     state: Option<String>,
     #[serde(default)]
     stalls: Option<u32>,
@@ -167,7 +170,8 @@ async fn progress(
     if !body.position.is_finite() || body.position < 0.0 {
         return Err(ApiError::bad_request("The position must be a number of seconds."));
     }
-    let watched = state.streaming.progress(&session, body.position)?;
+    let paused = body.paused.unwrap_or_else(|| body.state.as_deref() == Some("paused"));
+    let watched = state.streaming.progress(&session, body.position, paused)?;
     if watched {
         let now =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -295,12 +299,18 @@ fn playlist(text: String) -> Response {
 }
 
 async fn send_file(path: std::path::PathBuf, kind: &'static str) -> Response {
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "private, max-age=3600")], Body::from(bytes))
-                .into_response()
+    let Ok(req) = axum::http::Request::builder().uri("/").body(Body::empty()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match tower_http::services::ServeFile::new(&path).oneshot(req).await {
+        Ok(res) if res.status().is_success() => {
+            let mut response = res.map(Body::new);
+            response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            response
         }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => match e {},
     }
 }
 
@@ -357,7 +367,7 @@ async fn init_of(state: &AppState, token: &str, video: bool, track: u32) -> Resp
         Err(r) => return r.into_response(),
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match r.init(s.first_segment()).await {
+    match r.init_for(&s.id, s.first_segment()).await {
         Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }).await,
         Err(e) => failed(e),
     }
@@ -372,7 +382,7 @@ async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match r.segment(n).await {
+    match r.segment_for(&s.id, n).await {
         Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }).await,
         Err(e) => failed(e),
     }
@@ -429,6 +439,27 @@ async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<
         return StatusCode::NOT_FOUND.into_response();
     }
     match state.streaming.subtitle(&s, index, format, for_hls).await {
+        Ok(path) => send_file(path, kind).await,
+        Err(e) => failed(e),
+    }
+}
+
+/// An embedded MKV font attachment extracted on demand for JASSUB.
+async fn font_file(State(state): State<AppState>, Path((token, file)): Path<(String, String)>) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let kind = if file.to_ascii_lowercase().ends_with(".otf") {
+        "font/otf"
+    } else if file.to_ascii_lowercase().ends_with(".woff2") {
+        "font/woff2"
+    } else if file.to_ascii_lowercase().ends_with(".woff") {
+        "font/woff"
+    } else {
+        "font/ttf"
+    };
+    match state.streaming.font(&s, &file).await {
         Ok(path) => send_file(path, kind).await,
         Err(e) => failed(e),
     }

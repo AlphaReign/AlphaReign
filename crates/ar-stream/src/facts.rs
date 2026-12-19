@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ar_db::Db;
 use ar_db::rusqlite::{OptionalExtension, params};
@@ -63,6 +63,11 @@ pub struct Stream {
     /// Dolby Atmos (E-AC-3 JOC or TrueHD with objects), as ffmpeg names it in the profile.
     #[serde(default)]
     pub atmos: bool,
+    /// Attachment filename/MIME type (e.g. embedded MKV TrueType/OpenType fonts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mimetype: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -84,6 +89,40 @@ impl MediaFacts {
 
     pub fn subtitles(&self) -> impl Iterator<Item = &Stream> {
         self.streams.iter().filter(|s| s.kind == "subtitle")
+    }
+
+    /// Embedded font attachments as `(stream_index, safe_url_filename)`.
+    pub fn font_attachments(&self) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        for s in self.streams.iter().filter(|s| s.kind == "attachment") {
+            let raw_name = s.filename.as_deref().unwrap_or("");
+            let lower_name = raw_name.to_ascii_lowercase();
+            let lower_mime = s.mimetype.as_deref().unwrap_or("").to_ascii_lowercase();
+            let is_font = matches!(s.codec.as_str(), "ttf" | "otf")
+                || [".ttf", ".otf", ".ttc", ".woff", ".woff2"].iter().any(|ext| lower_name.ends_with(ext))
+                || lower_mime.contains("font")
+                || lower_mime.contains("truetype")
+                || lower_mime.contains("opentype");
+            if !is_font {
+                continue;
+            }
+            let cleaned: String = raw_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(80)
+                .collect();
+            let ext = if s.codec == "otf" || lower_name.ends_with(".otf") { "otf" } else { "ttf" };
+            let base = if cleaned.is_empty() || !cleaned.contains('.') {
+                format!("font-{}.{ext}", s.index)
+            } else {
+                format!("{}-{cleaned}", s.index)
+            };
+            out.push((s.index, base));
+        }
+        out
     }
 }
 
@@ -168,6 +207,8 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
             channel_layout: text(&s["channel_layout"]),
             sample_rate: int(&s["sample_rate"]).map(|r| r as u32),
             atmos: s["codec_type"] == "audio" && s["profile"].as_str().is_some_and(|p| p.contains("Atmos")),
+            filename: text(&tags["filename"]).or_else(|| text(&tags["FILENAME"])),
+            mimetype: text(&tags["mimetype"]).or_else(|| text(&tags["MIMETYPE"])),
         });
     }
     for c in report["chapters"].as_array().into_iter().flatten() {
@@ -182,13 +223,15 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
 
 /// Run ffprobe on a file.
 pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
-    let output = tokio::process::Command::new(ffprobe)
+    let fut = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters"])
         .arg(file)
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .output()
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(30), fut)
         .await
+        .map_err(|_| Error::Unreadable("ffprobe timed out reading the file".into()))?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started ({}): {e}", ffprobe.display())))?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
@@ -201,13 +244,15 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
 /// Keyframe times of the first video stream from its packets. Reads the whole file, so it is
 /// only for files whose own index cannot be read.
 pub async fn keyframes_from_packets(ffprobe: &Path, file: &Path) -> Result<Keyframes> {
-    let output = tokio::process::Command::new(ffprobe)
+    let fut = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
         .arg(file)
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .output()
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(300), fut)
         .await
+        .map_err(|_| Error::Unreadable("ffprobe timed out scanning packets".into()))?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started: {e}")))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let mut times: Vec<f64> = text

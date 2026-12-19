@@ -65,6 +65,10 @@ pub struct Choice {
     pub max_height: Option<u32>,
     /// Bits per second the server allows this person (0: none), on top of the profile's.
     pub max_bitrate: u64,
+    /// Whether the server has a working (fast) HEVC encoder; `Some(false)` keeps conversions on H.264.
+    pub allow_hevc_encode: Option<bool>,
+    /// Force video conversion on a fixed grid (e.g. when a remux source lacks a keyframe index).
+    pub force_transcode: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +262,10 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
     if !bitrate_ok {
         reasons.push("bitrate_over_limit");
     }
-    let transcode = !(video_copy && bitrate_ok && !asked_lower && !burn);
+    if choice.force_transcode && video_copy && bitrate_ok && !asked_lower && !burn {
+        reasons.push("keyframes_not_read");
+    }
+    let transcode = choice.force_transcode || !(video_copy && bitrate_ok && !asked_lower && !burn);
 
     let audio_plan = audio.map(|a| {
         let support = profile.audio.iter().find(|s| s.codec == a.codec);
@@ -299,8 +306,9 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
         if !transcode {
             return StreamPlan::new("copy", v.index, &v.codec);
         }
-        // Convert: HEVC when the client plays it (smaller, keeps HDR when it shows HDR), else H.264.
-        let hevc = profile.video.iter().find(|s| s.codec == "hevc");
+        // Convert: HEVC when the client plays it and the server can encode it fast enough, else H.264.
+        let hevc =
+            profile.video.iter().find(|s| s.codec == "hevc").filter(|_| choice.allow_hevc_encode.unwrap_or(true));
         let target = if hevc.is_some() { "hevc" } else { "h264" };
         let support = hevc.or_else(|| profile.video.iter().find(|s| s.codec == "h264"));
         let mut height = source_height.max(1);
@@ -477,7 +485,7 @@ pub fn codecs_name(stream: &Stream) -> Option<String> {
         "mp3" => "mp4a.40.34".into(),
         "ac3" => "ac-3".into(),
         "eac3" => "ec-3".into(),
-        "opus" => "Opus".into(),
+        "opus" => "opus".into(),
         "flac" => "fLaC".into(),
         "alac" => "alac".into(),
         _ => return None,
@@ -822,6 +830,19 @@ mod tests {
         hevc.profile = Some("Main 10".into());
         hevc.level = Some(153);
         assert_eq!(codecs_name(&hevc).unwrap(), "hvc1.2.4.L153.B0");
+        assert_eq!(codecs_name(&stream("audio", "opus")).unwrap(), "opus");
+    }
+
+    #[test]
+    fn hevc_transcode_falls_back_to_h264_when_server_lacks_hevc_encoder() {
+        let mut f = facts("matroska,webm", "av1", "aac");
+        f.streams[0].hdr = Some("hdr10".into());
+        let tv = devices::apple_tv_4k();
+        let without_hevc = Choice { allow_hevc_encode: Some(false), ..Default::default() };
+        let d = decide(&f, &tv, &without_hevc);
+        let v = d.video.unwrap();
+        assert_eq!(v.codec, "h264");
+        assert!(v.tone_map, "H.264 fallback tone-maps HDR to SDR");
     }
 }
 

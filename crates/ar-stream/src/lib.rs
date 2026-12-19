@@ -46,8 +46,10 @@ const TRANSCODE_SEGMENT: f64 = 3.0;
 /// (2: copied HEVC is tagged hvc1).
 const CACHE_FORMAT: u32 = 2;
 
-/// A session with no request and no report for this long is ended.
+/// A playing session with no request and no report for this long is ended.
 const IDLE: Duration = Duration::from_secs(90);
+/// A paused session stays resumable for half an hour before expiring.
+const PAUSED_IDLE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -152,6 +154,9 @@ pub struct Urls {
     pub file: Option<String>,
     /// The chosen subtitle as a file the client draws or shows (ASS, PGS or WebVTT).
     pub subtitle: Option<String>,
+    /// Embedded MKV font attachments for styled ASS/SSA subtitle rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fonts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -327,6 +332,16 @@ impl Streaming {
         }
     }
 
+    /// Only target HEVC for live transcoding when a hardware HEVC encoder passed testing (or when
+    /// the client profile cannot decode H.264 at all and software `libx265` works).
+    fn can_transcode_hevc(&self, profile: &Profile) -> bool {
+        if self.hardware_for(VideoCodec::Hevc) != Hardware::None {
+            return true;
+        }
+        let client_has_h264 = profile.video.iter().any(|v| v.codec == "h264");
+        !client_has_h264 && self.capabilities().is_some_and(|c| c.encoder_works("libx265"))
+    }
+
     /// How HDR becomes SDR on the processor with this ffmpeg: the best filter it has.
     pub fn software_tone_map(&self) -> ToneMap {
         match self.capabilities() {
@@ -415,8 +430,8 @@ impl Streaming {
         r
     }
 
-    fn release(&self, r: &Arc<Rendition>) {
-        if r.detach() {
+    fn release(&self, r: &Arc<Rendition>, viewer: Option<&str>) {
+        if r.detach_viewer(viewer) {
             let mut map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
             if map.get(&r.key).is_some_and(|m| Arc::ptr_eq(m, r)) {
                 map.remove(&r.key);
@@ -435,18 +450,26 @@ impl Streaming {
             return Err(Error::NotFound);
         }
         let (facts, keyframes, stamp) = self.facts_for(media_file_id, &path).await?;
-        let choice = Choice {
+        let mut choice = Choice {
             audio: request.audio_track,
             subtitle: request.subtitle_track,
             max_height: quality_height(request.quality.as_deref()),
             max_bitrate: limit,
+            allow_hevc_encode: None,
+            force_transcode: false,
         };
-        let mut choice = choice;
         let mut decision = plan::decide(&facts, &request.profile, &choice);
+        // A remux without a keyframe index must convert on a fixed grid: decide that before
+        // capabilities, codec selection, and admission control so all transcode rules apply.
+        if decision.method == Method::Remux && keyframes.is_empty() {
+            choice.force_transcode = true;
+        }
         // Only a conversion needs the ffmpeg test (encoders, hardware, the budget): direct play
         // and repackaging start without it.
-        if decision.method == Method::Transcode {
+        if decision.method == Method::Transcode || choice.force_transcode {
             self.ensure_capabilities().await;
+            choice.allow_hevc_encode = Some(self.can_transcode_hevc(&request.profile));
+            decision = plan::decide(&facts, &request.profile, &choice);
         }
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
@@ -492,18 +515,6 @@ impl Streaming {
         }
         .clamp(0.0, facts.duration.max(0.0));
         let end = facts.duration.max(keyframes.last().copied().unwrap_or(0.0));
-        // A remux needs the keyframes; without them the picture is made anew on a fixed grid.
-        if decision.method == Method::Remux && keyframes.is_empty() {
-            decision.method = Method::Transcode;
-            decision.reasons.push("keyframes_not_read");
-            self.ensure_capabilities().await;
-            if let (Some(v), Some(source)) = (decision.video.as_mut(), facts.video()) {
-                v.action = "convert";
-                v.from = Some(source.codec.clone());
-                v.height = source.height;
-                v.bitrate = Some(plan::bitrate_for(source.height.unwrap_or(1080)));
-            }
-        }
         let grid = Arc::new(match decision.method {
             Method::Transcode => Grid::fixed(facts.start_time.max(0.0), end, TRANSCODE_SEGMENT),
             _ => Grid::from_keyframes(&keyframes, end, MIN_SEGMENT),
@@ -640,6 +651,8 @@ impl Streaming {
                 })
                 .collect(),
         };
+        let fonts = facts.font_attachments();
+        let font_urls: Vec<String> = fonts.iter().map(|(_, name)| format!("/stream/{token}/fonts/{name}")).collect();
         let subtitle_url = decision.subtitle.as_ref().filter(|s| s.action != "burn").map(|s| {
             let ext = match s.codec.as_str() {
                 "ass" => "ass",
@@ -649,8 +662,18 @@ impl Streaming {
             format!("/stream/{token}/s/{}.{ext}", s.index)
         });
         let urls = match decision.method {
-            Method::Direct => Urls { hls: None, file: Some(format!("/stream/{token}/file")), subtitle: subtitle_url },
-            _ => Urls { hls: Some(format!("/stream/{token}/master.m3u8")), file: None, subtitle: subtitle_url },
+            Method::Direct => Urls {
+                hls: None,
+                file: Some(format!("/stream/{token}/file")),
+                subtitle: subtitle_url,
+                fonts: font_urls,
+            },
+            _ => Urls {
+                hls: Some(format!("/stream/{token}/master.m3u8")),
+                file: None,
+                subtitle: subtitle_url,
+                fonts: font_urls,
+            },
         };
         let master = self.master(&facts, &decision, &audio);
         let session = Arc::new(Session {
@@ -663,13 +686,16 @@ impl Streaming {
             decision: decision.clone(),
             grid,
             start,
+            start_time: facts.start_time,
             duration: facts.duration,
             master,
             subtitle_indexes: facts.subtitles().map(|s| s.index).collect(),
+            fonts,
             video,
             audio,
             created: Instant::now(),
             last_seen: Mutex::new(Instant::now()),
+            paused: std::sync::atomic::AtomicBool::new(false),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
             cost: self.cost(&facts, &decision),
@@ -764,38 +790,105 @@ impl Streaming {
         let dir = self.cache_dir().join("subs");
         let name = format!("{}-{}-{}-{index}", session.media_file_id, stamp.0, stamp.1);
         let plain = dir.join(format!("{name}.{}", format.extension()));
-        if !plain.exists() {
-            let _one = self.inner.extracting.lock().await;
-            if !plain.exists() {
-                std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
-                let tmp = dir.join(format!("{name}.part.{}", format.extension()));
-                let out = tokio::process::Command::new(self.ffmpeg())
-                    .args(command::subtitle_args(&session.path, index, format, &tmp))
-                    .stdin(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .output()
-                    .await
-                    .map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
-                if !out.status.success() {
-                    let why = String::from_utf8_lossy(&out.stderr);
-                    return Err(Error::Ffmpeg(why.lines().last().unwrap_or("subtitle extraction failed").to_string()));
-                }
-                std::fs::rename(&tmp, &plain).map_err(|e| Error::Io(e.to_string()))?;
-            }
+        let hls = dir.join(format!("{name}.hls.vtt"));
+        let want_hls = for_hls && format == SubtitleFormat::WebVtt;
+        if plain.exists() && (!want_hls || hls.exists()) {
+            return Ok(if want_hls { hls } else { plain });
         }
-        if !for_hls || format != SubtitleFormat::WebVtt {
+        let _one = self.inner.extracting.lock().await;
+        if !plain.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+            let tmp = dir.join(format!(".{name}.{}.part.{}", std::process::id(), format.extension()));
+            let fut = tokio::process::Command::new(self.ffmpeg())
+                .args(command::subtitle_args(&session.path, index, format, &tmp))
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output();
+            let out = match tokio::time::timeout(Duration::from_secs(90), fut).await {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Error::Tool(format!("ffmpeg could not be started: {e}")));
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Error::Timeout);
+                }
+            };
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&tmp);
+                let why = String::from_utf8_lossy(&out.stderr);
+                return Err(Error::Ffmpeg(why.lines().last().unwrap_or("subtitle extraction failed").to_string()));
+            }
+            std::fs::rename(&tmp, &plain).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                Error::Io(e.to_string())
+            })?;
+        }
+        if !want_hls {
             return Ok(plain);
         }
-        // For HLS: the time map that lines the cues up with the shifted stream.
-        let hls = dir.join(format!("{name}.hls.vtt"));
         if !hls.exists() {
             let text = std::fs::read_to_string(&plain).map_err(|e| Error::Io(e.to_string()))?;
-            let mpegts = (session::TIMELINE_OFFSET * 90_000.0) as u64;
-            let body = text.strip_prefix("WEBVTT").unwrap_or(&text);
-            let mapped = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000{body}");
-            std::fs::write(&hls, mapped).map_err(|e| Error::Io(e.to_string()))?;
+            let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let (header, rest) = match trimmed.split_once('\n') {
+                Some((first, rest)) if first.trim_start().starts_with("WEBVTT") => (first.trim_end_matches('\r'), rest),
+                _ => ("WEBVTT", trimmed),
+            };
+            let mpegts = ((session::TIMELINE_OFFSET + session.start_time.max(0.0)) * 90_000.0).round() as u64;
+            let mapped = format!(
+                "{header}\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n{}",
+                rest.trim_start_matches(['\r', '\n'])
+            );
+            session::write_atomic(&hls, mapped.as_bytes())?;
         }
         Ok(hls)
+    }
+
+    /// An embedded MKV font attachment extracted once into `cache_dir()/fonts/...`.
+    pub async fn font(&self, session: &Session, file: &str) -> Result<PathBuf> {
+        let &(stream_index, ref safe_name) =
+            session.fonts.iter().find(|(_, name)| name == file).ok_or(Error::NotFound)?;
+        let stamp = facts::file_stamp(&session.path).map_err(|e| Error::Unreadable(e.to_string()))?;
+        let dir = self.cache_dir().join("fonts").join(format!("{}-{}-{}", session.media_file_id, stamp.0, stamp.1));
+        let plain = dir.join(safe_name);
+        if plain.exists() {
+            return Ok(plain);
+        }
+        let _one = self.inner.extracting.lock().await;
+        if plain.exists() {
+            return Ok(plain);
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+        let tmp = dir.join(format!(".{safe_name}.part"));
+        let fut = tokio::process::Command::new(self.ffmpeg())
+            .args(command::font_args(&session.path, stream_index, &tmp))
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let res = tokio::time::timeout(Duration::from_secs(30), fut).await;
+        match res {
+            Ok(Ok(_)) if tmp.exists() => {
+                std::fs::rename(&tmp, &plain).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    Error::Io(e.to_string())
+                })?;
+                Ok(plain)
+            }
+            Ok(Ok(out)) => {
+                let _ = std::fs::remove_file(&tmp);
+                let why = String::from_utf8_lossy(&out.stderr);
+                Err(Error::Ffmpeg(why.lines().last().unwrap_or("font extraction failed").to_string()))
+            }
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(Error::Tool(format!("ffmpeg could not be started: {e}")))
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(Error::Timeout)
+            }
+        }
     }
 
     /// The session a media token belongs to; marks it as in use.
@@ -822,7 +915,7 @@ impl Streaming {
         };
         if let Some(session) = session {
             for r in session.renditions() {
-                self.release(r);
+                self.release(r, Some(&session.id));
             }
         }
         true
@@ -846,7 +939,7 @@ impl Streaming {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .filter(|s| s.idle_for() > IDLE)
+            .filter(|s| s.idle_for() > if s.is_paused() { PAUSED_IDLE } else { IDLE })
             .map(|s| s.id.clone())
             .collect();
         for id in idle {
@@ -859,35 +952,80 @@ impl Streaming {
     /// Remove what nobody uses, oldest first, then what lies far from the viewers, until the
     /// cache is under `cap` bytes. Returns the bytes in the cache afterwards.
     pub fn keep_cache_under(&self, cap: u64) -> u64 {
-        let root = self.cache_dir().join("r");
-        let in_use: Vec<Arc<Rendition>> =
-            self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        let cache = self.cache_dir();
+        let root = cache.join("r");
+        let subs_root = cache.join("subs");
+        let fonts_root = cache.join("fonts");
         let mut folders: Vec<(PathBuf, u64, std::time::SystemTime)> = std::fs::read_dir(&root)
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with(".evict-"))
             .map(|e| {
                 let path = e.path();
                 let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
                 (path.clone(), folder_size(&path), modified)
             })
             .collect();
-        let subs = folder_size(&self.cache_dir().join("subs"));
-        let mut total: u64 = folders.iter().map(|f| f.1).sum::<u64>() + subs;
+        let subs = folder_size(&subs_root);
+        let fonts = folder_size(&fonts_root);
+        let mut total: u64 = folders.iter().map(|f| f.1).sum::<u64>() + subs + fonts;
         if total <= cap {
             return total;
         }
         folders.sort_by_key(|f| f.2);
-        for (path, size, _) in &folders {
+        for (idx, (path, size, _)) in folders.iter().enumerate() {
             if total <= cap {
                 break;
             }
-            let used = in_use.iter().any(|r| &r.dir == path);
-            if !used && std::fs::remove_dir_all(path).is_ok() {
+            // Verify under `renditions` lock that no newly started session just attached to `path`,
+            // and rename it out of `r/` while holding the lock to prevent TOCTOU deletion races.
+            let trash = {
+                let map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
+                if map.values().any(|r| &r.dir == path) {
+                    None
+                } else {
+                    let trash = root.join(format!(".evict-{}-{idx}", facts::now()));
+                    std::fs::rename(path, &trash).ok().map(|()| trash)
+                }
+            };
+            if let Some(trash) = trash
+                && std::fs::remove_dir_all(&trash).is_ok()
+            {
                 total = total.saturating_sub(*size);
             }
         }
+        if total > cap {
+            let cutoff = std::time::SystemTime::now().checked_sub(Duration::from_secs(120));
+            for extra_root in [&subs_root, &fonts_root] {
+                let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = std::fs::read_dir(extra_root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .map(|e| {
+                        let p = e.path();
+                        let m = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                        (p.clone(), folder_size(&p), m)
+                    })
+                    .filter(|(_, _, m)| cutoff.is_none_or(|c| *m < c))
+                    .collect();
+                entries.sort_by_key(|e| e.2);
+                for (p, size, _) in entries {
+                    if total <= cap {
+                        break;
+                    }
+                    let removed =
+                        if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                    if removed {
+                        total = total.saturating_sub(size);
+                    }
+                }
+            }
+        }
         // Still over: segments far behind or far ahead of the viewers go.
+        let in_use: Vec<Arc<Rendition>> =
+            self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
         for r in &in_use {
             if total <= cap {
                 break;
@@ -923,7 +1061,8 @@ impl Streaming {
 
     /// A progress report: keeps the session alive and stores the resume point. Returns true the
     /// first time the position passes the "watched" mark.
-    pub fn progress(&self, session: &Session, position: f64) -> Result<bool> {
+    pub fn progress(&self, session: &Session, position: f64, paused: bool) -> Result<bool> {
+        session.set_paused(paused);
         session.touch();
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
         self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
@@ -1078,9 +1217,22 @@ impl Streaming {
         (budget.floor() as usize).max(1)
     }
 
-    /// The conversion work of the sessions now playing, in 1080p conversions.
+    /// The conversion work of the unique video renditions now playing, in 1080p conversions.
     fn units_in_use(&self) -> f64 {
-        self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.cost).sum()
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        let mut sum = 0.0;
+        for s in sessions.values() {
+            match &s.video {
+                Some(v) => {
+                    if seen.insert(Arc::as_ptr(v) as usize) {
+                        sum += s.cost;
+                    }
+                }
+                None => sum += s.cost,
+            }
+        }
+        sum
     }
 
     /// For Now playing and the harness, in 1080p conversions: the budget, what the sessions playing

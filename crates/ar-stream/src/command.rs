@@ -183,17 +183,54 @@ pub struct Job {
     pub output: Output,
 }
 
-fn quote_filter_path(path: &Path) -> String {
-    // Inside a filter argument: escape the characters the filter parser treats specially.
-    let raw = path.to_string_lossy();
-    let mut out = String::new();
-    for c in raw.chars() {
-        if matches!(c, '\\' | ':' | '\'' | ',' | '[' | ']' | ';') {
-            out.push('\\');
-        }
-        out.push(c);
+/// Locate the Linux DRM render node for VA-API: `/dev/dri/renderD128` when present, else the
+/// lowest-numbered `renderD*` node in `/dev/dri`.
+pub fn vaapi_device() -> String {
+    let default = Path::new("/dev/dri/renderD128");
+    if default.exists() {
+        return "/dev/dri/renderD128".into();
     }
-    out
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        let mut nodes: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("renderD").then(|| format!("/dev/dri/{name}"))
+            })
+            .collect();
+        nodes.sort();
+        if let Some(first) = nodes.into_iter().next() {
+            return first;
+        }
+    }
+    "/dev/dri/renderD128".into()
+}
+
+fn quote_filter_path(path: &Path) -> String {
+    // FFmpeg parses `-vf` in two passes (`avfilter_graph_parse2` then the filter's option parser).
+    // If the path has no filter/option metacharacters, keep it bare; otherwise wrap it in single
+    // quotes for the option parser and backslash-escape metacharacters for the graph parser.
+    let raw = path.to_string_lossy();
+    if !raw.chars().any(|c| matches!(c, '\\' | ':' | '\'' | ',' | '[' | ']' | ';')) {
+        return raw.into_owned();
+    }
+    let mut level1 = String::from("'");
+    for c in raw.chars() {
+        if c == '\'' {
+            level1.push_str("'\\''");
+        } else {
+            level1.push(c);
+        }
+    }
+    level1.push('\'');
+    let mut level2 = String::with_capacity(level1.len() * 2);
+    for c in level1.chars() {
+        if matches!(c, '\\' | '\'' | ':' | ',' | '[' | ']' | ';') {
+            level2.push('\\');
+        }
+        level2.push(c);
+    }
+    level2
 }
 
 /// The software filter chain that turns HDR into SDR BT.709.
@@ -238,9 +275,13 @@ pub fn args(job: &Job) -> Vec<String> {
                 }
             }
             (Hardware::Vaapi, _) => {
-                a.extend(
-                    ["-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-filter_hw_device", "va"].map(String::from),
-                );
+                let dev = vaapi_device();
+                a.extend([
+                    "-init_hw_device".into(),
+                    format!("vaapi=va:{dev}"),
+                    "-filter_hw_device".into(),
+                    "va".into(),
+                ]);
                 if hw_frames {
                     a.extend(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"].map(String::from));
                 }
@@ -270,7 +311,9 @@ pub fn args(job: &Job) -> Vec<String> {
                     a.extend(["-tag:v".into(), "hvc1".into()]);
                 }
             }
-            Map::Video { index, op: VideoOp::Encode(e), source } => video_encode(&mut a, *index, e, source, hw_frames),
+            Map::Video { index, op: VideoOp::Encode(e), source } => {
+                video_encode(&mut a, *index, e, source, hw_frames, job.start.unwrap_or(0.0))
+            }
             Map::Audio { index, op, default } => {
                 a.extend(["-map".into(), format!("0:{index}")]);
                 a.extend([format!("-disposition:a:{audio_out}"), if *default { "default".into() } else { "0".into() }]);
@@ -325,9 +368,10 @@ pub fn args(job: &Job) -> Vec<String> {
     a
 }
 
-fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Stream, hw_frames: bool) {
+fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Stream, hw_frames: bool, start_at: f64) {
     let height = e.max_height.filter(|h| source.height.is_some_and(|s| s > *h));
     let mut chain: Vec<String> = Vec::new();
+    let mut upload_tail: Vec<String> = Vec::new();
     let hdr_out = e.tone_map.is_none() && source.hdr.is_some();
     if hw_frames {
         match e.hardware {
@@ -367,8 +411,12 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
                 if e.tone_map.is_some() {
                     chain.push("tonemap_cuda=format=yuv420p:t=bt709:m=bt709:p=bt709".into());
                 }
-                if let Some(h) = height {
-                    chain.push(format!("scale_cuda=w=-2:h={h}"));
+                let need_8bit = !e.ten_bit && e.tone_map.is_none() && source.bit_depth.unwrap_or(8) > 8;
+                match (height, need_8bit) {
+                    (Some(h), true) => chain.push(format!("scale_cuda=w=-2:h={h}:format=yuv420p")),
+                    (Some(h), false) => chain.push(format!("scale_cuda=w=-2:h={h}")),
+                    (None, true) => chain.push("scale_cuda=format=yuv420p".into()),
+                    (None, false) => {}
                 }
             }
             Hardware::None => {}
@@ -386,9 +434,9 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         }
         let pix = if e.ten_bit && e.codec != VideoCodec::H264 { "yuv420p10le" } else { "yuv420p" };
         match e.hardware {
-            Hardware::Vaapi => chain.push("format=nv12,hwupload".into()),
-            Hardware::Qsv => chain.push("format=nv12,hwupload=extra_hw_frames=64".into()),
-            _ => chain.push(format!("format={pix}")),
+            Hardware::Vaapi => upload_tail.push("format=nv12,hwupload".into()),
+            Hardware::Qsv => upload_tail.push("format=nv12,hwupload=extra_hw_frames=64".into()),
+            _ => upload_tail.push(format!("format={pix}")),
         }
     }
     let input_path = a.iter().position(|x| x == "-i").and_then(|i| a.get(i + 1)).cloned().unwrap_or_default();
@@ -401,14 +449,26 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         .collect();
     match &e.burn {
         Some(Burn::Image { index: sub }) => {
-            let rest = if chain.is_empty() { String::new() } else { format!(",{}", chain.join(",")) };
-            a.extend(["-filter_complex".into(), format!("[0:{index}][0:{sub}]overlay=eof_action=pass{rest}[v]")]);
+            // Scale and tone-map the video first, resize the bitmap subtitle stream to match the
+            // video's dimensions with `scale2ref`, overlay, and then convert/upload pixel format.
+            let pre = if chain.is_empty() {
+                format!("[0:{index}]null[base]")
+            } else {
+                format!("[0:{index}]{}[base]", chain.join(","))
+            };
+            let post = if upload_tail.is_empty() { String::new() } else { format!(",{}", upload_tail.join(",")) };
+            a.extend([
+                "-filter_complex".into(),
+                format!("{pre};[0:{sub}][base]scale2ref[sub][base];[base][sub]overlay=eof_action=pass{post}[v]"),
+            ]);
             a.extend(["-map".into(), "[v]".into()]);
         }
         _ => {
             a.extend(["-map".into(), format!("0:{index}")]);
-            if !chain.is_empty() {
-                a.extend(["-vf".into(), chain.join(",")]);
+            let mut full = chain;
+            full.extend(upload_tail);
+            if !full.is_empty() {
+                a.extend(["-vf".into(), full.join(",")]);
             }
         }
     }
@@ -485,10 +545,19 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         (None, None) => {}
     }
     if !e.keyframes_at.is_empty() {
-        let times: Vec<String> = e.keyframes_at.iter().map(|t| format!("{t:.3}")).collect();
-        a.extend(["-force_key_frames".into(), times.join(",")]);
-        // Long gaps between the forced ones; the encoder adds no keyframes of its own.
-        a.extend(["-g".into(), "600".into()]);
+        let times: Vec<String> = e
+            .keyframes_at
+            .iter()
+            .copied()
+            .filter(|t| *t + 1e-3 >= start_at)
+            .take(2000)
+            .map(|t| format!("{t:.3}"))
+            .collect();
+        if !times.is_empty() {
+            a.extend(["-force_key_frames".into(), times.join(",")]);
+            // Long gaps between the forced ones; the encoder adds no keyframes of its own.
+            a.extend(["-g".into(), "600".into()]);
+        }
     }
     // Colour flags on the output make ffmpeg add a software conversion, which frames on the GPU
     // cannot go through: the hardware filters set the colour themselves.
@@ -552,6 +621,26 @@ pub fn subtitle_args(input: &Path, index: u32, format: SubtitleFormat, out: &Pat
     ]);
     a.push(out.to_string_lossy().into_owned());
     a
+}
+
+/// Arguments that extract one font attachment stream from an MKV into `out`.
+pub fn font_args(input: &Path, index: u32, out: &Path) -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        format!("-dump_attachment:{index}"),
+        out.to_string_lossy().into_owned(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-t".into(),
+        "0".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]
 }
 
 #[cfg(test)]
@@ -637,11 +726,18 @@ mod tests {
         let image = joined(&encode(Hardware::Vaapi, None, Some(Burn::Image { index: 3 })));
         assert!(!image.contains("-hwaccel vaapi"), "{image}");
         assert!(
-            image.contains("[0:0][0:3]overlay=eof_action=pass,scale=w=-2:h=1080,format=nv12,hwupload[v]"),
+            image.contains(
+                "[0:0]scale=w=-2:h=1080[base];[0:3][base]scale2ref[sub][base];[base][sub]overlay=eof_action=pass,format=nv12,hwupload[v]"
+            ),
             "{image}"
         );
         let text = joined(&encode(Hardware::None, None, Some(Burn::Text { nth: 1 })));
         assert!(text.contains("subtitles=filename=/m/a b.mkv:si=1"), "{text}");
+
+        // Windows drive letters, apostrophes, brackets, commas, and semicolons are two-level escaped.
+        let escaped = quote_filter_path(Path::new(r"D:\Movies\Schindler's List [1993], Pt;1\film.mkv"));
+        assert!(escaped.starts_with("\\'") && escaped.ends_with("\\'"), "{escaped}");
+        assert!(escaped.contains("D\\:\\\\Movies"), "{escaped}");
     }
 
     #[test]

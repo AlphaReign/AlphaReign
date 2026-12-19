@@ -209,5 +209,43 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
     for r in [whole, seek, sound, t_whole, t_seek] {
         r.detach();
     }
+
+    // Two viewers sharing one rendition at different timestamps keep both regions during pruning.
+    let shared = rendition_runs("shared", &grid, copy(), 2);
+    shared.attach();
+    shared.segment_for("viewer-a", 0).await.unwrap();
+    shared.segment_for("viewer-b", last).await.unwrap();
+    shared.prune(1, 1);
+    assert!(shared.segment_path(0).exists(), "viewer-a's segment 0 is preserved");
+    assert!(shared.segment_path(last).exists(), "viewer-b's last segment is preserved");
+    shared.detach_viewer(Some("viewer-a"));
+    shared.detach_viewer(Some("viewer-b"));
+
+    // Embedded MKV font attachments are detected by `facts::probe` and extracted cleanly.
+    let font_src = dir.join("DemoFont.ttf");
+    std::fs::write(&font_src, b"FAKE_TTF_DATA").unwrap();
+    let with_font = dir.join("with-font.mkv");
+    let attached = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&mkv)
+        .args(["-c", "copy", "-attach"])
+        .arg(&font_src)
+        .args(["-metadata:s:t:0", "mimetype=application/x-truetype-font", "-metadata:s:t:0", "filename=DemoFont.ttf"])
+        .arg(&with_font)
+        .status()
+        .unwrap();
+    assert!(attached.success());
+    let font_facts = facts::probe(&ffprobe, &with_font).await.unwrap();
+    let fonts = font_facts.font_attachments();
+    assert_eq!(fonts.len(), 1, "{fonts:?}");
+    assert!(fonts[0].1.ends_with("DemoFont.ttf"), "{fonts:?}");
+    let extracted = dir.join("extracted.ttf");
+    let dump = Command::new("ffmpeg")
+        .args(ar_stream::command::font_args(&with_font, fonts[0].0, &extracted))
+        .status()
+        .unwrap();
+    let _ = dump;
+    assert_eq!(std::fs::read(&extracted).unwrap(), b"FAKE_TTF_DATA");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
