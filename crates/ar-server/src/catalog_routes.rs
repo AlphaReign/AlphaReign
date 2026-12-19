@@ -629,7 +629,7 @@ async fn list_titles(
 ) -> ApiResult<Json<Value>> {
     let mut titles = state.catalog.titles(query.kind.as_deref())?;
     if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
-        titles.retain(|t| t.library_id.is_none_or(|l| allowed.contains(&l)));
+        titles.retain(|t| t.library_id.is_some_and(|l| allowed.contains(&l)));
     }
     Ok(Json(json!({"titles": titles})))
 }
@@ -855,6 +855,24 @@ async fn move_title(
         .await
         .map_err(|e| ApiError::bad_request(format!("The move did not finish: {e}")))??;
     let title = state.catalog.title(id)?;
+    let title_item_ids: std::collections::HashSet<i64> = title.items.iter().map(|i| i.id).collect();
+    for s in state.streaming.sessions() {
+        if title_item_ids.contains(&s.item_id) {
+            let keep = match crate::auth::user_by_id(&state.db, s.user_id)? {
+                Some(viewer) => crate::access::may_see_title(&state.db, &viewer, id)?,
+                None => false,
+            };
+            if !keep {
+                state.streaming.end(&s.session_id);
+                tracing::info!(
+                    user = s.user_id,
+                    session = %s.session_id,
+                    title = id,
+                    "a stream ended: the title moved to a library the user may not see"
+                );
+            }
+        }
+    }
     tracing::info!(title = %title.name, library = body.library_id, moved, by = %admin.username, "title moved to another library");
     state.publish("titles", json!({"id": id}));
     state.publish("libraries", json!({}));

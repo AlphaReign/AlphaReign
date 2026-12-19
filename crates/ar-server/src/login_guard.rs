@@ -10,6 +10,7 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 
+use crate::AppState;
 use crate::error::ApiError;
 
 /// Wrong sign-ins that are let through before the first wait.
@@ -20,10 +21,23 @@ const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
 /// Wrong sign-ins older than this are forgotten.
 const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 
-/// The address a request came from. `None` when it is not known, as in a test.
+/// The resolved client address a request came from (accounting for trusted reverse proxies).
+/// `None` when it is not known, as in an in-process test.
 pub struct ClientIp(pub Option<IpAddr>);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|info| info.0.ip());
+        Ok(Self(crate::access::client_ip(peer, &parts.headers, &state.settings)))
+    }
+}
+
+/// The direct TCP peer address, before reverse-proxy header resolution.
+pub struct PeerIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {

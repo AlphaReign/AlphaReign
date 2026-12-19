@@ -20,7 +20,7 @@ use tower::ServiceExt;
 use crate::AppState;
 use crate::auth::{Admin, User};
 use crate::error::{ApiError, ApiResult};
-use crate::login_guard::ClientIp;
+use crate::login_guard::PeerIp;
 
 impl From<ar_stream::Error> for ApiError {
     fn from(e: ar_stream::Error) -> Self {
@@ -73,14 +73,14 @@ pub fn media() -> Router<AppState> {
 async fn start(
     State(state): State<AppState>,
     user: User,
-    ClientIp(peer): ClientIp,
+    PeerIp(peer): PeerIp,
     headers: HeaderMap,
     Json(body): Json<ar_stream::StartRequest>,
 ) -> ApiResult<Json<Value>> {
     if !crate::access::may_see_item(&state.db, &user, body.item_id)? {
         return Err(ApiError::not_found("That item has no file to play."));
     }
-    let remote = crate::access::is_remote(peer, &headers);
+    let remote = crate::access::is_remote_for(peer, &headers, &state.settings);
     let limit = crate::access::stream_limit(&state.db, &state.settings, &user, remote)?;
     let started = state.streaming.start(user.id, body, limit).await?;
     state.publish("playback", json!({"sessionId": started.session_id, "state": "started"}));
@@ -232,8 +232,8 @@ async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResu
             },
         );
         let Ok((title_id, name, poster, backdrop, library, item_name, season, episode)) = row else { continue };
-        if let (Some(allowed), Some(library)) = (&allowed, library)
-            && !allowed.contains(&library)
+        if let Some(allowed) = &allowed
+            && !library.is_some_and(|l| allowed.contains(&l))
         {
             continue;
         }
@@ -482,8 +482,8 @@ async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Va
         else {
             continue;
         };
-        if let (Some(allowed), Some(library)) = (&allowed, library)
-            && !allowed.contains(&library)
+        if let Some(allowed) = &allowed
+            && !library.is_some_and(|l| allowed.contains(&l))
         {
             continue;
         }

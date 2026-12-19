@@ -145,15 +145,51 @@ struct NewCode {
 }
 
 fn random_code() -> String {
-    let bytes = rand::random::<[u8; 8]>();
-    let chars: String = bytes.iter().map(|b| CODE_ALPHABET[*b as usize % CODE_ALPHABET.len()] as char).collect();
+    let limit = 256 - (256 % CODE_ALPHABET.len());
+    let mut chars = String::with_capacity(8);
+    while chars.len() < 8 {
+        let b = rand::random::<u8>() as usize;
+        if b < limit {
+            chars.push(CODE_ALPHABET[b % CODE_ALPHABET.len()] as char);
+        }
+    }
     format!("{}-{}", &chars[..4], &chars[4..])
 }
 
+/// Per-IP throttle so one unauthenticated address cannot exhaust all 50 waiting device codes.
+static CODE_RATE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Vec<std::time::Instant>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// A TV asks for a code to show. No sign-in needed; the code does nothing until a signed-in person
 /// confirms it.
-async fn new_code(State(state): State<AppState>, Json(body): Json<NewCode>) -> ApiResult<(StatusCode, Json<Value>)> {
+async fn new_code(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(body): Json<NewCode>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let name = device_name(&body.name)?;
+    if let Some(ip) = ip {
+        let now_inst = std::time::Instant::now();
+        let window = Duration::from_secs(CODE_SECONDS as u64);
+        let mut rate = CODE_RATE.lock().unwrap_or_else(|p| p.into_inner());
+        if rate.len() > 5_000 {
+            rate.retain(|_, list| {
+                list.retain(|t| now_inst.duration_since(*t) < window);
+                !list.is_empty()
+            });
+        }
+        let entries = rate.entry(ip).or_default();
+        entries.retain(|t| now_inst.duration_since(*t) < window);
+        if entries.len() >= 10 {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_codes",
+                "Too many codes requested from this address; try again in a few minutes.",
+            ));
+        }
+        entries.push(now_inst);
+    }
     let poll = auth::random_token();
     let t = now();
     let conn = state.db.write();
@@ -196,7 +232,8 @@ async fn confirm_code(
         return Err(ApiError::bad_request("A code has eight letters and digits."));
     }
     let code = format!("{}-{}", &typed[..4], &typed[4..]);
-    state.login_guard.check(ip, &user.username)?;
+    let guard_key = format!("device_code:{}", user.username);
+    state.login_guard.check(ip, &guard_key)?;
     let name: Option<String> = {
         let conn = state.db.write();
         let name = conn
@@ -212,9 +249,10 @@ async fn confirm_code(
         name
     };
     let Some(name) = name else {
-        state.login_guard.wrong(ip, &user.username);
+        state.login_guard.wrong(ip, &guard_key);
         return Err(ApiError::not_found("That code is not waiting. Codes last ten minutes; ask the TV for a new one."));
     };
+    state.login_guard.right(ip, &guard_key);
     tracing::info!(user = %user.username, device = %name, "device code confirmed");
     Ok(Json(json!({"name": name})))
 }
@@ -229,22 +267,29 @@ struct PollCode {
 /// when the code expired.
 async fn poll_code(State(state): State<AppState>, Json(body): Json<PollCode>) -> ApiResult<(StatusCode, Json<Value>)> {
     let hash = auth::token_hash(&body.poll_token);
-    let found: Option<(String, i64, Option<i64>)> = state
-        .db
-        .read()?
-        .query_row("SELECT name, expires_at, user_id FROM device_code WHERE poll_hash = ?1", [&hash], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()?;
+    let t = now();
+    let found: Option<(String, i64, Option<i64>)> = {
+        let conn = state.db.write();
+        let row: Option<(String, i64, Option<i64>)> = conn
+            .query_row("SELECT name, expires_at, user_id FROM device_code WHERE poll_hash = ?1", [&hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        if let Some((_, expires, user_id)) = &row
+            && (user_id.is_some() || *expires <= t)
+        {
+            conn.execute("DELETE FROM device_code WHERE poll_hash = ?1", [&hash])?;
+        }
+        row
+    };
     match found {
-        Some((name, _, Some(user_id))) => {
-            state.db.write().execute("DELETE FROM device_code WHERE poll_hash = ?1", [&hash])?;
-            let (id, token) = add_device(&state.db, user_id, &name)?;
+        Some((name, expires, Some(user_id))) if expires > t => {
             let user = auth::user_by_id(&state.db, user_id)?.ok_or_else(ApiError::unauthorized)?;
+            let (id, token) = add_device(&state.db, user_id, &name)?;
             tracing::info!(user = %user.username, device = %name, "device signed in by code");
             Ok((StatusCode::OK, Json(json!({"token": token, "deviceId": id, "user": user}))))
         }
-        Some((_, expires, None)) if expires > now() => {
+        Some((_, expires, None)) if expires > t => {
             Ok((StatusCode::ACCEPTED, Json(json!({"waiting": true, "interval": POLL_SECONDS}))))
         }
         _ => Err(ApiError::not_found("That code expired. Ask for a new one.")),

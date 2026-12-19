@@ -24,7 +24,36 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn notices(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
-    let (notices, unread) = state.lifecycle.notices(user.id)?;
+    let (mut notices, mut unread) = state.lifecycle.notices(user.id)?;
+    if !user.is_admin() {
+        let mut allowed_notices = Vec::with_capacity(notices.len());
+        for n in notices.drain(..) {
+            let visible = match n.title_id {
+                Some(tid) => crate::access::may_see_title(&state.db, &user, tid)?,
+                None => true,
+            };
+            if visible {
+                allowed_notices.push(n);
+            }
+        }
+        notices = allowed_notices;
+        let unread_titles: Vec<Option<i64>> = {
+            let conn = state.db.read()?;
+            let mut stmt = conn.prepare("SELECT title_id FROM notice WHERE user_id = ?1 AND read_at IS NULL")?;
+            stmt.query_map([user.id], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut count = 0i64;
+        for tid in unread_titles {
+            let visible = match tid {
+                Some(tid) => crate::access::may_see_title(&state.db, &user, tid)?,
+                None => true,
+            };
+            if visible {
+                count += 1;
+            }
+        }
+        unread = count;
+    }
     Ok(Json(json!({"notices": notices, "unread": unread})))
 }
 
@@ -78,6 +107,9 @@ async fn set_address(
         if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 500 {
             return Err(ApiError::bad_request("The address starts with https:// or http://."));
         }
+        if !user.is_admin() {
+            crate::notify::validate_public_webhook_url(url).await.map_err(ApiError::bad_request)?;
+        }
         state.db.write().execute(
             "UPDATE user SET notify_kind = ?1, notify_url = ?2 WHERE id = ?3",
             params![body.kind, url, user.id],
@@ -91,15 +123,28 @@ async fn test_address(State(state): State<AppState>, user: User) -> ApiResult<Js
         return Err(ApiError::bad_request("Save an address first."));
     };
     let instance = state.settings.get_text("general.instance_name");
-    crate::notify::send(&kind, &url, &instance, "test", "This is a test message for you from AlphaReign.")
-        .await
-        .map_err(ApiError::bad_request)?;
+    let res = if user.is_admin() {
+        crate::notify::send(&kind, &url, &instance, "test", "This is a test message for you from AlphaReign.").await
+    } else {
+        crate::notify::send_public(&kind, &url, &instance, "test", "This is a test message for you from AlphaReign.")
+            .await
+    };
+    res.map_err(ApiError::bad_request)?;
     Ok(Json(json!({"ok": true})))
 }
 
-/// An admin sees every open report, anybody else their own.
+/// An admin sees every open report, anybody else their own (on titles they may still see).
 async fn problems(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
-    let list = state.lifecycle.problems((!user.is_admin()).then_some(user.id), user.is_admin())?;
+    let mut list = state.lifecycle.problems((!user.is_admin()).then_some(user.id), user.is_admin())?;
+    if !user.is_admin() {
+        let mut visible = Vec::with_capacity(list.len());
+        for p in list.drain(..) {
+            if crate::access::may_see_title(&state.db, &user, p.title_id)? {
+                visible.push(p);
+            }
+        }
+        list = visible;
+    }
     Ok(Json(json!({"problems": list})))
 }
 

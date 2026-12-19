@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/plex/{ticket}", get(plex_finish))
         .route("/auth/links", get(my_links))
         .route("/auth/links/jellyfin", post(link_jellyfin))
+        .route("/auth/links/plex", post(link_plex_start))
         .route("/auth/links/plex/{ticket}", post(link_plex))
         .route("/auth/links/{server}", axum::routing::delete(unlink))
         .route("/auth/library-view", put(set_library_view))
@@ -156,7 +157,7 @@ async fn update(
         )?;
     }
     if let Some(password) = body.password.as_deref().filter(|p| !p.is_empty()) {
-        set_password(&state, id, password)?;
+        set_password(&state, id, password, None)?;
     }
     if let Some(all) = body.all_libraries {
         state.db.write().execute("UPDATE user SET all_libraries = ?1 WHERE id = ?2", params![all, id])?;
@@ -181,11 +182,13 @@ async fn update(
         )?;
     }
     if new_disabled {
-        // A user who is switched off is signed out everywhere.
-        state.db.write().execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+        // A user who is switched off is signed out everywhere (browsers and native devices).
+        let conn = state.db.write();
+        conn.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
+        conn.execute("DELETE FROM device WHERE user_id = ?1", [id])?;
     }
-    // A stream of something the user may no longer see (or of a user switched off) ends now,
-    // not when the viewer stops.
+    // A stream or open request of something the user may no longer see (or of a user switched off)
+    // ends now, not when the viewer stops or the download finishes.
     if new_disabled || body.libraries.is_some() || body.all_libraries.is_some() {
         let user = crate::auth::user_by_id(&state.db, id)?;
         for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
@@ -198,18 +201,49 @@ async fn update(
                 tracing::info!(user = id, session = %s.session_id, "a stream ended: the user may no longer watch it");
             }
         }
+        let open_requests: Vec<(i64, i64)> = {
+            let conn = state.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT id, title_id FROM request WHERE user_id = ?1 AND state IN ('active', 'pending')")?;
+            stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let mut cancelled_any = false;
+        for (req_id, title_id) in open_requests {
+            let keep = match &user {
+                Some(user) => crate::access::may_see_title(&state.db, user, title_id)?,
+                None => false,
+            };
+            if !keep {
+                state.lifecycle.cancel_request(id, true, req_id)?;
+                cancelled_any = true;
+            }
+        }
+        if cancelled_any {
+            state.publish("requests", json!({}));
+            state.publish("titles", json!({}));
+        }
     }
     tracing::info!(user = id, by = %admin.username, "user account changed");
     state.publish("users", json!({"id": id}));
     Ok(Json(json!({"users": all_users(&state)?})))
 }
 
-fn set_password(state: &AppState, user_id: i64, password: &str) -> ApiResult<()> {
+fn set_password(state: &AppState, user_id: i64, password: &str, keep_session_hash: Option<&str>) -> ApiResult<()> {
     if password.chars().count() < 10 {
         return Err(ApiError::bad_request("The password must be at least 10 characters."));
     }
     let hash = auth::hash_password(password)?;
-    state.db.write().execute("UPDATE user SET password_hash = ?1 WHERE id = ?2", params![hash, user_id])?;
+    let conn = state.db.write();
+    conn.execute("UPDATE user SET password_hash = ?1 WHERE id = ?2", params![hash, user_id])?;
+    match keep_session_hash {
+        Some(keep) => {
+            conn.execute("DELETE FROM session WHERE user_id = ?1 AND token_hash != ?2", params![user_id, keep])?;
+        }
+        None => {
+            conn.execute("DELETE FROM session WHERE user_id = ?1", [user_id])?;
+        }
+    }
+    conn.execute("DELETE FROM device WHERE user_id = ?1", [user_id])?;
     Ok(())
 }
 
@@ -220,10 +254,13 @@ async fn remove(State(state): State<AppState>, Admin(admin): Admin, Path(id): Pa
     if other_admins(&state, id)? == 0 {
         return Err(ApiError::conflict("This is the only admin. Make another admin first."));
     }
+    for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
+        state.streaming.end(&s.session_id);
+    }
     // The person's open requests end, so what only they asked for is no longer kept for them.
     let requests: Vec<i64> = {
         let conn = state.db.read()?;
-        let mut stmt = conn.prepare("SELECT id FROM request WHERE user_id = ?1 AND state = 'active'")?;
+        let mut stmt = conn.prepare("SELECT id FROM request WHERE user_id = ?1 AND state IN ('active', 'pending')")?;
         stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     for request in requests {
@@ -253,17 +290,24 @@ struct PasswordChange {
 async fn change_password(
     State(state): State<AppState>,
     user: User,
+    crate::login_guard::ClientIp(ip): crate::login_guard::ClientIp,
+    jar: CookieJar,
     Json(body): Json<PasswordChange>,
 ) -> ApiResult<Json<Value>> {
+    let counted = format!("password:{}", user.username);
+    state.login_guard.check(ip, &counted)?;
     let hash: Option<String> =
         state.db.read()?.query_row("SELECT password_hash FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
-    if let Some(hash) = hash
-        && !auth::verify_password(&body.current, &hash)
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        return Err(ApiError::bad_request("The current password is wrong."));
+    if let Some(hash) = hash {
+        if !auth::verify_password(&body.current, &hash) {
+            state.login_guard.wrong(ip, &counted);
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            return Err(ApiError::bad_request("The current password is wrong."));
+        }
+        state.login_guard.right(ip, &counted);
     }
-    set_password(&state, user.id, &body.new)?;
+    let current_hash = jar.get(auth::SESSION_COOKIE).map(|c| auth::token_hash(c.value()));
+    set_password(&state, user.id, &body.new, current_hash.as_deref())?;
     tracing::info!(user = %user.username, at = now(), "password changed");
     Ok(Json(json!({"ok": true})))
 }
@@ -380,10 +424,6 @@ fn user_for_identities(state: &AppState, identities: &[ServerIdentity]) -> ApiRe
     Ok(user)
 }
 
-fn agent(headers: &HeaderMap) -> Option<&str> {
-    headers.get("user-agent").and_then(|v| v.to_str().ok())
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JellyfinCredentials {
@@ -420,7 +460,7 @@ async fn jellyfin_sign_in(
     };
     state.login_guard.right(ip, &counted);
     let user = user_for_identities(&state, &[identity])?;
-    let cookie = auth::start_session(&state, &user, agent(&headers))?;
+    let cookie = auth::start_session(&state, &user, &headers)?;
     Ok((jar.add(cookie), Json(json!({"user": user}))))
 }
 
@@ -429,19 +469,77 @@ async fn jellyfin_sign_in(
 /// guessed; the ticket cannot, so nobody else can pick up a sign-in that a person approves.
 static PLEX_TICKETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (i64, i64)>>> =
     std::sync::LazyLock::new(Default::default);
+static PLEX_RATE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Vec<std::time::Instant>>>,
+> = std::sync::LazyLock::new(Default::default);
 const PLEX_TICKET_SECONDS: i64 = 15 * 60;
+const PLEX_TICKET_CAP: usize = 200;
 
-/// Start a sign-in with a Plex account. The browser opens the page in the answer.
-async fn plex_start(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    sign_in_allowed(&state)?;
+async fn issue_plex_ticket(state: &AppState) -> ApiResult<Json<Value>> {
+    {
+        let mut tickets = PLEX_TICKETS.lock().unwrap_or_else(|p| p.into_inner());
+        tickets.retain(|_, (_, made)| now() - *made < PLEX_TICKET_SECONDS);
+        if tickets.len() >= PLEX_TICKET_CAP {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_tries",
+                "Too many Plex sign-ins are waiting right now. Try again in a few minutes.",
+            ));
+        }
+    }
     let pin = state.media_servers.plex_start().await?;
     let ticket = auth::random_token();
     {
         let mut tickets = PLEX_TICKETS.lock().unwrap_or_else(|p| p.into_inner());
         tickets.retain(|_, (_, made)| now() - *made < PLEX_TICKET_SECONDS);
+        if tickets.len() >= PLEX_TICKET_CAP {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_tries",
+                "Too many Plex sign-ins are waiting right now. Try again in a few minutes.",
+            ));
+        }
         tickets.insert(ticket.clone(), (pin.id, now()));
     }
     Ok(Json(json!({"signIn": {"ticket": ticket, "authUrl": pin.auth_url}})))
+}
+
+/// Start a sign-in with a Plex account (or start linking one when already signed in).
+async fn plex_start(
+    State(state): State<AppState>,
+    auth::OptionalUser(caller): auth::OptionalUser,
+    crate::login_guard::ClientIp(ip): crate::login_guard::ClientIp,
+) -> ApiResult<Json<Value>> {
+    if caller.is_none() {
+        sign_in_allowed(&state)?;
+        if let Some(ip) = ip {
+            let now_inst = std::time::Instant::now();
+            let window = std::time::Duration::from_secs(PLEX_TICKET_SECONDS as u64);
+            let mut rate = PLEX_RATE.lock().unwrap_or_else(|p| p.into_inner());
+            if rate.len() > 5_000 {
+                rate.retain(|_, list| {
+                    list.retain(|t| now_inst.duration_since(*t) < window);
+                    !list.is_empty()
+                });
+            }
+            let entries = rate.entry(ip).or_default();
+            entries.retain(|t| now_inst.duration_since(*t) < window);
+            if entries.len() >= 10 {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_tries",
+                    "Too many Plex sign-ins started from this address; try again in a few minutes.",
+                ));
+            }
+            entries.push(now_inst);
+        }
+    }
+    issue_plex_ticket(&state).await
+}
+
+/// Start linking a Plex account for an already signed-in AlphaReign user.
+async fn link_plex_start(State(state): State<AppState>, _user: User) -> ApiResult<Json<Value>> {
+    issue_plex_ticket(&state).await
 }
 
 /// Has the person approved the sign-in at plex.tv? If so, they are signed in to AlphaReign.
@@ -466,7 +564,7 @@ async fn plex_finish(
     };
     PLEX_TICKETS.lock().unwrap_or_else(|p| p.into_inner()).remove(&ticket);
     let user = user_for_identities(&state, &identities)?;
-    let cookie = auth::start_session(&state, &user, agent(&headers))?;
+    let cookie = auth::start_session(&state, &user, &headers)?;
     Ok((jar.add(cookie), Json(json!({"approved": true, "user": user}))))
 }
 

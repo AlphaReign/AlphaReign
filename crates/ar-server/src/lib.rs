@@ -227,9 +227,59 @@ async fn note_slow_requests(request: axum::extract::Request, next: axum::middlew
     response
 }
 
+/// Refuse cross-site state-changing browser requests authenticated solely by session cookie.
+async fn guard_csrf(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let method = request.method();
+    let safe_method =
+        matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+    if !safe_method {
+        let headers = request.headers();
+        let uses_header_auth = headers.contains_key("x-api-key")
+            || headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("Bearer "));
+        let jar = axum_extra::extract::CookieJar::from_headers(headers);
+        let uses_cookie = jar.get(auth::SESSION_COOKIE).is_some();
+        if uses_cookie && !uses_header_auth {
+            if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+                && !matches!(site.trim(), "same-origin" | "none")
+            {
+                return error::ApiError::forbidden().into_response();
+            }
+            fn authority_of(url: &str) -> Option<&str> {
+                url.split("://").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).filter(|h| !h.is_empty())
+            }
+            let matches_host = |candidate: &str| -> bool {
+                let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
+                let fwd_host = headers
+                    .get("x-forwarded-host")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim);
+                host.is_some_and(|h| h.eq_ignore_ascii_case(candidate))
+                    || fwd_host.is_some_and(|h| h.eq_ignore_ascii_case(candidate))
+            };
+            if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+                let ok = authority_of(origin).is_some_and(matches_host);
+                if !ok {
+                    return error::ApiError::forbidden().into_response();
+                }
+            } else if let Some(referer) = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok())
+                && !authority_of(referer).is_some_and(matches_host)
+            {
+                return error::ApiError::forbidden().into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .nest("/api/v1", routes::api(state.clone()))
+        .nest("/api/v1", routes::api(state.clone()).layer(axum::middleware::from_fn(guard_csrf)))
         .fallback(web::serve)
         .layer(axum::middleware::from_fn(note_slow_requests))
         .layer(CompressionLayer::new())

@@ -310,9 +310,21 @@ impl Usenet {
     }
 
     fn as_server(&self, id: Option<i64>, input: &ServerInput) -> Result<Server, UsenetError> {
+        let provided_password = input.password.clone().filter(|p| !p.is_empty());
         let saved_password = match id {
-            Some(id) => self.load_servers(false)?.into_iter().find(|(s, _)| s.id == id).map(|(s, _)| s.password),
-            None => None,
+            Some(id) if provided_password.is_none() => {
+                if let Some((saved, _)) = self.load_servers(false)?.into_iter().find(|(s, _)| s.id == id) {
+                    if !saved.password.is_empty() && !saved.host.eq_ignore_ascii_case(input.host.trim()) {
+                        return Err(UsenetError::Invalid(
+                            "Enter the password again when changing the server host.".into(),
+                        ));
+                    }
+                    Some(saved.password)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
         Ok(Server {
             id: id.unwrap_or(0),
@@ -321,7 +333,7 @@ impl Usenet {
             port: input.port,
             tls: input.tls,
             username: input.username.trim().to_string(),
-            password: input.password.clone().filter(|p| !p.is_empty()).or(saved_password).unwrap_or_default(),
+            password: provided_password.or(saved_password).unwrap_or_default(),
             connections: input.connections,
             priority: input.priority,
         })

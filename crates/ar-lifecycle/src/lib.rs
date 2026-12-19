@@ -570,6 +570,21 @@ impl Lifecycle {
         )?)
     }
 
+    /// How many active or pending titles a user has open in just-in-time libraries.
+    fn open_jit_titles(&self, user_id: i64) -> LifecycleResult<i64> {
+        if !self.settings.get_bool("jit.enabled") {
+            return Ok(0);
+        }
+        Ok(self.db.read()?.query_row(
+            "SELECT count(DISTINCT r.title_id) FROM request r
+             JOIN title t ON t.id = r.title_id LEFT JOIN library l ON l.id = t.library_id
+             WHERE r.user_id = ?1 AND r.state IN ('active', 'pending')
+               AND coalesce(t.retention, l.retention, 'keep') = 'jit'",
+            [user_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Ask for a title. Its items that have no file become wanted and a search is queued.
     ///
     /// Asking again for a title the user already has an active request for returns that request.
@@ -612,6 +627,21 @@ impl Lifecycle {
         if let Some(id) = existing {
             return self.request(id);
         }
+        let jit = self.settings.get_bool("jit.enabled") && title.retention == "jit";
+        if jit && !is_admin {
+            // A limit set for this user wins over the limit for everyone. Count both active and
+            // pending JIT requests so approval queues cannot bypass the limit.
+            let own: Option<i64> =
+                self.db.read()?.query_row("SELECT title_limit FROM user WHERE id = ?1", [user_id], |r| r.get(0))?;
+            let limit = own.unwrap_or_else(|| self.settings.get_int("requests.active_title_limit"));
+            let open = self.open_jit_titles(user_id)?;
+            if open >= limit {
+                return Err(LifecycleError::LimitReached(format!(
+                    "You have {open} titles in progress and the limit is {limit}. Finish or cancel one first."
+                )));
+            }
+        }
+
         // A household user's request may have to wait for an admin.
         if !is_admin && self.settings.get_bool("requests.need_approval") {
             let request_id = {
@@ -625,20 +655,6 @@ impl Lifecycle {
             };
             self.record("requested", Some(title_id), None, Some(user_id), &format!("Asked for {}", title.name))?;
             return self.request(request_id);
-        }
-
-        let jit = self.settings.get_bool("jit.enabled") && title.retention == "jit";
-        if jit && !is_admin {
-            // A limit set for this user wins over the limit for everyone.
-            let own: Option<i64> =
-                self.db.read()?.query_row("SELECT title_limit FROM user WHERE id = ?1", [user_id], |r| r.get(0))?;
-            let limit = own.unwrap_or_else(|| self.settings.get_int("requests.active_title_limit"));
-            let active = self.active_jit_titles(user_id)?;
-            if active >= limit {
-                return Err(LifecycleError::LimitReached(format!(
-                    "You have {active} titles in progress and the limit is {limit}. Finish or cancel one first."
-                )));
-            }
         }
 
         let request_id = {

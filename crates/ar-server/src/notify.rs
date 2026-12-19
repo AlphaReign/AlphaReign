@@ -1,6 +1,7 @@
 //! Tells people what happened: sends a short message to Discord, ntfy or any webhook
 //! when AlphaReign requests, grabs, imports, deletes or fails something.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use ar_db::rusqlite::{OptionalExtension, params};
@@ -83,9 +84,76 @@ fn http() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Send one message to one place. The error text never holds the address.
-pub(crate) async fn send(kind: &str, url: &str, instance: &str, event: &str, message: &str) -> Result<(), String> {
-    let client = http();
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && o[0] != 0
+                && !(o[0] == 100 && (o[1] & 0xC0) == 64)
+                && !(o[0] == 192 && o[1] == 0 && o[2] == 0)
+                && !(o[0] == 198 && (o[1] & 0xFE) == 18)
+                && o[0] < 240
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && !(s[0] == 0x0064 && s[1] == 0xff9b)
+        }
+    }
+}
+
+/// Verify that a non-admin user's personal webhook URL points strictly to a public internet host
+/// and return the resolved socket addresses so the HTTP client can pin them against DNS rebinding.
+pub(crate) async fn validate_public_webhook_url(url: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| "The address must be a valid https:// or http:// URL.".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("The address starts with https:// or http://.".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("The address has no host.".into());
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err("A personal notification address must point to a public internet host.".into());
+        }
+        return Ok((parsed, vec![SocketAddr::new(ip, port)]));
+    }
+    if bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost") || bare.ends_with(".local") {
+        return Err("A personal notification address must point to a public internet host.".into());
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|_| "That notification host could not be resolved.".to_string())?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err("A personal notification address must point to a public internet host.".into());
+    }
+    Ok((parsed, addrs))
+}
+
+async fn send_with(
+    client: &reqwest::Client,
+    kind: &str,
+    url: &str,
+    instance: &str,
+    event: &str,
+    message: &str,
+) -> Result<(), String> {
     let request = match kind {
         "discord" => client.post(url).json(&json!({"username": instance, "content": message})),
         "ntfy" => client.post(url).header("title", instance).header("tags", event).body(message.to_string()),
@@ -97,6 +165,35 @@ pub(crate) async fn send(kind: &str, url: &str, instance: &str, event: &str, mes
     };
     let response = request.send().await.map_err(|e| format!("it could not be reached: {}", e.without_url()))?;
     if response.status().is_success() { Ok(()) } else { Err(format!("it answered {}", response.status())) }
+}
+
+/// Send one message to one place. The error text never holds the address.
+pub(crate) async fn send(kind: &str, url: &str, instance: &str, event: &str, message: &str) -> Result<(), String> {
+    send_with(&http(), kind, url, instance, event, message).await
+}
+
+/// Send one message to a personal webhook configured by a non-admin user: pins public DNS answers
+/// and refuses HTTP redirects so internal/LAN addresses cannot be reached via SSRF or rebinding.
+pub(crate) async fn send_public(
+    kind: &str,
+    url: &str,
+    instance: &str,
+    event: &str,
+    message: &str,
+) -> Result<(), String> {
+    let (parsed, addrs) = validate_public_webhook_url(url).await?;
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("AlphaReign/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = parsed.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(bare, &addrs);
+        }
+    }
+    let client = builder.build().map_err(|_| "could not build HTTP client".to_string())?;
+    send_with(&client, kind, url, instance, event, message).await
 }
 
 /// Send an event to every notification that is on and wants it. Returns how many were sent.
@@ -119,16 +216,24 @@ pub async fn deliver(db: &Db, instance: &str, event: &str, message: &str) -> Api
 
 /// Send a message to the address one person gave for themselves. `false` when they gave none.
 pub async fn deliver_to_user(db: &Db, instance: &str, user_id: i64, event: &str, message: &str) -> ApiResult<bool> {
-    let row: Option<(Option<String>, Option<String>)> = {
+    let row: Option<(Option<String>, Option<String>, String)> = {
         use ar_db::rusqlite::OptionalExtension;
         db.read()?
-            .query_row("SELECT notify_kind, notify_url FROM user WHERE id = ?1", [user_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+            .query_row("SELECT notify_kind, notify_url, role FROM user WHERE id = ?1", [user_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?
     };
-    let Some((Some(kind), Some(url))) = row else { return Ok(false) };
-    Ok(!url.is_empty() && send(&kind, &url, instance, event, message).await.is_ok())
+    let Some((Some(kind), Some(url), role)) = row else { return Ok(false) };
+    if url.is_empty() {
+        return Ok(false);
+    }
+    let res = if role == "admin" {
+        send(&kind, &url, instance, event, message).await
+    } else {
+        send_public(&kind, &url, instance, event, message).await
+    };
+    Ok(res.is_ok())
 }
 
 pub fn routes() -> Router<AppState> {

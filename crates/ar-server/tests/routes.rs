@@ -497,3 +497,170 @@ async fn renaming_to_the_current_naming_shows_its_plan_first_and_is_for_admins()
     assert_eq!(done["report"]["done"].as_array().unwrap().len(), 2, "{done}");
     assert!(root.join("Mission - Impossible (1996)/Mission - Impossible (1996) Bluray-1080p.mkv").is_file());
 }
+
+#[tokio::test]
+async fn csrf_secure_cookies_ssrf_secret_reuse_and_library_visibility_are_enforced() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let films = server.catalog.create_library("Films", "movie", "keep", 1).unwrap();
+    let kids = server.catalog.create_library("Kids", "movie", "keep", 1).unwrap();
+
+    // 1. Cross-origin state-changing cookie request is blocked by CSRF guard; same-origin passes.
+    let cross_origin = server
+        .http
+        .put(format!("{}/api/v1/auth/preferences", server.base))
+        .header("cookie", &admin)
+        .header("origin", "https://evil.example")
+        .json(&json!({"theme": "dark"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
+    let same_origin = server
+        .http
+        .put(format!("{}/api/v1/auth/preferences", server.base))
+        .header("cookie", &admin)
+        .header("origin", &server.base)
+        .json(&json!({"theme": "dark"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(same_origin.status().is_success());
+
+    // 2. Behind HTTPS (X-Forwarded-Proto: https), session cookies carry Secure.
+    ar_server::auth::create_user(&server.db, "ana", "another made-up password", "user").unwrap();
+    let https_login = server
+        .http
+        .post(format!("{}/api/v1/auth/login", server.base))
+        .header("x-forwarded-proto", "https")
+        .json(&json!({"username": "ana", "password": "another made-up password"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(https_login.status().is_success());
+    let set_cookie = https_login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with(ar_server::auth::SESSION_COOKIE))
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("Secure"), "expected Secure flag on HTTPS login: {set_cookie}");
+    let ana_cookie = cookie_of(&https_login);
+
+    // 3. Non-admin personal webhook blocks loopback, link-local metadata, and IPv4-mapped IPv6 SSRF.
+    for bad_url in [
+        "http://127.0.0.1:9999/hook",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:127.0.0.1]:9999/hook",
+        "http://localhost:8484/api/v1/system/status",
+    ] {
+        let resp = server
+            .http
+            .put(format!("{}/api/v1/account/notify", server.base))
+            .header("cookie", &ana_cookie)
+            .json(&json!({"kind": "webhook", "url": bad_url}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "SSRF URL must be rejected: {bad_url}");
+    }
+
+    // 4. Saved indexer API key is not sent to a different origin during /indexers/test.
+    let indexer_id = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO indexer (name, kind, url, api_key, enabled, created_at)
+             VALUES ('Example', 'newznab', 'https://indexer.example/api', 'top-secret-key', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let exfil = server
+        .http
+        .post(format!("{}/api/v1/indexers/test", server.base))
+        .header("cookie", &admin)
+        .json(&json!({
+            "kind": "newznab",
+            "name": "Example",
+            "url": "http://127.0.0.1:9/api",
+            "apiKey": "",
+            "indexerId": indexer_id,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exfil.status(), 400);
+
+    // 5. Library-restricted user does not see notices/requests/titles from hidden libraries, and
+    // narrowing a user's libraries cancels open requests on libraries they lost access to.
+    let ana_id: i64 =
+        server.db.read().unwrap().query_row("SELECT id FROM user WHERE username = 'ana'", [], |r| r.get(0)).unwrap();
+    let (restricted_title, allowed_title) = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, added_at) VALUES ('movie', ?1, 'Grown Up Film', 'grown up film', 1)",
+            [films.id],
+        )
+        .unwrap();
+        let t1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'wanted', 1)",
+            [t1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, added_at) VALUES ('movie', ?1, 'Kids Film', 'kids film', 1)",
+            [kids.id],
+        )
+        .unwrap();
+        let t2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, state, state_changed_at) VALUES (?1, 'movie', 'wanted', 1)",
+            [t2],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO request (user_id, title_id, state, created_at) VALUES (?1, ?2, 'active', 1)",
+            [ana_id, t1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notice (user_id, at, kind, title_id, message) VALUES (?1, 1, 'imported', ?2, 'Grown Up Film arrived')",
+            [ana_id, t1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notice (user_id, at, kind, title_id, message) VALUES (?1, 2, 'imported', ?2, 'Kids Film arrived')",
+            [ana_id, t2],
+        )
+        .unwrap();
+        (t1, t2)
+    };
+    server
+        .put(
+            &admin,
+            &format!("/users/{ana_id}"),
+            json!({"allLibraries": false, "libraries": [kids.id], "titleLimit": 4}),
+        )
+        .await;
+    let notices = server.get(&ana_cookie, "/notices").await;
+    assert_eq!(notices["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(notices["notices"][0]["titleId"], allowed_title);
+    assert_eq!(notices["unread"], 1);
+
+    let reqs = server.get(&ana_cookie, "/requests").await;
+    assert!(reqs["requests"].as_array().unwrap().is_empty(), "revoked-library request was cancelled: {reqs}");
+    assert_eq!(reqs["activeTitleLimit"], 4, "personal title_limit is returned: {reqs}");
+
+    let cancel_hidden = server
+        .http
+        .delete(format!("{}/api/v1/titles/{restricted_title}/requests", server.base))
+        .header("cookie", &ana_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_hidden.status(), 404);
+}

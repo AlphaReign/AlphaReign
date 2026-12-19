@@ -68,11 +68,7 @@ async fn create_request(
     let request = if state.catalog.title(title_id)?.kind == "artist" {
         state.lifecycle.request_albums(user.id, user.is_admin(), title_id, &body.item_ids)?
     } else {
-        let request = state.lifecycle.request_title(user.id, user.is_admin(), title_id)?;
-        match &body.scope {
-            Some(scope) => state.lifecycle.set_scope(user.id, user.is_admin(), request.id, scope)?,
-            None => request,
-        }
+        state.lifecycle.request_title_scoped(user.id, user.is_admin(), title_id, body.scope.as_ref())?
     };
     tracing::info!(title = %request.title_name, by = %user.username, "title requested");
     state.publish("titles", json!({"id": title_id}));
@@ -185,11 +181,29 @@ async fn list_requests(
     user: User,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<Value>> {
+    use ar_db::rusqlite::OptionalExtension;
     let scope = if query.all && user.is_admin() { None } else { Some(user.id) };
+    let mut requests = state.lifecycle.requests(scope)?;
+    if !user.is_admin() {
+        let mut visible = Vec::with_capacity(requests.len());
+        for r in requests.drain(..) {
+            if crate::access::may_see_title(&state.db, &user, r.title_id)? {
+                visible.push(r);
+            }
+        }
+        requests = visible;
+    }
+    let own_limit: Option<i64> = state
+        .db
+        .read()?
+        .query_row("SELECT title_limit FROM user WHERE id = ?1", [user.id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let active_title_limit = own_limit.unwrap_or_else(|| state.settings.get_int("requests.active_title_limit"));
     Ok(Json(json!({
-        "requests": state.lifecycle.requests(scope)?,
+        "requests": requests,
         "activeJitTitles": state.lifecycle.active_jit_titles(user.id)?,
-        "activeTitleLimit": state.settings.get_int("requests.active_title_limit"),
+        "activeTitleLimit": active_title_limit,
     })))
 }
 
@@ -207,6 +221,7 @@ async fn cancel_title_requests(
     user: User,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, id)?;
     let cancelled = state.lifecycle.cancel_title_requests(user.id, user.is_admin(), id)?;
     if cancelled > 0 {
         state.publish("requests", json!({"titleId": id}));
@@ -242,6 +257,9 @@ async fn pending_requests(State(state): State<AppState>, user: User) -> ApiResul
     // The poster and the year make the list readable without opening each title.
     let mut requests = Vec::with_capacity(list.len());
     for request in list {
+        if !user.is_admin() && !crate::access::may_see_title(&state.db, &user, request.title_id)? {
+            continue;
+        }
         let title = state.catalog.title(request.title_id)?;
         requests.push(json!({
             "id": request.id,
@@ -339,6 +357,7 @@ async fn calendar_feed(
         })?
         .filter(|row| match (&allowed, row) {
             (Some(allowed), Ok((_, Some(library)))) => allowed.contains(library),
+            (Some(_), Ok((_, None))) => false,
             _ => true,
         })
         .map(|row| row.map(|(entry, _)| entry))
@@ -474,8 +493,9 @@ async fn calendar(
             ))
         })?
         .filter(|row| match (&allowed, row) {
-            // Only titles of libraries this person may see (a title in no library is seen by all).
+            // Only titles of libraries this person may see.
             (Some(allowed), Ok((_, Some(library)))) => allowed.contains(library),
+            (Some(_), Ok((_, None))) => false,
             _ => true,
         })
         .map(|row| row.map(|(entry, _)| entry))
@@ -500,7 +520,10 @@ async fn home(State(state): State<AppState>, user: User, Query(q): Query<HomeQue
     }
     let shown = |library: Option<i64>| match only {
         Some(only) => library == Some(only),
-        None => library.is_none_or(|l| allowed.as_ref().is_none_or(|a| a.contains(&l)) && !hidden.contains(&l)),
+        None => match &allowed {
+            Some(allowed) => library.is_some_and(|l| allowed.contains(&l) && !hidden.contains(&l)),
+            None => library.is_none_or(|l| !hidden.contains(&l)),
+        },
     };
     let (mut ready, mut arriving, mut unavailable) = (vec![], vec![], vec![]);
     for request in state.lifecycle.requests(Some(user.id))? {

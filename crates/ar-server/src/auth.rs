@@ -59,6 +59,47 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Whether the caller reached AlphaReign over HTTPS (via a reverse proxy's `X-Forwarded-Proto`
+/// or `Forwarded` header).
+pub fn is_https(headers: &axum::http::HeaderMap) -> bool {
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok())
+        && proto.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    headers
+        .get("forwarded")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|f| f.split([';', ',']).any(|part| part.trim().eq_ignore_ascii_case("proto=https")))
+}
+
+/// Atomically create the first admin account only when the `user` table is empty.
+pub fn create_initial_admin(db: &Db, username: &str, password: &str) -> ApiResult<User> {
+    let username = username.trim();
+    if username.len() < 2 || username.len() > 64 {
+        return Err(ApiError::bad_request("The user name must be 2 to 64 characters."));
+    }
+    if password.chars().count() < 10 {
+        return Err(ApiError::bad_request("The password must be at least 10 characters."));
+    }
+    let hash = hash_password(password)?;
+    let conn = db.write();
+    let count: i64 = conn.query_row("SELECT count(*) FROM user", [], |r| r.get(0))?;
+    if count > 0 {
+        return Err(ApiError::conflict("AlphaReign is already set up."));
+    }
+    conn.execute(
+        "INSERT INTO user (username, password_hash, role, created_at) VALUES (?1, ?2, 'admin', ?3)",
+        params![username, hash, now()],
+    )?;
+    Ok(User {
+        id: conn.last_insert_rowid(),
+        username: username.to_string(),
+        display_name: None,
+        role: "admin".to_string(),
+    })
+}
+
 pub fn user_count(db: &Db) -> ApiResult<i64> {
     Ok(db.read()?.query_row("SELECT count(*) FROM user", [], |r| r.get(0))?)
 }
@@ -116,7 +157,8 @@ pub fn check_login(db: &Db, username: &str, password: &str) -> ApiResult<Option<
     }
 }
 
-pub fn start_session(state: &AppState, user: &User, user_agent: Option<&str>) -> ApiResult<Cookie<'static>> {
+pub fn start_session(state: &AppState, user: &User, headers: &axum::http::HeaderMap) -> ApiResult<Cookie<'static>> {
+    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok());
     let token = random_token();
     let days = state.settings.get_int("auth.session_days").max(1);
     let t = now();
@@ -130,6 +172,9 @@ pub fn start_session(state: &AppState, user: &User, user_agent: Option<&str>) ->
     cookie.set_same_site(SameSite::Strict);
     cookie.set_path("/");
     cookie.set_max_age(time_duration(days));
+    if is_https(headers) {
+        cookie.set_secure(true);
+    }
     Ok(cookie)
 }
 
@@ -142,12 +187,15 @@ pub fn end_session(db: &Db, token: &str) -> ApiResult<()> {
     Ok(())
 }
 
-pub fn expired_cookie() -> Cookie<'static> {
+pub fn expired_cookie_for(headers: &axum::http::HeaderMap) -> Cookie<'static> {
     let mut cookie = Cookie::new(SESSION_COOKIE, "");
     cookie.set_path("/");
     cookie.set_http_only(true);
     cookie.set_same_site(SameSite::Strict);
     cookie.set_max_age(time_duration(0));
+    if is_https(headers) {
+        cookie.set_secure(true);
+    }
     cookie
 }
 
@@ -227,5 +275,16 @@ impl FromRequestParts<AppState> for Admin {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let user = User::from_request_parts(parts, state).await?;
         if user.is_admin() { Ok(Admin(user)) } else { Err(ApiError::forbidden()) }
+    }
+}
+
+/// Optional signed-in user (never rejects when unauthenticated).
+pub struct OptionalUser(pub Option<User>);
+
+impl FromRequestParts<AppState> for OptionalUser {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(OptionalUser(User::from_request_parts(parts, state).await.ok()))
     }
 }

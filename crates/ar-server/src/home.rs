@@ -66,6 +66,7 @@ impl Viewer {
     fn shows(&self, library: Option<i64>) -> bool {
         let may = match (&self.libraries, library) {
             (Some(allowed), Some(l)) => allowed.contains(&l),
+            (Some(_), None) => false,
             _ => true,
         };
         may && match self.only {

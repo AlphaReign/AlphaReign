@@ -122,8 +122,46 @@ struct SiteBody {
     indexer_id: Option<i64>,
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme() == ub.scheme()
+        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 /// Try a site with what was filled in: one search must go through.
 async fn test_site(State(state): State<AppState>, _admin: Admin, Json(body): Json<SiteBody>) -> ApiResult<Json<Value>> {
+    if let Some(id) = body.indexer_id {
+        let saved = state.indexers.list()?.into_iter().find(|i| i.id == id);
+        let (saved_def, _, saved_secrets) = state.indexers.site_settings(id)?;
+        let reuses_secret =
+            saved_secrets.iter().any(|name| body.config.get(name).is_none_or(|value| value.trim().is_empty()));
+        if reuses_secret {
+            if saved_def != body.definition_id {
+                return Err(crate::error::ApiError::bad_request(
+                    "Enter the site's password or secret again when changing its definition.",
+                ));
+            }
+            let new_url = body.url.trim();
+            if !new_url.is_empty() {
+                let matches_saved = match saved.as_ref().map(|i| i.url.trim()).filter(|u| !u.is_empty()) {
+                    Some(saved_url) => same_origin(saved_url, new_url),
+                    None => state
+                        .indexers
+                        .definitions()
+                        .and_then(|store| store.get(&body.definition_id))
+                        .is_some_and(|def| def.links.iter().any(|link| same_origin(link, new_url))),
+                };
+                if !matches_saved {
+                    return Err(crate::error::ApiError::bad_request(
+                        "Enter the site's password or secret again when changing its address.",
+                    ));
+                }
+            }
+        }
+    }
     let found = state.indexers.test_site(&body.definition_id, &body.url, &body.config, body.indexer_id).await?;
     Ok(Json(json!({"ok": true, "found": found})))
 }
@@ -160,7 +198,16 @@ async fn update_site(
 /// Check an address and key before saving them.
 async fn test(State(state): State<AppState>, _admin: Admin, Json(body): Json<IndexerBody>) -> ApiResult<Json<Value>> {
     let saved = match body.indexer_id.filter(|_| body.api_key.trim().is_empty()) {
-        Some(id) => state.indexers.saved_key(id)?,
+        Some(id) => {
+            if let Some(existing) = state.indexers.list()?.into_iter().find(|i| i.id == id)
+                && !same_origin(&existing.url, &body.url)
+            {
+                return Err(crate::error::ApiError::bad_request(
+                    "Enter the API key again when changing the indexer's address.",
+                ));
+            }
+            state.indexers.saved_key(id)?
+        }
         None => String::new(),
     };
     let key = if body.api_key.trim().is_empty() { &saved } else { &body.api_key };

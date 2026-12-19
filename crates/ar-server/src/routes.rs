@@ -73,10 +73,6 @@ struct Credentials {
     password: String,
 }
 
-fn user_agent(headers: &HeaderMap) -> Option<&str> {
-    headers.get("user-agent").and_then(|v| v.to_str().ok())
-}
-
 /// Create the first admin account. Only works while there are no users.
 async fn setup(
     State(state): State<AppState>,
@@ -84,12 +80,9 @@ async fn setup(
     jar: CookieJar,
     Json(body): Json<Credentials>,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
-    if auth::user_count(&state.db)? > 0 {
-        return Err(ApiError::conflict("AlphaReign is already set up."));
-    }
-    let user = auth::create_user(&state.db, &body.username, &body.password, "admin")?;
+    let user = auth::create_initial_admin(&state.db, &body.username, &body.password)?;
     tracing::info!(user = %user.username, "created the admin account");
-    let cookie = auth::start_session(&state, &user, user_agent(&headers))?;
+    let cookie = auth::start_session(&state, &user, &headers)?;
     Ok((jar.add(cookie), Json(json!({"user": user}))))
 }
 
@@ -113,15 +106,19 @@ async fn login(
         ));
     };
     state.login_guard.right(ip, &body.username);
-    let cookie = auth::start_session(&state, &user, user_agent(&headers))?;
+    let cookie = auth::start_session(&state, &user, &headers)?;
     Ok((jar.add(cookie), Json(json!({"user": user}))))
 }
 
-async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<(CookieJar, Json<Value>)> {
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> ApiResult<(CookieJar, Json<Value>)> {
     if let Some(cookie) = jar.get(SESSION_COOKIE) {
         auth::end_session(&state.db, cookie.value())?;
     }
-    Ok((jar.add(auth::expired_cookie()), Json(json!({"ok": true}))))
+    Ok((jar.add(auth::expired_cookie_for(&headers)), Json(json!({"ok": true}))))
 }
 
 async fn me(State(state): State<AppState>, user: User) -> Json<Value> {
@@ -435,11 +432,14 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "connections",
         );
     }
-    if count("SELECT count(*) FROM media_server WHERE enabled = 1")? == 0 && state.settings.get_bool("jit.enabled") {
+    if !state.settings.get_bool("streaming.enabled")
+        && count("SELECT count(*) FROM media_server WHERE enabled = 1")? == 0
+        && state.settings.get_bool("jit.enabled")
+    {
         add(
             "warning",
-            "Just-in-time is on but no media server is connected, so AlphaReign cannot know what was watched.".into(),
-            "Connect Plex or Jellyfin, or mark things watched by hand.",
+            "Just-in-time is on, built-in watching is off, and no media server is connected, so AlphaReign cannot know what was watched.".into(),
+            "Turn on watching in AlphaReign, connect Plex or Jellyfin, or mark things watched by hand.",
             "connections",
         );
     }
@@ -839,9 +839,9 @@ fn hello() -> Value {
 }
 
 async fn events(State(state): State<AppState>, user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    // A user kept to some libraries hears only what kind of thing changed, never which: the ids
-    // could name titles, requests or streams of libraries they do not see.
-    let limited = crate::access::libraries_of(&state.db, &user).map(|l| l.is_some()).unwrap_or(true);
+    // Non-admin users hear only what kind of thing changed, never internal job/download details
+    // or ids of titles, requests, or streams from libraries they do not see.
+    let limited = !user.is_admin();
     let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
     let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(move |message| match message {
         Ok(value) if limited => Some(Ok(Event::default().data(json!({"type": value["type"]}).to_string()))),

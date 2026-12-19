@@ -92,6 +92,11 @@ fn webhook_token(state: &AppState) -> ApiResult<String> {
 /// without a sign-in has to call.
 pub(crate) fn internal_token(state: &AppState, #[allow(non_snake_case)] KEY: &str) -> ApiResult<String> {
     use ar_db::rusqlite::OptionalExtension;
+    let existing: Option<String> =
+        state.db.read()?.query_row("SELECT value FROM setting WHERE key = ?1", [KEY], |r| r.get(0)).optional()?;
+    if let Some(token) = existing.and_then(|raw| serde_json::from_str::<String>(&raw).ok()) {
+        return Ok(token);
+    }
     let conn = state.db.write();
     let saved: Option<String> =
         conn.query_row("SELECT value FROM setting WHERE key = ?1", [KEY], |r| r.get(0)).optional()?;

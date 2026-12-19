@@ -1,10 +1,10 @@
 //! Who may see what, and from where: the libraries a user may see and watch, and whether a
 //! request comes from outside the home (for the bitrate limit there).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use ar_db::Db;
 use ar_db::rusqlite::OptionalExtension;
+use ar_db::{Db, Settings};
 use axum::http::HeaderMap;
 
 use crate::auth::User;
@@ -49,15 +49,14 @@ pub fn set_hidden_libraries(db: &Db, user_id: i64, hidden: &[i64]) -> ApiResult<
     Ok(())
 }
 
-/// Whether a user may see a title (by its library). A title in no library is seen by all.
+/// Whether a user may see a title (by its library). A user restricted to specific libraries
+/// cannot see titles outside those libraries (including unassigned ones).
 pub fn may_see_title(db: &Db, user: &User, title_id: i64) -> ApiResult<bool> {
+    let row: Option<Option<i64>> =
+        db.read()?.query_row("SELECT library_id FROM title WHERE id = ?1", [title_id], |r| r.get(0)).optional()?;
+    let Some(library) = row else { return Ok(false) };
     let Some(allowed) = libraries_of(db, user)? else { return Ok(true) };
-    let library: Option<i64> = db
-        .read()?
-        .query_row("SELECT library_id FROM title WHERE id = ?1", [title_id], |r| r.get(0))
-        .optional()?
-        .flatten();
-    Ok(library.is_none_or(|l| allowed.contains(&l)))
+    Ok(library.is_some_and(|l| allowed.contains(&l)))
 }
 
 /// Whether a user may watch an item (by its title's library).
@@ -66,13 +65,66 @@ pub fn may_see_item(db: &Db, user: &User, item_id: i64) -> ApiResult<bool> {
         db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0)).optional()?;
     match title {
         Some(t) => may_see_title(db, user, t),
-        None => Ok(true),
+        None => Ok(false),
     }
 }
 
-/// A private, local or link-local address: inside the home.
+/// Check whether `ip` falls inside a comma/whitespace-separated list of IPs or CIDR blocks.
+pub fn matches_ip_list(ip: IpAddr, list: &str) -> bool {
+    let ip = ip.to_canonical();
+    list.split([',', '\n', ' ', '\t'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| cidr_contains(entry, ip))
+}
+
+fn cidr_contains(spec: &str, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if let Some((addr_str, prefix_str)) = spec.split_once('/') {
+        let (Ok(net_ip), Ok(prefix)) = (addr_str.trim().parse::<IpAddr>(), prefix_str.trim().parse::<u32>()) else {
+            return false;
+        };
+        match (net_ip.to_canonical(), ip) {
+            (IpAddr::V4(net), IpAddr::V4(cand)) if prefix <= 32 => {
+                let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+                (u32::from(net) & mask) == (u32::from(cand) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(cand)) if prefix <= 128 => {
+                let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+                (u128::from(net) & mask) == (u128::from(cand) & mask)
+            }
+            _ => false,
+        }
+    } else {
+        spec.parse::<IpAddr>().is_ok_and(|parsed| parsed.to_canonical() == ip)
+    }
+}
+
+/// Parse an address token from `X-Forwarded-For` or `X-Real-IP`, stripping optional quotes,
+/// IPv6 brackets, and `:port`.
+pub fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return Some(sock.ip().to_canonical());
+    }
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((inside, _)) = rest.split_once(']')
+        && let Ok(ip) = inside.parse::<IpAddr>()
+    {
+        return Some(ip.to_canonical());
+    }
+    None
+}
+
+/// A private, local or link-local address: inside the home (including IPv4-mapped IPv6 `::ffff:x.x.x.x`).
 pub fn is_home(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             v4.is_private()
                 || v4.is_loopback()
@@ -85,20 +137,114 @@ pub fn is_home(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether a request comes from outside the home. Behind the owner's reverse proxy (which sits
-/// at home) the last address of X-Forwarded-For is the one the proxy saw; earlier ones are
-/// written by the viewer and may be made up.
-pub fn is_remote(peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
-    let Some(peer) = peer else { return false };
-    if !is_home(peer) {
+pub fn is_home_for(ip: IpAddr, settings: &Settings) -> bool {
+    let ip = ip.to_canonical();
+    if is_home(ip) {
         return true;
     }
-    let forwarded = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next_back())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok());
-    forwarded.is_some_and(|ip| !is_home(ip))
+    let extra = settings.get_text("network.local_networks");
+    !extra.trim().is_empty() && matches_ip_list(ip, &extra)
+}
+
+fn peer_is_trusted_proxy(peer: IpAddr, trusted_proxies: &str) -> bool {
+    let peer = peer.to_canonical();
+    if trusted_proxies.trim().is_empty() { is_home(peer) } else { matches_ip_list(peer, trusted_proxies) }
+}
+
+fn forwarded_tokens(headers: &HeaderMap) -> Vec<&str> {
+    let mut out = Vec::new();
+    for value in headers.get_all("x-forwarded-for") {
+        if let Ok(text) = value.to_str() {
+            for part in text.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed);
+                }
+            }
+        } else {
+            out.push("<invalid>");
+        }
+    }
+    out
+}
+
+/// Resolve the real client IP behind an optional reverse proxy. Used by `LoginGuard` and rate limiters.
+pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, settings: &Settings) -> Option<IpAddr> {
+    let peer = peer?.to_canonical();
+    let trusted = settings.get_text("network.trusted_proxies");
+    if !peer_is_trusted_proxy(peer, &trusted) {
+        return Some(peer);
+    }
+    let tokens = forwarded_tokens(headers);
+    if !tokens.is_empty() {
+        if trusted.trim().is_empty() {
+            return tokens.last().and_then(|t| parse_forwarded_ip(t)).or(Some(peer));
+        }
+        for tok in tokens.iter().rev() {
+            let Some(ip) = parse_forwarded_ip(tok) else { return Some(peer) };
+            if !matches_ip_list(ip, &trusted) {
+                return Some(ip);
+            }
+        }
+        return tokens.first().and_then(|t| parse_forwarded_ip(t)).or(Some(peer));
+    }
+    if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(parse_forwarded_ip) {
+        return Some(real);
+    }
+    Some(peer)
+}
+
+/// Whether a request comes from outside the home. Behind a trusted reverse proxy, the last
+/// non-proxy address of `X-Forwarded-For` is checked; malformed forwarded headers fail closed (remote).
+pub fn is_remote(peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
+    is_remote_with_lists(peer, headers, "", "")
+}
+
+pub fn is_remote_for(peer: Option<IpAddr>, headers: &HeaderMap, settings: &Settings) -> bool {
+    let trusted = settings.get_text("network.trusted_proxies");
+    let local = settings.get_text("network.local_networks");
+    is_remote_with_lists(peer, headers, &trusted, &local)
+}
+
+fn is_remote_with_lists(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &str,
+    local_networks: &str,
+) -> bool {
+    let is_local =
+        |ip: IpAddr| is_home(ip) || (!local_networks.trim().is_empty() && matches_ip_list(ip, local_networks));
+    let Some(peer) = peer.map(|ip| ip.to_canonical()) else { return false };
+    let trusted = peer_is_trusted_proxy(peer, trusted_proxies);
+    if !trusted {
+        return !is_local(peer);
+    }
+    let tokens = forwarded_tokens(headers);
+    if !tokens.is_empty() {
+        if trusted_proxies.trim().is_empty() {
+            return match tokens.last().and_then(|t| parse_forwarded_ip(t)) {
+                Some(ip) => !is_local(ip),
+                None => true,
+            };
+        }
+        for tok in tokens.iter().rev() {
+            let Some(ip) = parse_forwarded_ip(tok) else { return true };
+            if !matches_ip_list(ip, trusted_proxies) {
+                return !is_local(ip);
+            }
+        }
+        return match tokens.first().and_then(|t| parse_forwarded_ip(t)) {
+            Some(ip) => !is_local(ip),
+            None => true,
+        };
+    }
+    if let Some(raw_real) = headers.get("x-real-ip") {
+        return match raw_real.to_str().ok().and_then(parse_forwarded_ip) {
+            Some(ip) => !is_local(ip),
+            None => true,
+        };
+    }
+    !is_local(peer)
 }
 
 /// The most bits per second a user may stream now: 0 for no limit.
@@ -163,5 +309,15 @@ mod tests {
             is_remote(Some("10.0.0.2".parse().unwrap()), &proxied),
             "a made-up home address in front does not count"
         );
+        // Dual-stack IPv4-mapped IPv6 addresses on the home network are home, not remote.
+        assert!(!is_remote(Some("::ffff:192.168.1.20".parse().unwrap()), &headers));
+        // Multiple X-Forwarded-For headers and malformed entries are handled safely.
+        let mut multi = HeaderMap::new();
+        multi.append("x-forwarded-for", "192.168.1.5".parse().unwrap());
+        multi.append("x-forwarded-for", "198.51.100.7:54321".parse().unwrap());
+        assert!(is_remote(Some("127.0.0.1".parse().unwrap()), &multi));
+        let mut bad = HeaderMap::new();
+        bad.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert!(is_remote(Some("127.0.0.1".parse().unwrap()), &bad), "malformed forwarded IP fails closed");
     }
 }
