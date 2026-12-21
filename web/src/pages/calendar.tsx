@@ -8,6 +8,7 @@ import { EmptyState, PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, imageUrl, type CalendarEntry } from '@/lib/api'
+import { serverBase } from '@/lib/server'
 
 const DAY = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' })
 
@@ -45,7 +46,7 @@ function Entry({ entry }: { entry: CalendarEntry }) {
 function CalendarFeed() {
   const [shown, setShown] = useState(false)
   const feed = useQuery({ queryKey: ['calendar-feed'], queryFn: api.calendarFeed, enabled: shown, staleTime: Infinity })
-  const address = feed.data ? `${window.location.origin}${feed.data.path}.ics` : ''
+  const address = feed.data ? `${serverBase() || window.location.origin}${feed.data.path}.ics` : ''
   return (
     <div className="mb-6 text-sm">
       {!shown ? (

@@ -5,10 +5,15 @@
 import pgsWorkerUrl from 'libpgs/dist/libpgs.worker.js?url'
 
 /** Draw the subtitle file at `url` over `video`. Gives a function that takes it away again. */
-export async function drawSubtitles(video: HTMLVideoElement, kind: 'ass' | 'pgs', url: string): Promise<() => void> {
+export async function drawSubtitles(video: HTMLVideoElement, kind: 'ass' | 'pgs', url: string, fonts?: string[]): Promise<() => void> {
   if (kind === 'ass') {
     const { default: JASSUB } = await import('jassub')
-    const renderer = new JASSUB({ video, subUrl: url })
+    const options = {
+      video,
+      subUrl: url,
+      ...(fonts && fonts.length > 0 ? { fonts } : {}),
+    } as ConstructorParameters<typeof JASSUB>[0]
+    const renderer = new JASSUB(options)
     return () => {
       void renderer.destroy()
     }

@@ -3,9 +3,9 @@ import { EyeIcon, EyeOffIcon, PlayIcon, RotateCcwIcon, XIcon } from 'lucide-reac
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 
-import { clock, episodeLabel, notHereYet, tileLink } from '@/components/home-tile'
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
+import { clock, episodeLabel, notHereYet, tileLink } from '@/lib/home-tile-utils'
 
 /**
  * The Play button of a series (or of one season): "Continue S2 E4" where the person stopped, else
@@ -28,7 +28,7 @@ export function SeriesPlayButton({ titleId, season, size }: { titleId: number; s
   }
   const text = play.action === 'continue' ? `Continue ${label} from ${clock(tile.position)}` : play.action === 'again' ? `Play ${label} again` : `Play ${label}`
   return (
-    <Button size={size} render={<Link to={tileLink(tile)} />} title={tile.itemName ?? undefined}>
+    <Button size={size} render={<Link to={tileLink(tile, play.action === 'again')} />} title={tile.itemName ?? undefined}>
       {play.action === 'again' ? <RotateCcwIcon /> : <PlayIcon />} {text}
     </Button>
   )
@@ -45,7 +45,7 @@ export function SeriesMoreButtons({ titleId, size }: { titleId: number; size?: '
   const label = episodeLabel(tile) ?? ''
   return (
     <>
-      <Button size={size} variant="ghost" render={<Link to={tileLink({ ...tile, position: 0 }).replace('?', '?from=start&')} />}>
+      <Button size={size} variant="ghost" render={<Link to={tileLink(tile, true)} />}>
         <RotateCcwIcon /> Play {label} from the start
       </Button>
       <ForgetButton itemId={itemId} name={`${tile.titleName} ${label}`} size={size} />
@@ -76,7 +76,7 @@ export function FilmPlayButton({ itemId, name }: { itemId: number; name: string 
   const { data } = useQuery({ queryKey: ['play-position', itemId], queryFn: () => api.playPosition(itemId) })
   const at = data?.position?.position ?? 0
   return (
-    <Button render={<Link to={`/watch/${itemId}?${at > 0 ? `t=${Math.floor(at)}&` : ''}name=${encodeURIComponent(name)}`} />}>
+    <Button render={<Link to={`/watch/${itemId}?name=${encodeURIComponent(name)}`} />}>
       <PlayIcon /> {at > 0 ? `Continue from ${clock(at)}` : 'Play'}
     </Button>
   )

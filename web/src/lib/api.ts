@@ -844,6 +844,7 @@ export interface ImportReport {
   /** What was not taken, and why. At most 200 are listed. */
   skipped: [string, string][]
   skippedCount: number
+  warning?: string
 }
 
 export interface ImportRun {
@@ -899,7 +900,7 @@ export interface BlocklistChoice {
 
 /** Address of a poster or backdrop in AlphaReign's image cache. */
 export function imageUrl(path: string | null, size: 'w185' | 'w342' | 'w500' | 'w780' | 'w1280'): string | undefined {
-  return path ? `/api/v1/images/tmdb/${size}${path}` : undefined
+  return path ? `${serverBase()}/api/v1/images/tmdb/${size}${path}` : undefined
 }
 
 export interface PlayProfile {
@@ -954,7 +955,7 @@ export interface PlaySession {
   subtitle?: StreamPlan | null
   duration: number
   start: number
-  urls: { hls: string | null; file: string | null; subtitle: string | null }
+  urls: { hls: string | null; file: string | null; subtitle: string | null; fonts?: string[] }
   tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
   /** The next episode, for Up next. */
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
@@ -1175,7 +1176,7 @@ export const api = {
   playLinks: (titleId: number) => request<{ links: { server: string; kind: MediaServerKind; url: string }[] }>('GET', `/titles/${titleId}/play`),
   /** Start watching an item in AlphaReign (contract draft 1, docs/streaming/api.md). */
   playStart: (body: PlayStart) => request<PlaySession>('POST', '/play/sessions', body),
-  playProgress: (sessionId: string, body: { position: number; state: string; stalls?: number; stallMs?: number }) =>
+  playProgress: (sessionId: string, body: { position: number; state: string; paused?: boolean; stalls?: number; stallMs?: number }) =>
     request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
   playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
   playSessions: () => request<{ sessions: NowPlayingSession[]; load?: StreamingLoad }>('GET', '/play/sessions'),

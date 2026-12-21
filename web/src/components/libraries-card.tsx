@@ -23,7 +23,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { LibraryPreferences } from '@/components/release-preferences'
 import { RenamePanel } from '@/components/rename-panel'
-import { TYPE_SETTINGS_DEFAULT, TYPE_SETTINGS_TITLE, TypeSettingsFields } from '@/components/type-settings'
+import { TypeSettingsFields } from '@/components/type-settings'
+import { TYPE_SETTINGS_DEFAULT, TYPE_SETTINGS_TITLE } from '@/lib/type-settings'
 import { api, type Library, type LibraryKind, type QualityProfile, type Retention, type TypeSettings } from '@/lib/api'
 import { formatRelative } from '@/lib/format'
 import { selectClass } from '@/lib/styles'
@@ -494,14 +495,14 @@ function NewLibraryForm({
                     <label className="flex items-center justify-between gap-4 text-sm">
                       <span>
                         Episodes to keep ahead
-                        <span className="block text-xs text-muted-foreground">Empty takes the number set under General.</span>
+                        <span className="block text-xs text-muted-foreground">Empty takes the number set under Storage.</span>
                       </span>
                       <Input
                         type="number"
                         min={1}
                         max={50}
                         className="w-24"
-                        placeholder="General"
+                        placeholder="Storage"
                         value={keepAhead}
                         onChange={(e) => setKeepAhead(e.target.value)}
                       />
@@ -557,7 +558,7 @@ export function LibrariesCard({ jitEnabled, advanced }: { jitEnabled: boolean; a
           a title is put in one when it is requested and can be moved later on its page. “Keep files” never deletes.{' '}
           {jitEnabled
             ? '“Just-in-time” removes a file after its requester has watched it.'
-            : 'Turn on just-in-time under General to let a library remove watched files.'}
+            : 'Turn on just-in-time under Storage to let a library remove watched files.'}
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">

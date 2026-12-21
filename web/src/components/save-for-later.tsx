@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookmarkCheckIcon, BookmarkIcon, Loader2Icon } from 'lucide-react'
 import { toast } from 'sonner'
 import { MediaCard } from '@/components/media'
-import { resultLink } from '@/components/title-extras'
+import { resultLink } from '@/lib/title-utils'
 import { Button } from '@/components/ui/button'
 import { api, type SearchResult } from '@/lib/api'
 

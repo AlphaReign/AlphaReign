@@ -11,18 +11,52 @@ interface ConnectEvent {
 
 const ports = new Set<MessagePort>()
 let source: EventSource | null = null
-/** The server's first message, with its version: a tab that joins later gets it too. */
+let serverOrigin = ''
 let hello: string | null = null
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+let backoffMs = 2000
+
+function clearRetry() {
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer)
+    retryTimer = null
+  }
+}
 
 function open() {
-  source = new EventSource('/api/v1/events')
+  clearRetry()
+  source?.close()
+  source = new EventSource(`${serverOrigin}/api/v1/events`)
+  source.onopen = () => {
+    backoffMs = 2000
+  }
   source.onmessage = (message) => {
     if (typeof message.data === 'string' && message.data.includes('"type":"hello"')) hello = message.data
     for (const port of ports) port.postMessage(message.data)
   }
+  source.onerror = () => {
+    if (source && source.readyState === EventSource.CLOSED) {
+      source.close()
+      source = null
+      if (ports.size > 0) {
+        const wait = backoffMs
+        backoffMs = Math.min(backoffMs * 2, 30_000)
+        retryTimer = setTimeout(() => {
+          if (ports.size > 0 && (source === null || source.readyState === EventSource.CLOSED)) open()
+        }, wait)
+      }
+    }
+  }
 }
 
-function join(port: MessagePort) {
+function join(port: MessagePort, base?: string) {
+  if (typeof base === 'string' && base !== serverOrigin) {
+    serverOrigin = base
+    if (source !== null) {
+      source.close()
+      source = null
+    }
+  }
   ports.add(port)
   if (hello !== null) port.postMessage(hello)
   if (source === null || source.readyState === EventSource.CLOSED) open()
@@ -31,17 +65,18 @@ function join(port: MessagePort) {
 ;(self as unknown as { onconnect: (event: ConnectEvent) => void }).onconnect = (event) => {
   const port = event.ports[0]
   port.onmessage = (message) => {
-    // A tab that is closed or put away says "leave"; one that comes back says "join". When no
-    // tab is left the stream is closed too.
-    if (message.data === 'join') join(port)
-    if (message.data === 'leave') {
+    const payload = message.data as string | { type?: string; base?: string }
+    const kind = typeof payload === 'string' ? payload : payload?.type
+    const base = typeof payload === 'object' ? payload?.base : undefined
+    if (kind === 'join') join(port, base)
+    if (kind === 'leave') {
       ports.delete(port)
       if (ports.size === 0) {
+        clearRetry()
         source?.close()
         source = null
       }
     }
   }
   port.start()
-  join(port)
 }

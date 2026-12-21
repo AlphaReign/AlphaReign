@@ -5,24 +5,6 @@ import { Switch } from '@/components/ui/switch'
 import type { LibraryKind, TypeSettings } from '@/lib/api'
 import { selectClass } from '@/lib/styles'
 
-export const TYPE_SETTINGS_DEFAULT: TypeSettings = {
-  dualAudio: 'any',
-  anidb: true,
-  absoluteNumbers: true,
-  searchAfterDays: null,
-  maxGb: null,
-  albumKinds: null,
-  checkComplete: null,
-  writeTags: null,
-}
-
-export const TYPE_SETTINGS_TITLE: Record<LibraryKind, string> = {
-  movie: 'Movie settings',
-  series: 'Series settings',
-  anime: 'Anime settings',
-  music: 'Music settings',
-}
-
 function Row({ id, label, help, children }: { id: string; label: string; help: string; children: ReactNode }) {
   return (
     <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">

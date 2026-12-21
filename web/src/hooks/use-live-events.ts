@@ -1,25 +1,47 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import type { Download } from '@/lib/api'
+import { serverBase } from '../lib/server.ts'
 import { NEW_VERSION_EVENT, SERVER_VERSION_KEY, isOtherVersion } from '../lib/version.ts'
 
 // Keeps cached data fresh: the server sends one message per change and the
 // matching queries are refetched. The browser reconnects by itself.
 const QUERIES_BY_EVENT: Record<string, string[][]> = {
   job: [['jobs']],
-  titles: [['titles'], ['title'], ['home'], ['search'], ['history'], ['releases']],
-  requests: [['requests'], ['home'], ['history']],
-  libraries: [['libraries'], ['home']],
-  downloads: [['downloads'], ['blocklist']],
+  titles: [['titles'], ['title'], ['home'], ['watch-home'], ['title-play'], ['play-position'], ['watched'], ['search'], ['history'], ['releases']],
+  requests: [['requests'], ['home'], ['watch-home'], ['title-play'], ['history']],
+  libraries: [['libraries'], ['home'], ['watch-home']],
+  downloads: [['downloads'], ['blocklist'], ['watch-home']],
   blocklist: [['blocklist'], ['releases']],
   indexers: [['indexers'], ['home']],
   'quality-profiles': [['quality-profiles'], ['libraries']],
   'custom-formats': [['custom-formats']],
   'media-servers': [['media-servers'], ['home']],
   'usenet-servers': [['usenet-servers'], ['home']],
-  settings: [['settings']],
-  users: [['users']],
-  resync: [['jobs'], ['settings'], ['system-status'], ['titles'], ['title'], ['home'], ['requests'], ['libraries']],
+  settings: [['settings'], ['me'], ['setup'], ['home'], ['watch-home']],
+  users: [['users'], ['me']],
+  playback: [['play-sessions'], ['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched']],
+  notices: [['notices']],
+  problems: [['problems']],
+  resync: [
+    ['jobs'],
+    ['settings'],
+    ['me'],
+    ['setup'],
+    ['system-status'],
+    ['titles'],
+    ['title'],
+    ['home'],
+    ['watch-home'],
+    ['title-play'],
+    ['play-position'],
+    ['watched'],
+    ['play-sessions'],
+    ['notices'],
+    ['problems'],
+    ['requests'],
+    ['libraries'],
+  ],
 }
 
 /** How long refreshes asked for by events are gathered before they run. */
@@ -47,11 +69,8 @@ export function refreshSoon(queryClient: QueryClient, queryKey: string[]) {
 function handle(queryClient: QueryClient, data: string) {
   try {
     const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number; version?: string } }
-    // The server says its version first. A page built for another one is out of date: a tab out
-    // of view reloads itself, one in view asks to.
     if (event.type === 'hello') {
       const version = event.data?.version
-      // Kept for the left menu, which shows the version that is running, not the one the page was built for.
       if (typeof version === 'string') queryClient.setQueryData(SERVER_VERSION_KEY, version)
       if (isOtherVersion(version, __AR_VERSION__)) {
         if (document.visibilityState === 'hidden') window.location.reload()
@@ -59,7 +78,6 @@ function handle(queryClient: QueryClient, data: string) {
       }
       return
     }
-    // Progress arrives every second: update the cached row instead of asking the server again.
     if (event.type === 'downloads' && event.data?.doneBytes !== undefined) {
       const { id, doneBytes, speed } = event.data
       queryClient.setQueryData<{ downloads: Download[] }>(
@@ -85,16 +103,20 @@ function resync(queryClient: QueryClient) {
  * worker, a tab keeps its own stream only while it is in view.
  */
 function connect(queryClient: QueryClient): () => void {
+  const base = serverBase()
   if (typeof SharedWorker !== 'undefined') {
     try {
-      const worker = new SharedWorker(new URL('../lib/events-worker.ts', import.meta.url), { type: 'module', name: 'alphareign-events' })
+      const worker = new SharedWorker(new URL('../lib/events-worker.ts', import.meta.url), {
+        type: 'module',
+        name: `alphareign-events${base ? `:${base}` : ''}`,
+      })
       worker.port.onmessage = (message) => handle(queryClient, String(message.data))
       worker.port.start()
-      const leave = () => worker.port.postMessage('leave')
-      // A page kept by the browser for Back and Forward comes back.
+      worker.port.postMessage({ type: 'join', base })
+      const leave = () => worker.port.postMessage({ type: 'leave' })
       const back = (event: PageTransitionEvent) => {
         if (event.persisted) {
-          worker.port.postMessage('join')
+          worker.port.postMessage({ type: 'join', base })
           resync(queryClient)
         }
       }
@@ -111,20 +133,56 @@ function connect(queryClient: QueryClient): () => void {
     }
   }
   let source: EventSource | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let backoffMs = 2000
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+  const openStream = () => {
+    clearRetry()
+    source?.close()
+    source = new EventSource(`${base}/api/v1/events`)
+    source.onopen = () => {
+      backoffMs = 2000
+    }
+    source.onmessage = (message) => handle(queryClient, message.data)
+    source.onerror = () => {
+      if (source && source.readyState === EventSource.CLOSED) {
+        source.close()
+        source = null
+        if (document.visibilityState === 'visible') {
+          const wait = backoffMs
+          backoffMs = Math.min(backoffMs * 2, 30_000)
+          retryTimer = setTimeout(() => {
+            if (document.visibilityState === 'visible' && source === null) {
+              openStream()
+              resync(queryClient)
+            }
+          }, wait)
+        }
+      }
+    }
+  }
   const follow = () => {
     if (document.visibilityState === 'visible' && source === null) {
-      source = new EventSource('/api/v1/events')
-      source.onmessage = (message) => handle(queryClient, message.data)
+      openStream()
       resync(queryClient)
-    } else if (document.visibilityState !== 'visible' && source !== null) {
-      source.close()
-      source = null
+    } else if (document.visibilityState !== 'visible') {
+      clearRetry()
+      if (source !== null) {
+        source.close()
+        source = null
+      }
     }
   }
   follow()
   document.addEventListener('visibilitychange', follow)
   return () => {
     document.removeEventListener('visibilitychange', follow)
+    clearRetry()
     source?.close()
   }
 }

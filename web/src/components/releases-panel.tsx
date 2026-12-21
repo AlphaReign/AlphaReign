@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { api, type ItemState, type Release } from '@/lib/api'
 import { formatBytes, formatRelative } from '@/lib/format'
+import { isSafeHttpUrl } from '@/lib/server'
 
 function Row({ release, itemId, canGrab, replaces }: { release: Release; itemId: number; canGrab: boolean; replaces: boolean }) {
   const queryClient = useQueryClient()
@@ -45,7 +46,7 @@ function Row({ release, itemId, canGrab, replaces }: { release: Release; itemId:
           )}
           {release.publishedAt && <span>posted {formatRelative(release.publishedAt)}</span>}
           {release.grabbedAt && <span className="text-primary">grabbed {formatRelative(release.grabbedAt)}</span>}
-          {release.infoUrl && (
+          {isSafeHttpUrl(release.infoUrl) && (
             <a href={release.infoUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">
               its page
             </a>

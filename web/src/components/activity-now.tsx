@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { CheckIcon, ChevronsUpIcon, CogIcon, DownloadIcon, GaugeIcon, Loader2Icon, TimerIcon, XIcon } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -7,13 +8,27 @@ import { Button } from '@/components/ui/button'
 import { StatCard, StatRow } from '@/components/stat-card'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
+import { jobLabel } from '@/lib/activity-utils'
 import { api, type Download, type Job, type QueueSummary } from '@/lib/api'
-import { formatBytes, formatDuration, formatRelative, humanize } from '@/lib/format'
+import { formatBytes, formatDuration, formatRelative } from '@/lib/format'
 
-export const ACTIVE_STATES: Download['state'][] = ['queued', 'downloading', 'verifying', 'repairing', 'unpacking', 'importing', 'paused']
+const ACTIVE_STATES: Download['state'][] = ['queued', 'downloading', 'verifying', 'repairing', 'unpacking', 'importing', 'paused']
 
-export function isActive(download: Download) {
+function isActive(download: Download) {
   return ACTIVE_STATES.includes(download.state)
+}
+
+let latestNowSeconds = Date.now() / 1000
+function useNowSeconds(): number {
+  const [now, setNow] = useState(latestNowSeconds)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      latestNowSeconds = Date.now() / 1000
+      setNow(latestNowSeconds)
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return now
 }
 
 /** The steps a download goes through, in order. Repair only shows when it happens. */
@@ -33,34 +48,6 @@ const NOW_LABEL: Partial<Record<Download['state'], string>> = {
   unpacking: 'Unpacking',
   importing: 'Moving into the library',
   paused: 'Paused',
-}
-
-/** What each background job does, in plain words. */
-const JOB_LABEL: Record<string, string> = {
-  search_item: 'Searching the indexers for a release',
-  download: 'Downloading a release',
-  torrent_download: 'Downloading a torrent',
-  anidb_identify: 'Asking AniDB about anime files',
-  definitions_update: 'Fetching the newest torrent site definitions',
-  subtitle_search: 'Looking for subtitles',
-  subtitle_retry: 'Looking again for subtitles that were not there yet',
-  library_scan: 'Looking through a library folder for files',
-  notify: 'Sending a notification',
-  torrent_seeding: 'Checking which torrents have seeded enough',
-  import_download: 'Moving a finished download into the library',
-  cancel_download: 'Stopping a download',
-  watch_sync: 'Reading what was watched from Plex and Jellyfin',
-  library_changed: 'Telling Plex and Jellyfin to rescan',
-  lifecycle_sweep: 'Checking for watched files to delete',
-  check_files: 'Checking that the files are still on disk',
-  poll_feeds: 'Reading the newest releases of the indexers',
-  refresh_series: 'Updating a series from TMDB',
-  upgrade_search: 'Looking for better releases of kept files',
-  housekeeping: 'Tidying old records',
-}
-
-export function jobLabel(kind: string) {
-  return JOB_LABEL[kind] ?? humanize(kind)
 }
 
 function secondsLeft(download: Download): number | null {
@@ -101,9 +88,10 @@ export function ActivitySummary({ downloads, jobs }: { downloads: Download[]; jo
   const atWork = summary
     ? Object.entries(summary.steps).reduce((sum, [state, n]) => (state === 'queued' || state === 'paused' ? sum : sum + (n ?? 0)), 0)
     : active.length
+  const nowSeconds = useNowSeconds()
   const seeding = downloads.filter((d) => d.seeding).length
   const running = jobs.filter((j) => j.state === 'running').length
-  const waiting = jobs.filter((j) => j.state === 'queued' && j.runAt <= Date.now() / 1000 + 5).length
+  const waiting = jobs.filter((j) => j.state === 'queued' && j.runAt <= nowSeconds + 5).length
   return (
     <div className="mb-6">
       <StatRow>
@@ -320,7 +308,7 @@ export function NowDownloading({ downloads, loading }: { downloads: Download[]; 
 
 /** Background jobs that run now or wait for a free worker. */
 export function NowWorking({ jobs, loading }: { jobs: Job[]; loading: boolean }) {
-  const soon = Date.now() / 1000 + 5
+  const soon = useNowSeconds() + 5
   const current = jobs.filter((j) => j.state === 'running' || (j.state === 'queued' && j.runAt <= soon))
   const retrying = jobs.filter((j) => j.state === 'queued' && j.runAt > soon && j.attempts > 0)
   const list = [...current, ...retrying]
@@ -359,11 +347,4 @@ export function NowWorking({ jobs, loading }: { jobs: Job[]; loading: boolean })
       </CardContent>
     </Card>
   )
-}
-
-/** The number of downloads in progress, for the badge in the side bar. From the summary: the
- * whole list was fetched on every page only to be counted. */
-export function useActiveDownloadCount(enabled: boolean) {
-  const summary = useQuery({ queryKey: ['downloads', 'summary'], queryFn: api.downloadsSummary, enabled })
-  return Object.values(summary.data?.summary.steps ?? {}).reduce((sum, n) => sum + (n ?? 0), 0)
 }

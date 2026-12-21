@@ -13,7 +13,7 @@ import { api, type User } from '@/lib/api'
 import { TvIcon } from 'lucide-react'
 
 export function WatchHomePage({ user }: { user: User }) {
-  const { libraries, chosen, choose } = useChosenLibrary()
+  const { libraries, chosen, choose } = useChosenLibrary({ videoOnly: true })
   const home = useQuery({ queryKey: ['watch-home', chosen?.id ?? null], queryFn: () => api.watchHome(chosen?.id) })
   const rows = home.data?.rows ?? []
   return (

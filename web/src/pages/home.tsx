@@ -1,6 +1,7 @@
 import { ContinueWatching } from '@/components/continue-watching'
 import { LibrarySelector } from '@/components/library-selector'
 import { useChosenLibrary } from '@/hooks/use-chosen-library'
+import { useStreaming } from '@/hooks/use-streaming'
 import { SavedShelf } from '@/components/save-for-later'
 import { useQuery } from '@tanstack/react-query'
 import { CheckCircle2Icon, CircleDashedIcon, ClockIcon, CompassIcon, DatabaseIcon, HardDriveIcon, TagIcon } from 'lucide-react'
@@ -38,14 +39,16 @@ function Shelf({ title, entries }: { title: string; entries: HomeEntry[] }) {
   )
 }
 
-function SetupChecklist({ setup }: { setup: HomeSummary['setup'] }) {
+function SetupChecklist({ setup, streaming }: { setup: HomeSummary['setup']; streaming: boolean }) {
+  const indexers = useQuery({ queryKey: ['indexers'], queryFn: api.indexers, enabled: !setup.usenetServer })
+  const hasTorrentIndexer = (indexers.data?.indexers ?? []).some((i) => i.enabled && i.kind !== 'newznab')
   const steps = [
     { label: 'Create the admin account', done: true },
     { label: 'Add a library', done: setup.library },
     { label: 'Add a TMDB API key (Settings, General, Metadata)', done: setup.metadata },
     { label: 'Add an indexer', done: setup.indexer },
-    { label: 'Add a Usenet server', done: setup.usenetServer },
-    { label: 'Connect Plex or Jellyfin', done: setup.mediaServer },
+    { label: 'Add a Usenet server (or use a torrent indexer)', done: setup.usenetServer || hasTorrentIndexer },
+    { label: streaming ? 'Watch in AlphaReign (or connect Plex or Jellyfin)' : 'Connect Plex or Jellyfin', done: streaming || setup.mediaServer },
   ]
   if (steps.every((step) => step.done)) return null
   return (
@@ -83,12 +86,13 @@ function SetupChecklist({ setup }: { setup: HomeSummary['setup'] }) {
 }
 
 export function HomePage({ user }: { user: User }) {
+  const isAdmin = user.role === 'admin'
+  const streaming = useStreaming()
   const { libraries, chosen, choose } = useChosenLibrary()
   const home = useQuery({ queryKey: ['home', chosen?.id ?? null], queryFn: () => api.home(chosen?.id) })
-  const status = useQuery({ queryKey: ['system-status'], queryFn: api.systemStatus, refetchInterval: 30_000 })
+  const status = useQuery({ queryKey: ['system-status'], queryFn: api.systemStatus, refetchInterval: 30_000, enabled: isAdmin })
   const s = status.data
   const h = home.data
-  // What the person asked for is on the shelves above; this shelf is for the rest.
   const mine = new Set([...(h?.ready ?? []), ...(h?.arriving ?? [])].map((entry) => entry.titleId))
   const recent = (h?.recent ?? []).filter((entry) => !mine.has(entry.titleId))
   const nothing = h && h.ready.length + h.arriving.length + h.unavailable.length + h.recent.length === 0
@@ -99,9 +103,9 @@ export function HomePage({ user }: { user: User }) {
       <div className="mb-6">
         <LibrarySelector libraries={libraries} chosen={chosen} choose={choose} />
       </div>
-      <ContinueWatching library={chosen?.id ?? null} />
-      <PendingRequests isAdmin={user.role === 'admin'} />
-      {user.role === 'admin' && <ProblemsCard />}
+      {streaming && <ContinueWatching library={chosen?.id ?? null} />}
+      <PendingRequests isAdmin={isAdmin} />
+      {isAdmin && <ProblemsCard />}
 
       {home.isPending && <Skeleton className="h-48 w-full" />}
       {home.isError && <p className="text-sm text-destructive">Could not load your requests: {home.error.message}</p>}
@@ -140,9 +144,9 @@ export function HomePage({ user }: { user: User }) {
         </>
       )}
 
-      {user.role === 'admin' && (
+      {isAdmin && (
         <>
-          {h && <SetupChecklist setup={h.setup} />}
+          {h && <SetupChecklist setup={h.setup} streaming={streaming} />}
           <div className="mt-10">
             <HealthCard />
           </div>

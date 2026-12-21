@@ -47,7 +47,13 @@ function Titles({ titles, selection }: { titles: TitleSummary[]; selection: Sele
           year={title.year}
           posterPath={title.posterPath}
           state={title.state}
-          detail={title.kind === 'series' ? `${title.episodesOnDisk} of ${title.episodeCount} on disk` : undefined}
+          detail={
+            title.kind === 'series'
+              ? `${title.episodesOnDisk} of ${title.episodeCount} on disk`
+              : title.kind === 'artist'
+                ? `${title.episodesOnDisk} of ${title.episodeCount} ${title.episodeCount === 1 ? 'album' : 'albums'} on disk`
+                : undefined
+          }
           to={`/titles/${title.id}`}
           onSelect={selection ? () => selection.toggle(title.id) : undefined}
           selected={selection?.ids.has(title.id)}
@@ -120,8 +126,9 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
-  // A movie is on disk by its state; a series when at least one episode is.
-  const onDisk = (t: TitleSummary) => (t.kind === 'series' ? t.episodesOnDisk > 0 : t.state === 'on_disk' || t.state === 'watched')
+  // A movie is on disk by its state; a series or an artist when at least one episode or album is.
+  const onDisk = (t: TitleSummary) =>
+    t.kind === 'series' || t.kind === 'artist' ? t.episodesOnDisk > 0 : t.state === 'on_disk' || t.state === 'watched'
   const wanted = words.trim().toLowerCase()
   const shown = all
     .filter((t) => filter === 'all' || (filter === 'on_disk' ? onDisk(t) : !onDisk(t)))

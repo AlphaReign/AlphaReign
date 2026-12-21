@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { MediaCard, MediaGrid, Poster } from '@/components/media'
 import { LibrarySelect } from '@/components/library-select'
 import { EmptyState } from '@/components/page'
-import { resultLink } from '@/components/title-extras'
+import { resultLink } from '@/lib/title-utils'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useLibraryChoice } from '@/hooks/use-library-choice'
@@ -24,7 +24,8 @@ export function CollectionPage() {
     onSuccess: ({ requested, stopped }) => {
       if (stopped) toast.error(`${requested} requested, then: ${stopped}`)
       else toast.success(requested === 0 ? 'There was nothing left to request.' : `Requested ${requested} ${requested === 1 ? 'movie' : 'movies'}`)
-      for (const queryKey of [['collection'], ['titles'], ['requests'], ['home'], ['search']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['collection'], ['titles'], ['requests'], ['home'], ['watch-home'], ['search']])
+        void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })

@@ -1,8 +1,9 @@
 // The player: plays an item through the server's session API (docs/streaming/api.md). hls.js in
 // Chrome, Edge and Firefox; Safari's own HLS; the file itself when the browser plays it as it is.
 
+import { useQueryClient } from '@tanstack/react-query'
 import Hls from 'hls.js'
-import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, SettingsIcon } from 'lucide-react'
+import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, MaximizeIcon, MinimizeIcon, SettingsIcon } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
@@ -11,11 +12,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 import { ApiError, api, type PlaySession, type PlayTrack } from '@/lib/api'
 import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
-import { serverUrl } from '@/lib/server'
+import { serverBase, serverUrl } from '@/lib/server'
 import { drawSubtitles } from '@/lib/subtitle-renderers'
 
 const QUALITIES = [
   { value: 'auto', label: 'Best (original when it plays)' },
+  { value: '2160p', label: '4K (2160p)' },
+  { value: '1440p', label: '1440p' },
   { value: '1080p', label: '1080p' },
   { value: '720p', label: '720p' },
   { value: '480p', label: '480p' },
@@ -36,35 +39,88 @@ function describe(s: PlaySession): string {
   return why ? `${what}: ${why}.` : `${what}.`
 }
 
+function isClientStyledOrImage(codec: string): boolean {
+  const lower = codec.toLowerCase()
+  return lower === 'ass' || lower === 'ssa' || lower === 'pgs' || lower === 'hdmv_pgs_subtitle'
+}
+
+function sameLang(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false
+  const norm = (s: string) => s.toLowerCase().split(/[-_]/)[0].slice(0, 2)
+  return norm(a) === norm(b)
+}
+
+function switchNativeAudioTrack(el: HTMLVideoElement | null, indexInList: number): boolean {
+  const nativeTracks = (el as unknown as { audioTracks?: { length: number; [i: number]: { enabled: boolean } } } | null)?.audioTracks
+  if (!nativeTracks || nativeTracks.length <= 1 || indexInList < 0 || indexInList >= nativeTracks.length) return false
+  for (let i = 0; i < nativeTracks.length; i++) nativeTracks[i].enabled = i === indexInList
+  return true
+}
+
 export function WatchPage() {
   const { itemId } = useParams()
   const [search] = useSearchParams()
-  const navigate = useNavigate()
-  const video = useRef<HTMLVideoElement>(null)
-  const hls = useRef<Hls | null>(null)
-  const [session, setSession] = useState<PlaySession | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  // Turned away because the server converts as much as it can: the viewer may try again.
-  const [busy, setBusy] = useState(false)
-  const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number; start?: number }>(() => {
-    const t = Number(search.get('t'))
-    // ?from=start plays from the beginning even when there is a resume point.
-    if (search.get('from') === 'start') return { quality: 'auto', start: 0 }
-    return { quality: 'auto', start: Number.isFinite(t) && t > 0 ? t : undefined }
-  })
-  const [info, setInfo] = useState(false)
-  const stalls = useRef({ count: 0, ms: 0, since: 0 })
   const id = Number(itemId)
   const title = search.get('name') ?? ''
+  const fromStart = search.get('from') === 'start'
+  const t = Number(search.get('t'))
+  const initialStart = fromStart ? 0 : Number.isFinite(t) && t > 0 ? t : undefined
+  return <WatchPlayer key={`${id}:${fromStart ? 'start' : ''}`} id={id} title={title} initialStart={initialStart} />
+}
+
+function WatchPlayer({ id, title, initialStart }: { id: number; title: string; initialStart: number | undefined }) {
+  const navigate = useNavigate()
+  const queryClient = useQueryClient()
+  const container = useRef<HTMLDivElement>(null)
+  const video = useRef<HTMLVideoElement>(null)
+  const hls = useRef<Hls | null>(null)
+  const autoForcedChecked = useRef(false)
+  const [session, setSession] = useState<PlaySession | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [fullscreenRoot, setFullscreenRoot] = useState<HTMLElement | null>(null)
+  const fullscreen = fullscreenRoot !== null
+  const [controlsShown, setControlsShown] = useState(true)
+  const hideControlsTimer = useRef<number | null>(null)
+  const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number | null; start?: number }>(() => ({
+    quality: 'auto',
+    start: initialStart,
+  }))
+  const [activeAudioIndex, setActiveAudioIndex] = useState<number | null>(null)
+  const [activeSubIndex, setActiveSubIndex] = useState<number | null>(null)
+  const [info, setInfo] = useState(false)
+  const stalls = useRef({ count: 0, ms: 0, since: 0 })
+
+  const invalidatePlaybackQueries = useCallback(() => {
+    for (const queryKey of [['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched'], ['title']]) {
+      void queryClient.invalidateQueries({ queryKey })
+    }
+  }, [queryClient])
+
+  const revealControls = useCallback(() => {
+    setControlsShown(true)
+    if (hideControlsTimer.current !== null) window.clearTimeout(hideControlsTimer.current)
+    hideControlsTimer.current = window.setTimeout(() => {
+      if (video.current && !video.current.paused) setControlsShown(false)
+    }, 3000)
+  }, [])
+
+  useEffect(() => {
+    const onFs = () => setFullscreenRoot((document.fullscreenElement as HTMLElement | null) ?? null)
+    document.addEventListener('fullscreenchange', onFs)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFs)
+      if (hideControlsTimer.current !== null) window.clearTimeout(hideControlsTimer.current)
+    }
+  }, [])
 
   // Start (and start again when a choice needs another stream).
   useEffect(() => {
     let alive = true
     let current: PlaySession | null = null
+    let endedSent = false
     const element = video.current
     if (!element || !Number.isFinite(id)) return
-    setError(null)
-    setBusy(false)
     ;(async () => {
       try {
         const profile = await playbackProfile()
@@ -73,7 +129,7 @@ export function WatchPage() {
           start: choice.start,
           quality: choice.quality,
           audioTrack: choice.audio,
-          subtitleTrack: choice.subtitle,
+          subtitleTrack: choice.subtitle ?? undefined,
           profile,
         })
         if (!alive) {
@@ -81,7 +137,25 @@ export function WatchPage() {
           return
         }
         current = started
+        setError(null)
+        setBusy(false)
         setSession(started)
+        setActiveAudioIndex(choice.audio ?? started.audio?.index ?? started.tracks.audio[0]?.index ?? null)
+        setActiveSubIndex(choice.subtitle === null ? null : (started.subtitle?.index ?? choice.subtitle ?? null))
+
+        // Auto-select a forced subtitle matching the active audio language once if the viewer hasn't chosen one.
+        if (!autoForcedChecked.current && choice.subtitle === undefined && !started.subtitle) {
+          autoForcedChecked.current = true
+          const audioLang =
+            started.tracks.audio.find((a) => a.index === (choice.audio ?? started.audio?.index))?.language ?? started.tracks.audio[0]?.language
+          const forced = started.tracks.subtitles.find((s) => s.forced && sameLang(s.language, audioLang))
+          if (forced) {
+            setChoice((c) => ({ ...c, subtitle: forced.index, start: started.start }))
+            return
+          }
+        }
+        autoForcedChecked.current = true
+
         if (started.urls.hls && Hls.isSupported()) {
           const player = new Hls({ startPosition: started.start, maxBufferLength: 60 })
           hls.current = player
@@ -91,8 +165,19 @@ export function WatchPage() {
             if (data.fatal) setError(`The stream stopped: ${data.details}.`)
           })
         } else {
-          element.src = serverUrl((started.urls.hls ?? started.urls.file) as string)
-          element.currentTime = started.start
+          const mediaUrl = serverUrl((started.urls.hls ?? started.urls.file) as string)
+          const applySeek = () => {
+            if (started.start > 0 && Math.abs(element.currentTime - started.start) > 1) {
+              try {
+                element.currentTime = started.start
+              } catch {
+                // Ignore if seekable range is not ready yet.
+              }
+            }
+          }
+          element.addEventListener('loadedmetadata', applySeek, { once: true })
+          element.src = mediaUrl
+          if (element.readyState >= 1) applySeek()
         }
         await element.play().catch(() => {})
       } catch (e) {
@@ -101,67 +186,159 @@ export function WatchPage() {
         setBusy(e instanceof ApiError && e.code === 'server_busy')
       }
     })()
+
+    const flushOnLeave = () => {
+      if (!current || endedSent) return
+      endedSent = true
+      const position = element.currentTime
+      const base = `${serverBase()}/api/v1/play/sessions/${encodeURIComponent(current.sessionId)}`
+      if (position > 0 && Math.abs(position - current.start) > 1) {
+        void fetch(`${base}/progress`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          keepalive: true,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ position, state: 'stopped' }),
+        }).catch(() => {})
+      }
+      void fetch(base, { method: 'DELETE', credentials: 'same-origin', keepalive: true }).catch(() => {})
+    }
+    window.addEventListener('pagehide', flushOnLeave)
+
     return () => {
       alive = false
-      // Read where playing stopped before hls.js lets go of the video: after that it reads 0, and
-      // that 0 replaced the resume point. Nothing played (still at the start it was given): keep it.
+      window.removeEventListener('pagehide', flushOnLeave)
       const position = element.currentTime
       hls.current?.destroy()
       hls.current = null
-      if (current) {
+      if (current && !endedSent) {
+        endedSent = true
         if (position > 0 && Math.abs(position - current.start) > 1) {
-          void api.playProgress(current.sessionId, { position, state: 'stopped' }).catch(() => {})
+          void api
+            .playProgress(current.sessionId, { position, state: 'stopped' })
+            .then(() => invalidatePlaybackQueries())
+            .catch(() => {})
         }
-        void api.playEnd(current.sessionId).catch(() => {})
+        void api
+          .playEnd(current.sessionId)
+          .then(() => invalidatePlaybackQueries())
+          .catch(() => {})
       }
     }
-  }, [id, choice])
+  }, [id, choice, invalidatePlaybackQueries])
 
-  // Progress every 10 seconds and at pause.
+  // Progress every 10 seconds while playing, and a 45-second heartbeat while paused.
   const report = useCallback(
-    (state: string) => {
+    (state: string, paused?: boolean) => {
       const element = video.current
       if (!session || !element) return
       void api
-        .playProgress(session.sessionId, { position: element.currentTime, state, stalls: stalls.current.count, stallMs: Math.round(stalls.current.ms) })
+        .playProgress(session.sessionId, {
+          position: element.currentTime,
+          state,
+          paused,
+          stalls: stalls.current.count,
+          stallMs: Math.round(stalls.current.ms),
+        })
+        .then((res) => {
+          if (res.watched) invalidatePlaybackQueries()
+        })
         .catch(() => {})
     },
-    [session],
+    [session, invalidatePlaybackQueries],
   )
+
   useEffect(() => {
+    let pausedTicks = 0
     const timer = window.setInterval(() => {
-      if (video.current && !video.current.paused) report('playing')
+      const el = video.current
+      if (!el) return
+      if (!el.paused && !el.ended) {
+        pausedTicks = 0
+        report('playing', false)
+      } else if (el.paused && !el.ended) {
+        pausedTicks += 1
+        if (pausedTicks >= 4) {
+          pausedTicks = 0
+          report('paused', true)
+        }
+      }
     }, 10_000)
     return () => window.clearInterval(timer)
   }, [report])
 
-  // Keys: space or K, arrows, F, M.
+  const toggleFullscreen = useCallback(() => {
+    const target = container.current
+    if (!target) return
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {})
+    } else {
+      void target.requestFullscreen().catch(() => {})
+    }
+  }, [])
+
+  // Keys: space or K, arrows, F, M. Ignore modified keys and interactive/editable controls.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const element = video.current
-      if (!element || event.target instanceof HTMLInputElement) return
-      if (event.key === ' ' || event.key === 'k') {
+      if (!element || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable ||
+          target.closest('[role="menu"]'))
+      ) {
+        return
+      }
+      const key = event.key.toLowerCase()
+      if (event.key === ' ' || key === 'k') {
+        if (target instanceof HTMLButtonElement && event.key === ' ') return
         event.preventDefault()
         if (element.paused) void element.play()
         else element.pause()
-      } else if (event.key === 'ArrowRight') element.currentTime += 10
-      else if (event.key === 'ArrowLeft') element.currentTime = Math.max(0, element.currentTime - 10)
-      else if (event.key === 'f') void (document.fullscreenElement ? document.exitFullscreen() : element.parentElement?.requestFullscreen())
-      else if (event.key === 'm') element.muted = !element.muted
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault()
+        element.currentTime = Math.min(element.duration || Infinity, element.currentTime + 10)
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault()
+        element.currentTime = Math.max(0, element.currentTime - 10)
+      } else if (key === 'f') {
+        event.preventDefault()
+        toggleFullscreen()
+      } else if (key === 'm') {
+        event.preventDefault()
+        element.muted = !element.muted
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [toggleFullscreen])
 
   // A subtitle the page draws itself (ASS, PGS), or a converted one shown from the stream.
   useEffect(() => {
     const element = video.current
+    const player = hls.current
     const plan = session?.subtitle
-    if (!element || !session || !plan) return
+    if (!element || !session) return
+    if (!plan || choice.subtitle === null) {
+      if (player) {
+        player.subtitleTrack = -1
+        player.subtitleDisplay = false
+      }
+      return
+    }
     if (plan.action === 'client' && session.urls.subtitle && (plan.codec === 'ass' || plan.codec === 'pgs')) {
+      if (player) {
+        player.subtitleTrack = -1
+        player.subtitleDisplay = false
+      }
       let undo: (() => void) | null = null
       let alive = true
-      void drawSubtitles(element, plan.codec, serverUrl(session.urls.subtitle)).then((u) => {
+      const fonts = session.urls.fonts?.map(serverUrl)
+      void drawSubtitles(element, plan.codec, serverUrl(session.urls.subtitle), fonts).then((u) => {
         if (alive) undo = u
         else u()
       })
@@ -171,7 +348,6 @@ export function WatchPage() {
       }
     }
     if (plan.action === 'convert') {
-      const player = hls.current
       if (!player) return
       const pick = () => {
         const n = player.subtitleTracks.findIndex((t) => t.url.includes(`/s/${plan.index}/`))
@@ -186,7 +362,7 @@ export function WatchPage() {
         player.off(Hls.Events.SUBTITLE_TRACKS_UPDATED, pick)
       }
     }
-  }, [session])
+  }, [session, choice.subtitle])
 
   // Up next: the card shows in the last 30 seconds of an episode; at the end the next one plays.
   const [remaining, setRemaining] = useState<number | null>(null)
@@ -199,37 +375,64 @@ export function WatchPage() {
   }, [next, series, navigate])
 
   const restartWith = (change: Partial<typeof choice>) => {
+    setError(null)
+    setBusy(false)
     setChoice((c) => ({ ...c, ...change, start: video.current?.currentTime ?? c.start }))
   }
 
   const pickAudio = (track: PlayTrack) => {
-    // Audio tracks are separate renditions: switched in the player, the video goes on.
+    setActiveAudioIndex(track.index)
     const player = hls.current
     const n = player?.audioTracks.findIndex((t) => t.url.includes(`/a/${track.index}/`)) ?? -1
-    if (player && n >= 0) player.audioTrack = n
-    else restartWith({ audio: track.index })
+    if (player && n >= 0) {
+      player.audioTrack = n
+      return
+    }
+    if (!player && switchNativeAudioTrack(video.current, session?.tracks.audio.findIndex((t) => t.index === track.index) ?? -1)) {
+      return
+    }
+    restartWith({ audio: track.index })
   }
 
   const pickSubtitle = (track: PlayTrack | null) => {
     const player = hls.current
     if (!track) {
-      if (player) player.subtitleTrack = -1
-      if (choice.subtitle !== undefined) restartWith({ subtitle: undefined })
+      setActiveSubIndex(null)
+      if (player) {
+        player.subtitleTrack = -1
+        player.subtitleDisplay = false
+      }
+      if (session?.subtitle) restartWith({ subtitle: null })
       return
     }
-    const n = player?.subtitleTracks.findIndex((t) => t.url.includes(`/s/${track.index}/`)) ?? -1
-    if (player && n >= 0) {
-      player.subtitleTrack = n
-      player.subtitleDisplay = true
-    } else {
-      // Not in the stream (a picture subtitle, or direct play): the server decides how it comes.
-      restartWith({ subtitle: track.index })
+    setActiveSubIndex(track.index)
+    // Styled ASS/SSA and image PGS tracks must go through the session planner (`JASSUB` / `libpgs`),
+    // not the lossy HLS WebVTT rendition.
+    if (!isClientStyledOrImage(track.codec)) {
+      const n = player?.subtitleTracks.findIndex((t) => t.url.includes(`/s/${track.index}/`)) ?? -1
+      if (player && n >= 0 && session?.subtitle?.action !== 'client') {
+        player.subtitleTrack = n
+        player.subtitleDisplay = true
+        return
+      }
     }
+    restartWith({ subtitle: track.index })
   }
 
+  const portalContainer = fullscreenRoot ?? undefined
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-black text-white">
-      <div className="flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3">
+    <div
+      ref={container}
+      onMouseMove={revealControls}
+      onTouchStart={revealControls}
+      className="fixed inset-0 z-50 flex flex-col bg-black text-white"
+    >
+      <div
+        className={`flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
+          controlsShown ? 'opacity-100' : 'pointer-events-none opacity-0'
+        }`}
+      >
         <Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Back" onClick={() => navigate(-1)}>
           <ArrowLeftIcon />
         </Button>
@@ -239,12 +442,13 @@ export function WatchPage() {
             <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Sound" />}>
               <AudioLinesIcon />
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
+            <DropdownMenuContent align="end" container={portalContainer}>
               <DropdownMenuGroup>
                 <DropdownMenuLabel>Sound</DropdownMenuLabel>
                 {session.tracks.audio.map((t) => (
                   <DropdownMenuItem key={t.index} onClick={() => pickAudio(t)}>
                     {trackName(t)}
+                    {activeAudioIndex === t.index ? ' ✓' : ''}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuGroup>
@@ -256,14 +460,17 @@ export function WatchPage() {
             <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Subtitles" />}>
               <CaptionsIcon />
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
+            <DropdownMenuContent align="end" container={portalContainer}>
               <DropdownMenuGroup>
                 <DropdownMenuLabel>Subtitles</DropdownMenuLabel>
-                <DropdownMenuItem onClick={() => pickSubtitle(null)}>Off</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => pickSubtitle(null)}>
+                  Off{activeSubIndex === null ? ' ✓' : ''}
+                </DropdownMenuItem>
                 {session.tracks.subtitles.map((t) => (
                   <DropdownMenuItem key={t.index} onClick={() => pickSubtitle(t)}>
                     {trackName(t)}
                     {t.forced ? ' · forced' : ''}
+                    {activeSubIndex === t.index ? ' ✓' : ''}
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuGroup>
@@ -274,7 +481,7 @@ export function WatchPage() {
           <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Quality" />}>
             <SettingsIcon />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" container={portalContainer}>
             <DropdownMenuGroup>
               <DropdownMenuLabel>Quality</DropdownMenuLabel>
               {QUALITIES.map((q) => (
@@ -296,6 +503,15 @@ export function WatchPage() {
         >
           <InfoIcon />
         </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="text-white hover:bg-white/10"
+          aria-label={fullscreen ? 'Exit full screen' : 'Full screen'}
+          onClick={toggleFullscreen}
+        >
+          {fullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
+        </Button>
       </div>
       <div className="relative flex min-h-0 flex-1 items-center justify-center">
         <video
@@ -304,13 +520,17 @@ export function WatchPage() {
           controls
           playsInline
           autoPlay
-          onPause={() => report('paused')}
+          onPlay={revealControls}
+          onPause={(e) => {
+            setControlsShown(true)
+            if (!e.currentTarget.ended) report('paused', true)
+          }}
           onTimeUpdate={(e) => {
             const v = e.currentTarget
             if (v.duration > 0) setRemaining(v.duration - v.currentTime)
           }}
           onEnded={() => {
-            report('ended')
+            report('ended', false)
             if (next) playNext()
           }}
           onWaiting={() => {
@@ -322,14 +542,24 @@ export function WatchPage() {
             stalls.current.since = 0
           }}
         >
-          {session?.method === 'direct' && session.urls.subtitle && <track kind="subtitles" src={serverUrl(session.urls.subtitle)} default />}
+          {session?.method === 'direct' && session.subtitle?.action === 'convert' && session.urls.subtitle && (
+            <track kind="subtitles" src={serverUrl(session.urls.subtitle)} default />
+          )}
         </video>
         {!session && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" />}
         {error && (
           <div className="absolute flex max-w-md flex-col items-center gap-3 rounded-lg bg-black/80 p-4 text-center text-sm">
             <p>{busy ? 'The server is converting as many streams as it can. Try again when someone stops watching.' : error}</p>
             {busy && (
-              <Button size="sm" variant="secondary" onClick={() => setChoice((c) => ({ ...c }))}>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setError(null)
+                  setBusy(false)
+                  setChoice((c) => ({ ...c }))
+                }}
+              >
                 Try again
               </Button>
             )}

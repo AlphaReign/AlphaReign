@@ -35,7 +35,7 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
   const [remote, setRemote] = useState(account.remoteMaxMbps === null ? '' : String(account.remoteMaxMbps))
   const [hidden, setHidden] = useState<number[]>(account.hiddenLibraries ?? [])
   const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries })
-  const libraryList = (libraries.data?.libraries ?? []).filter((l) => l.kind !== 'music')
+  const libraryList = libraries.data?.libraries ?? []
   const names = (ids: number[]) => libraryList.filter((l) => ids.includes(l.id)).map((l) => l.name)
   const seesText = account.allLibraries
     ? 'Sees every library'
@@ -46,6 +46,18 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
   const ids = { password: useId(), limit: useId(), remote: useId() }
   const mine = account.id === me.id
   const name = account.displayName && account.displayName !== account.username ? `${account.displayName} (${account.username})` : account.username
+
+  function toggleEdit() {
+    if (!editing) {
+      setPassword('')
+      setLimit(account.titleLimit ? String(account.titleLimit) : '')
+      setAllLibraries(account.allLibraries)
+      setChosen(account.libraries)
+      setRemote(account.remoteMaxMbps === null ? '' : String(account.remoteMaxMbps))
+      setHidden(account.hiddenLibraries ?? [])
+    }
+    setEditing(!editing)
+  }
 
   function save(event: FormEvent) {
     event.preventDefault()
@@ -100,7 +112,7 @@ function AccountRow({ account, me }: { account: Account; me: User }) {
             <option value="user">User</option>
             <option value="admin">Admin</option>
           </select>
-          <Button variant="outline" size="sm" aria-expanded={editing} onClick={() => setEditing(!editing)}>
+          <Button variant="outline" size="sm" aria-expanded={editing} onClick={toggleEdit}>
             <SlidersHorizontalIcon /> Edit
           </Button>
           <Switch

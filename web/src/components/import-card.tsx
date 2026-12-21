@@ -56,6 +56,7 @@ function RunReport({ run }: { run?: ImportRun }) {
         {r.files > 0 && `Files in the library folders: ${r.filesAdded} taken, ${r.filesKnown} already here`}
         {r.skippedCount > 0 && ` ${r.skippedCount} not taken.`}
       </p>
+      {r.warning && <p className="text-amber-600 dark:text-amber-400">{r.warning}</p>}
       {r.skippedCount > 0 && (
         <>
           <button type="button" className="w-fit underline" onClick={() => setOpen(!open)}>
@@ -149,7 +150,7 @@ function SourceRow({
   onRemove: () => void
 }) {
   const id = useId()
-  const [mode, setMode] = useState<ImportMode>('requested')
+  const [mode, setMode] = useState<ImportMode>('added')
   return (
     <li className="grid gap-2 px-3 py-2">
       <div className="flex flex-wrap items-center justify-between gap-3">

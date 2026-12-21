@@ -76,17 +76,22 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
   // The kind and the words are kept in the address, so a refresh or the back button shows the same search.
   const [params, setParams] = useSearchParams()
   const kind = KINDS.find((option) => option === params.get('kind')) ?? 'movie'
-  const [text, setText] = useState(() => params.get('q') ?? '')
-  const [query, setQuery] = useState(() => (params.get('q') ?? '').trim())
-  const setKind = (next: MediaKind) => setParams(address(next, query), { replace: true })
-  useEffect(() => {
-    setParams(address(kind, query), { replace: true })
-  }, [kind, query, setParams])
+  const urlRawQuery = params.get('q') ?? ''
+  const query = urlRawQuery.trim()
+  const [draft, setDraft] = useState<{ base: string; text: string } | null>(null)
+  const text = draft && draft.base === urlRawQuery ? draft.text : urlRawQuery
+  const setText = (next: string) => setDraft({ base: urlRawQuery, text: next })
+  const setKind = (next: MediaKind) => {
+    setDraft(null)
+    setParams(address(next, text.trim()), { replace: true })
+  }
   // Search a moment after typing stops, not on every key.
   useEffect(() => {
-    const timer = setTimeout(() => setQuery(text.trim()), 350)
+    const trimmed = text.trim()
+    if (trimmed === query) return
+    const timer = setTimeout(() => setParams(address(kind, trimmed), { replace: true }), 350)
     return () => clearTimeout(timer)
-  }, [text])
+  }, [kind, text, query, setParams])
 
   const nextPage = (last: SearchPage) => ((last.page ?? 1) < (last.pages ?? 1) ? (last.page ?? 1) + 1 : undefined)
   const search = useInfiniteQuery({
@@ -100,11 +105,12 @@ export function DiscoverPage({ isAdmin }: { isAdmin: boolean }) {
   })
   // With nothing typed, a list to browse is shown. Music has none.
   const [list, setList] = useState<BrowseList>('trending')
-  const [genre, setGenre] = useState<number | null>(null)
+  // The genres differ between movies and series, so a choice is tied to the kind it was chosen for.
+  const [genreChoice, setGenreChoice] = useState<{ kind: MediaKind; id: number } | null>(null)
+  const genre = genreChoice?.kind === kind ? genreChoice.id : null
+  const setGenre = (id: number | null) => setGenreChoice(id === null ? null : { kind, id })
   const [sort, setSort] = useState<BrowseSort>('popular')
   const browsing = query.length <= 1 && kind !== 'music'
-  // The genres differ between movies and series, so a choice does not carry over.
-  useEffect(() => setGenre(null), [kind])
   const genres = useQuery({ queryKey: ['genres', kind], queryFn: () => api.genres(kind), enabled: browsing, staleTime: Infinity, retry: false })
   // Titles already in a library are left out of the lists unless the person asked to see them.
   // The choice is kept with the account, so it follows them to another browser.

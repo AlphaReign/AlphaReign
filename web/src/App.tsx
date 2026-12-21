@@ -11,6 +11,7 @@ import { NewVersionBar } from '@/components/new-version-bar'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useLiveEvents } from '@/hooks/use-live-events'
 import { usePreferencesSync } from '@/hooks/use-preferences'
+import { fetchSessionMe, useStreaming } from '@/hooks/use-streaming'
 import { ApiError, api, type User } from '@/lib/api'
 import { AccountPage } from '@/pages/account'
 import { ActivityPage } from '@/pages/activity'
@@ -25,7 +26,6 @@ import { TitlePage } from '@/pages/title'
 import { SettingsPage } from '@/pages/settings'
 import { WelcomePage } from '@/pages/welcome'
 import { WatchHomePage } from '@/pages/watch-home'
-import { useStreaming } from '@/hooks/use-streaming'
 
 // The player and hls.js load only when someone presses Play.
 const WatchPage = lazy(() => import('@/pages/watch').then((m) => ({ default: m.WatchPage })))
@@ -49,17 +49,10 @@ function Gate() {
   const setup = useQuery({ queryKey: ['setup'], queryFn: api.setupStatus })
   const me = useQuery({
     queryKey: ['me'],
-    queryFn: async () => {
-      try {
-        return (await api.me()).user
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) return null
-        throw error
-      }
-    },
+    queryFn: fetchSessionMe,
     enabled: setup.data?.needsSetup === false,
   })
-  const user = me.data ?? null
+  const user = me.data?.user ?? null
   useLiveEvents(user !== null)
   usePreferencesSync(user !== null)
 
@@ -91,13 +84,13 @@ function Gate() {
       <AuthCard
         wizardStep={0}
         title="Create the admin account"
-        description="This account manages everything. The next steps set up your media folder, downloads and media servers."
+        description="This account manages everything. The next steps set up your media folder, downloads and playback."
         submitLabel="Create account"
         passwordHint="At least 10 characters."
         newPassword
         onSubmit={async (username, password) => {
-          const { user: created } = await api.setup(username, password)
-          client.setQueryData(['me'], created)
+          await api.setup(username, password)
+          await client.invalidateQueries({ queryKey: ['me'] })
           await client.invalidateQueries({ queryKey: ['setup'] })
         }}
       />
@@ -138,12 +131,14 @@ function Gate() {
   )
 }
 
-/** Home for an admin: a new install goes to the first-run guide once, an install in use goes straight home. */
 /** The first page: watch-first for users, the server's page for admins, unless the person chose
  * otherwise in their account. Without watching switched on, the server's page for everyone. */
 function Home({ user, admin }: { user: User; admin: boolean }) {
   const streaming = useStreaming()
   const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
+  if (streaming && preferences.isPending) {
+    return <Loader2Icon className="m-auto mt-24 size-6 animate-spin text-muted-foreground" aria-label="Loading" />
+  }
   const choice = preferences.data?.preferences.home ?? (admin ? 'server' : 'watch')
   if (streaming && choice === 'watch') return <WatchHomePage user={user} />
   return admin ? <FirstRun user={user} /> : <HomePage user={user} />
@@ -155,7 +150,7 @@ function FirstRun({ user }: { user: User }) {
   if (settings.data && home.data) {
     const done = settings.data.settings.some((s) => s.key === 'general.onboarding_done' && s.value === true)
     const setup = home.data.setup
-    const inUse = setup.library && setup.indexer && setup.usenetServer
+    const inUse = setup.library && setup.indexer && (setup.usenetServer || setup.metadata)
     if (!done && !inUse) return <Navigate to="/welcome" replace />
   }
   return <HomePage user={user} />

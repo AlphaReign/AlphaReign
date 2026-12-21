@@ -13,6 +13,7 @@ import { selectClass as baseSelectClass } from '@/lib/styles'
 const selectClass = `${baseSelectClass} w-full`
 
 const ACCESS: Record<string, string> = { public: 'Public', 'semi-private': 'Needs an account', private: 'Private' }
+const EMPTY_DEFINITIONS: SiteDefinition[] = []
 
 /** One thing a site asks for: a text, a secret, a switch or a choice. Notes are shown as they are. */
 /** The definitions were written for Sonarr and Radarr. AlphaReign reads release names the same way, so their options apply to AlphaReign. */
@@ -133,7 +134,7 @@ export function SiteIndexerForm({ onDone, saved }: { onDone: () => void; saved?:
     onError: (error) => setResult({ ok: false, message: error.message }),
   })
 
-  const all = definitions.data?.definitions ?? []
+  const all = definitions.data?.definitions ?? EMPTY_DEFINITIONS
   const shown = useMemo(() => {
     const words = filter.trim().toLowerCase()
     return all.filter((d) => !words || d.name.toLowerCase().includes(words) || d.id.includes(words) || d.language.toLowerCase().includes(words)).slice(0, 60)

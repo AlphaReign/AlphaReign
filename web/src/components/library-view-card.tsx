@@ -19,7 +19,7 @@ export function LibraryViewCard() {
   const libraries = useQuery({ queryKey: ['libraries'], queryFn: api.libraries })
   const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
   const savePreferences = useSavePreferences()
-  const list = (libraries.data?.libraries ?? []).filter((l) => l.kind !== 'music')
+  const list = libraries.data?.libraries ?? []
   const ownOrder = (preferences.data?.preferences.libraryOrder ?? []).length > 0
   const refresh = () => {
     for (const queryKey of [['libraries'], ['watch-home'], ['home']]) void queryClient.invalidateQueries({ queryKey })
@@ -30,7 +30,7 @@ export function LibraryViewCard() {
     onError: (error) => toast.error(error.message),
   })
   const order = (next: Library[] | null) => {
-    if (next) queryClient.setQueryData(['libraries'], { libraries: [...next, ...(libraries.data?.libraries ?? []).filter((l) => l.kind === 'music')] })
+    if (next) queryClient.setQueryData(['libraries'], { libraries: next })
     savePreferences.mutate({ libraryOrder: next ? next.map((l) => l.id) : [] }, { onSuccess: refresh })
   }
   if (list.length < 2) return null

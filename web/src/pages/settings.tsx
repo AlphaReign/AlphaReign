@@ -47,6 +47,9 @@ function useSaveSetting() {
     mutationFn: ({ key, value }: { key: string; value: SettingValue }) => api.updateSetting(key, value),
     onSuccess: (data) => {
       queryClient.setQueryData(['settings'], data)
+      for (const queryKey of [['me'], ['setup'], ['home'], ['watch-home']]) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
       toast.success('Saved')
     },
     onError: (error) => toast.error(error.message),

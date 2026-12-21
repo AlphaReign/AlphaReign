@@ -4,13 +4,9 @@ import { Link } from 'react-router-dom'
 import { MediaCard } from '@/components/media'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { api, imageUrl, type DiscoverDetail, type MediaKind, type PersonCredit, type SearchResult } from '@/lib/api'
-
-/** Where the page of a search result is: in the catalogue when it is there, else the page from TMDB. */
-export function resultLink(result: SearchResult): string | undefined {
-  if (result.titleId) return `/titles/${result.titleId}`
-  return result.tmdbId ? `/discover/${result.kind}/${result.tmdbId}` : undefined
-}
+import { api, imageUrl, type DiscoverDetail, type MediaKind, type PersonCredit } from '@/lib/api'
+import { isSafeHttpUrl } from '@/lib/server'
+import { resultLink, useTitleDetail } from '@/lib/title-utils'
 
 function People({ heading, people }: { heading: string; people: PersonCredit[] }) {
   if (people.length === 0) return null
@@ -124,17 +120,6 @@ export function TitleMore({ detail }: { detail: DiscoverDetail }) {
   )
 }
 
-/** The details of a title, fetched by its TMDB number and kept for an hour. */
-export function useTitleDetail(kind: MediaKind, tmdbId: number | null) {
-  return useQuery({
-    queryKey: ['discover-title', kind, tmdbId],
-    queryFn: () => api.discoverTitle(kind, tmdbId ?? 0),
-    enabled: tmdbId !== null && tmdbId > 0,
-    staleTime: 60 * 60 * 1000,
-    retry: false,
-  })
-}
-
 export function FetchedTitleFacts({ kind, tmdbId }: { kind: MediaKind; tmdbId: number }) {
   const { data } = useTitleDetail(kind, tmdbId)
   return data ? <TitleFacts detail={data} /> : null
@@ -151,13 +136,14 @@ export function FetchedTitleMore({ kind, tmdbId }: { kind: MediaKind; tmdbId: nu
  */
 export function PlayLinks({ titleId, quiet }: { titleId: number; quiet?: boolean }) {
   const { data } = useQuery({ queryKey: ['play-links', titleId], queryFn: () => api.playLinks(titleId), refetchInterval: 5 * 60_000, retry: false })
-  if (!data || data.links.length === 0) return null
+  const safeLinks = (data?.links ?? []).filter((link) => isSafeHttpUrl(link.url))
+  if (safeLinks.length === 0) return null
   return (
     <>
-      {data.links.map((link) => (
+      {safeLinks.map((link) => (
         <Button key={link.url} variant={quiet ? 'outline' : 'default'} render={<a href={link.url} target="_blank" rel="noreferrer" />}>
           <PlayIcon /> Play on {link.kind === 'plex' ? 'Plex' : 'Jellyfin'}
-          {data.links.filter((other) => other.kind === link.kind).length > 1 ? ` (${link.server})` : ''}
+          {safeLinks.filter((other) => other.kind === link.kind).length > 1 ? ` (${link.server})` : ''}
         </Button>
       ))}
     </>

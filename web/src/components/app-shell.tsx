@@ -14,7 +14,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
-import { useActiveDownloadCount } from '@/components/activity-now'
+import { useActiveDownloadCount } from '@/lib/activity-utils'
 import { Logo } from '@/components/logo'
 import { SERVER_VERSION_KEY, versionLabel } from '@/lib/version'
 import { NoticesBell } from '@/components/notices-bell'

@@ -199,8 +199,8 @@ export function WelcomePage({ user }: { user: User }) {
             <CardHeader>
               <CardTitle>Where does your media live?</CardTitle>
               <CardDescription>
-                Choose one folder. AlphaReign makes a folder in it for each library (Movies, Series) and one for downloads. Later you point Plex or Jellyfin at
-                the library folders.
+                Choose one folder. AlphaReign makes a folder in it for each library (Movies, Series) and one for downloads. You can watch right in AlphaReign,
+                or point Plex or Jellyfin at the library folders.
               </CardDescription>
             </CardHeader>
             <CardContent className="min-w-0">
@@ -337,8 +337,8 @@ export function WelcomePage({ user }: { user: User }) {
                 Media folder: <span className="font-mono">{status.data?.mediaDir}</span>
               </p>
               <p>
-                In Plex or Jellyfin, add a library for each of these folders: {existing.map((l) => l.folder).join(', ') || 'none yet'}. Do not add the downloads
-                folder.
+                Watch directly in AlphaReign, or in Plex or Jellyfin by adding a library for each of these folders:{' '}
+                {existing.map((l) => l.folder).join(', ') || 'none yet'}. Do not add the downloads folder.
               </p>
             </CardContent>
           </Card>

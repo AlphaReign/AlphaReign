@@ -33,6 +33,8 @@ import { useCancelRequest, useRequestTitle } from '@/hooks/use-request'
 import { toast } from 'sonner'
 import { ApiError, api, imageUrl, type ItemState, type MediaRequest, type RequestScope, type TitleDetail, type User } from '@/lib/api'
 import { formatBytes, formatRelative } from '@/lib/format'
+
+const TODAY_ISO = new Date().toISOString().slice(0, 10)
 import { selectClass } from '@/lib/styles'
 
 const STATE_HELP: Record<ItemState, string> = {
@@ -525,7 +527,7 @@ export function TitlePage({ user }: { user: User }) {
                     ? mine
                       ? `${episodesOnDisk} ${episodesOnDisk === 1 ? 'episode' : 'episodes'} on disk. ${SERIES_STATE_HELP[t.retention]}`
                       : 'Request the series to start downloading episodes.'
-                    : mine && state === 'not_on_disk' && t.releaseDate && t.releaseDate > new Date().toISOString().slice(0, 10)
+                    : mine && state === 'not_on_disk' && t.releaseDate && t.releaseDate > TODAY_ISO
                       ? `Requested. It comes out on ${t.releaseDate}; AlphaReign starts looking for it then.`
                       : item?.unplayable && (state === 'on_disk' || state === 'watched')
                         ? `This file cannot be played: ${item.unplayable}. Delete it and search again under Manage the file.`

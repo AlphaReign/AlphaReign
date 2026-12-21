@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { api } from '@/lib/api'
 import { formatBytes, formatRelative } from '@/lib/format'
+import { serverUrl } from '@/lib/server'
 
 /** The copies of the database: make one now, or take one to keep somewhere else. */
 export function BackupsCard() {
@@ -45,7 +46,7 @@ export function BackupsCard() {
                     {formatBytes(backup.sizeBytes)} · written {formatRelative(backup.at)}
                   </p>
                 </div>
-                <Button variant="ghost" size="sm" render={<a href={`/api/v1/system/backups/${encodeURIComponent(backup.name)}`} download={backup.name} />}>
+                <Button variant="ghost" size="sm" render={<a href={serverUrl(`/api/v1/system/backups/${encodeURIComponent(backup.name)}`)} download={backup.name} />}>
                   <DownloadIcon /> Download
                 </Button>
               </li>

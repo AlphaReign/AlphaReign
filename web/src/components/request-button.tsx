@@ -42,7 +42,7 @@ export function RequestButton({
         queryClient.setQueriesData<InfiniteData<SearchPage>>({ queryKey: ['search'] }, (data) => markAdded(data, result.kind, tmdbId, title.id))
         onAdded?.(tmdbId)
       }
-      for (const queryKey of [['titles'], ['home']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['titles'], ['home'], ['watch-home']]) void queryClient.invalidateQueries({ queryKey })
       toast.success(where ? `Added ${result.name} to ${where}` : `Added ${result.name}`)
     },
   })
@@ -74,7 +74,15 @@ export function RequestButton({
         />
       )}
       {actions.request && (
-        <Button size="sm" className="min-w-fit flex-1" disabled={working} onClick={() => request.mutate(target)}>
+        <Button
+          size="sm"
+          className="min-w-fit flex-1"
+          disabled={working}
+          onClick={() => {
+            if (result.tmdbId) onAdded?.(result.tmdbId)
+            request.mutate(target)
+          }}
+        >
           {request.isPending ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
           {result.state === 'deleted' ? 'Request again' : 'Request'}
         </Button>
@@ -91,8 +99,22 @@ export function RequestButton({
           <DropdownMenuContent align="end" className="w-64">
             <DropdownMenuGroup>
               <DropdownMenuLabel>Request {result.name}</DropdownMenuLabel>
-              <DropdownMenuItem onClick={() => request.mutate(target)}>Every episode</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => request.mutate({ ...target, scope: { onlyNew: true } })}>Only episodes that air from today</DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => {
+                  if (result.tmdbId) onAdded?.(result.tmdbId)
+                  request.mutate(target)
+                }}
+              >
+                Every episode
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onClick={() => {
+                  if (result.tmdbId) onAdded?.(result.tmdbId)
+                  request.mutate({ ...target, scope: { onlyNew: true } })
+                }}
+              >
+                Only episodes that air from today
+              </DropdownMenuItem>
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
