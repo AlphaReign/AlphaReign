@@ -90,13 +90,35 @@ jobs:
           else
             tar czf ../../../alphareign-${{ github.ref_name }}-${{ matrix.name }}.tar.gz alphareign
           fi
-      - uses: softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@v7
         with:
-          # A tag with a hyphen, such as v0.1.0-rc1, is a trial and not the newest release.
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
+          name: archive-${{ matrix.name }}
+          path: |
             alphareign-*.zip
             alphareign-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist-release
+          pattern: archive-*
+          merge-multiple: true
+      - name: Compute SHA-256 checksums
+        working-directory: dist-release
+        run: sha256sum alphareign-* | sort -k2 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          # A tag with a hyphen, such as v0.2.0-pre.1, is a trial and not the newest release.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist-release/alphareign-*.zip
+            dist-release/alphareign-*.tar.gz
+            dist-release/SHA256SUMS.txt
 
   # Each processor type is built on a machine of that type, which is much faster than emulation.
   image-build:

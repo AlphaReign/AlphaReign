@@ -89,11 +89,11 @@ from the index), and it is the path most plays will take.
 - One ffmpeg process per run, started with `tokio::process`, killed when dropped.
 - Segments are cut by us from ffmpeg's fragmented MP4 on a pipe (above); the playlist the client sees
   is ours, never ffmpeg's.
-- Transcode (phase 3): keyframes are forced on the grid (`-force_key_frames` for software and VideoToolbox, a fixed
+- Transcode (built): keyframes are forced on the grid (`-force_key_frames` filtered to future segment boundaries for software and VideoToolbox, a fixed
   GOP for Quick Sync and NVENC), and a seek starts ffmpeg at the exact grid time with output timestamps
   offset to the source timeline, so segment `n` is the same whichever run made it. Jellyfin's seek
   stalls come from not doing this (`smoother.md`).
-- First segment short (1 s) where the grid allows; measured 260 ms against 530 to 740 ms for 4 s.
+- Opening ramp (`[1, 1, 1, 1, 2, 2, 2]` s, then 3 s) where the grid allows; measured 260 ms to first frame against 530 to 740 ms for 4 s.
 - Pause and resume: by not reading ffmpeg's output (built). Works the same on every system.
 - Hardware: tested at start-up with a one-second encode per path (VideoToolbox, Quick Sync, VAAPI,
   NVENC, AMF). A path that fails the test is not offered. A job whose hardware fails mid-way is
@@ -133,7 +133,7 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 
 ## Segment cache
 
-- Folder: `<data>/cache/stream/` by default, 10 GB, both settings (built: per session, cleared at start and when a session ends; shared by plan with the cap is phase 2).
+- Folder: `<data>/cache/stream/` by default (`r/`, `subs/`, `fonts/`), 10 GB (`streaming.cache_max_gb`), both settings (**built**: shared by `(file, mtime, grid, rendition)` across concurrent viewers, with multi-viewer prune protection and LRU eviction).
 - Keyed by file, plan (codec, size, bitrate, tone map, burned subtitle) and segment number, so two
   viewers of the same file and plan share segments, and seeking back is free.
 - Size cap (default 10 GB), least recently used out first; segments of a live session are kept

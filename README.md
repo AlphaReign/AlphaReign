@@ -31,7 +31,7 @@
 
 ---
 
-AlphaReign finds, downloads and looks after movies, series, anime and music. It replaces eight apps, and it can keep a full catalogue while holding only the files someone is about to watch.
+AlphaReign finds, downloads, looks after and plays movies, series, anime and music. It replaces eight apps, includes a built-in video player and streaming engine, and can keep a full catalogue while holding only the files someone is about to watch.
 
 | It replaces | For |
 | --- | --- |
@@ -44,9 +44,9 @@ AlphaReign finds, downloads and looks after movies, series, anime and music. It 
 | Shoko | Anime |
 | SABnzbd | Usenet |
 
-A torrent client is inside it too.
+A torrent client and a streaming engine (direct play, on-the-fly remuxing and hardware-accelerated transcoding) are inside it too.
 
-> **Where it stands:** version 0.1. Every part has a first build, and v0.1.0 is the first release. Movies and series over Usenet with Plex and Jellyfin have run end to end against real services; much of the rest is covered by automated tests only. See [where it stands](https://alphareign.com/docs/#where-it-stands).
+> **Where it stands:** version 0.2. Built-in watching in the browser and the session API for native apps are in place alongside Usenet, torrents, anime, subtitles, music and optional Plex or Jellyfin sync. See [where it stands](https://alphareign.com/docs/#where-it-stands).
 
 ## Running in five minutes
 
@@ -62,7 +62,7 @@ docker run -d --name alphareign \
 ```
 
 1. **Start it.** With Docker as above, or put the program in a folder and run it. Everything it keeps stays in that folder.
-2. **Follow the first-run guide.** Open http://localhost:8282, make the admin account, choose a media folder, add an indexer, a Usenet server and your Plex or Jellyfin.
+2. **Follow the first-run guide.** Open http://localhost:8282, make the admin account, choose a media folder, add an indexer and a Usenet server (or torrent site), and optionally connect Plex or Jellyfin.
 3. **Request something.** Search in Discover and press Request. Activity shows the search, the download and the import as they happen.
 
 Port 6881 is only needed for torrents. When another program has 6881 on the host, publish another outside port, such as `-p 6882:6881 -p 6882:6881/udp`, and add `-e AR_TORRENTS_ANNOUNCE_PORT=6882` so that peers are told the port that reaches AlphaReign. `:latest` is the newest release, and each release has its own tag, such as `:v0.1.0`. `:edge` is the newest state of `main`.
@@ -79,7 +79,8 @@ From "I want to watch that" to the file being there, every step is in the same a
 | **[Downloads inside the app](https://alphareign.com/docs/usenet/)** | A Usenet downloader with repair and unpacking, and a torrent client that seeds. No other download program to install, pair and keep in step. |
 | **[The release you want](https://alphareign.com/docs/quality/)** | Four quality levels to start with. Preferred groups, words and languages in order, things a release must have, and one group for a whole season. |
 | **[Indexers built in](https://alphareign.com/docs/indexers/)** | Newznab and Torznab indexers, nyaa.si, and the torrent sites that Jackett definitions describe. Usenet goes first, torrents are the fall-back. |
-| **[Plex and Jellyfin](https://alphareign.com/docs/media-servers/)** | AlphaReign tells your media servers to rescan when a file arrives or goes, reads what was watched, and lets people sign in with the account they have. |
+| **[Watch in AlphaReign](https://alphareign.com/docs/watching/)** | Watch right in the browser or from native apps: direct play, fMP4 HLS remuxing, hardware-accelerated transcoding, HDR tone mapping, and styled ASS and PGS subtitles. |
+| **[Plex and Jellyfin](https://alphareign.com/docs/media-servers/)** | Optional: AlphaReign tells your media servers to rescan when a file arrives or goes, reads what was watched, and lets people sign in with the account they have. |
 | **[Anime done properly](https://alphareign.com/docs/anime/)** | Numbers counted from the first episode, batches, other names, seasons as releases count them, and AniDB to identify files by their content. |
 | **[After the download](https://alphareign.com/docs/files/)** | Naming and folders, subtitles from OpenSubtitles, tags for music, and conversion with ffmpeg where a library asks for it. |
 | **[A household, not one user](https://alphareign.com/docs/users/)** | Accounts for the people you live with. Each has their own requests, watched marks and messages. Requests can wait for an admin. |
@@ -91,7 +92,7 @@ A disk full of things that were watched once is a disk you pay for twice. With j
 
 1. **Someone requests a series.** The whole series joins the catalogue: every season, every episode, with posters and dates.
 2. **The next episodes arrive.** AlphaReign downloads the next three episodes that person has not seen. Not the whole series: only what is about to be watched.
-3. **They watch in Plex or Jellyfin.** The media server reports what was played. AlphaReign fetches the episode after, so three are always ready.
+3. **They watch.** Right in AlphaReign, or in Plex or Jellyfin. AlphaReign records what was played and fetches the episode after, so three are always ready.
 4. **The file goes, the title stays.** A day after it was watched, the file is removed. The catalogue, the history and the watched mark stay. Request it again and it comes back.
 
 - **Off by default.** Without it, AlphaReign keeps every file, like a classic setup.
@@ -133,7 +134,7 @@ AlphaReign only reads from Sonarr, Radarr and Shoko. It never changes anything i
 Everything is at **[alphareign.com/docs](https://alphareign.com/docs/)**:
 
 - **Get started:** [Installation](https://alphareign.com/docs/installation/) · [Quick start](https://alphareign.com/docs/quick-start/) · [How it works](https://alphareign.com/docs/how-it-works/)
-- **Use it:** [Find and request](https://alphareign.com/docs/requesting/) · [Library and titles](https://alphareign.com/docs/library/) · [Activity and calendar](https://alphareign.com/docs/activity/) · [Your own settings](https://alphareign.com/docs/account/)
+- **Use it:** [Watch in AlphaReign](https://alphareign.com/docs/watching/) · [Find and request](https://alphareign.com/docs/requesting/) · [Library and titles](https://alphareign.com/docs/library/) · [Activity and calendar](https://alphareign.com/docs/activity/) · [Your own settings](https://alphareign.com/docs/account/)
 - **Set it up:** [Libraries](https://alphareign.com/docs/libraries/) · [Just-in-time](https://alphareign.com/docs/just-in-time/) · [Quality and releases](https://alphareign.com/docs/quality/) · [Indexers](https://alphareign.com/docs/indexers/) · [Usenet](https://alphareign.com/docs/usenet/) · [Torrents](https://alphareign.com/docs/torrents/) · [Plex and Jellyfin](https://alphareign.com/docs/media-servers/) · [Users and sign-in](https://alphareign.com/docs/users/) · [Notifications](https://alphareign.com/docs/notifications/) · [Subtitles](https://alphareign.com/docs/subtitles/) · [Anime](https://alphareign.com/docs/anime/) · [Music](https://alphareign.com/docs/music/)
 - **Reference:** [API](https://alphareign.com/docs/api/) · [Troubleshooting](https://alphareign.com/docs/troubleshooting/)
 
@@ -173,6 +174,7 @@ The code is a Rust workspace (tokio, axum, SQLite), with the front end in `web/`
 | `crates/ar-usenet` | NZB, NNTP, yEnc, repair and unpack |
 | `crates/ar-torrent` | Torrent downloads and seeding |
 | `crates/ar-import` | Naming and moving finished downloads; finding files in a library folder |
+| `crates/ar-stream` | Built-in streaming: capability detection, container keyframe readers, fMP4 HLS remuxing, hardware transcoding, shared segment cache |
 | `crates/ar-mediaservers` | Plex and Jellyfin: rescans, watch state, play links |
 | `crates/ar-subtitles` | Subtitles from OpenSubtitles |
 | `crates/ar-anidb` | AniDB: file identification, names, episodes, MyList |

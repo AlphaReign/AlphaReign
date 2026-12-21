@@ -55,7 +55,7 @@ Remote use is through the owner's own reverse proxy or VPN; there is no relay se
 `mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
 server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
 as Atmos (`"atmos": true` on that codec), else the file's default. `quality` is `auto` (the best the
-limits allow) or a height: `2160p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
+limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
 
@@ -71,7 +71,7 @@ Answer:
   "audio": { "action": "convert", "index": 1, "codec": "aac", "from": "dts", "channels": 2 },
   "duration": 180.0,
   "start": 0.0,
-  "urls": { "hls": "/stream/6b1e.../master.m3u8", "file": null },
+  "urls": { "hls": "/stream/6b1e.../master.m3u8", "file": null, "subtitle": null, "fonts": ["/stream/6b1e.../fonts/0-font.ttf"] },
   "tracks": {
     "audio": [{ "index": 1, "language": "eng", "title": "Surround", "codec": "dts", "channels": 6, "default": true, "forced": false }],
     "subtitles": [{ "index": 2, "language": "eng", "title": null, "codec": "subrip", "default": false, "forced": false }]
@@ -103,13 +103,13 @@ track is already in the master playlist, so a client switches audio itself witho
 
 ### Report: `POST /api/v1/play/sessions/{id}/progress` **built**
 
-Every 10 s while playing, and at pause, seek, stop and leaving:
+Every 10 s while playing, every ~45 s while paused (`"paused": true`), and at pause, seek, stop and leaving:
 
 ```json
-{ "position": 1350.2, "state": "playing", "stalls": 0, "stallMs": 0 }
+{ "position": 1350.2, "state": "playing", "paused": false, "stalls": 0, "stallMs": 0 }
 ```
 
-Keeps the session alive (a session with no request or report for 90 s is ended), saves the resume
+Keeps the session alive (an active session with no request or report for 90 s is ended; a paused session stays alive up to 30 minutes while paused heartbeats continue), saves the resume
 position, and marks the item watched at the "Watched after" setting (90 percent by default) through
 the same path as a watch on Plex or Jellyfin, so delete-after-watching applies. Answer:
 `{"watched": true}` the first time the mark is passed.
@@ -168,20 +168,21 @@ cookies or headers. These responses are never compressed and never logged as slo
 | `/stream/{t}/a/{track}/index.m3u8`, `.../init.mp4`, `.../{n}.m4s` | One audio track |
 | `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it |
 | `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
+| `/stream/{t}/fonts/{file}` | Font attachment extracted from an MKV container, for client ASS subtitle renderers |
 | `/stream/{t}/trickplay/...` | Seek-bar pictures (0.2.x) |
 
 Playlists are complete VOD playlists from the first request (`#EXT-X-PLAYLIST-TYPE:VOD`,
 `#EXT-X-ENDLIST`), version 7, fMP4 segments, so every player can seek anywhere at once.
 
 - **Segments.** A remux cuts on the file's own keyframes, read from its index (Matroska Cues, MP4
-  sample tables), grouped to at least 3 s. A transcode cuts on a fixed grid (a 1 s first segment, then
+  sample tables), grouped to at least 3 s. A transcode cuts on a fixed grid (an opening ramp of `[1, 1, 1, 1, 2, 2, 2]` s for instant start, then
   3 s) with keyframes forced on it. Segment `n` always covers the same time, whichever ffmpeg run made it: this is
   checked by a test that compares a seek's segments with a run from the start.
 - **Audio** is its own rendition on the same boundaries; switching tracks never touches the video.
 - **Timestamps** are the file's own, moved 10 s forward (no time may be below zero, which browsers
   misread). Players place segments by the playlist, so the shift is not seen.
-- **Asking for segment `n`:** made already: sent at once. Up to 3 segments past the running ffmpeg:
-  waits for it, woken the moment the segment is complete (up to 20 s). Anything else is a seek: a new
+- **Asking for segment `n`:** made already: sent at once. Up to 4 segments past the running ffmpeg:
+  waits for it, woken the moment the segment is complete (up to 30 s). Anything else is a seek: a new
   ffmpeg starts at that segment's keyframe; what was made stays.
 - **Throttling:** the server prepares up to "Prepare ahead of the viewer" (120 s by default) past the
   last segment asked for, then stops reading ffmpeg, which then waits without using the processor.

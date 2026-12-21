@@ -19,8 +19,19 @@ INSTALL_DIR ?= $(HOME)/alphareign
 
 install: release
 	mkdir -p "$(INSTALL_DIR)"
-	# One that runs from that folder is stopped first, and waited for.
-	-pkill -TERM -f "^$(INSTALL_DIR)/alphareign" && while pgrep -f "^$(INSTALL_DIR)/alphareign" >/dev/null; do sleep 0.2; done
+	# One that runs from that exact path is stopped first (bounded wait, no regex metacharacters).
+	@TARGET="$(INSTALL_DIR)/alphareign"; \
+	PIDS=$$(ps -axo pid=,args= | awk -v t="$$TARGET" '$$2 == t { print $$1 }'); \
+	if [ -n "$$PIDS" ]; then \
+		kill -TERM $$PIDS 2>/dev/null || true; \
+		i=0; \
+		while [ $$i -lt 75 ]; do \
+			ALIVE=$$(ps -axo pid=,args= | awk -v t="$$TARGET" '$$2 == t { print $$1 }'); \
+			[ -z "$$ALIVE" ] && break; \
+			sleep 0.2; \
+			i=$$((i + 1)); \
+		done; \
+	fi
 	# Copied beside the old one and then put in its place, so that one that runs is not written over.
 	cp target/release/alphareign "$(INSTALL_DIR)/alphareign.new"
 	mv -f "$(INSTALL_DIR)/alphareign.new" "$(INSTALL_DIR)/alphareign"
@@ -28,19 +39,19 @@ install: release
 
 # Run the back end for development on the default port, with data in ./data and media in ./media.
 dev-server:
-	cargo run -- --data-dir data --media-dir $(or $(AR_MEDIA_DIR),media) --host 127.0.0.1
+	cargo run -- --data-dir data --media-dir "$(or $(AR_MEDIA_DIR),media)" --host 127.0.0.1
 
-# Run the Vite dev server; it proxies /api to the back end on port 8282.
+# Run the Vite dev server; it proxies /api and /stream to the back end on port 8282.
 dev-web:
 	cd web && npm run dev
 
 test:
-	cargo test
+	cargo test --workspace
 	cd web && npx tsc -b && npm test
 
 lint:
 	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 	cd web && npx oxlint
 
 fmt:

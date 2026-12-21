@@ -5,6 +5,7 @@ web/dist/
 .demo-data/
 media/
 alphareign.yaml
-.env.local
+.env*
+!.env.example
 data/
 secrets/

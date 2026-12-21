@@ -3,7 +3,8 @@ node_modules/
 dist/
 .DS_Store
 *.tsbuildinfo
-.env.local
+.env*
+!.env.example
 .demo-data/
 /data/
 /media/

@@ -5,6 +5,8 @@ services:
   alphareign:
     image: alphareign
     build: .
+    init: true
+    stop_grace_period: 35s
     restart: unless-stopped
     ports:
       - "8282:8282"
@@ -16,9 +18,10 @@ services:
     # The user that owns the two folders below on the host. Find yours with `id -u` and `id -g`.
     user: "1000:1000"
     # The graphics device, for converting video with Intel Quick Sync, VAAPI or (with the NVIDIA
-    # container toolkit) NVENC while people watch. The user above must be in the group that owns
-    # /dev/dri/renderD128 on the host (`stat -c %g /dev/dri/renderD128`): put that number under
-    # group_add. Remove both on a machine without /dev/dri (macOS, Windows), or it will not start.
+    # container toolkit; add `gpus: all` and NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility")
+    # NVENC while people watch. The user above must be in the group that owns /dev/dri/renderD128
+    # on the host (`stat -c %g /dev/dri/renderD128`): put that number under group_add. Remove both
+    # on a machine without /dev/dri (macOS, Windows), or it will not start.
     devices:
       - /dev/dri:/dev/dri
     group_add:
