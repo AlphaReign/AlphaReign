@@ -106,11 +106,12 @@ pub type ReadFacts = Arc<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = Option<F
 
 /// The reader that asks ffprobe. To be replaced by the shared file-facts reader (see the top).
 pub fn ffprobe_reader() -> ReadFacts {
-    Arc::new(|path: PathBuf| Box::pin(async move { ffprobe(&path).await }))
+    Arc::new(|path: PathBuf| Box::pin(async move { read_with(Path::new("ffprobe"), &path).await }))
 }
 
-async fn ffprobe(file: &Path) -> Option<FileFacts> {
-    let output = tokio::process::Command::new("ffprobe")
+/// Read file facts using a configured `ffprobe` binary path.
+pub async fn read_with(ffprobe: &Path, file: &Path) -> Option<FileFacts> {
+    let output = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(file)
         .stdin(Stdio::null())

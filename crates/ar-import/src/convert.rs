@@ -95,8 +95,8 @@ pub fn ffmpeg_arguments(convert: &Conversion, needed: Needed, with_subtitles: bo
     args
 }
 
-async fn run_ffmpeg(source: &Path, arguments: &[String], target: &Path) -> Result<(), String> {
-    let output = tokio::process::Command::new("ffmpeg")
+async fn run_ffmpeg(ffmpeg: &Path, source: &Path, arguments: &[String], target: &Path) -> Result<(), String> {
+    let output = tokio::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(source)
         .args(arguments)
@@ -175,10 +175,6 @@ impl Importer {
     ) -> ImportResult<String> {
         let source = root.join(relative);
         let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let Some(info) = crate::probe(&source).await else {
-            return Ok("the file could not be read with ffprobe, so it was left as it is".into());
-        };
-        let needed = needed(convert, &info, &extension);
         let mark = |media_info: Option<&Value>, path: &str, size: Option<u64>| -> ImportResult<()> {
             // A file that holds two episodes has a row for each: all of them follow the file.
             self.db.write().execute(
@@ -189,6 +185,18 @@ impl Importer {
             )?;
             Ok(())
         };
+        let Some(info) = (self.read_facts)(source.clone()).await.map(|f| f.to_json()) else {
+            // If ffprobe exists and still cannot parse the file, mark it checked so the 20-item
+            // conversion queue does not stall forever on the same corrupt file.
+            match (self.check_video)(source.clone()).await {
+                crate::facts::VideoCheck::CannotCheck(why) => return Err(ImportError::Unusable(why)),
+                _ => {
+                    mark(None, relative, None)?;
+                    return Ok("the file could not be read with ffprobe, so it was left as it is".into());
+                }
+            }
+        };
+        let needed = needed(convert, &info, &extension);
         if !needed.anything() {
             mark(None, relative, None)?;
             return Ok("it is already as the library wants it".into());
@@ -197,17 +205,24 @@ impl Importer {
         let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
         let folder = source.parent().unwrap_or(root).to_path_buf();
         let working: PathBuf = folder.join(format!("{stem}.converting.{}", convert.container));
+        let _ = std::fs::remove_file(&working);
         let target: PathBuf = folder.join(format!("{stem}.{}", convert.container));
+        let ffmpeg = (self.ffmpeg)();
         tracing::info!(file = %source.display(), ?needed, "converting");
         // Subtitles as pictures cannot go in an MP4 file: a second try leaves the subtitles out.
-        let mut result = run_ffmpeg(&source, &ffmpeg_arguments(convert, needed, true), &working).await;
+        let mut result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, true), &working).await;
         if result.is_err() && convert.container == "mp4" {
-            result = run_ffmpeg(&source, &ffmpeg_arguments(convert, needed, false), &working).await;
+            result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, false), &working).await;
         }
         if let Err(reason) = result {
             let _ = std::fs::remove_file(&working);
-            if reason.contains("not installed") || reason.contains("could not be started") {
-                // Nothing is wrong with the file: it waits until ffmpeg is there.
+            let lower = reason.to_ascii_lowercase();
+            let transient_io = lower.contains("no space left")
+                || lower.contains("disk quota")
+                || lower.contains("input/output error")
+                || lower.contains("enospc");
+            if reason.contains("not installed") || reason.contains("could not be started") || transient_io {
+                // Nothing is wrong with the file: retry later when ffmpeg or disk space is available.
                 return Err(ImportError::Unusable(reason));
             }
             // ffmpeg refuses this file. It stays as it is and is not tried again and again.
@@ -247,7 +262,7 @@ impl Importer {
             Some((parent, _)) => format!("{parent}/{stem}.{}", convert.container),
             None => format!("{stem}.{}", convert.container),
         };
-        let new_info = crate::probe(&target).await;
+        let new_info = (self.read_facts)(target.clone()).await.map(|f| f.to_json());
         mark(new_info.as_ref(), &new_relative, Some(new_size))?;
         self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id}), 5).map_err(ImportError::Db)?;
         Ok(format!("converted, {} MB to {} MB", old_size / 1_048_576, new_size / 1_048_576))

@@ -30,7 +30,7 @@ pub struct Place {
     pub offset: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct AnimeList {
     places: HashMap<i64, Place>,
 }
@@ -84,17 +84,30 @@ impl AnimeList {
     /// The list from the copy in `cache_dir`, downloaded first when there is none or it is old.
     /// An old copy is used when the download fails.
     pub async fn load(cache_dir: &Path) -> Result<Self, String> {
+        type Cached = Option<(PathBuf, Option<SystemTime>, AnimeList)>;
+        static CACHED: std::sync::LazyLock<std::sync::Mutex<Cached>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
         let file: PathBuf = cache_dir.join("anime-list.xml");
-        let age = std::fs::metadata(&file)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok());
+        let modified = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|at| SystemTime::now().duration_since(at).ok());
+        if age.is_some_and(|age| age <= MAX_AGE)
+            && let Some((cached_file, cached_mtime, list)) = CACHED.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && *cached_file == file
+            && *cached_mtime == modified
+            && !list.is_empty()
+        {
+            return Ok(list.clone());
+        }
         if age.is_none_or(|age| age > MAX_AGE) {
             match download().await {
                 Ok(text) => {
                     std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
                     std::fs::write(&file, &text).map_err(|e| e.to_string())?;
-                    return Ok(Self::parse(&text));
+                    let parsed = Self::parse(&text);
+                    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                    *CACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some((file, mtime, parsed.clone()));
+                    return Ok(parsed);
                 }
                 Err(error) if age.is_some() => {
                     tracing::warn!(%error, "the anime list could not be refreshed; the old copy is used")
@@ -102,7 +115,10 @@ impl AnimeList {
                 Err(error) => return Err(format!("the anime list could not be downloaded: {error}")),
             }
         }
-        std::fs::read_to_string(&file).map(|text| Self::parse(&text)).map_err(|e| e.to_string())
+        let parsed = std::fs::read_to_string(&file).map(|text| Self::parse(&text)).map_err(|e| e.to_string())?;
+        let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        *CACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some((file, mtime, parsed.clone()));
+        Ok(parsed)
     }
 }
 

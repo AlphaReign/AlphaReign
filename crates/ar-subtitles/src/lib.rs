@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ar_catalog::Catalog;
 use ar_db::rusqlite::{self, OptionalExtension, params};
@@ -60,10 +60,50 @@ pub struct Subtitles {
     http: reqwest::Client,
     /// The sign-in at OpenSubtitles, kept for as long as AlphaReign runs.
     token: Arc<Mutex<Option<String>>>,
+    /// Pace requests to OpenSubtitles (~4 requests/sec max) during season-pack bursts.
+    last_request: Arc<Mutex<Option<Instant>>>,
+}
+
+fn language_name_to_code(word: &str) -> Option<&'static str> {
+    match word {
+        "english" => Some("en"),
+        "dutch" => Some("nl"),
+        "german" => Some("de"),
+        "french" => Some("fr"),
+        "spanish" => Some("es"),
+        "italian" => Some("it"),
+        "portuguese" => Some("pt"),
+        "japanese" => Some("ja"),
+        "korean" => Some("ko"),
+        "chinese" => Some("zh"),
+        "russian" => Some("ru"),
+        "polish" => Some("pl"),
+        "swedish" => Some("sv"),
+        "norwegian" => Some("no"),
+        "danish" => Some("da"),
+        "finnish" => Some("fi"),
+        "turkish" => Some("tr"),
+        "arabic" => Some("ar"),
+        "hebrew" => Some("he"),
+        "greek" => Some("el"),
+        "czech" => Some("cs"),
+        "hungarian" => Some("hu"),
+        "romanian" => Some("ro"),
+        "ukrainian" => Some("uk"),
+        "vietnamese" => Some("vi"),
+        "thai" => Some("th"),
+        "indonesian" => Some("id"),
+        "hindi" => Some("hi"),
+        _ => None,
+    }
 }
 
 /// True for a language code: two or three letters ("en"), or with a region ("pt-br", "zh-tw").
 fn is_language(code: &str) -> bool {
+    const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
+    if SUB_EXTS.contains(&code) {
+        return false;
+    }
     let letters = |part: &str| (2..=3).contains(&part.len()) && part.chars().all(|c| c.is_ascii_lowercase());
     match code.split_once('-') {
         Some((language, region)) => {
@@ -78,7 +118,10 @@ pub fn languages(setting: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     setting
         .split([',', ' ', ';'])
-        .map(|part| part.trim().to_lowercase().replace('_', "-"))
+        .map(|part| {
+            let clean = part.trim().to_lowercase().replace('_', "-");
+            language_name_to_code(&clean).map_or(clean, str::to_string)
+        })
         .filter(|part| is_language(part))
         .filter(|part| seen.insert(part.clone()))
         .collect()
@@ -134,6 +177,9 @@ pub fn same_language(wanted: &str, have: &str) -> bool {
     let base = |code: &str| {
         let code = code.to_lowercase();
         let code = code.split(['-', '_']).next().unwrap_or_default().to_string();
+        if let Some(two) = language_name_to_code(&code) {
+            return two.to_string();
+        }
         THREE_LETTER.iter().find(|(_, three)| three.contains(&code.as_str())).map_or(code, |(two, _)| two.to_string())
     };
     !have.is_empty() && base(wanted) == base(have)
@@ -167,9 +213,11 @@ pub fn languages_on_disk(video: &Path) -> BTreeSet<String> {
     ar_catalog::subtitle_siblings(video)
         .iter()
         .filter_map(|path| {
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&stem)?.trim_start_matches('.');
-            rest.split('.').next().map(str::to_lowercase)
+            // Strip the subtitle extension (`.srt`, `.ass`, ...) first so `Movie.srt` never yields `"srt"`.
+            let sub_stem = path.file_stem()?.to_string_lossy().into_owned();
+            let rest = sub_stem.strip_prefix(&stem)?.strip_prefix('.')?;
+            let raw = rest.split('.').next()?.to_lowercase().replace('_', "-");
+            Some(language_name_to_code(&raw).map_or(raw, str::to_string))
         })
         .filter(|tag| is_language(tag))
         .collect()
@@ -189,7 +237,15 @@ impl Subtitles {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        Self { db, settings, catalog, base: base.trim_end_matches('/').to_string(), http, token: Arc::default() }
+        Self {
+            db,
+            settings,
+            catalog,
+            base: base.trim_end_matches('/').to_string(),
+            http,
+            token: Arc::default(),
+            last_request: Arc::default(),
+        }
     }
 
     /// True when subtitles are switched on and the API key and languages are set.
@@ -207,6 +263,16 @@ impl Subtitles {
     }
 
     async fn json(&self, request: reqwest::RequestBuilder) -> SubtitleResult<Value> {
+        {
+            const PACE: Duration = Duration::from_millis(250);
+            let mut last = self.last_request.lock().await;
+            if let Some(prev) = *last
+                && prev.elapsed() < PACE
+            {
+                tokio::time::sleep(PACE - prev.elapsed()).await;
+            }
+            *last = Some(Instant::now());
+        }
         let response = request.send().await.map_err(|e| SubtitleError::Unreachable(e.without_url().to_string()))?;
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
@@ -347,8 +413,16 @@ impl Subtitles {
         query.sort();
         let answer = self.json(self.request(reqwest::Method::GET, "/subtitles").query(&query)).await?;
         let results = answer["data"].as_array().cloned().unwrap_or_default();
-        let group =
-            release.as_deref().and_then(|r| r.rsplit('-').next()).map(str::to_lowercase).filter(|g| g.len() >= 2);
+        let group = release
+            .as_deref()
+            .and_then(|r| {
+                ar_parser::parse_episode(r)
+                    .and_then(|e| e.release.release_group)
+                    .or_else(|| ar_parser::parse_movie(r).and_then(|m| m.release_group))
+                    .or_else(|| ar_parser::parse_anime_posted(r).and_then(|a| a.group))
+            })
+            .map(|g| g.to_lowercase())
+            .filter(|g| g.len() >= 2);
 
         // Subtitles somebody said are wrong for this video are not taken again.
         let blocked: Vec<i64> = {
@@ -436,11 +510,27 @@ impl Subtitles {
     }
 
     async fn download(&self, file_id: i64) -> SubtitleResult<Vec<u8>> {
-        let mut request = self.request(reqwest::Method::POST, "/download").json(&json!({"file_id": file_id}));
-        if let Some(token) = self.sign_in().await? {
-            request = request.bearer_auth(token);
+        let mut answer = None;
+        for attempt in 0..2 {
+            let mut request = self.request(reqwest::Method::POST, "/download").json(&json!({"file_id": file_id}));
+            let used_token = self.sign_in().await?;
+            if let Some(token) = &used_token {
+                request = request.bearer_auth(token);
+            }
+            match self.json(request).await {
+                Ok(ok) => {
+                    answer = Some(ok);
+                    break;
+                }
+                Err(SubtitleError::Refused(msg))
+                    if attempt == 0 && used_token.is_some() && msg.starts_with("the API key or the sign-in") =>
+                {
+                    *self.token.lock().await = None;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let answer = self.json(request).await?;
+        let answer = answer.ok_or_else(|| SubtitleError::Refused("the sign-in expired".into()))?;
         let link =
             answer["link"].as_str().ok_or_else(|| SubtitleError::BadAnswer("no link to the subtitle file".into()))?;
         let response =
@@ -505,8 +595,10 @@ mod tests {
     #[test]
     fn the_language_setting_is_read_loosely() {
         assert_eq!(languages("en, NL;de  en xx1 toolong"), ["en", "nl", "de"]);
+        assert_eq!(languages("English, Spanish"), ["en", "es"]);
         assert!(languages("").is_empty());
         assert_eq!(languages("pt-BR, zh_tw, en-toolong1"), ["pt-br", "zh-tw"]);
+        assert!(!is_language("srt"));
     }
 
     #[test]

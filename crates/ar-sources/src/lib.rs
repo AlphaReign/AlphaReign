@@ -12,7 +12,7 @@ pub mod anidb_series;
 pub mod apps;
 
 use ar_catalog::{Catalog, CatalogError, Library};
-use ar_db::rusqlite::{self, params};
+use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, now};
 use ar_import::Importer;
 use ar_lifecycle::{Lifecycle, LifecycleError, RequestScope};
@@ -125,6 +125,26 @@ impl Connections {
         let result = match id {
             Some(id) => {
                 let key = api_key.trim();
+                if key.is_empty() {
+                    let old_url: Option<String> =
+                        conn.query_row("SELECT url FROM import_source WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+                    let origin = |u: &str| {
+                        reqwest::Url::parse(u).ok().map(|p| {
+                            (
+                                p.scheme().to_ascii_lowercase(),
+                                p.host_str().unwrap_or_default().to_ascii_lowercase(),
+                                p.port_or_known_default(),
+                            )
+                        })
+                    };
+                    let same_origin = old_url.as_deref().and_then(origin).is_some()
+                        && old_url.as_deref().and_then(origin) == origin(url);
+                    if !same_origin {
+                        return Err(SourceError::Invalid(
+                            "Enter the API key again when changing the app's address.".into(),
+                        ));
+                    }
+                }
                 conn.execute(
                     "UPDATE import_source SET name = ?1, url = ?2, api_key = CASE WHEN ?3 = '' THEN api_key ELSE ?3 END
                      WHERE id = ?4",
@@ -210,6 +230,9 @@ pub struct ImportReport {
     pub skipped: Vec<(String, String)>,
     /// How many were not taken in all.
     pub skipped_count: usize,
+    /// Advisory shown when the source app reports existing files on disk that were not found in AlphaReign's library folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl ImportReport {
@@ -403,6 +426,28 @@ impl Sources {
                 if !wanted.is_empty() {
                     match self.files_first(&mut report).await {
                         Ok(()) => {
+                            let source_has_files = wanted.iter().any(|(_, t)| t.has_file);
+                            let found_any_files = report.files_added > 0
+                                || report.files_known > 0
+                                || self
+                                    .db
+                                    .read()
+                                    .ok()
+                                    .and_then(|conn| {
+                                        conn.query_row(
+                                            "SELECT EXISTS(SELECT 1 FROM media_file WHERE deleted_at IS NULL)",
+                                            [],
+                                            |r| r.get::<_, bool>(0),
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or(false);
+                            if source_has_files && !found_any_files {
+                                report.warning = Some(format!(
+                                    "{} reports existing files on disk, yet none were found in AlphaReign's library folders. Point your AlphaReign library at the same media folder and run Find files so existing titles are not downloaded again.",
+                                    kind.label()
+                                ));
+                            }
                             for (title_id, from) in wanted {
                                 if self.request_from(*title_id, from, by_user)? {
                                     report.requested += 1;

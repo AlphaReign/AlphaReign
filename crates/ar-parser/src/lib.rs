@@ -128,21 +128,45 @@ const NOT_A_GROUP: &[&str] = &["DL", "RIP", "HD", "DTS", "HDR", "X264", "X265", 
 pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
     let name = EXTENSION.replace(name.trim(), "");
     let name = WEBSITE_PREFIX.replace(name.as_ref(), "");
-    let name = name.as_ref();
+    let mut leading_group: Option<String> = None;
+    let stripped = if let Some(m) = LEADING_BRACKET.find(name.as_ref()) {
+        let inside = m.as_str().trim().trim_start_matches('[').split(']').next().unwrap_or("").trim();
+        let is_year = inside.len() == 4 && inside.parse::<u32>().is_ok_and(|y| (1880..=2099).contains(&y));
+        if is_year {
+            name.as_ref().to_string()
+        } else {
+            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
+                leading_group = Some(inside.to_string());
+            }
+            name[m.end()..].to_string()
+        }
+    } else {
+        name.as_ref().to_string()
+    };
+    let name = stripped.as_str();
 
     // The title ends at the release year. Without a year it ends at the first quality word.
     let year_match = last_year(name);
-    let year = year_match.and_then(|(start, end)| name[start..end].parse::<i32>().ok());
+    let mut year = year_match.and_then(|(start, end)| name[start..end].parse::<i32>().ok());
     let first_marker =
         |text: &str, patterns: &[&Regex]| patterns.iter().filter_map(|r| r.find(text)).map(|m| m.start()).min();
     let mut title_start = 0;
     let title_end = match year_match {
-        // "(1995) Movie Name": the year comes first and the title follows it.
+        // "(1995) Movie Name": the year comes first and the title follows it — unless quality
+        // markers follow immediately ("1917.1080p.BluRay.x264-GRP"), where the number is the title.
         Some((year_start, year_end)) if clean_title(&name[..year_start]).is_empty() => {
-            title_start = year_end;
             let after = &name[year_end..];
-            year_end
-                + first_marker(after, &[&RESOLUTION, &CODEC, &STRICT_SOURCE, &LANGUAGE_MARK]).unwrap_or(after.len())
+            let marker =
+                first_marker(after, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC, &LANGUAGE_MARK]);
+            let candidate_end = year_end + marker.unwrap_or(after.len());
+            if marker.is_some() && clean_title(&name[year_end..candidate_end]).is_empty() {
+                year = None;
+                year_end
+            } else {
+                title_start = year_end;
+                year_end
+                    + first_marker(after, &[&RESOLUTION, &CODEC, &STRICT_SOURCE, &LANGUAGE_MARK]).unwrap_or(after.len())
+            }
         }
         Some((year_start, _)) => {
             // A resolution, codec, source or language before the year means the year sits among the
@@ -151,7 +175,7 @@ pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
             let before = &name[..year_start];
             first_marker(before, &[&RESOLUTION, &CODEC, &STRICT_SOURCE]).unwrap_or(year_start)
         }
-        None => first_marker(name, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC])?,
+        None => first_marker(name, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC, &COMPLETE])?,
     };
     let title = trim_title_tail(&clean_title(&name[title_start..title_end]));
     if title.is_empty() {
@@ -159,7 +183,11 @@ pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
     }
     // Everything after the title describes the release. Looking only there keeps
     // words in the title ("Cam", "TS", "Web of Lies") from being read as a source.
-    Some(details(title, year, name, &name[title_end..]))
+    let mut parsed = details(title, year, name, &name[title_end..]);
+    if parsed.release_group.is_none() {
+        parsed.release_group = leading_group;
+    }
+    Some(parsed)
 }
 
 /// Read the quality from the whole name, and the codec, group and flags from the part after the title.
@@ -237,8 +265,9 @@ pub struct ParsedEpisode {
 static SEASON_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:^|[\s._\[(-])S(\d{1,4})((?:[-._ ]?E\d{1,4})+)((?:-\d{1,4})*)(?:v\d|[a-d])?(?:$|[\s._\])-])")
 });
-// 1x02, 01x02, 2x04x05
-static CROSS: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(?:^|[\s._\[(-])(\d{1,4})((?:x\d{2,3})+)(?:$|[\s._\])-])"));
+// 1x02, 01x02, 2x04x05, 1x02-04
+static CROSS: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)(?:^|[\s._\[(-])(\d{1,4})((?:x\d{2,3})+)(?:-(\d{2,3}))?(?:$|[\s._\])-])"));
 // "Season 1 Episode 5", "Season 01 Episode 05-06"
 static SEASON_WORD_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)(?:^|[\s._\[(-])Season[\s._]?(\d{1,4})[\s._]+Episode[\s._]?(\d{1,4})(?:-(\d{1,4}))?(?:$|[\s._\])-])")
@@ -449,7 +478,13 @@ pub fn parse_episode(name: &str) -> Option<ParsedEpisode> {
         };
         (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
     } else if let Some(c) = CROSS.captures(name).filter(|c| !is_picture_size(&c[1])) {
-        let episodes: Vec<u32> = NUMBER.find_iter(c.get(2)?.as_str()).filter_map(|n| n.as_str().parse().ok()).collect();
+        let mut episodes: Vec<u32> =
+            NUMBER.find_iter(c.get(2)?.as_str()).filter_map(|n| n.as_str().parse().ok()).collect();
+        if let (Some(&first), Some(last)) = (episodes.last(), c.get(3).and_then(|m| m.as_str().parse::<u32>().ok())) {
+            episodes.extend(range(first, last).into_iter().skip(1));
+        }
+        episodes.sort_unstable();
+        episodes.dedup();
         (start_of(c.get(0)?), c.get(1)?.as_str().parse().ok()?, episodes, false)
     } else if let Some(c) = DAILY.captures(name) {
         // A day and no episode number: a talk show or the news.
@@ -539,19 +574,31 @@ pub fn normalize_title(title: &str) -> String {
 }
 
 fn fold_accents(word: &str) -> String {
-    word.chars()
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            other => other,
-        })
-        .collect()
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'æ' => out.push_str("ae"),
+            'ç' | 'ć' | 'č' => out.push('c'),
+            'ď' | 'đ' => out.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'ğ' | 'ģ' => out.push('g'),
+            'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ł' => out.push('l'),
+            'ñ' | 'ń' | 'ň' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => out.push('o'),
+            'œ' => out.push_str("oe"),
+            'ř' => out.push('r'),
+            'ś' | 'š' | 'ş' => out.push('s'),
+            'ß' => out.push_str("ss"),
+            'ť' | 'ț' => out.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -599,6 +646,12 @@ mod tests {
         assert_eq!((r.title.as_str(), r.year, r.quality), ("2001 A Space Odyssey", Some(1968), "Bluray-2160p"));
         let r = p("1917.2019.1080p.WEB-DL.H264-GRP");
         assert_eq!((r.title.as_str(), r.year), ("1917", Some(2019)));
+        let r = p("1917.1080p.BluRay.x264-GRP");
+        assert_eq!((r.title.as_str(), r.year), ("1917", None));
+        let r = p("[SubsPlease] Made Up Anime Complete Series (1080p)");
+        assert_eq!((r.title.as_str(), r.release_group.as_deref()), ("Made Up Anime", Some("SubsPlease")));
+        assert_eq!(normalize_title("Shōgun"), "shogun");
+        assert_eq!(parse_episode("Show.1x02-04.720p.WEB-DL").unwrap().episodes, [2, 3, 4]);
     }
 
     #[test]

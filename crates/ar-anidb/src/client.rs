@@ -167,7 +167,7 @@ fn crypt(key: &[u8; 16], data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
             cipher.decrypt_block(block.into());
         }
         let pad = *out.last()? as usize;
-        if pad == 0 || pad > 16 || pad > out.len() {
+        if pad == 0 || pad > 16 || pad > out.len() || !out[out.len() - pad..].iter().all(|&b| b == pad as u8) {
             return None;
         }
         out.truncate(out.len() - pad);
@@ -270,7 +270,9 @@ impl AniDb {
             let raw = &buffer[..read];
             // Errors about the session itself come unencrypted even on an encrypted session.
             let plain = match &state.key {
-                Some(key) => crypt(key, raw, false).unwrap_or_else(|| raw.to_vec()),
+                Some(key) => crypt(key, raw, false)
+                    .filter(|bytes| std::str::from_utf8(bytes).is_ok())
+                    .unwrap_or_else(|| raw.to_vec()),
                 None => raw.to_vec(),
             };
             let text = String::from_utf8_lossy(&plain).into_owned();
@@ -370,7 +372,7 @@ impl AniDb {
         let mut state = self.state.lock().await;
         self.sign_in(&mut state).await?;
         let answer = self.exchange(&mut state, command, parameters).await?;
-        if matches!(answer.code, 501 | 502 | 506) {
+        if matches!(answer.code, 501 | 502 | 506) || (state.key.is_some() && matches!(answer.code, 505 | 598)) {
             state.session = None;
             state.key = None;
             state.socket = None;

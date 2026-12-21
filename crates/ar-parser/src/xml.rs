@@ -46,17 +46,75 @@ pub fn unescape(text: &str) -> String {
 
 /// The value of attribute `name` in the text of one opening tag.
 pub fn attribute(tag: &str, name: &str) -> Option<String> {
-    let mut rest = tag;
-    while let Some(at) = rest.find(name) {
-        let before_ok = rest[..at].chars().next_back().is_none_or(|c| c.is_whitespace());
-        let after = rest[at + name.len()..].trim_start();
-        if before_ok && let Some(value) = after.strip_prefix('=') {
-            let value = value.trim_start();
-            let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-            let end = value[1..].find(quote)?;
-            return Some(unescape(&value[1..1 + end]));
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        rest = &rest[at + name.len()..];
+        if i >= bytes.len() || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if attr_name == name {
+                return Some(unescape(&tag[val_start..i]));
+            }
+            i += 1;
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if attr_name == name {
+                return Some(unescape(&tag[val_start..i]));
+            }
+        }
+    }
+    None
+}
+
+fn find_tag_close(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
     }
     None
 }
@@ -74,7 +132,7 @@ pub fn opening_tags<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = (&'
             if !xml[after_name..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
                 continue;
             }
-            let end = after_name + xml[after_name..].find('>')?;
+            let end = after_name + find_tag_close(&xml[after_name..])?;
             from = end + 1;
             return Some((&xml[after_name..end], end + 1));
         }

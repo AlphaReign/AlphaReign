@@ -20,13 +20,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 fn importer(state: &AppState) -> ar_import::Importer {
-    // Videos are checked with the ffprobe streaming uses: the one its setting names.
-    let streaming = state.streaming.clone();
+    // Videos are checked and read with the ffmpeg/ffprobe streaming uses: the one its setting names.
+    let s1 = state.streaming.clone();
+    let s2 = state.streaming.clone();
     ar_import::Importer::new(state.db.clone(), state.jobs.clone(), state.catalog.clone(), state.lifecycle.clone())
-        .with_video_check(std::sync::Arc::new(move |path: std::path::PathBuf| {
-            let ffprobe = streaming.ffprobe();
-            Box::pin(async move { ar_import::facts::check_with(&ffprobe, &path).await })
-        }))
+        .with_tools(move || s1.ffmpeg(), move || s2.ffprobe())
 }
 
 fn import_error(error: ar_import::ImportError) -> ApiError {

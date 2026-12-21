@@ -113,8 +113,8 @@ impl Importer {
             let prefix = format!("{folder}/");
             Ok(self.db.read()?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
-                  WHERE f.library_id = ?1 AND f.deleted_at IS NULL AND substr(f.path, 1, ?2) = ?3 AND i.title_id != ?4)",
-                params![library.id, prefix.len() as i64, prefix, title_id],
+                  WHERE f.library_id = ?1 AND f.deleted_at IS NULL AND substr(f.path, 1, length(?2)) = ?2 AND i.title_id != ?3)",
+                params![library.id, prefix, title_id],
                 |r| r.get(0),
             )?)
         };
@@ -252,10 +252,10 @@ impl Importer {
         self.db
             .write()
             .execute(
-                "UPDATE media_file SET path = ?1 || substr(path, ?2)
-                  WHERE library_id = ?3 AND deleted_at IS NULL AND substr(path, 1, ?4) = ?5
-                    AND item_id IN (SELECT id FROM item WHERE title_id = ?6)",
-                params![format!("{to}/"), prefix.len() as i64 + 1, library_id, prefix.len() as i64, prefix, title_id],
+                "UPDATE media_file SET path = ?1 || substr(path, length(?3) + 1)
+                  WHERE library_id = ?2 AND deleted_at IS NULL AND substr(path, 1, length(?3)) = ?3
+                    AND item_id IN (SELECT id FROM item WHERE title_id = ?4)",
+                params![format!("{to}/"), library_id, prefix, title_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -319,4 +319,68 @@ fn remove_empty_folders(folder: &Path) {
         }
     }
     let _ = std::fs::remove_dir(folder);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ar_catalog::Catalog;
+    use ar_db::{Db, Settings};
+    use ar_jobs::Jobs;
+    use ar_lifecycle::Lifecycle;
+
+    #[test]
+    fn renaming_a_non_ascii_title_folder_preserves_subpaths() {
+        let dir = std::env::temp_dir().join(format!("ar-rename-utf8-{}-{}", std::process::id(), ar_db::now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open_temp().unwrap();
+        let settings = Settings::load(db.clone()).unwrap();
+        let jobs = Jobs::new(db.clone(), 1);
+        let catalog = Catalog::new(db.clone(), settings.clone(), &dir);
+        let lifecycle = Lifecycle::new(db.clone(), settings, jobs.clone(), catalog.clone());
+        let importer = Importer::new(db.clone(), jobs, catalog.clone(), lifecycle);
+        let profile_id = catalog.quality_profiles().unwrap()[0].id;
+        let lib = catalog.create_library("Series", "series", "keep", profile_id).unwrap();
+        let root = catalog.library_path(&lib);
+        let old_dir = root.join("Shōgun").join("Season 01");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_video = old_dir.join("Shōgun - S01E01 - Anjin WEB-1080p.mkv");
+        std::fs::write(&old_video, b"video").unwrap();
+
+        let (title_id, item_id) = {
+            let conn = db.write();
+            conn.execute(
+                "INSERT INTO title (kind, name, sort_name, year, library_id, added_at)
+                 VALUES ('series', 'Shōgun', 'shogun', 2024, ?1, 1)",
+                [lib.id],
+            )
+            .unwrap();
+            let tid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, name, state, state_changed_at)
+                 VALUES (?1, 'episode', 1, 1, 'Anjin', 'on_disk', 1)",
+                [tid],
+            )
+            .unwrap();
+            let iid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, added_at)
+                 VALUES (?1, ?2, 'Shōgun/Season 01/Shōgun - S01E01 - Anjin WEB-1080p.mkv', 5, 'WEB-1080p', 1)",
+                params![iid, lib.id],
+            )
+            .unwrap();
+            (tid, iid)
+        };
+
+        let report = importer.rename_apply(title_id).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        let stored: String = db
+            .read()
+            .unwrap()
+            .query_row("SELECT path FROM media_file WHERE item_id = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "Shōgun (2024)/Season 01/Shōgun (2024) - S01E01 - Anjin WEB-1080p.mkv");
+        assert!(root.join(&stored).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

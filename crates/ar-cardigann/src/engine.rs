@@ -1,8 +1,10 @@
 //! Runs an indexer definition: makes the search request the definition describes, reads the
 //! rows of the answer, and gives each row as a release.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use scraper::Html;
 use serde_yaml::Value as Yaml;
@@ -326,11 +328,72 @@ fn inputs(map: Option<&Yaml>, variables: &Variables, into: &mut Vec<(String, Str
     }
 }
 
-fn http(definition: &Definition, config: &BTreeMap<String, String>) -> Result<reqwest::Client, CardigannError> {
+#[derive(Clone)]
+struct Clearance {
+    cookies: String,
+    user_agent: Option<String>,
+    at: Instant,
+}
+
+const SESSION_TTL: Duration = Duration::from_secs(20 * 60);
+const CLEARANCE_TTL: Duration = Duration::from_secs(25 * 60);
+
+/// Cached signed-in clients per `(definition.id, base, config)` so multi-query episode searches do
+/// not hit private trackers with repeated login POSTs.
+static SESSIONS: LazyLock<Mutex<HashMap<u64, (Instant, reqwest::Client)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Cached FlareSolverr cookies and User-Agent per host so subsequent GETs/POSTs/downloads carry clearance.
+static CLEARANCES: LazyLock<Mutex<HashMap<String, Clearance>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn host_key(address: &str) -> String {
+    reqwest::Url::parse(address).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())).unwrap_or_default()
+}
+
+fn session_key(definition: &Definition, base: &str, config: &BTreeMap<String, String>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    definition.id.hash(&mut hasher);
+    definition.login.hash(&mut hasher);
+    base.hash(&mut hasher);
+    config.hash(&mut hasher);
+    host_clearance(base).map(|c| c.cookies).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn host_clearance(address: &str) -> Option<Clearance> {
+    let host = host_key(address);
+    if host.is_empty() {
+        return None;
+    }
+    let mut map = CLEARANCES.lock().unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, c| c.at.elapsed() < CLEARANCE_TTL);
+    map.get(&host).cloned()
+}
+
+fn invalidate_session(key: u64) {
+    SESSIONS.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+}
+
+fn http(
+    definition: &Definition,
+    config: &BTreeMap<String, String>,
+    base: &str,
+) -> Result<reqwest::Client, CardigannError> {
+    let clearance = host_clearance(base);
     let mut headers = reqwest::header::HeaderMap::new();
+    let mut cookie_parts: Vec<String> = Vec::new();
     if definition.login == "cookie"
         && let Some(cookie) = config.get("cookie").filter(|c| !c.trim().is_empty())
-        && let Ok(value) = reqwest::header::HeaderValue::from_str(cookie.trim())
+    {
+        cookie_parts.push(cookie.trim().to_string());
+    }
+    if let Some(c) = &clearance
+        && !c.cookies.is_empty()
+    {
+        cookie_parts.push(c.cookies.clone());
+    }
+    if !cookie_parts.is_empty()
+        && let Ok(value) = reqwest::header::HeaderValue::from_str(&cookie_parts.join("; "))
     {
         headers.insert(reqwest::header::COOKIE, value);
     }
@@ -338,6 +401,7 @@ fn http(definition: &Definition, config: &BTreeMap<String, String>) -> Result<re
         .get("useragent")
         .filter(|a| !a.trim().is_empty())
         .cloned()
+        .or_else(|| clearance.and_then(|c| c.user_agent))
         .unwrap_or_else(|| "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0".to_string());
     reqwest::Client::builder()
         .user_agent(agent)
@@ -346,6 +410,35 @@ fn http(definition: &Definition, config: &BTreeMap<String, String>) -> Result<re
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| CardigannError::Unreachable(e.to_string()))
+}
+
+async fn signed_in_client(
+    definition: &Definition,
+    config: &BTreeMap<String, String>,
+    base: &str,
+    variables: &Variables,
+) -> Result<(u64, reqwest::Client, bool), CardigannError> {
+    let key = session_key(definition, base, config);
+    if matches!(definition.login.as_str(), "form" | "post") {
+        let cached = {
+            let mut map = SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, (at, _)| at.elapsed() < SESSION_TTL);
+            map.get(&key).map(|(_, client)| client.clone())
+        };
+        if let Some(client) = cached {
+            return Ok((key, client, true));
+        }
+    }
+    let client = http(definition, config, base)?;
+    sign_in(definition, &client, base, variables).await?;
+    if matches!(definition.login.as_str(), "form" | "post") {
+        let mut map = SESSIONS.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= 128 {
+            map.retain(|_, (at, _)| at.elapsed() < SESSION_TTL);
+        }
+        map.insert(key, (Instant::now(), client.clone()));
+    }
+    Ok((key, client, false))
 }
 
 /// The address of a FlareSolverr, a program that passes the browser check some sites put in
@@ -368,7 +461,7 @@ fn is_browser_check(status: reqwest::StatusCode, body: &str) -> bool {
             .any(|mark| body.contains(mark))
 }
 
-/// Fetch a page through FlareSolverr and give the page's text.
+/// Fetch a page through FlareSolverr, cache its clearance cookies/User-Agent for the host, and give the page's text.
 async fn solve(solver: &str, address: &str) -> Result<String, CardigannError> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
@@ -393,6 +486,25 @@ async fn solve(solver: &str, address: &str) -> Result<String, CardigannError> {
             "FlareSolverr could not pass the browser check: {}",
             answer["message"].as_str().unwrap_or("no reason given")
         )));
+    }
+    let host = host_key(address);
+    if !host.is_empty() {
+        let cookies = answer["solution"]["cookies"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        let user_agent = answer["solution"]["userAgent"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
+        if !cookies.is_empty() || user_agent.is_some() {
+            CLEARANCES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(host, Clearance { cookies, user_agent, at: Instant::now() });
+        }
     }
     let body = answer["solution"]["response"].as_str().unwrap_or_default();
     // A browser shows JSON and plain text inside a <pre>; the site's own text is what is wanted.
@@ -789,9 +901,16 @@ pub async fn resolve_download(
         .unwrap_or_default();
     let base = base.trim_end_matches('/').to_string();
     let variables = variables(definition, config, &base, &Query::default());
-    let client = http(definition, config)?;
-    sign_in(definition, &client, &base, &variables).await?;
-    let page = send(client.get(address)).await?;
+    let (sess_key, client, was_cached) = signed_in_client(definition, config, &base, &variables).await?;
+    let page = match send(client.get(address)).await {
+        Ok(page) => page,
+        Err(CardigannError::Refused(_)) if was_cached => {
+            invalidate_session(sess_key);
+            let (_, fresh, _) = signed_in_client(definition, config, &base, &variables).await?;
+            send(fresh.get(address)).await?
+        }
+        Err(err) => return Err(err),
+    };
     let document = Html::parse_document(&page);
     let root = document.root_element();
     let read = |step: &Yaml, default_attribute: Option<&str>| -> Option<String> {
@@ -840,22 +959,42 @@ pub async fn fetch_torrent(
         .unwrap_or_default();
     let base = base.trim_end_matches('/').to_string();
     let variables = variables(definition, config, &base, &Query::default());
-    let client = http(definition, config)?;
-    sign_in(definition, &client, &base, &variables).await?;
-    let response =
-        client.get(address).send().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(CardigannError::Refused(format!("it answered {status} for the torrent file")));
+    for attempt in 0..2 {
+        let (sess_key, client, was_cached) = signed_in_client(definition, config, &base, &variables).await?;
+        let response =
+            client.get(address).send().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?;
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?;
+        if (status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+            && is_browser_check(status, &String::from_utf8_lossy(&bytes))
+        {
+            let solver = SOLVER.read().map(|s| s.clone()).unwrap_or_default();
+            if !solver.is_empty() && attempt == 0 {
+                invalidate_session(sess_key);
+                let _ = solve(&solver, if base.is_empty() { address } else { &base }).await?;
+                continue;
+            }
+        }
+        if !status.is_success() {
+            if was_cached && attempt == 0 {
+                invalidate_session(sess_key);
+                continue;
+            }
+            return Err(CardigannError::Refused(format!("it answered {status} for the torrent file")));
+        }
+        // A torrent file is a bencoded dictionary. Anything else is a sign-in page or an error page.
+        if bytes.first() != Some(&b'd') || bytes.len() > 20 * 1024 * 1024 {
+            if was_cached && attempt == 0 {
+                invalidate_session(sess_key);
+                continue;
+            }
+            return Err(CardigannError::Refused(
+                "it gave a page and not a torrent file; the sign-in may have run out".into(),
+            ));
+        }
+        return Ok(bytes.to_vec());
     }
-    let bytes = response.bytes().await.map_err(|e| CardigannError::Unreachable(e.without_url().to_string()))?;
-    // A torrent file is a bencoded dictionary. Anything else is a sign-in page or an error page.
-    if bytes.first() != Some(&b'd') || bytes.len() > 20 * 1024 * 1024 {
-        return Err(CardigannError::Refused(
-            "it gave a page and not a torrent file; the sign-in may have run out".into(),
-        ));
-    }
-    Ok(bytes.to_vec())
+    Err(CardigannError::Refused("it gave a page and not a torrent file; the sign-in may have run out".into()))
 }
 
 /// Search a site as its definition describes. `config` holds what the admin filled in.
@@ -875,8 +1014,7 @@ pub async fn search(
         .ok_or_else(|| CardigannError::BadDefinition("it names no address of the site".into()))?;
     let base = base.trim_end_matches('/').to_string();
     let variables = variables(definition, config, &base, query);
-    let client = http(definition, config)?;
-    sign_in(definition, &client, &base, &variables).await?;
+    let (mut sess_key, mut client, mut was_cached) = signed_in_client(definition, config, &base, &variables).await?;
 
     let search = &definition.raw["search"];
     let paths: Vec<Yaml> = match search.get("paths") {
@@ -895,41 +1033,73 @@ pub async fn search(
         inputs(search.get("inputs"), &variables, &mut fields, &mut raw);
         inputs(path.get("inputs"), &variables, &mut fields, &mut raw);
         let post = text(path.get("method")).eq_ignore_ascii_case("post");
-        let mut request = if post {
-            client.post(&address).form(&fields)
-        } else {
-            let mut full = address.clone();
-            let mut parts: Vec<String> =
-                fields.iter().map(|(k, v)| format!("{}={}", filters::url_encode(k), filters::url_encode(v))).collect();
-            parts.extend(raw.iter().cloned());
-            if !parts.is_empty() {
-                full.push(if full.contains('?') { '&' } else { '?' });
-                full.push_str(&parts.join("&"));
+        let build_request = |client: &reqwest::Client| {
+            let mut request = if post {
+                client.post(&address).form(&fields)
+            } else {
+                let mut full = address.clone();
+                let mut parts: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", filters::url_encode(k), filters::url_encode(v)))
+                    .collect();
+                parts.extend(raw.iter().cloned());
+                if !parts.is_empty() {
+                    full.push(if full.contains('?') { '&' } else { '?' });
+                    full.push_str(&parts.join("&"));
+                }
+                client.get(full)
+            };
+            if let Some(Yaml::Mapping(headers)) = search.get("headers") {
+                for (name, value) in headers {
+                    let value = match value {
+                        Yaml::Sequence(list) => list.first().map(|v| text(Some(v))).unwrap_or_default(),
+                        other => text(Some(other)),
+                    };
+                    request = request.header(text(Some(name)), render(&value, &variables));
+                }
             }
-            client.get(full)
+            request
         };
-        if let Some(Yaml::Mapping(headers)) = search.get("headers") {
-            for (name, value) in headers {
-                let value = match value {
-                    Yaml::Sequence(list) => list.first().map(|v| text(Some(v))).unwrap_or_default(),
-                    other => text(Some(other)),
-                };
-                request = request.header(text(Some(name)), render(&value, &variables));
-            }
-        }
-        let body = match send(request).await {
+        let mut body = match send(build_request(&client)).await {
             Ok(body) => body,
+            Err(CardigannError::Refused(_)) if was_cached => {
+                invalidate_session(sess_key);
+                (sess_key, client, was_cached) = signed_in_client(definition, config, &base, &variables).await?;
+                match send(build_request(&client)).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
             Err(error) => {
                 last_error = Some(error);
                 continue;
             }
         };
         let kind = text(path.get("response").and_then(|r| r.get("type")));
-        let rows = if kind == "json" {
+        let mut rows = if kind == "json" {
             json_rows(definition, &variables, &body, &base)
         } else {
             html_rows(definition, &variables, &body, &base, kind == "xml")
         };
+        if rows.is_empty() && was_cached && body.to_ascii_lowercase().contains("type=\"password\"") {
+            invalidate_session(sess_key);
+            if let Ok((fresh_key, fresh_client, _)) = signed_in_client(definition, config, &base, &variables).await {
+                sess_key = fresh_key;
+                client = fresh_client;
+                was_cached = false;
+                if let Ok(retried) = send(build_request(&client)).await {
+                    body = retried;
+                    rows = if kind == "json" {
+                        json_rows(definition, &variables, &body, &base)
+                    } else {
+                        html_rows(definition, &variables, &body, &base, kind == "xml")
+                    };
+                }
+            }
+        }
         for release in rows {
             if !found.iter().any(|known| known.guid == release.guid) {
                 found.push(release);

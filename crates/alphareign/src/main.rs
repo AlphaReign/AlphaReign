@@ -964,9 +964,13 @@ impl JobHandler for ImportDownload {
                     // The library has its link or copy; the download folder goes on seeding.
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
                 }
-                self.jobs
-                    .enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": imported.item_id}), 0)
-                    .map_err(|e| e.to_string())?;
+                let subtitle_items =
+                    if imported.item_ids.is_empty() { vec![imported.item_id] } else { imported.item_ids.clone() };
+                for sub_item_id in subtitle_items {
+                    self.jobs
+                        .enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": sub_item_id}), 0)
+                        .map_err(|e| e.to_string())?;
+                }
                 // A library that converts its videos does so once the file is in place.
                 self.jobs.enqueue(ar_import::convert::JOB_CONVERT, json!({}), 0).map_err(|e| e.to_string())?;
                 serde_json::to_value(imported).map_err(|e| e.to_string())
@@ -1721,15 +1725,16 @@ async fn run(
         );
     }
     jobs.schedule_with_delay(ar_subtitles::JOB_SUBTITLE_RETRY, 6 * 3600, 90)?;
+    let make_importer = || {
+        let s1 = state.streaming.clone();
+        let s2 = state.streaming.clone();
+        ar_import::Importer::new(state.db.clone(), jobs.clone(), state.catalog.clone(), state.lifecycle.clone())
+            .with_tools(move || s1.ffmpeg(), move || s2.ffprobe())
+    };
     jobs.register(
         ar_import::JOB_LIBRARY_SCAN,
         LibraryScan {
-            importer: ar_import::Importer::new(
-                state.db.clone(),
-                jobs.clone(),
-                state.catalog.clone(),
-                state.lifecycle.clone(),
-            ),
+            importer: make_importer(),
             db: state.db.clone(),
             catalog: state.catalog.clone(),
             anidb: state.anidb.clone(),
@@ -1746,26 +1751,10 @@ async fn run(
             indexers: state.indexers.clone(),
         },
     );
-    jobs.register(
-        ar_import::convert::JOB_CONVERT,
-        ConvertFiles(ar_import::Importer::new(
-            state.db.clone(),
-            jobs.clone(),
-            state.catalog.clone(),
-            state.lifecycle.clone(),
-        )),
-    );
+    jobs.register(ar_import::convert::JOB_CONVERT, ConvertFiles(make_importer()));
     // Also on a schedule: for the other files of a season pack, and after a failure.
     jobs.schedule(ar_import::convert::JOB_CONVERT, 1800)?;
-    jobs.register(
-        ar_import::JOB_FILL_QUALITIES,
-        FillQualities(ar_import::Importer::new(
-            state.db.clone(),
-            jobs.clone(),
-            state.catalog.clone(),
-            state.lifecycle.clone(),
-        )),
-    );
+    jobs.register(ar_import::JOB_FILL_QUALITIES, FillQualities(make_importer()));
     // Every hour, before the search for upgrades needs them: 100 files a run.
     jobs.schedule(ar_import::JOB_FILL_QUALITIES, 3600)?;
     jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone()));
@@ -1782,14 +1771,10 @@ async fn run(
     jobs.register(ar_mediaservers::JOB_WATCH_SYNC, WatchSync(state.media_servers.clone()));
     jobs.schedule(ar_mediaservers::JOB_WATCH_SYNC, 60)?;
     jobs.register(ar_lifecycle::JOB_LIBRARY_CHANGED, LibraryChanged(state.media_servers.clone()));
-    let sources = ar_sources::Sources::new(
-        state.db.clone(),
-        state.catalog.clone(),
-        state.lifecycle.clone(),
-        ar_import::Importer::new(state.db.clone(), jobs.clone(), state.catalog.clone(), state.lifecycle.clone()),
-    )
-    .with_cache_dir(config.data_dir.join("cache"))
-    .with_anidb(state.anidb.clone());
+    let sources =
+        ar_sources::Sources::new(state.db.clone(), state.catalog.clone(), state.lifecycle.clone(), make_importer())
+            .with_cache_dir(config.data_dir.join("cache"))
+            .with_anidb(state.anidb.clone());
     jobs.register(
         ar_sources::JOB_ADD_ANIME,
         AddAnime {
@@ -1804,20 +1789,7 @@ async fn run(
         JOB_IMPORT,
         ImportDownload {
             jobs: jobs.clone(),
-            importer: ar_import::Importer::new(
-                state.db.clone(),
-                jobs.clone(),
-                state.catalog.clone(),
-                state.lifecycle.clone(),
-            )
-            // Videos are checked with the ffprobe streaming uses: the one its setting names.
-            .with_video_check({
-                let streaming = state.streaming.clone();
-                std::sync::Arc::new(move |path: std::path::PathBuf| {
-                    let ffprobe = streaming.ffprobe();
-                    Box::pin(async move { ar_import::facts::check_with(&ffprobe, &path).await })
-                })
-            }),
+            importer: make_importer(),
             usenet: state.usenet.clone(),
             torrents: state.torrents.clone(),
             indexers: state.indexers.clone(),
@@ -1836,6 +1808,12 @@ async fn run(
         async move { jobs.run(shutdown).await }
     });
     state.streaming.clear_cache();
+    if state.torrents.has_seeding() {
+        let torrents = state.torrents.clone();
+        tokio::spawn(async move {
+            let _ = torrents.finish_seeding().await;
+        });
+    }
     tokio::spawn({
         let streaming = state.streaming.clone();
         let on = state.settings.get_bool("streaming.enabled");

@@ -382,7 +382,7 @@ impl MediaServers {
         }
     }
 
-    /// Change a server. An empty token keeps the saved one.
+    /// Change a server. An empty token keeps the saved one only when the server origin has not changed.
     pub fn update(
         &self,
         id: i64,
@@ -393,12 +393,29 @@ impl MediaServers {
     ) -> MediaServerResult<MediaServer> {
         let current = self.get(id)?;
         Self::check(&current.kind, name, url)?;
+        let same_origin = {
+            let origin = |u: &str| {
+                reqwest::Url::parse(u).ok().map(|p| {
+                    (
+                        p.scheme().to_ascii_lowercase(),
+                        p.host_str().unwrap_or_default().to_ascii_lowercase(),
+                        p.port_or_known_default(),
+                    )
+                })
+            };
+            origin(&current.url).is_some() && origin(&current.url) == origin(url.trim())
+        };
         let token = match token.map(str::trim).filter(|t| !t.is_empty()) {
             Some(given) => {
                 Self::check_token(given)?;
                 given
             }
-            None => &current.token,
+            None if same_origin => &current.token,
+            None => {
+                return Err(MediaServerError::Invalid(
+                    "Enter the token again when changing the server's address.".into(),
+                ));
+            }
         };
         self.db.write().execute(
             "UPDATE media_server SET name = ?1, url = ?2, token = ?3, enabled = ?4, last_error = NULL WHERE id = ?5",

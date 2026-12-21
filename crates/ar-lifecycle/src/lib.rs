@@ -2222,8 +2222,16 @@ impl Lifecycle {
                     .execute("UPDATE media_file SET deleted_at = ?1 WHERE id = ?2", params![now(), file_id])?;
                 continue;
             }
+            let mut freed = size.max(0) as u64;
             match resolve_inside(&root, &relative) {
                 Some(path) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if std::fs::metadata(&path).is_ok_and(|m| m.nlink() > 1) {
+                            freed = 0;
+                        }
+                    }
                     // The subtitle files of the video go with it.
                     for subtitle in ar_catalog::subtitle_siblings(&path) {
                         let _ = std::fs::remove_file(subtitle);
@@ -2241,7 +2249,7 @@ impl Lifecycle {
                             return Ok((count, bytes, false, library_id));
                         }
                     }
-                    remove_album_leftovers(&path);
+                    remove_album_leftovers(&path, &root);
                     remove_empty_parents(&path, &root);
                 }
                 None => {
@@ -2250,7 +2258,7 @@ impl Lifecycle {
             }
             self.db.write().execute("UPDATE media_file SET deleted_at = ?1 WHERE id = ?2", params![now(), file_id])?;
             count += 1;
-            bytes += size.max(0) as u64;
+            bytes += freed;
         }
         Ok((count, bytes, true, library_id))
     }
@@ -2423,19 +2431,36 @@ fn resolve_inside(root: &Path, relative: &str) -> Option<PathBuf> {
 /// After the last sound file of an album folder is gone, remove what came with the album:
 /// the cover, booklet pictures, cue sheets and logs. A folder that still holds a sound file,
 /// a video or anything else is left as it is.
-fn remove_album_leftovers(file: &Path) {
+fn remove_album_leftovers(file: &Path, root: &Path) {
     const SOUND: &[&str] = &["flac", "mp3", "m4a", "ogg", "opus", "wav", "ape", "wv", "alac", "aac", "wma"];
     const LEFTOVER: &[&str] = &["jpg", "jpeg", "png", "cue", "log", "m3u", "m3u8", "nfo", "sfv", "txt"];
     let ending = |path: &Path| path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !SOUND.contains(&ending(file).as_str()) {
         return;
     }
+    let clean_dir = |folder: &Path| -> bool {
+        let Ok(entries) = std::fs::read_dir(folder) else { return false };
+        let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        if entries.iter().all(|path| path.is_file() && LEFTOVER.contains(&ending(path).as_str())) {
+            for path in entries {
+                let _ = std::fs::remove_file(path);
+            }
+            true
+        } else {
+            false
+        }
+    };
     let Some(folder) = file.parent() else { return };
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
-    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    if entries.iter().all(|path| path.is_file() && LEFTOVER.contains(&ending(path).as_str())) {
-        for path in entries {
-            let _ = std::fs::remove_file(path);
+    if clean_dir(folder) {
+        let _ = std::fs::remove_dir(folder);
+        // For multi-disc albums (`Artist/Album/Disc 1/track.flac`), once the last disc folder is
+        // gone, also clean cover/cue/log leftovers in the parent album folder (never in `Artist` or `root`).
+        if let Some(album_dir) = folder.parent()
+            && album_dir.starts_with(root)
+            && album_dir != root
+            && album_dir.parent() != Some(root)
+        {
+            clean_dir(album_dir);
         }
     }
 }

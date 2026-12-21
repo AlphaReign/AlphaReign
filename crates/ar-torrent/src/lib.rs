@@ -91,6 +91,9 @@ pub struct Torrents {
     /// The bytes each running torrent has, kept here every second for the page; the database
     /// gets them every `PROGRESS_WRITE_SECS` and when the torrent is done.
     live: Arc<Mutex<HashMap<i64, u64>>>,
+    /// Last `stats().uploaded_bytes` observed per download ID in the current `librqbit` session,
+    /// so uploaded bytes accumulate across process restarts instead of resetting to 0.
+    session_uploaded: Arc<Mutex<HashMap<i64, u64>>>,
     events: broadcast::Sender<Value>,
     files_known: Option<FilesKnown>,
     files_check: Option<FilesCheck>,
@@ -143,6 +146,7 @@ impl Torrents {
             cancels: Arc::default(),
             speeds: Arc::default(),
             live: Arc::default(),
+            session_uploaded: Arc::default(),
             files_known: None,
             files_check: None,
             events,
@@ -215,6 +219,22 @@ impl Torrents {
         &self.state_dir
     }
 
+    /// True when at least one finished torrent is marked as seeding in the database.
+    pub fn has_seeding(&self) -> bool {
+        self.db
+            .read()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM download WHERE protocol = 'torrent' AND seeding = 1)",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(false)
+    }
+
     /// Start the torrent downloader if it does not run yet. A start that failed is not tried
     /// again for a minute; the cause is kept for [`Self::start_problem`].
     pub async fn start(&self) -> Result<(), TorrentError> {
@@ -259,10 +279,10 @@ impl Torrents {
                     let bytes = self.settings.get_int(key).clamp(0, 4_000_000) as u32 * 1024;
                     std::num::NonZeroU32::new(bytes)
                 };
-                let options = SessionOptions {
+                let make_options = |listen_addr: std::net::SocketAddr| SessionOptions {
                     // Without a port to be reached on, a torrent can take but hardly give back.
                     listen: Some(ListenerOptions {
-                        listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, port).into(),
+                        listen_addr,
                         announce_port: Some(announce),
                         enable_upnp_port_forwarding: self.settings.get_bool("torrents.upnp"),
                         ..Default::default()
@@ -287,7 +307,17 @@ impl Torrents {
                     ..Default::default()
                 };
                 tracing::info!(folder = %root.display(), "starting the torrent downloader");
-                Session::new_with_opts(root, options).await.map_err(|e| TorrentError::Engine(format!("{e:#}")))
+                match Session::new_with_opts(root.clone(), make_options((std::net::Ipv6Addr::UNSPECIFIED, port).into()))
+                    .await
+                {
+                    Ok(session) => Ok(session),
+                    Err(v6_err) => {
+                        tracing::info!(error = %v6_err, "IPv6 torrent listener unavailable; falling back to IPv4");
+                        Session::new_with_opts(root, make_options((std::net::Ipv4Addr::UNSPECIFIED, port).into()))
+                            .await
+                            .map_err(|e| TorrentError::Engine(format!("{e:#}")))
+                    }
+                }
             })
             .await?;
         Ok(session.clone())
@@ -631,16 +661,16 @@ impl Torrents {
         let ratio_percent = self.settings.get_int("torrents.seed_ratio_percent").max(0) as u64;
         let seed_seconds = self.settings.get_int("torrents.seed_hours").max(0) * 3600;
         // An indexer can have its own rule: a private site often asks for more than the others.
-        type Row = (i64, Option<String>, i64, i64, Option<i64>, Option<i64>);
+        type Row = (i64, Option<String>, i64, i64, i64, Option<i64>, Option<i64>);
         let seeding: Vec<Row> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT d.id, d.info_hash, d.total_bytes, coalesce(d.finished_at, d.started_at, d.created_at),
+                "SELECT d.id, d.info_hash, d.total_bytes, d.uploaded_bytes, coalesce(d.finished_at, d.started_at, d.created_at),
                         i.seed_ratio_percent, i.seed_hours
                  FROM download d LEFT JOIN release r ON r.id = d.release_id LEFT JOIN indexer i ON i.id = r.indexer_id
                  WHERE d.protocol = 'torrent' AND d.seeding = 1",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
         if seeding.is_empty() {
@@ -649,20 +679,29 @@ impl Torrents {
         // Torrents from before a restart are loaded when the downloader starts.
         let session = self.session().await?;
         let mut stopped = 0;
-        for (id, hash, total, since, own_ratio, own_hours) in seeding {
+        for (id, hash, total, stored_uploaded, since, own_ratio, own_hours) in seeding {
             let ratio_percent = own_ratio.map_or(ratio_percent, |percent| percent.max(0) as u64);
             let seed_seconds = own_hours.map_or(seed_seconds, |hours| hours.max(0) * 3600);
             let handle = hash.as_deref().and_then(|h| TorrentIdOrHash::parse(h).ok()).and_then(|key| session.get(key));
-            let uploaded = handle.as_ref().map(|h| h.stats().uploaded_bytes).unwrap_or(0);
-            self.db.write().execute(
-                "UPDATE download SET uploaded_bytes = max(uploaded_bytes, ?1) WHERE id = ?2",
-                params![uploaded.min(i64::MAX as u64) as i64, id],
-            )?;
+            let live_uploaded = handle.as_ref().map(|h| h.stats().uploaded_bytes).unwrap_or(0);
+            let delta = {
+                let mut seen = self.session_uploaded.lock().unwrap_or_else(|p| p.into_inner());
+                let prev = seen.insert(id, live_uploaded).unwrap_or(0);
+                live_uploaded.saturating_sub(prev)
+            };
+            let uploaded = (stored_uploaded.max(0) as u64).saturating_add(delta).max(live_uploaded);
+            if uploaded != stored_uploaded.max(0) as u64 {
+                self.db.write().execute(
+                    "UPDATE download SET uploaded_bytes = ?1 WHERE id = ?2",
+                    params![uploaded.min(i64::MAX as u64) as i64, id],
+                )?;
+            }
             let given_back = total > 0 && uploaded.saturating_mul(100) >= (total as u64).saturating_mul(ratio_percent);
             let long_enough = now() - since >= seed_seconds;
             // A torrent the downloader no longer knows cannot seed: its folder is only taking space.
             if handle.is_none() || given_back || long_enough {
                 self.remove(id).await;
+                self.session_uploaded.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 self.db.write().execute("UPDATE download SET seeding = 0 WHERE id = ?1", [id])?;
                 tracing::info!(download = id, uploaded, given_back, long_enough, "stopped seeding");
                 stopped += 1;

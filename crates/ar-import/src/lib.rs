@@ -63,6 +63,8 @@ pub type ImportResult<T> = Result<T, ImportError>;
 #[serde(rename_all = "camelCase")]
 pub struct Imported {
     pub item_id: i64,
+    /// Every item placed on disk by this import (all episodes of a season pack, or the single item).
+    pub item_ids: Vec<i64>,
     pub title_id: i64,
     pub library_id: i64,
     /// Path of the file, relative to the library folder.
@@ -77,6 +79,8 @@ pub struct Importer {
     jobs: Jobs,
     catalog: Catalog,
     lifecycle: Lifecycle,
+    /// Path lookup for `ffmpeg` used during library video conversion.
+    ffmpeg: std::sync::Arc<dyn Fn() -> PathBuf + Send + Sync>,
     /// Reads what a video file is. ffprobe for now; see [`facts`] for the shared reader that replaces it.
     read_facts: facts::ReadFacts,
     /// Checks that a video can be read before it goes into a library.
@@ -132,7 +136,36 @@ pub const JOB_FILL_QUALITIES: &str = "fill_qualities";
 
 impl Importer {
     pub fn new(db: Db, jobs: Jobs, catalog: Catalog, lifecycle: Lifecycle) -> Self {
-        Self { db, jobs, catalog, lifecycle, read_facts: facts::ffprobe_reader(), check_video: facts::ffprobe_check() }
+        Self {
+            db,
+            jobs,
+            catalog,
+            lifecycle,
+            ffmpeg: std::sync::Arc::new(|| PathBuf::from("ffmpeg")),
+            read_facts: facts::ffprobe_reader(),
+            check_video: facts::ffprobe_check(),
+        }
+    }
+
+    /// Configure dynamic `ffmpeg` and `ffprobe` resolvers (e.g. backed by `streaming.ffmpeg_path`).
+    pub fn with_tools<F1, F2>(mut self, ffmpeg: F1, ffprobe: F2) -> Self
+    where
+        F1: Fn() -> PathBuf + Send + Sync + 'static,
+        F2: Fn() -> PathBuf + Send + Sync + 'static,
+    {
+        let ffprobe = std::sync::Arc::new(ffprobe);
+        let p1 = ffprobe.clone();
+        let p2 = ffprobe;
+        self.ffmpeg = std::sync::Arc::new(ffmpeg);
+        self.read_facts = std::sync::Arc::new(move |path: PathBuf| {
+            let bin = p1();
+            Box::pin(async move { facts::read_with(&bin, &path).await })
+        });
+        self.check_video = std::sync::Arc::new(move |path: PathBuf| {
+            let bin = p2();
+            Box::pin(async move { facts::check_with(&bin, &path).await })
+        });
+        self
     }
 
     /// Read file facts with this reader instead of ffprobe: the shared file-facts reader once it
@@ -270,13 +303,22 @@ impl Importer {
             (Some(_), parsed) => parsed.as_ref().map(|e| e.release.clone()),
             (None, _) => ar_parser::parse_movie(&release_name),
         };
+        let anime_posted =
+            if parsed.is_none() && episode.is_some() { ar_parser::parse_anime_posted(&release_name) } else { None };
+        let quality = parsed
+            .as_ref()
+            .map(|p| p.quality.to_string())
+            .or_else(|| anime_posted.as_ref().map(|a| a.quality.to_string()))
+            .filter(|q| q != "Unknown");
+        let release_group =
+            parsed.as_ref().and_then(|p| p.release_group.clone()).or_else(|| anime_posted.and_then(|a| a.group));
         let place = Place {
             title_name: self.title_folder(title_id, &title.name, title.year)?,
             library_id: library.id,
             library_root: self.catalog.library_path(&library),
             release_name: release_name.clone(),
-            quality: parsed.as_ref().map(|p| p.quality.to_string()).filter(|q| q != "Unknown"),
-            release_group: parsed.as_ref().and_then(|p| p.release_group.clone()),
+            quality,
+            release_group,
             // A torrent goes on seeding from its download folder, so its files are not moved away.
             keep_source: protocol == "torrent",
             only_video: video_files(folder, MIN_EPISODE_BYTES).len() == 1,
@@ -406,10 +448,14 @@ impl Importer {
         let plan = checked;
 
         let mut own: Option<Imported> = None;
+        let mut all_item_ids: Vec<i64> = Vec::new();
         let mut names = Vec::new();
         for (source, item_ids) in &plan {
             let (relative, size_bytes, file_name) = self.place_file(&place, source, item_ids).await?;
             for placed in item_ids {
+                if !all_item_ids.contains(placed) {
+                    all_item_ids.push(*placed);
+                }
                 // The download's own item is moved on below, with the download itself.
                 if *placed != item_id {
                     self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [placed])?;
@@ -422,6 +468,7 @@ impl Importer {
             if item_ids.contains(&item_id) {
                 own = Some(Imported {
                     item_id,
+                    item_ids: Vec::new(),
                     title_id,
                     library_id: library.id,
                     path: relative,
@@ -431,7 +478,8 @@ impl Importer {
             }
             names.push(file_name);
         }
-        let own = own.ok_or_else(|| ImportError::Unusable("The download has no file for the item.".into()))?;
+        let mut own = own.ok_or_else(|| ImportError::Unusable("The download has no file for the item.".into()))?;
+        own.item_ids = all_item_ids;
 
         self.db.write().execute(
             "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
@@ -535,14 +583,25 @@ impl Importer {
         let by_disc = disc_folders.len() > 1;
         let mut taken = std::collections::HashSet::new();
         for source in tracks.iter().chain(extras.iter()) {
-            // The file keeps its own name: the track number and title are in it.
-            let Some(mut name) = source.file_name().map(|n| movie_name(&n.to_string_lossy(), None)) else { continue };
+            // The file keeps its own name (capped to MAX_NAME_BYTES): the track number and title are in it.
+            let Some(raw_name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            let mut name = match raw_name.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() && ext.len() < 16 => {
+                    let cleaned_stem = movie_name(stem, None);
+                    let tail = format!(".{}", clean_name(ext));
+                    let cut = cut_to_bytes(&cleaned_stem, MAX_NAME_BYTES.saturating_sub(tail.len()));
+                    format!("{cut}{tail}")
+                }
+                _ => cut_to_bytes(&movie_name(&raw_name, None), MAX_NAME_BYTES).to_string(),
+            };
             let is_track = has_ending(source, AUDIO_EXTENSIONS);
             if by_disc
                 && is_track
                 && let Some(disc) = source.parent().filter(|p| *p != folder).and_then(|p| p.file_name())
             {
-                name = format!("{}/{name}", movie_name(&disc.to_string_lossy(), None));
+                let disc_cleaned = movie_name(&disc.to_string_lossy(), None);
+                let disc_name = cut_to_bytes(&disc_cleaned, MAX_NAME_BYTES);
+                name = format!("{disc_name}/{name}");
             }
             if !taken.insert(name.to_lowercase()) {
                 // Two files would land on one name: the first stays. A track is never lost this way,
@@ -575,6 +634,16 @@ impl Importer {
             }
         }
         let total: u64 = placed.iter().map(|(_, size)| size).sum();
+        let old_paths: Vec<String> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
+            stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for old in old_paths.iter().filter(|old| !placed.iter().any(|(new_path, _)| new_path == *old)) {
+            if !old.split(['/', '\\']).any(|part| part == "..") && !Path::new(old).is_absolute() {
+                let _ = std::fs::remove_file(library_root.join(old));
+            }
+        }
         {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
@@ -609,7 +678,15 @@ impl Importer {
         if !keep_source {
             let _ = std::fs::remove_dir_all(folder);
         }
-        Ok(Imported { item_id, title_id: title.id, library_id: library.id, path: base, size_bytes: total, quality })
+        Ok(Imported {
+            item_id,
+            item_ids: vec![item_id],
+            title_id: title.id,
+            library_id: library.id,
+            path: base,
+            size_bytes: total,
+            quality,
+        })
     }
 
     /// The episode files of a pack, each with the items it is for.
@@ -815,7 +892,28 @@ fn write_album_tags(path: &Path, artist: &str, album: &str, year: Option<i64>) -
     let mut file = lofty::read_from_path(path).map_err(|e| e.to_string())?;
     let kind = file.primary_tag_type();
     if file.primary_tag().is_none() {
-        file.insert_tag(Tag::new(kind));
+        let mut fresh = Tag::new(kind);
+        // Preserve fields from a fallback tag (such as ID3v1) before inserting the primary tag.
+        if let Some(existing) = file.first_tag() {
+            if let Some(t) = existing.title() {
+                fresh.set_title(t.into_owned());
+            }
+            if let Some(a) = existing.artist() {
+                fresh.set_artist(a.into_owned());
+            }
+            if let Some(tr) = existing.track() {
+                fresh.set_track(tr);
+            }
+            if let Some(d) = existing.disk() {
+                fresh.set_disk(d);
+            }
+            if let Some(date) =
+                existing.get_string(ItemKey::RecordingDate).or_else(|| existing.get_string(ItemKey::Year))
+            {
+                fresh.insert_text(ItemKey::RecordingDate, date.to_string());
+            }
+        }
+        file.insert_tag(fresh);
     }
     let Some(tag) = file.primary_tag_mut() else { return Ok(()) };
     tag.insert_text(ItemKey::AlbumArtist, artist.to_string());
@@ -1036,6 +1134,13 @@ pub fn find_video_file(folder: &Path, min_bytes: u64) -> ImportResult<PathBuf> {
     Ok(largest)
 }
 
+fn temp_part_path(to: &Path) -> PathBuf {
+    static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    to.with_file_name(format!(".{name}.{}.{seq}.part", std::process::id()))
+}
+
 /// Put a file in the library and leave the original where it is. On the same filesystem this
 /// is a hard link: one file on disk under two names, with no second copy. Else it is a copy.
 fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1046,9 +1151,15 @@ fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
         readable_by_all(to);
         return Ok(());
     }
-    let partial = to.with_extension("part");
-    std::fs::copy(from, &partial)?;
-    std::fs::rename(&partial, to)?;
+    let partial = temp_part_path(to);
+    if let Err(err) = std::fs::copy(from, &partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&partial, to) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
     readable_by_all(to);
     Ok(())
 }
@@ -1104,19 +1215,20 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => {}
         Err(_) => {
-            let partial = to.with_extension("part");
-            std::fs::copy(from, &partial)?;
-            std::fs::rename(&partial, to)?;
+            let partial = temp_part_path(to);
+            if let Err(err) = std::fs::copy(from, &partial) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(err);
+            }
+            if let Err(err) = std::fs::rename(&partial, to) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(err);
+            }
             std::fs::remove_file(from)?;
         }
     }
     readable_by_all(to);
     Ok(())
-}
-
-/// The facts of a video file as kept in the database, read with ffprobe.
-pub(crate) async fn probe(file: &Path) -> Option<serde_json::Value> {
-    facts::ffprobe_reader()(file.to_path_buf()).await.map(|facts| facts.to_json())
 }
 
 #[cfg(test)]
@@ -1340,7 +1452,7 @@ impl Importer {
             report.files += 1;
             let Ok(inside) = file.strip_prefix(&root) else { continue };
             let relative = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-            if relative.split('/').any(|part| part == REPLACED_FOLDER) {
+            if relative.split('/').any(|part| part == REPLACED_FOLDER || part.contains(".converting.")) {
                 continue;
             }
             if known.contains(&relative) {
@@ -1422,7 +1534,9 @@ impl Importer {
                 continue;
             }
             let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-            let folder = parts[..parts.len() - 1].join("/");
+            // Group multi-disc subfolders (`Artist/Album/CD 1/track.flac`) under `Artist/Album`.
+            let folder =
+                if parts.len() >= 3 { parts[..2].join("/") } else { parts[..parts.len().saturating_sub(1)].join("/") };
             albums.entry(folder).or_default().push((relative, size));
         }
         // One search at MusicBrainz for each artist folder.

@@ -97,14 +97,24 @@ pub struct TmdbAlternativeTitle {
 }
 
 impl TmdbShow {
-    /// The other names of the show, in Latin letters: release names are written in those.
+    /// The other names of the show, in Latin letters (including accented/macron Latin): release names are written in those.
     pub fn aliases(&self) -> Vec<String> {
+        let is_latin_name = |name: &str| {
+            let has_latin = name.chars().any(|c| matches!(c, 'A'..='Z' | 'a'..='z' | '\u{00C0}'..='\u{024F}'));
+            let all_latin_or_common = name.chars().all(|c| {
+                c.is_ascii()
+                    || ('\u{00A0}'..='\u{024F}').contains(&c)
+                    || ('\u{1E00}'..='\u{1EFF}').contains(&c)
+                    || ('\u{2000}'..='\u{206F}').contains(&c)
+            });
+            has_latin && all_latin_or_common
+        };
         let mut names: Vec<String> = self
             .alternative_titles
             .iter()
             .flat_map(|list| list.results.iter().map(|entry| entry.title.trim().to_string()))
             .chain(self.original_name.iter().map(|name| name.trim().to_string()))
-            .filter(|name| name.chars().count() >= 2 && name.is_ascii() && *name != self.name)
+            .filter(|name| name.chars().count() >= 2 && is_latin_name(name) && *name != self.name)
             .collect();
         names.sort();
         names.dedup();
@@ -566,10 +576,15 @@ impl Tmdb {
         if let Some(parent) = cached.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        // Write to a temporary name first so a half-written file is never served.
-        let partial = cached.with_extension(format!("{extension}.part"));
+        // Write to a unique temporary name first so concurrent cache misses never race on `.part`.
+        static IMG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = IMG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = cached.with_file_name(format!(".{file}.{seq}.part"));
         tokio::fs::write(&partial, &bytes).await?;
-        tokio::fs::rename(&partial, &cached).await?;
+        if let Err(err) = tokio::fs::rename(&partial, &cached).await {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(err.into());
+        }
         Ok((bytes, content_type))
     }
 }

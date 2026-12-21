@@ -1250,19 +1250,26 @@ impl Indexers {
             {
                 continue;
             }
+            let turn = self.indexer_turn(indexer.id).await;
+            let fresh = self.get(indexer.id).ok();
+            if fresh.is_some_and(|f| f.daily_limit.is_some_and(|limit| f.calls_today + 1 > limit)) {
+                continue;
+            }
             let started = std::time::Instant::now();
             let result = if indexer.kind == "nyaa" {
                 nyaa::search(&self.http, &indexer.url, &[String::new()], nyaa::Section::Anime).await
             } else {
                 newznab::latest(&self.http, &indexer.url, &indexer.api_key, &categories).await
             };
-            self.note_query(
+            let noted = self.note_query(
                 &indexer,
                 1,
                 result.is_ok(),
                 result.as_ref().map_or(0, Vec::len),
                 started.elapsed().as_millis(),
-            )?;
+            );
+            drop(turn);
+            noted?;
             match result {
                 Ok(releases) => {
                     self.mark_success(&indexer)?;
@@ -1481,7 +1488,7 @@ impl Indexers {
             // How many calls this search costs the indexer: one for each name or way it is asked.
             let calls = match (&wanted, indexer.kind.as_str()) {
                 _ if pack_season.is_some() => match indexer.kind.as_str() {
-                    "newznab" => 2,
+                    "newznab" | "torznab" => 2,
                     "nyaa" => season_words(&names, 0, library.kind == "anime").len() as i64,
                     _ => words_to_search(&names, 2).len().max(1) as i64,
                 },
@@ -1746,7 +1753,7 @@ impl Indexers {
         anime: bool,
     ) -> IndexerResult<(Vec<newznab::FoundRelease>, i64)> {
         match indexer.kind.as_str() {
-            "newznab" => {
+            "newznab" | "torznab" => {
                 let tvdb = title.external_ids.get("tvdb").map(String::as_str);
                 let found = newznab::search_season(
                     &self.http,
@@ -2087,7 +2094,8 @@ impl Indexers {
                          info_url = excluded.info_url, freeleech = excluded.freeleech,
                          rejected_reason = excluded.rejected_reason, found_at = excluded.found_at,
                          format_score = excluded.format_score, formats = excluded.formats,
-                         release_group = excluded.release_group, preferred = excluded.preferred",
+                         quality = excluded.quality, release_group = excluded.release_group,
+                         preferred = excluded.preferred",
                 )?;
                 for one in batch {
                     let release = &one.release;
@@ -2140,17 +2148,18 @@ impl Indexers {
         if self.has_download_on_its_way(item_id)? {
             return Ok(Some(SearchOutcome::NotWanted));
         }
-        let episode: Option<(i64, i64, i64)> = self
+        type EpisodeRow = (i64, i64, i64, Option<i64>, Option<i64>);
+        let episode: Option<EpisodeRow> = self
             .db
             .read()?
             .query_row(
-                "SELECT title_id, season_number, episode_number FROM item
+                "SELECT title_id, season_number, episode_number, alt_season, alt_episode FROM item
                   WHERE id = ?1 AND kind = 'episode' AND season_number IS NOT NULL AND episode_number IS NOT NULL",
                 [item_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((title_id, season, number)) = episode else { return Ok(None) };
+        let Some((title_id, season, number, alt_season, alt_episode)) = episode else { return Ok(None) };
         let running: Vec<(i64, String)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
@@ -2161,11 +2170,19 @@ impl Indexers {
             stmt.query_map(params![title_id, item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
         };
+        let target_season = alt_season.unwrap_or(season);
+        let target_number = alt_episode.unwrap_or(number);
         let holds = |name: &str| {
             ar_parser::parse_episode(name).is_some_and(|parsed| {
-                i64::from(parsed.season) == season
+                let s = i64::from(parsed.season);
+                let matches_target = s == target_season
                     && (parsed.full_season
-                        || (parsed.episodes.len() > 1 && parsed.episodes.iter().any(|e| i64::from(*e) == number)))
+                        || (parsed.episodes.len() > 1
+                            && parsed.episodes.iter().any(|e| i64::from(*e) == target_number)));
+                let matches_main = s == season
+                    && (parsed.full_season
+                        || (parsed.episodes.len() > 1 && parsed.episodes.iter().any(|e| i64::from(*e) == number)));
+                matches_target || matches_main
             })
         };
         let Some((download_id, release_title)) = running.into_iter().find(|(_, name)| holds(name)) else {

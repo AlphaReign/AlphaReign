@@ -200,11 +200,19 @@ async fn download() -> Result<String, String> {
     }
     let bytes = response.bytes().await.map_err(|e| e.without_url().to_string())?;
     // The file is packed with gzip; when the web library unpacked it already, it is text.
+    const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut text = String::new();
-        flate2::read::GzDecoder::new(bytes.as_ref()).read_to_string(&mut text).map_err(|e| e.to_string())?;
+        let mut limited = flate2::read::GzDecoder::new(bytes.as_ref()).take(MAX_UNPACKED_BYTES + 1);
+        limited.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        if text.len() as u64 > MAX_UNPACKED_BYTES {
+            return Err("the list of AniDB's names is larger than 64 MB unpacked".into());
+        }
         Ok(text)
     } else {
+        if bytes.len() as u64 > MAX_UNPACKED_BYTES {
+            return Err("the list of AniDB's names is larger than 64 MB".into());
+        }
         String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
     }
 }

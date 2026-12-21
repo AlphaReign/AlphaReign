@@ -623,6 +623,22 @@ impl Catalog {
                     params![id, album.title, album.first_release_date, t, album.id],
                 )?;
             }
+            // Drop unrequested `not_on_disk` albums whose kind is no longer included in `album_kinds`.
+            let kept: std::collections::HashSet<&str> = albums.iter().map(|a| a.id.as_str()).collect();
+            let old_unselected: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT i.id, i.external_id FROM item i
+                      WHERE i.title_id = ?1 AND i.kind = 'album' AND i.state = 'not_on_disk' AND i.external_id IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM media_file f WHERE f.item_id = i.id AND f.deleted_at IS NULL)
+                        AND NOT EXISTS (SELECT 1 FROM request_item ri WHERE ri.item_id = i.id)",
+                )?;
+                stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            };
+            for (item_id, ext_id) in old_unselected {
+                if !kept.contains(ext_id.as_str()) {
+                    tx.execute("DELETE FROM item WHERE id = ?1", [item_id])?;
+                }
+            }
             tx.commit()?;
             id
         };

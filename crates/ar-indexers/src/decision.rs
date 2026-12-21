@@ -572,7 +572,42 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
     } else if is_oversized(parsed.quality, size_bytes, wanted.runtime_minutes) {
         score -= OVERSIZE_PENALTY;
     }
-    Verdict { parsed: None, score, rejected: None }
+    let lower_release = release_title.to_ascii_lowercase();
+    let source = match parsed.quality.split('-').next().unwrap_or("") {
+        "Remux" => ar_parser::Source::Remux,
+        "Bluray" | "BR" => ar_parser::Source::Bluray,
+        "WEB" => ar_parser::Source::Web,
+        "HDTV" | "SDTV" | "Raw" => ar_parser::Source::Hdtv,
+        "DVD" => ar_parser::Source::Dvd,
+        "CAM" => ar_parser::Source::Cam,
+        _ => ar_parser::Source::Unknown,
+    };
+    let resolution =
+        ["2160", "1080", "720", "480"].iter().find(|r| parsed.quality.contains(**r)).and_then(|r| r.parse().ok());
+    let video_codec = if ["x265", "h265", "h.265", "hevc"].iter().any(|c| lower_release.contains(c)) {
+        Some("h265")
+    } else if ["x264", "h264", "h.264", "avc"].iter().any(|c| lower_release.contains(c)) {
+        Some("h264")
+    } else if lower_release.contains("av1") {
+        Some("av1")
+    } else {
+        None
+    };
+    let release = ParsedRelease {
+        title: parsed.title,
+        year: None,
+        source,
+        resolution,
+        quality: parsed.quality,
+        video_codec,
+        release_group: parsed.group,
+        proper: parsed.version > 1,
+        repack: false,
+        hdr: lower_release.contains("hdr") || lower_release.contains("dovi") || lower_release.contains("dolby vision"),
+        hardcoded_subs: ["korsub", "hardsub", "hardcoded"].iter().any(|w| lower_release.contains(w)),
+        three_d: false,
+    };
+    Verdict { parsed: Some(release), score, rejected: None }
 }
 
 /// Smaller than this is a single song or a fake, not an album.
@@ -618,10 +653,32 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
     }
     // What follows the album's name must not carry it on to another album: "II", "2", "Live".
     let rest = after_artist.find(&album).map(|at| &after_artist[at + album.len()..]).unwrap_or("");
-    if rest.starts_with("ii") || rest.starts_with("live") || rest.starts_with("vol") || rest.starts_with("part") {
+    let bare_two = rest.starts_with('2') && !rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+    if bare_two
+        || rest.starts_with("ii")
+        || rest.starts_with("live")
+        || rest.starts_with("vol")
+        || rest.starts_with("part")
+    {
         return reject("It looks like another album whose name starts the same".into());
     }
     let lower = release_title.to_lowercase();
+    if let Some(wanted_year) = wanted.year {
+        let is_reissue = ["remaster", "deluxe", "anniversary", "reissue", "edition"].iter().any(|w| lower.contains(w));
+        let release_years: Vec<i64> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| tok.len() == 4)
+            .filter_map(|tok| tok.parse::<i64>().ok())
+            .filter(|y| (1950..=2099).contains(y))
+            .filter(|y| {
+                let s = y.to_string();
+                !wanted.artist.contains(&s) && !wanted.album.contains(&s)
+            })
+            .collect();
+        if !is_reissue && !release_years.is_empty() && !release_years.iter().any(|y| (*y - wanted_year).abs() <= 2) {
+            return reject(format!("It names another year than {wanted_year}"));
+        }
+    }
     if ["discography", "collection", "anthology", "greatest hits", "best of"].iter().any(|w| lower.contains(w))
         && !normalize_title(wanted.album).contains("greatesthits")
         && !normalize_title(wanted.album).contains("bestof")
@@ -635,7 +692,7 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
         "FLAC" => 3000,
         "MP3-320" => 2000,
         "MP3" => 1000,
-        _ => 1500,
+        _ => 500,
     };
     Verdict { parsed: None, score, rejected: None }
 }
@@ -1193,5 +1250,26 @@ mod tests {
         };
         assert!(as_season(1).starts_with("It is all of season 2"), "{}", as_season(1));
         assert_eq!(as_season(2), "");
+    }
+
+    #[test]
+    fn anime_verdicts_populate_parsed_quality_and_group() {
+        let q = profile();
+        let wanted = WantedEpisode {
+            names: &["Frieren"],
+            year: Some(2023),
+            qualities: &q,
+            season: 1,
+            episode: 5,
+            runtime_minutes: Some(24),
+            absolute: Some(5),
+            alt: None,
+            air_date: None,
+        };
+        let verdict = evaluate_episode("[SubsPlease] Frieren - 05 (WEB 1080p) [ABCD1234]", GB, &wanted);
+        assert!(verdict.rejected.is_none(), "{:?}", verdict.rejected);
+        let parsed = verdict.parsed.expect("anime verdict must retain parsed quality");
+        assert_eq!(parsed.quality, "WEB-1080p");
+        assert_eq!(parsed.release_group.as_deref(), Some("SubsPlease"));
     }
 }

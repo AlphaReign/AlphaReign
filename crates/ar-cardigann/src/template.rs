@@ -209,7 +209,14 @@ pub fn render(template: &str, variables: &Variables) -> String {
     out
 }
 
-/// Render tokens from `*at` until an `end` or `else` of this level. Returns which one stopped it.
+#[derive(PartialEq, Eq)]
+enum BlockStop<'a> {
+    End,
+    Else,
+    ElseIf(&'a str),
+}
+
+/// Render tokens from `*at` until an `end`, `else`, or `else if` of this level.
 fn render_block<'a>(
     all: &'a [Token],
     at: &mut usize,
@@ -217,7 +224,7 @@ fn render_block<'a>(
     dot: Option<&str>,
     out: &mut String,
     active: bool,
-) -> Option<&'a str> {
+) -> Option<BlockStop<'a>> {
     while *at < all.len() {
         let token = &all[*at];
         *at += 1;
@@ -229,14 +236,23 @@ fn render_block<'a>(
             }
             Token::Action(action) => {
                 if action == "end" {
-                    return Some("end");
+                    return Some(BlockStop::End);
                 } else if action == "else" {
-                    return Some("else");
+                    return Some(BlockStop::Else);
+                } else if let Some(condition) = action.strip_prefix("else if ") {
+                    return Some(BlockStop::ElseIf(condition));
                 } else if let Some(condition) = action.strip_prefix("if ") {
-                    let holds = active && evaluate(condition, variables, dot).is_set();
-                    let stopped = render_block(all, at, variables, dot, out, active && holds);
-                    if stopped == Some("else") {
-                        render_block(all, at, variables, dot, out, active && !holds);
+                    let mut branch_taken = active && evaluate(condition, variables, dot).is_set();
+                    let mut stopped = render_block(all, at, variables, dot, out, branch_taken);
+                    while let Some(BlockStop::ElseIf(next_cond)) = stopped {
+                        let take_this = active && !branch_taken && evaluate(next_cond, variables, dot).is_set();
+                        if take_this {
+                            branch_taken = true;
+                        }
+                        stopped = render_block(all, at, variables, dot, out, take_this);
+                    }
+                    if stopped == Some(BlockStop::Else) {
+                        render_block(all, at, variables, dot, out, active && !branch_taken);
                     }
                 } else if let Some(list) = action.strip_prefix("range ") {
                     let items = match evaluate(list, variables, dot) {
@@ -289,6 +305,8 @@ mod tests {
         assert_eq!(render("{{ if eq .Config.sort \"seeders\" }}y{{ else }}n{{ end }}", &v), "y");
         assert_eq!(render("{{ if and (.Keywords) (ne .Config.sort \"x\") }}y{{ end }}", &v), "y");
         assert_eq!(render("{{ if .Missing }}a{{ else }}{{ if .Keywords }}b{{ end }}{{ end }}", &v), "b");
+        assert_eq!(render("{{ if .Missing }}a{{ else if eq .Config.sort \"seeders\" }}b{{ else }}c{{ end }}", &v), "b");
+        assert_eq!(render("{{ if .Keywords }}first{{ else if .True }}second{{ else }}third{{ end }}", &v), "first");
         assert_eq!(render("no template", &v), "no template");
     }
 }

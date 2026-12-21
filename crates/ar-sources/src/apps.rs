@@ -67,6 +67,8 @@ pub struct AppTitle {
     pub root_folder: Option<String>,
     /// The name of the app's quality profile, only to show.
     pub profile: Option<String>,
+    /// Whether the source app reports at least one file on disk for this title.
+    pub has_file: bool,
 }
 
 #[derive(Clone)]
@@ -171,6 +173,7 @@ impl AppClient {
                 season_count: seasons.iter().filter(|season| positive(&season["seasonNumber"]).is_some()).count(),
                 root_folder: s["rootFolderPath"].as_str().map(str::to_string),
                 profile: s["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
+                has_file: s["statistics"]["episodeFileCount"].as_i64().unwrap_or(0) > 0,
                 ..Default::default()
             });
         }
@@ -193,6 +196,7 @@ impl AppClient {
                 monitored: m["monitored"].as_bool().unwrap_or(false),
                 root_folder: m["rootFolderPath"].as_str().map(str::to_string),
                 profile: m["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
+                has_file: m["hasFile"].as_bool().unwrap_or(false),
                 ..Default::default()
             })
             .collect())
