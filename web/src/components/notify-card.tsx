@@ -48,8 +48,8 @@ export function NotifyCard() {
       <CardHeader>
         <CardTitle>Messages for you</CardTitle>
         <CardDescription>
-          AlphaReign tells you under the bell when a request of yours is allowed or turned down, and when a title you asked for is ready. Give an address here to get
-          the same messages on your phone.
+          AlphaReign tells you under the bell when a request of yours is allowed or turned down, and when a title you asked for is ready. Give an address here
+          to get the same messages on your phone.
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">

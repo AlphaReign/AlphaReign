@@ -25,7 +25,8 @@ export function BackupsCard() {
       <CardHeader>
         <CardTitle>Backups</CardTitle>
         <CardDescription>
-          A copy of the database holds the catalogue, the requests, the history and every setting. AlphaReign writes one each week. The media files are not in it.
+          A copy of the database holds the catalogue, the requests, the history and every setting. AlphaReign writes one each week. The media files are not in
+          it.
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
@@ -46,7 +47,11 @@ export function BackupsCard() {
                     {formatBytes(backup.sizeBytes)} · written {formatRelative(backup.at)}
                   </p>
                 </div>
-                <Button variant="ghost" size="sm" render={<a href={serverUrl(`/api/v1/system/backups/${encodeURIComponent(backup.name)}`)} download={backup.name} />}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  render={<a href={serverUrl(`/api/v1/system/backups/${encodeURIComponent(backup.name)}`)} download={backup.name} />}
+                >
                   <DownloadIcon /> Download
                 </Button>
               </li>

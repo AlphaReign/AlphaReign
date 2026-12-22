@@ -24,8 +24,7 @@ export function CollectionPage() {
     onSuccess: ({ requested, stopped }) => {
       if (stopped) toast.error(`${requested} requested, then: ${stopped}`)
       else toast.success(requested === 0 ? 'There was nothing left to request.' : `Requested ${requested} ${requested === 1 ? 'movie' : 'movies'}`)
-      for (const queryKey of [['collection'], ['titles'], ['requests'], ['home'], ['watch-home'], ['search']])
-        void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['collection'], ['titles'], ['requests'], ['home'], ['watch-home'], ['search']]) void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })

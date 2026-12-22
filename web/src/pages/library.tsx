@@ -127,8 +127,7 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   }
 
   // A movie is on disk by its state; a series or an artist when at least one episode or album is.
-  const onDisk = (t: TitleSummary) =>
-    t.kind === 'series' || t.kind === 'artist' ? t.episodesOnDisk > 0 : t.state === 'on_disk' || t.state === 'watched'
+  const onDisk = (t: TitleSummary) => (t.kind === 'series' || t.kind === 'artist' ? t.episodesOnDisk > 0 : t.state === 'on_disk' || t.state === 'watched')
   const wanted = words.trim().toLowerCase()
   const shown = all
     .filter((t) => filter === 'all' || (filter === 'on_disk' ? onDisk(t) : !onDisk(t)))
