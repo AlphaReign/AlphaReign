@@ -231,7 +231,9 @@ async fn note_slow_requests(request: axum::extract::Request, next: axum::middlew
 async fn guard_csrf(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    if from_another_page(request.method(), request.headers()) {
+    // The first account and a sign-in have no cookie yet, and a page elsewhere must not make them.
+    let gives_cookie = matches!(request.uri().path().trim_end_matches('/'), "/setup" | "/auth/login");
+    if from_another_page(request.method(), request.headers(), gives_cookie) {
         return error::ApiError::forbidden().into_response();
     }
     next.run(request).await
@@ -245,7 +247,7 @@ async fn guard_csrf(request: axum::extract::Request, next: axum::middleware::Nex
 /// localhost (`Sec-Fetch-Site`). Over plain http the page's address is compared with the one asked
 /// for, and only the same machine with another port is refused: a reverse proxy may pass on its
 /// own idea of the host, or leave its port out, and must not lock everyone out.
-fn from_another_page(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+fn from_another_page(method: &axum::http::Method, headers: &axum::http::HeaderMap, gives_cookie: bool) -> bool {
     use axum::http::{Method, header};
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return false;
@@ -254,7 +256,7 @@ fn from_another_page(method: &axum::http::Method, headers: &axum::http::HeaderMa
     let own_proof =
         headers.contains_key("x-api-key") || text("authorization").is_some_and(|value| value.starts_with("Bearer "));
     let jar = axum_extra::extract::CookieJar::from_headers(headers);
-    if own_proof || auth::session_token(&jar, headers).is_none() {
+    if own_proof || (!gives_cookie && auth::session_token(&jar, headers).is_none()) {
         return false;
     }
     if let Some(site) = text("sec-fetch-site") {
@@ -290,7 +292,7 @@ mod cross_page_tests {
         for (name, value) in headers {
             map.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
         }
-        from_another_page(&Method::POST, &map)
+        from_another_page(&Method::POST, &map, false)
     }
 
     #[test]

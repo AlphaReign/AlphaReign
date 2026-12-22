@@ -664,3 +664,90 @@ async fn csrf_secure_cookies_ssrf_secret_reuse_and_library_visibility_are_enforc
         .unwrap();
     assert_eq!(cancel_hidden.status(), 404);
 }
+
+/// A page on another site cannot make the first account: a form cannot send JSON, a script that
+/// sends JSON is asked for first (and nothing here says yes), and another app on this machine is
+/// refused by its address.
+#[tokio::test]
+async fn the_first_account_is_made_only_from_our_own_page() {
+    let server = Server::start().await;
+    let url = format!("{}/api/v1/setup", server.base);
+    let body = json!({"username": "admin", "password": "a made-up password"}).to_string();
+    for kind in ["text/plain", "application/x-www-form-urlencoded"] {
+        let form = server.http.post(&url).header("content-type", kind).body(body.clone()).send().await.unwrap();
+        assert_eq!(form.status(), 415, "{kind}");
+    }
+    let asked = server
+        .http
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("origin", "http://elsewhere.example")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .unwrap();
+    assert!(!asked.headers().contains_key("access-control-allow-origin"));
+    for (name, value) in
+        [("sec-fetch-site", "cross-site"), ("sec-fetch-site", "same-site"), ("origin", "http://127.0.0.1:9")]
+    {
+        let other = server
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .header(name, value)
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), 403, "{name}: {value}");
+    }
+    assert_eq!(server.get("", "/setup").await["needsSetup"], true);
+    server.admin().await;
+}
+
+/// The server has an id that stays, and proves to a device that it is the one it signed in to.
+#[tokio::test]
+async fn the_server_proves_itself_to_a_device() {
+    let server = Server::start().await;
+    server.admin().await;
+    let sign_in = json!({"username": "admin", "password": "a made-up password", "name": "Test phone"});
+    let answer: Value = server
+        .http
+        .post(format!("{}/api/v1/auth/devices", server.base))
+        .json(&sign_in)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (id, key) = (answer["deviceId"].as_i64().unwrap(), answer["serverKey"].as_str().unwrap().to_string());
+    let setup = server.get("", "/setup").await;
+    assert_eq!(setup["serverId"], answer["serverId"]);
+    assert!(setup["proof"].is_null());
+    let challenge = "0123456789abcdef0123";
+    let ask = |id: i64| format!("/setup?deviceId={id}&challenge={challenge}");
+    let proof = server.get("", &ask(id)).await["proof"].as_str().unwrap().to_string();
+    assert_eq!(proof.len(), 64);
+    assert_ne!(proof, key);
+    assert_eq!(server.get("", &ask(id)).await["proof"], proof.as_str());
+    assert_ne!(server.get("", &ask(id + 1)).await["proof"], proof.as_str());
+    let short = server.http.get(format!("{}/api/v1/setup?deviceId={id}&challenge=short", server.base)).send();
+    assert_eq!(short.await.unwrap().status(), 400);
+    // A device from before asks for its key; the cookie of a browser has none.
+    let own: Value = server
+        .http
+        .get(format!("{}/api/v1/auth/devices/key", server.base))
+        .bearer_auth(answer["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own["serverKey"], key.as_str());
+    let other = Server::start().await;
+    other.admin().await;
+    assert_ne!(other.get("", "/setup").await["serverId"], setup["serverId"]);
+    assert_ne!(other.get("", &ask(id)).await["proof"], proof.as_str());
+}

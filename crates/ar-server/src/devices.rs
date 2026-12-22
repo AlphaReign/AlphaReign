@@ -7,16 +7,19 @@ use std::time::Duration;
 use ar_db::rusqlite::{OptionalExtension, params};
 use ar_db::{Db, now};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::routing::{delete, post};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::Sha256;
 
 use crate::AppState;
 use crate::auth::{self, User};
 use crate::error::{ApiError, ApiResult};
 use crate::login_guard::ClientIp;
+use crate::media_server_routes::internal_token;
 
 /// How long a TV code can be confirmed, and how often the TV should ask.
 const CODE_SECONDS: i64 = 600;
@@ -28,6 +31,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/devices", post(sign_in).get(list))
         .route("/auth/devices/{id}", delete(revoke))
+        .route("/auth/devices/key", get(own_key))
         .route("/auth/devices/code", post(new_code))
         .route("/auth/devices/code/confirm", post(confirm_code))
         .route("/auth/devices/code/poll", post(poll_code))
@@ -80,6 +84,58 @@ pub fn user_for_device(db: &Db, token: &str) -> ApiResult<Option<User>> {
     Ok(Some(user))
 }
 
+/// The answer to a sign-in: the token, and what the app needs to know this server again.
+fn signed_in(state: &AppState, id: i64, token: &str, user: &User) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({
+        "token": token, "deviceId": id, "user": user,
+        "serverId": server_id(state)?, "serverKey": server_key(state, id)?,
+    })))
+}
+
+/// This server's own id: random, made once and kept in the database. Not a secret.
+pub fn server_id(state: &AppState) -> ApiResult<String> {
+    let mut id = internal_token(state, "internal.server_id")?;
+    id.truncate(32);
+    Ok(id)
+}
+
+fn hmac(key: &str, message: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes a key of any length");
+    mac.update(message.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// The secret one device and this server share, by which the server proves itself to that device.
+/// Worked out from a secret of the server, so nothing more is stored for a device.
+fn server_key(state: &AppState, device_id: i64) -> ApiResult<String> {
+    Ok(hmac(&internal_token(state, "internal.server_secret")?, &format!("device:{device_id}")))
+}
+
+/// The answer to a device's challenge: only the server the device signed in to can work it out.
+/// The same for a device that does not exist, so it tells a stranger nothing.
+pub fn proof(state: &AppState, device_id: i64, challenge: &str) -> ApiResult<String> {
+    if !(16..=200).contains(&challenge.len()) {
+        return Err(ApiError::bad_request("A challenge has 16 to 200 characters."));
+    }
+    Ok(hmac(&server_key(state, device_id)?, challenge))
+}
+
+/// The server's id and key for a device that signed in before there were any.
+async fn own_key(State(state): State<AppState>, _user: User, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiError::bad_request("Only a device that is signed in has a key."))?;
+    let id: i64 = state
+        .db
+        .read()?
+        .query_row("SELECT id FROM device WHERE token_hash = ?1", [auth::token_hash(token.trim())], |r| r.get(0))
+        .optional()?
+        .ok_or_else(ApiError::unauthorized)?;
+    Ok(Json(json!({"deviceId": id, "serverId": server_id(&state)?, "serverKey": server_key(&state, id)?})))
+}
+
 #[derive(Deserialize)]
 struct SignIn {
     username: String,
@@ -104,7 +160,7 @@ async fn sign_in(
     state.login_guard.right(ip, &body.username);
     let (id, token) = add_device(&state.db, user.id, &name)?;
     tracing::info!(user = %user.username, device = %name, "device signed in");
-    Ok((StatusCode::CREATED, Json(json!({"token": token, "deviceId": id, "user": user}))))
+    Ok((StatusCode::CREATED, signed_in(&state, id, &token, &user)?))
 }
 
 /// The person's devices, newest first (an admin sees everyone's).
@@ -290,7 +346,7 @@ async fn poll_code(State(state): State<AppState>, Json(body): Json<PollCode>) ->
             let user = auth::user_by_id(&state.db, user_id)?.ok_or_else(ApiError::unauthorized)?;
             let (id, token) = add_device(&state.db, user_id, &name)?;
             tracing::info!(user = %user.username, device = %name, "device signed in by code");
-            Ok((StatusCode::OK, Json(json!({"token": token, "deviceId": id, "user": user}))))
+            Ok((StatusCode::OK, signed_in(&state, id, &token, &user)?))
         }
         Some((_, expires, None)) if expires > t => {
             Ok((StatusCode::ACCEPTED, Json(json!({"waiting": true, "interval": POLL_SECONDS}))))
@@ -311,6 +367,15 @@ mod tests {
             assert_eq!(&c[4..5], "-");
             assert!(c.chars().all(|ch| ch == '-' || CODE_ALPHABET.contains(&(ch as u8))), "{c}");
         }
+    }
+
+    #[test]
+    fn the_proof_is_plain_hmac_sha256() {
+        // RFC 4231, test case 2.
+        assert_eq!(
+            hmac("Jefe", "what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 
     #[test]

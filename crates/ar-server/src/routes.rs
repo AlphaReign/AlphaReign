@@ -59,8 +59,23 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn setup_status(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetupQuery {
+    challenge: Option<String>,
+    device_id: Option<i64>,
+}
+
+/// What the server says before anyone is signed in. With a device's id and a challenge it also
+/// proves that it is the server that device signed in to (docs/streaming/api.md).
+async fn setup_status(State(state): State<AppState>, Query(q): Query<SetupQuery>) -> ApiResult<Json<Value>> {
+    let proof = match (&q.challenge, q.device_id) {
+        (Some(challenge), Some(id)) => Some(crate::devices::proof(&state, id, challenge)?),
+        _ => None,
+    };
     Ok(Json(json!({
+        "serverId": crate::devices::server_id(&state)?,
+        "proof": proof,
         "needsSetup": auth::user_count(&state.db)? == 0,
         "instanceName": state.settings.get_text("general.instance_name"),
         "version": VERSION,

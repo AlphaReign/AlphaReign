@@ -27,6 +27,18 @@ the person to update the app.
   - `GET /api/v1/auth/devices`: the person's devices (an admin sees all);
     `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once.
   - A token stops working when its user is disabled. A 401 means: sign in again.
+- **Is this the server I signed in to?** **Built.** `GET /api/v1/setup` (no sign-in) has `serverId`:
+  random, made once, kept in the database. Both sign-in answers above also have `serverId` and
+  `serverKey`, a secret of this device and this server: keep it with the token (in the keychain).
+  Before a device sends its token to an address or on a network it has not used, it asks
+  `GET /api/v1/setup?deviceId=<id>&challenge=<16 to 200 random characters>` and compares `proof` with
+  `HMAC-SHA256(serverKey, challenge)`: the key is the text of `serverKey` as it is (not decoded from
+  hex), the answer is lower-case hex. Use a new challenge each time. No match or no `proof`: do not
+  send the token. A device from before this asks once, at its known address, `GET
+  /api/v1/auth/devices/key` with its token: `{"deviceId", "serverId", "serverKey"}`.
+  - What it does not do: over plain http, someone in the middle who can reach the real server can pass
+    the question on. Only https stops that.
+  - A copy of the database (a restored backup) is the same server, with the same id.
 
 Remote use is through the owner's own reverse proxy or VPN; there is no relay service.
 
