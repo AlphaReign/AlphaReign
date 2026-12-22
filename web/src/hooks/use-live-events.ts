@@ -11,7 +11,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   titles: [['titles'], ['title'], ['home'], ['watch-home'], ['title-play'], ['play-position'], ['watched'], ['search'], ['history'], ['releases']],
   requests: [['requests'], ['home'], ['watch-home'], ['title-play'], ['history']],
   libraries: [['libraries'], ['home'], ['watch-home']],
-  downloads: [['downloads'], ['blocklist'], ['watch-home']],
+  downloads: [['downloads'], ['blocklist']],
   blocklist: [['blocklist'], ['releases']],
   indexers: [['indexers'], ['home']],
   'quality-profiles': [['quality-profiles'], ['libraries']],

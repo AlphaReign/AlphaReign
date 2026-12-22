@@ -26,6 +26,8 @@ pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("AlphaReign/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
+        // The address has the API key in it: a server it redirects to must not be told.
+        .referer(false)
         .build()
         .unwrap_or_default()
 }

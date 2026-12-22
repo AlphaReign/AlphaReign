@@ -14,6 +14,19 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 pub const SESSION_COOKIE: &str = "alphareign_session";
+/// The same over https. It has a name of its own because a browser keeps cookies by host, whatever
+/// the port: after a sign-in at https://nas it would refuse the plain one of http://nas:8282.
+pub const SECURE_SESSION_COOKIE: &str = "alphareign_session_s";
+
+/// The session a browser sent: over https that of https, else the plain one.
+pub fn session_token(jar: &CookieJar, headers: &axum::http::HeaderMap) -> Option<String> {
+    let names = if is_https(headers) {
+        [SECURE_SESSION_COOKIE, SESSION_COOKIE]
+    } else {
+        [SESSION_COOKIE, SECURE_SESSION_COOKIE]
+    };
+    names.iter().find_map(|name| jar.get(name)).map(|cookie| cookie.value().to_string())
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct User {
@@ -81,6 +94,10 @@ pub fn create_initial_admin(db: &Db, username: &str, password: &str) -> ApiResul
     }
     if password.chars().count() < 10 {
         return Err(ApiError::bad_request("The password must be at least 10 characters."));
+    }
+    // Asked first without the lock: hashing is slow on purpose, and anyone may call this.
+    if user_count(db)? > 0 {
+        return Err(ApiError::conflict("AlphaReign is already set up."));
     }
     let hash = hash_password(password)?;
     let conn = db.write();
@@ -167,7 +184,8 @@ pub fn start_session(state: &AppState, user: &User, headers: &axum::http::Header
         params![token_hash(&token), user.id, t, t + days * 86_400, user_agent],
     )?;
     state.db.write().execute("UPDATE user SET last_seen_at = ?1 WHERE id = ?2", params![t, user.id])?;
-    let mut cookie = Cookie::new(SESSION_COOKIE, token);
+    let name = if is_https(headers) { SECURE_SESSION_COOKIE } else { SESSION_COOKIE };
+    let mut cookie = Cookie::new(name, token);
     cookie.set_http_only(true);
     cookie.set_same_site(SameSite::Strict);
     cookie.set_path("/");
@@ -188,7 +206,8 @@ pub fn end_session(db: &Db, token: &str) -> ApiResult<()> {
 }
 
 pub fn expired_cookie_for(headers: &axum::http::HeaderMap) -> Cookie<'static> {
-    let mut cookie = Cookie::new(SESSION_COOKIE, "");
+    let name = if is_https(headers) { SECURE_SESSION_COOKIE } else { SESSION_COOKIE };
+    let mut cookie = Cookie::new(name, "");
     cookie.set_path("/");
     cookie.set_http_only(true);
     cookie.set_same_site(SameSite::Strict);
@@ -261,7 +280,7 @@ impl FromRequestParts<AppState> for User {
             return crate::devices::user_for_device(&state.db, token.trim())?.ok_or_else(ApiError::unauthorized);
         }
         let jar = CookieJar::from_headers(&parts.headers);
-        let token = jar.get(SESSION_COOKIE).map(|c| c.value().to_string()).ok_or_else(ApiError::unauthorized)?;
+        let token = session_token(&jar, &parts.headers).ok_or_else(ApiError::unauthorized)?;
         user_for_session(&state.db, &token)?.ok_or_else(ApiError::unauthorized)
     }
 }

@@ -61,6 +61,6 @@ VOLUME ["/data", "/media"]
 # When 6881 is taken on the host, publish another, such as 6882:6881, and set
 # AR_TORRENTS_ANNOUNCE_PORT=6882 so that peers are told the port that reaches AlphaReign.
 EXPOSE 8282 6881/tcp 6881/udp
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${AR_PORT:-8282}/api/v1/health" || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["alphareign", "--healthcheck"]
 ENTRYPOINT ["/usr/bin/tini", "--", "alphareign"]

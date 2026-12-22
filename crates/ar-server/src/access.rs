@@ -244,6 +244,20 @@ fn is_remote_with_lists(
             None => true,
         };
     }
+    // A proxy that says it in another way. What cannot be read counts as from outside.
+    if let Some(raw) = headers.get_all("forwarded").iter().next_back() {
+        let last = raw.to_str().ok().and_then(|text| text.split(',').next_back());
+        let given = last.and_then(|hop| {
+            hop.split(';').find_map(|part| {
+                let (name, value) = part.trim().split_once('=')?;
+                name.eq_ignore_ascii_case("for").then_some(value)
+            })
+        });
+        return !given.and_then(parse_forwarded_ip).is_some_and(is_local);
+    }
+    if let Some(raw) = headers.get("cf-connecting-ip") {
+        return !raw.to_str().ok().and_then(parse_forwarded_ip).is_some_and(is_local);
+    }
     !is_local(peer)
 }
 

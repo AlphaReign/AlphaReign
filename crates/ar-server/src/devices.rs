@@ -269,18 +269,21 @@ async fn poll_code(State(state): State<AppState>, Json(body): Json<PollCode>) ->
     let hash = auth::token_hash(&body.poll_token);
     let t = now();
     let found: Option<(String, i64, Option<i64>)> = {
-        let conn = state.db.write();
-        let row: Option<(String, i64, Option<i64>)> = conn
+        let row: Option<(String, i64, Option<i64>)> = state
+            .db
+            .read()?
             .query_row("SELECT name, expires_at, user_id FROM device_code WHERE poll_hash = ?1", [&hash], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?;
-        if let Some((_, expires, user_id)) = &row
-            && (user_id.is_some() || *expires <= t)
-        {
-            conn.execute("DELETE FROM device_code WHERE poll_hash = ?1", [&hash])?;
+        match &row {
+            // Only the call that takes the code away gets the token: two at once get one device.
+            Some((_, expires, user_id)) if user_id.is_some() || *expires <= t => {
+                let taken = state.db.write().execute("DELETE FROM device_code WHERE poll_hash = ?1", [&hash])? > 0;
+                row.filter(|_| taken)
+            }
+            _ => row,
         }
-        row
     };
     match found {
         Some((name, expires, Some(user_id))) if expires > t => {

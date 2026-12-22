@@ -45,6 +45,11 @@ pub struct Cli {
     #[arg(long)]
     pub env_help: bool,
 
+    /// Ask the AlphaReign that runs with these start-up values whether it answers, and stop: exit
+    /// code 0 when it does. For a container's health check.
+    #[arg(long)]
+    pub healthcheck: bool,
+
     /// Give a user a new password, print it, and stop. For an admin who cannot sign in any more.
     #[arg(long, value_name = "USERNAME")]
     pub reset_password: Option<String>,
@@ -179,6 +184,30 @@ impl Config {
         })
     }
 
+    /// The address the running program can be asked at. Reads the database without opening it as
+    /// the program does: that would change it to this version.
+    pub fn own_address(&self) -> std::net::SocketAddr {
+        let name = ar_db::settings::env_name("port");
+        let given = self
+            .flags
+            .get(&name)
+            .cloned()
+            .or_else(|| std::env::var(&name).ok())
+            .or_else(|| self.file.get(&name).cloned());
+        let saved = || {
+            use ar_db::rusqlite::{Connection, OpenFlags};
+            let conn = Connection::open_with_flags(self.database_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            conn.query_row("SELECT value FROM setting WHERE key = 'port'", [], |r| r.get::<_, String>(0)).ok()
+        };
+        let port = given.or_else(saved).and_then(|text| text.trim().parse().ok()).unwrap_or(8282);
+        let host = match self.host {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        std::net::SocketAddr::new(host, port)
+    }
+
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("alphareign.db")
     }
@@ -238,6 +267,7 @@ mod tests {
             reset_password: None,
             restore: None,
             env_help: false,
+            healthcheck: false,
         }
     }
 

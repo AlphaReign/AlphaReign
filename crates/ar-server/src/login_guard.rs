@@ -45,6 +45,12 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
     }
 }
 
+/// Wrong sign-ins for one account from all addresses together before each further one waits. The
+/// address may be made up by whoever sends it (`X-Forwarded-For`), so it cannot be the only count.
+/// The wait stays short: a stranger must not be able to keep the owner out.
+const FREE_TRIES_ALL: u32 = 50;
+const WAIT_ALL: Duration = Duration::from_secs(20);
+
 /// What wrong sign-ins are counted by: the address and the user name in lower case.
 type Key = (Option<IpAddr>, String);
 
@@ -62,7 +68,17 @@ pub struct LoginGuard {
 }
 
 fn key(ip: Option<IpAddr>, username: &str) -> Key {
+    // One household has a whole IPv6 /64: its addresses count as one.
+    let ip = ip.map(|ip| match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
+        v4 => v4,
+    });
     (ip, username.trim().to_lowercase())
+}
+
+/// The count of one account over all addresses. No user name has a line break.
+fn key_all(username: &str) -> Key {
+    (None, format!("all\n{}", username.trim().to_lowercase()))
 }
 
 impl LoginGuard {
@@ -73,8 +89,8 @@ impl LoginGuard {
 
     fn check_at(&self, ip: Option<IpAddr>, username: &str, now: Instant) -> Result<(), ApiError> {
         let tries = self.tries.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(until) = tries.get(&key(ip, username)).and_then(|t| t.refused_until).filter(|until| *until > now)
-        else {
+        let until = |key: &Key| tries.get(key).and_then(|t| t.refused_until).filter(|until| *until > now);
+        let Some(until) = until(&key(ip, username)).max(until(&key_all(username))) else {
             return Ok(());
         };
         let seconds = until.duration_since(now).as_secs() + 1;
@@ -107,6 +123,15 @@ impl LoginGuard {
         if entry.wrong >= FREE_TRIES {
             let doubled = FIRST_WAIT.saturating_mul(1 << (entry.wrong - FREE_TRIES).min(10));
             entry.refused_until = Some(now + doubled.min(LONGEST_WAIT));
+        }
+        let all = tries.entry(key_all(username)).or_insert(Tries { wrong: 0, last: now, refused_until: None });
+        if now.duration_since(all.last) > FORGET_AFTER {
+            all.wrong = 0;
+        }
+        all.wrong += 1;
+        all.last = now;
+        if all.wrong >= FREE_TRIES_ALL {
+            all.refused_until = Some(now + WAIT_ALL);
         }
     }
 
@@ -156,6 +181,21 @@ mod tests {
         // A right sign-in ends it.
         guard.right(ip, "admin");
         assert!(guard.check_at(ip, "admin", later).is_ok());
+    }
+
+    #[test]
+    fn an_address_made_up_for_each_try_does_not_help() {
+        let guard = LoginGuard::default();
+        let start = Instant::now();
+        for n in 0..50u8 {
+            assert!(guard.check_at(Some(IpAddr::from([10, 0, 1, n])), "admin", start).is_ok());
+            guard.wrong_at(Some(IpAddr::from([10, 0, 1, n])), "admin", start);
+        }
+        let fresh = Some(IpAddr::from([10, 0, 2, 1]));
+        assert!(guard.check_at(fresh, "admin", start).is_err());
+        assert!(guard.check_at(fresh, "sam", start).is_ok());
+        // The owner waits seconds, not a quarter of an hour.
+        assert!(guard.check_at(fresh, "admin", start + Duration::from_secs(21)).is_ok());
     }
 
     #[test]

@@ -227,54 +227,100 @@ async fn note_slow_requests(request: axum::extract::Request, next: axum::middlew
     response
 }
 
-/// Refuse cross-site state-changing browser requests authenticated solely by session cookie.
+/// Refuse a change that a page of another site or another app sends with the person's cookie.
 async fn guard_csrf(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let method = request.method();
-    let safe_method =
-        matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
-    if !safe_method {
-        let headers = request.headers();
-        let uses_header_auth = headers.contains_key("x-api-key")
-            || headers
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("Bearer "));
-        let jar = axum_extra::extract::CookieJar::from_headers(headers);
-        let uses_cookie = jar.get(auth::SESSION_COOKIE).is_some();
-        if uses_cookie && !uses_header_auth {
-            if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
-                && !matches!(site.trim(), "same-origin" | "none")
-            {
-                return error::ApiError::forbidden().into_response();
-            }
-            fn authority_of(url: &str) -> Option<&str> {
-                url.split("://").nth(1).and_then(|rest| rest.split(['/', '?', '#']).next()).filter(|h| !h.is_empty())
-            }
-            let matches_host = |candidate: &str| -> bool {
-                let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
-                let fwd_host = headers
-                    .get("x-forwarded-host")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.split(',').next())
-                    .map(str::trim);
-                host.is_some_and(|h| h.eq_ignore_ascii_case(candidate))
-                    || fwd_host.is_some_and(|h| h.eq_ignore_ascii_case(candidate))
-            };
-            if let Some(origin) = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
-                let ok = authority_of(origin).is_some_and(matches_host);
-                if !ok {
-                    return error::ApiError::forbidden().into_response();
-                }
-            } else if let Some(referer) = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok())
-                && !authority_of(referer).is_some_and(matches_host)
-            {
-                return error::ApiError::forbidden().into_response();
-            }
-        }
+    if from_another_page(request.method(), request.headers()) {
+        return error::ApiError::forbidden().into_response();
     }
     next.run(request).await
+}
+
+/// Whether a change comes from a page that is not AlphaReign's own, with nothing but the cookie
+/// for proof.
+///
+/// The cookie is `SameSite=Strict`, so a browser sends it from no other site. What is left is
+/// another app on another port of the same machine. A browser says so itself over https and on
+/// localhost (`Sec-Fetch-Site`). Over plain http the page's address is compared with the one asked
+/// for, and only the same machine with another port is refused: a reverse proxy may pass on its
+/// own idea of the host, or leave its port out, and must not lock everyone out.
+fn from_another_page(method: &axum::http::Method, headers: &axum::http::HeaderMap) -> bool {
+    use axum::http::{Method, header};
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let own_proof =
+        headers.contains_key("x-api-key") || text("authorization").is_some_and(|value| value.starts_with("Bearer "));
+    let jar = axum_extra::extract::CookieJar::from_headers(headers);
+    if own_proof || auth::session_token(&jar, headers).is_none() {
+        return false;
+    }
+    if let Some(site) = text("sec-fetch-site") {
+        return !matches!(site, "same-origin" | "none");
+    }
+    let Some(page) = text(header::ORIGIN.as_str()).or_else(|| text(header::REFERER.as_str())) else { return false };
+    // A page with no address of its own, such as one in a sandboxed frame, says "null".
+    let Some((page_host, page_port)) = page.split_once("://").and_then(|(_, rest)| host_and_port(rest)) else {
+        return true;
+    };
+    let asked = |name: &str| text(name).and_then(|value| host_and_port(value.split(',').next().unwrap_or(value)));
+    let hosts = [asked("host"), asked("x-forwarded-host")];
+    let same = |port: Option<u16>| port.is_none() || page_port == port || (page_port.is_none() && port == Some(80));
+    let on_this_machine: Vec<Option<u16>> =
+        hosts.iter().flatten().filter(|(host, _)| *host == page_host).map(|(_, port)| *port).collect();
+    !on_this_machine.is_empty() && !on_this_machine.into_iter().any(same)
+}
+
+/// `nas.lan:8282/path` as the name in lower case and the port.
+fn host_and_port(text: &str) -> Option<(String, Option<u16>)> {
+    let authority: axum::http::uri::Authority = text.trim().split(['/', '?', '#']).next()?.parse().ok()?;
+    Some((authority.host().to_ascii_lowercase(), authority.port_u16()))
+}
+
+#[cfg(test)]
+mod cross_page_tests {
+    use super::from_another_page;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+
+    fn post(headers: &[(&'static str, &'static str)]) -> bool {
+        let mut map = HeaderMap::new();
+        map.insert("cookie", HeaderValue::from_static("alphareign_session=x"));
+        for (name, value) in headers {
+            map.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        from_another_page(&Method::POST, &map)
+    }
+
+    #[test]
+    fn a_page_behind_any_usual_proxy_may_save() {
+        // Straight, and through the Vite dev server.
+        assert!(!post(&[("host", "nas:8282"), ("origin", "http://nas:8282")]));
+        assert!(!post(&[("host", "nas"), ("origin", "http://nas")]));
+        // nginx with nothing set: Host is the address behind it.
+        assert!(!post(&[("host", "127.0.0.1:8282"), ("origin", "http://media.lan")]));
+        assert!(!post(&[
+            ("host", "127.0.0.1:8282"),
+            ("origin", "https://media.example.com"),
+            ("sec-fetch-site", "same-origin")
+        ]));
+        // nginx with `Host $host`: the port is left out.
+        assert!(!post(&[("host", "nas"), ("origin", "http://nas:8080")]));
+        // Host kept, port changed by the proxy, which says so.
+        assert!(!post(&[("host", "nas:8282"), ("x-forwarded-host", "nas:8080"), ("origin", "http://nas:8080")]));
+    }
+
+    #[test]
+    fn another_app_on_the_same_machine_may_not() {
+        assert!(post(&[("host", "nas:8282"), ("origin", "http://nas:9000")]));
+        assert!(post(&[("host", "nas:8282"), ("origin", "http://nas")]));
+        assert!(post(&[("host", "nas:8282"), ("referer", "http://nas:9000/page")]));
+        assert!(post(&[("host", "nas:8282"), ("origin", "null")]));
+        assert!(post(&[("host", "nas:8282"), ("origin", "http://nas:8282"), ("sec-fetch-site", "same-site")]));
+        // A key or a token is its own proof.
+        assert!(!post(&[("host", "nas:8282"), ("origin", "http://nas:9000"), ("authorization", "Bearer t")]));
+    }
 }
 
 pub fn router(state: AppState) -> Router {

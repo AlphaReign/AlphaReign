@@ -590,6 +590,31 @@ impl Indexers {
         Ok(merged)
     }
 
+    /// Refuse to send saved secrets to a server they were not given for. The addresses the
+    /// definition of the site lists are all the site's own.
+    fn refuse_secrets_elsewhere(
+        &self,
+        id: i64,
+        url: &str,
+        given: &std::collections::BTreeMap<String, String>,
+        merged: &std::collections::BTreeMap<String, String>,
+    ) -> IndexerResult<()> {
+        let indexer = self.get(id)?;
+        let definition = self.definition_of(&indexer)?;
+        let reused = merged.iter().any(|(name, value)| {
+            !value.is_empty() && is_secret_setting(&definition, name) && given.get(name).is_none_or(|v| v.is_empty())
+        });
+        let known = url.is_empty()
+            || same_origin(&indexer.url, url)
+            || definition.links.iter().any(|link| same_origin(link, url));
+        if reused && !known {
+            return Err(IndexerError::Invalid(
+                "Enter the password or key again when changing the site's address.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Change a saved site. A secret left empty keeps its saved value.
     pub fn update_site(
         &self,
@@ -601,6 +626,7 @@ impl Indexers {
         let url = url.trim();
         Self::check(name, if url.is_empty() { "https://unset" } else { url })?;
         let merged = self.merged_site_config(id, config)?;
+        self.refuse_secrets_elsewhere(id, url, config, &merged)?;
         let taken: i64 = self.db.read()?.query_row(
             "SELECT count(*) FROM indexer WHERE name = ?1 COLLATE NOCASE AND id != ?2",
             params![name.trim(), id],
@@ -798,7 +824,12 @@ impl Indexers {
         // A site with a definition may have no address of its own: the definition names it.
         let needs_address = current.kind != "definition" || !url.trim().is_empty();
         Self::check(name, if needs_address { url } else { "https://unset" })?;
-        let key = api_key.map(str::trim).filter(|k| !k.is_empty()).unwrap_or(&current.api_key);
+        let given = api_key.map(str::trim).filter(|k| !k.is_empty());
+        // The saved key belongs to the server it was given for.
+        if given.is_none() && !current.api_key.is_empty() && !same_origin(&current.url, url) {
+            return Err(IndexerError::Invalid("Enter the API key again when changing the indexer's address.".into()));
+        }
+        let key = given.unwrap_or(&current.api_key);
         // Saving is also how an admin clears a back-off after fixing the cause.
         self.db.write().execute(
             "UPDATE indexer SET name = ?1, url = ?2, api_key = ?3, enabled = ?4, failures = 0,
@@ -3243,4 +3274,14 @@ mod seeder_tests {
         assert!(seeder_bonus(Some(50)) < seeder_bonus(Some(600)));
         assert!(seeder_bonus(Some(1_000_000)) <= 40);
     }
+}
+
+/// Whether two addresses are the same server: scheme, name and port.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |text: &str| {
+        reqwest::Url::parse(text.trim()).ok().map(|url| {
+            (url.scheme().to_string(), url.host_str().unwrap_or_default().to_string(), url.port_or_known_default())
+        })
+    };
+    origin(a).is_some_and(|a| Some(a) == origin(b))
 }

@@ -150,6 +150,7 @@ async fn set_scope(
     Path(id): Path<i64>,
     Json(body): Json<ar_lifecycle::RequestScope>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, state.lifecycle.request(id)?.title_id)?;
     let request = state.lifecycle.set_scope(user.id, user.is_admin(), id, &body)?;
     state.publish("requests", json!({"id": id}));
     state.publish("titles", json!({}));
@@ -163,6 +164,7 @@ async fn set_keep_ahead(
     Path(id): Path<i64>,
     Json(body): Json<KeepAheadBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::access::ensure_title(&state.db, &user, state.lifecycle.request(id)?.title_id)?;
     state.lifecycle.set_keep_ahead(user.id, user.is_admin(), id, body.keep_ahead)?;
     state.publish("requests", json!({"id": id}));
     state.publish("titles", json!({}));

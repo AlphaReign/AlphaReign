@@ -47,14 +47,17 @@ impl JobHandler for Housekeeping {
                 None
             }
         };
-        // Files replaced by an import by hand, and half-written conversion files left by a stop, go after a day.
+        // Files replaced by an import by hand are kept for a while, then go. So do the half-written
+        // files of a conversion that a stop cut off, after a day, in libraries that convert.
         let mut replaced_removed = 0;
         let mut stale_conversions = 0;
         let now = ar_db::now();
         for library in self.catalog.libraries().map_err(|e| e.to_string())? {
             let root = self.catalog.library_path(&library);
             replaced_removed += ar_import::manual::clear_replaced(&root, now).len();
-            stale_conversions += clear_stale_conversions(&root);
+            if library.convert.is_some() {
+                stale_conversions += clear_stale_conversions(&root);
+            }
         }
         Ok(
             json!({"expiredSessions": sessions, "oldJobs": jobs, "backup": backup, "replacedRemoved": replaced_removed, "staleConversionsRemoved": stale_conversions}),
@@ -73,7 +76,7 @@ fn clear_stale_conversions(dir: &std::path::Path) -> usize {
             removed += clear_stale_conversions(&path);
         } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(".converting.") {
+            if name.ends_with(".converting.mkv") || name.ends_with(".converting.mp4") {
                 let stale = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -1229,14 +1232,32 @@ impl JobHandler for CancelDownload {
     }
 }
 
+/// One plain request to the program that runs: an error when it does not answer that it is well.
+fn ask_health(address: SocketAddr) -> Result<()> {
+    use std::io::{Read, Write};
+    let wait = std::time::Duration::from_secs(4);
+    let mut stream = std::net::TcpStream::connect_timeout(&address, wait)
+        .with_context(|| format!("nothing answers at {address}"))?;
+    stream.set_read_timeout(Some(wait))?;
+    stream.set_write_timeout(Some(wait))?;
+    write!(stream, "GET /api/v1/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")?;
+    let mut start = [0u8; 12];
+    stream.read_exact(&mut start).context("no answer in time")?;
+    anyhow::ensure!(start.ends_with(b" 200"), "the answer was {}", String::from_utf8_lossy(&start));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.env_help {
         print!("{}", env_help());
         return Ok(());
     }
-    let (reset_password, restore) = (cli.reset_password.clone(), cli.restore.clone());
+    let (reset_password, restore, healthcheck) = (cli.reset_password.clone(), cli.restore.clone(), cli.healthcheck);
     let config = Config::load(cli)?;
+    if healthcheck {
+        return ask_health(config.own_address());
+    }
     config.create_layout()?;
     if let Some(file) = restore {
         return restore_database(&config, &file);
@@ -1400,7 +1421,8 @@ fn use_proxy(settings: &Settings) {
     }
     // Machines of the home network are reached directly: a media server, FlareSolverr, a local indexer.
     let direct = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local,.lan,.home";
-    // SAFETY: no worker threads have been spawned yet; this runs on the sole main thread.
+    // SAFETY: the threads that run by now (the log writer, the database checkpoint) read no
+    // environment variables, and no work has started.
     unsafe {
         std::env::set_var("ALL_PROXY", &proxy);
         std::env::set_var("HTTPS_PROXY", &proxy);

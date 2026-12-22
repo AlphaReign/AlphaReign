@@ -873,6 +873,17 @@ async fn move_title(
             }
         }
     }
+    // Whoever may not see it there cannot see or take back their request either: it ends.
+    for request in state.lifecycle.requests(None)?.into_iter().filter(|r| r.title_id == id) {
+        let keep = match crate::auth::user_by_id(&state.db, request.user_id)? {
+            Some(user) => crate::access::may_see_title(&state.db, &user, id)?,
+            None => true,
+        };
+        if !keep {
+            state.lifecycle.cancel_request(request.user_id, true, request.id)?;
+            state.publish("requests", json!({"id": request.id}));
+        }
+    }
     tracing::info!(title = %title.name, library = body.library_id, moved, by = %admin.username, "title moved to another library");
     state.publish("titles", json!({"id": id}));
     state.publish("libraries", json!({}));

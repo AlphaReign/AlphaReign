@@ -15,6 +15,7 @@ let serverOrigin = ''
 let hello: string | null = null
 let retryTimer: ReturnType<typeof setTimeout> | null = null
 let backoffMs = 2000
+let opened = false
 
 function clearRetry() {
   if (retryTimer !== null) {
@@ -29,6 +30,9 @@ function open() {
   source = new EventSource(`${serverOrigin}/api/v1/events`)
   source.onopen = () => {
     backoffMs = 2000
+    // What changed while there was no stream was missed.
+    if (opened) for (const port of ports) port.postMessage('{"type":"resync"}')
+    opened = true
   }
   source.onmessage = (message) => {
     if (typeof message.data === 'string' && message.data.includes('"type":"hello"')) hello = message.data

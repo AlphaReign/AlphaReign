@@ -187,8 +187,8 @@ async fn update(
         conn.execute("DELETE FROM session WHERE user_id = ?1", [id])?;
         conn.execute("DELETE FROM device WHERE user_id = ?1", [id])?;
     }
-    // A stream or open request of something the user may no longer see (or of a user switched off)
-    // ends now, not when the viewer stops or the download finishes.
+    // A stream of something the user may no longer see, or of a user switched off, ends now and not
+    // when the viewer stops. So does a request for a title they may no longer see.
     if new_disabled || body.libraries.is_some() || body.all_libraries.is_some() {
         let user = crate::auth::user_by_id(&state.db, id)?;
         for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
@@ -209,9 +209,10 @@ async fn update(
         };
         let mut cancelled_any = false;
         for (req_id, title_id) in open_requests {
+            // Someone who is switched off keeps their requests: they may be switched on again.
             let keep = match &user {
                 Some(user) => crate::access::may_see_title(&state.db, user, title_id)?,
-                None => false,
+                None => true,
             };
             if !keep {
                 state.lifecycle.cancel_request(id, true, req_id)?;
@@ -243,7 +244,11 @@ fn set_password(state: &AppState, user_id: i64, password: &str, keep_session_has
             conn.execute("DELETE FROM session WHERE user_id = ?1", [user_id])?;
         }
     }
-    conn.execute("DELETE FROM device WHERE user_id = ?1", [user_id])?;
+    // The app that changes the password stays signed in, as the browser does.
+    conn.execute(
+        "DELETE FROM device WHERE user_id = ?1 AND token_hash != ?2",
+        params![user_id, keep_session_hash.unwrap_or_default()],
+    )?;
     Ok(())
 }
 
@@ -291,6 +296,7 @@ async fn change_password(
     State(state): State<AppState>,
     user: User,
     crate::login_guard::ClientIp(ip): crate::login_guard::ClientIp,
+    headers: axum::http::HeaderMap,
     jar: CookieJar,
     Json(body): Json<PasswordChange>,
 ) -> ApiResult<Json<Value>> {
@@ -306,7 +312,11 @@ async fn change_password(
         }
         state.login_guard.right(ip, &counted);
     }
-    let current_hash = jar.get(auth::SESSION_COOKIE).map(|c| auth::token_hash(c.value()));
+    let bearer = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    let current_hash = bearer
+        .map(str::to_string)
+        .or_else(|| auth::session_token(&jar, &headers))
+        .map(|token| auth::token_hash(&token));
     set_password(&state, user.id, &body.new, current_hash.as_deref())?;
     tracing::info!(user = %user.username, at = now(), "password changed");
     Ok(Json(json!({"ok": true})))

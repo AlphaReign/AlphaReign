@@ -5,7 +5,6 @@ services:
   alphareign:
     image: alphareign
     build: .
-    init: true
     stop_grace_period: 35s
     restart: unless-stopped
     ports:

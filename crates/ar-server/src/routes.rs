@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::auth::{self, Admin, SESSION_COOKIE, User};
+use crate::auth::{self, Admin, User};
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, COMMIT, VERSION};
 
@@ -115,7 +115,7 @@ async fn logout(
     headers: HeaderMap,
     jar: CookieJar,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
-    if let Some(cookie) = jar.get(SESSION_COOKIE) {
+    for cookie in [auth::SESSION_COOKIE, auth::SECURE_SESSION_COOKIE].iter().filter_map(|name| jar.get(name)) {
         auth::end_session(&state.db, cookie.value())?;
     }
     Ok((jar.add(auth::expired_cookie_for(&headers)), Json(json!({"ok": true}))))
@@ -843,12 +843,37 @@ async fn events(State(state): State<AppState>, user: User) -> Sse<impl Stream<It
     // or ids of titles, requests, or streams from libraries they do not see.
     let limited = !user.is_admin();
     let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
-    let stream = first.chain(BroadcastStream::new(state.events.subscribe()).filter_map(move |message| match message {
-        Ok(value) if limited => Some(Ok(Event::default().data(json!({"type": value["type"]}).to_string()))),
-        Ok(value) => Some(Ok(Event::default().data(value.to_string()))),
-        // A slow browser missed some messages; tell it to reload its data.
-        Err(_) => Some(Ok(Event::default().data(json!({"type": "resync"}).to_string()))),
-    }));
+    let mut checked = std::time::Instant::now();
+    let mut progress_told: Option<std::time::Instant> = None;
+    let db = state.db.clone();
+    let messages = BroadcastStream::new(state.events.subscribe()).map_while(move |message| {
+        // An account that was switched off or given another role hears no more; its page connects
+        // again as what it is now.
+        let users_changed = message.as_ref().is_ok_and(|value| value["type"] == "users");
+        if users_changed || checked.elapsed() > Duration::from_secs(30) {
+            checked = std::time::Instant::now();
+            if !auth::user_by_id(&db, user.id).ok().flatten().is_some_and(|now| now.role == user.role) {
+                return None;
+            }
+        }
+        Some(match message {
+            // How far a download is comes every second. Without its numbers it makes the page ask
+            // for the whole list, so these are told now and then.
+            Ok(value) if limited && !value["data"]["doneBytes"].is_null() => {
+                if progress_told.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+                    return Some(None);
+                }
+                progress_told = Some(std::time::Instant::now());
+                Some(json!({"type": value["type"]}))
+            }
+            Ok(value) if limited => Some(json!({"type": value["type"]})),
+            Ok(value) => Some(value),
+            // A slow browser missed some messages; tell it to reload its data.
+            Err(_) => Some(json!({"type": "resync"})),
+        })
+    });
+    let stream =
+        first.chain(messages.filter_map(|value| value.map(|value| Ok(Event::default().data(value.to_string())))));
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }
 

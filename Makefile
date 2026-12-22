@@ -25,7 +25,7 @@ install: release
 	if [ -n "$$PIDS" ]; then \
 		kill -TERM $$PIDS 2>/dev/null || true; \
 		i=0; \
-		while [ $$i -lt 75 ]; do \
+		while [ $$i -lt 225 ]; do \
 			ALIVE=$$(ps -axo pid=,args= | awk -v t="$$TARGET" '$$2 == t { print $$1 }'); \
 			[ -z "$$ALIVE" ] && break; \
 			sleep 0.2; \

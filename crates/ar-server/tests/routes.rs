@@ -505,12 +505,12 @@ async fn csrf_secure_cookies_ssrf_secret_reuse_and_library_visibility_are_enforc
     let films = server.catalog.create_library("Films", "movie", "keep", 1).unwrap();
     let kids = server.catalog.create_library("Kids", "movie", "keep", 1).unwrap();
 
-    // 1. Cross-origin state-changing cookie request is blocked by CSRF guard; same-origin passes.
+    // 1. A change from a page of another app on this machine is refused; from our own it passes.
     let cross_origin = server
         .http
         .put(format!("{}/api/v1/auth/preferences", server.base))
         .header("cookie", &admin)
-        .header("origin", "https://evil.example")
+        .header("origin", "http://127.0.0.1:9")
         .json(&json!({"theme": "dark"}))
         .send()
         .await

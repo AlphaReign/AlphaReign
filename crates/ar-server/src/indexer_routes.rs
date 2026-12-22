@@ -1,5 +1,6 @@
 //! Indexer management and the releases found for an item.
 
+use ar_indexers::same_origin;
 use axum::extract::{Path, State};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -122,15 +123,6 @@ struct SiteBody {
     indexer_id: Option<i64>,
 }
 
-fn same_origin(a: &str, b: &str) -> bool {
-    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
-        return false;
-    };
-    ua.scheme() == ub.scheme()
-        && ua.host_str().map(str::to_ascii_lowercase) == ub.host_str().map(str::to_ascii_lowercase)
-        && ua.port_or_known_default() == ub.port_or_known_default()
-}
-
 /// Try a site with what was filled in: one search must go through.
 async fn test_site(State(state): State<AppState>, _admin: Admin, Json(body): Json<SiteBody>) -> ApiResult<Json<Value>> {
     if let Some(id) = body.indexer_id {
@@ -199,14 +191,17 @@ async fn update_site(
 async fn test(State(state): State<AppState>, _admin: Admin, Json(body): Json<IndexerBody>) -> ApiResult<Json<Value>> {
     let saved = match body.indexer_id.filter(|_| body.api_key.trim().is_empty()) {
         Some(id) => {
-            if let Some(existing) = state.indexers.list()?.into_iter().find(|i| i.id == id)
+            let key = state.indexers.saved_key(id)?;
+            // An indexer with no key, such as nyaa.si, has nothing that could go astray.
+            if !key.is_empty()
+                && let Some(existing) = state.indexers.list()?.into_iter().find(|i| i.id == id)
                 && !same_origin(&existing.url, &body.url)
             {
                 return Err(crate::error::ApiError::bad_request(
                     "Enter the API key again when changing the indexer's address.",
                 ));
             }
-            state.indexers.saved_key(id)?
+            key
         }
         None => String::new(),
     };
