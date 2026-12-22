@@ -111,6 +111,8 @@ function WatchPlayer({
   const [activeSubIndex, setActiveSubIndex] = useState<number | null>(null)
   const [info, setInfo] = useState(false)
   const stalls = useRef({ count: 0, ms: 0, since: 0 })
+  /** The session that plays now. Null while one is ended and the next is on its way: nothing is reported then. */
+  const live = useRef<string | null>(null)
 
   const invalidatePlaybackQueries = useCallback(() => {
     for (const queryKey of [['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched'], ['title']]) {
@@ -158,6 +160,7 @@ function WatchPlayer({
           return
         }
         current = started
+        live.current = started.sessionId
         setError(null)
         setBusy(false)
         setSession(started)
@@ -226,6 +229,7 @@ function WatchPlayer({
 
     return () => {
       alive = false
+      live.current = null
       window.removeEventListener('pagehide', flushOnLeave)
       window.removeEventListener('pageshow', cameBack)
       const position = element.currentTime
@@ -245,7 +249,7 @@ function WatchPlayer({
   const report = useCallback(
     (state: string, paused?: boolean) => {
       const element = video.current
-      if (!session || !element) return
+      if (!session || !element || live.current !== session.sessionId) return
       void api
         .playProgress(session.sessionId, {
           position: element.currentTime,
@@ -259,7 +263,8 @@ function WatchPlayer({
         })
         .catch((e) => {
           // The session ended during a long pause: go on in a new one from the same place.
-          if (state === 'playing' && e instanceof ApiError && e.status === 404) {
+          if (state === 'playing' && live.current === session.sessionId && e instanceof ApiError && e.status === 404) {
+            live.current = null
             setError(null)
             setChoice((c) => ({ ...c, start: element.currentTime }))
           }
@@ -379,10 +384,24 @@ function WatchPlayer({
           player.subtitleDisplay = true
         }
       }
+      // While it starts, hls.js looks at the video's own track, finds it off, and switches its
+      // choice off too. For that moment the choice is made again; later, off means the viewer's off.
+      let settled = false
+      const timer = window.setTimeout(() => {
+        settled = true
+      }, 5000)
+      const keep = () => {
+        if (!settled && player.subtitleTrack < 0) pick()
+      }
       pick()
       player.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, pick)
+      player.on(Hls.Events.SUBTITLE_TRACK_SWITCH, keep)
+      player.on(Hls.Events.FRAG_BUFFERED, keep)
       return () => {
+        window.clearTimeout(timer)
         player.off(Hls.Events.SUBTITLE_TRACKS_UPDATED, pick)
+        player.off(Hls.Events.SUBTITLE_TRACK_SWITCH, keep)
+        player.off(Hls.Events.FRAG_BUFFERED, keep)
       }
     }
   }, [session, choice.subtitle])

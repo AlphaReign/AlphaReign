@@ -855,16 +855,8 @@ impl Streaming {
         }
         if !hls.exists() {
             let text = std::fs::read_to_string(&plain).map_err(|e| Error::Io(e.to_string()))?;
-            let trimmed = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let (header, rest) = match trimmed.split_once('\n') {
-                Some((first, rest)) if first.trim_start().starts_with("WEBVTT") => (first.trim_end_matches('\r'), rest),
-                _ => ("WEBVTT", trimmed),
-            };
             let mpegts = ((session::TIMELINE_OFFSET + start_time.max(0.0)) * 90_000.0).round() as u64;
-            let mapped = format!(
-                "{header}\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n{}",
-                rest.trim_start_matches(['\r', '\n'])
-            );
+            let mapped = with_time_map(&text, mpegts);
             session::write_atomic(&hls, mapped.as_bytes())?;
         }
         Ok(hls)
@@ -1179,6 +1171,33 @@ impl Streaming {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(ar_db::DbError::from)?;
         Ok(rows)
+    }
+}
+
+/// A WebVTT file with the line that ties its times to the stream's clock, for HLS. The header ends
+/// with an empty line: without it a player takes the first cue for a part of the header.
+fn with_time_map(text: &str, mpegts: u64) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let (header, rest) = match text.split_once('\n') {
+        Some((first, rest)) if first.trim_start().starts_with("WEBVTT") => (first.trim_end_matches('\r'), rest),
+        _ => ("WEBVTT", text),
+    };
+    let rest = rest.trim_start_matches(['\r', '\n']);
+    format!("{header}\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n\n{rest}")
+}
+
+#[cfg(test)]
+mod time_map_tests {
+    #[test]
+    fn the_first_cue_is_apart_from_the_header() {
+        let wanted = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:01.000 --> 00:03.000\nHello\n";
+        for text in [
+            "WEBVTT\n\n00:01.000 --> 00:03.000\nHello\n",
+            "\u{feff}WEBVTT\r\n\r\n00:01.000 --> 00:03.000\nHello\n",
+            "00:01.000 --> 00:03.000\nHello\n",
+        ] {
+            assert_eq!(super::with_time_map(text, 900_000), wanted);
+        }
     }
 }
 
