@@ -34,12 +34,16 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToneMapTest {
-    /// hdr10 or hlg.
+    /// hdr10, hdr10-plain (without light data, as many files are) or hlg.
     pub source: String,
     /// The hardware that decodes and encodes.
     pub hardware: String,
     /// How the colours are changed: on that hardware, or with a filter on the processor.
     pub method: ToneMap,
+    /// How fast 4K becomes 1080p this way, 1 being as fast as it plays; None when the colours were
+    /// wrong already, or when it did not end in time.
+    pub speed: Option<f64>,
+    /// The colours are right, and it is fast enough to watch.
     pub works: bool,
     pub error: Option<String>,
 }
@@ -224,10 +228,19 @@ pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str, work: &Path) ->
     caps
 }
 
-/// Two half-second films, one HDR10 and one HLG: the left half grey, the right half red.
+/// Three half-second films, HDR10 with and without light data and HLG: the left half grey, the right
+/// half red. And three seconds of one colour in 4K, for the speed.
 const HDR10_CLIP: &[u8] = include_bytes!("../assets/hdr10.mp4");
+const PLAIN_CLIP: &[u8] = include_bytes!("../assets/hdr10-plain.mp4");
 const HLG_CLIP: &[u8] = include_bytes!("../assets/hlg.mp4");
+const SPEED_CLIP: &[u8] = include_bytes!("../assets/hdr10-4k.mp4");
+/// How long the 4K film plays.
+const SPEED_SECONDS: f64 = 3.0;
+/// The least speed of a way that is used: a real film is harder to decode than one colour.
+const FAST_ENOUGH: f64 = 1.5;
 const CLIP_SIZE: (usize, usize) = (640, 360);
+/// The test makes it smaller too, as a real conversion does.
+const MADE_SIZE: (usize, usize) = (320, 180);
 
 /// Try each way to turn HDR into SDR on the chosen hardware with a real conversion, and look at
 /// the picture. A filter that says nothing may still have passed the picture on unchanged: Quick
@@ -248,17 +261,37 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
         tracing::warn!(error = %e, folder = %dir.display(), "streaming: the HDR test could not write its films");
         return out;
     }
-    for (source, clip) in [("hdr10", HDR10_CLIP), ("hlg", HLG_CLIP)] {
+    let mut speeds: Vec<((Hardware, ToneMap), Option<f64>)> = Vec::new();
+    for (source, clip) in [("hdr10", HDR10_CLIP), ("hdr10-plain", PLAIN_CLIP), ("hlg", HLG_CLIP)] {
         let file = dir.join(format!("{source}.mp4"));
         if tokio::fs::write(&file, clip).await.is_err() {
             break;
         }
         for (hardware, method) in &ways {
-            let result = try_tone_map(ffmpeg, &file, source, *hardware, *method).await;
+            let mut result = try_tone_map(ffmpeg, &file, source, *hardware, *method).await;
+            let mut speed = None;
+            if result.is_ok() {
+                let way = (*hardware, *method);
+                speed = match speeds.iter().find(|(w, _)| *w == way) {
+                    Some((_, known)) => *known,
+                    None => {
+                        let measured = tone_map_speed(ffmpeg, &dir, *hardware, *method).await;
+                        speeds.push((way, measured));
+                        measured
+                    }
+                };
+                if speed.is_none_or(|s| s < FAST_ENOUGH) {
+                    result = Err(match speed {
+                        Some(s) => format!("too slow: 4K at {s:.1} times its own speed, {FAST_ENOUGH} needed"),
+                        None => "too slow: the speed test did not end in time".into(),
+                    });
+                }
+            }
             out.push(ToneMapTest {
                 source: source.into(),
                 hardware: hardware.name().into(),
                 method: *method,
+                speed,
                 works: result.is_ok(),
                 error: result.err(),
             });
@@ -268,6 +301,20 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
     out
 }
 
+/// How fast a way makes 1080p from 4K, its start left out. None when it takes longer than would be
+/// of any use.
+async fn tone_map_speed(ffmpeg: &Path, dir: &Path, hardware: Hardware, method: ToneMap) -> Option<f64> {
+    let (small, large) = (dir.join("speed-start.mp4"), dir.join("speed.mp4"));
+    tokio::fs::write(&small, HDR10_CLIP).await.ok()?;
+    tokio::fs::write(&large, SPEED_CLIP).await.ok()?;
+    let started = Instant::now();
+    convert(ffmpeg, &small, CLIP_SIZE, "hdr10", hardware, method, Duration::from_secs(30)).await.ok()?;
+    let start_up = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    convert(ffmpeg, &large, (3840, 2160), "hdr10", hardware, method, Duration::from_secs(12)).await.ok()?;
+    Some(SPEED_SECONDS / (started.elapsed().as_secs_f64() - start_up).max(0.05))
+}
+
 async fn try_tone_map(
     ffmpeg: &Path,
     file: &Path,
@@ -275,19 +322,45 @@ async fn try_tone_map(
     hardware: Hardware,
     method: ToneMap,
 ) -> Result<(), String> {
+    let made = convert(ffmpeg, file, CLIP_SIZE, source, hardware, method, Duration::from_secs(30)).await?;
+    let read = tokio::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(&made)
+        .args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let picture = tokio::time::timeout(Duration::from_secs(15), read)
+        .await
+        .map_err(|_| "took too long".to_string())?
+        .map_err(|e| e.to_string())?
+        .stdout;
+    is_sdr(source, &picture)
+}
+
+/// Convert a test film as a stream would be: decoded, made smaller, tone mapped and encoded.
+async fn convert(
+    ffmpeg: &Path,
+    file: &Path,
+    size: (usize, usize),
+    source: &str,
+    hardware: Hardware,
+    method: ToneMap,
+    limit: Duration,
+) -> Result<std::path::PathBuf, String> {
     let stream = crate::facts::Stream {
         kind: "video".into(),
         codec: "hevc".into(),
-        width: Some(CLIP_SIZE.0 as u32),
-        height: Some(CLIP_SIZE.1 as u32),
+        width: Some(size.0 as u32),
+        height: Some(size.1 as u32),
         bit_depth: Some(10),
-        hdr: Some(source.into()),
+        hdr: Some(source.trim_end_matches("-plain").into()),
         ..Default::default()
     };
     let encode = VideoEncode {
         codec: VideoCodec::H264,
         hardware,
-        max_height: None,
+        max_height: Some(size.1 as u32 / 2),
         bitrate: Some(2_000_000),
         quality: None,
         tone_map: Some(method),
@@ -306,27 +379,15 @@ async fn try_tone_map(
     };
     let args = crate::command::args(&job);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    run(ffmpeg, &args, Duration::from_secs(30)).await?;
-    let read = tokio::process::Command::new(ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(&made)
-        .args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let picture = tokio::time::timeout(Duration::from_secs(15), read)
-        .await
-        .map_err(|_| "took too long".to_string())?
-        .map_err(|e| e.to_string())?
-        .stdout;
-    is_sdr(source, &picture)
+    run(ffmpeg, &args, limit).await?;
+    Ok(made)
 }
 
 /// Whether the test picture was turned into SDR. The red half says it: its red difference is 160
 /// in both files as they are, and BT.709's smaller colour space and the tone curve push it to
 /// about 237 from HDR10 and 171 to 184 from HLG. The grey half must stay grey.
 fn is_sdr(source: &str, picture: &[u8]) -> Result<(), String> {
-    let (w, h) = CLIP_SIZE;
+    let (w, h) = MADE_SIZE;
     if picture.len() < w * h * 3 / 2 {
         return Err("no picture came out".into());
     }
@@ -409,7 +470,7 @@ mod tests {
     use super::*;
 
     fn picture(red: u8) -> Vec<u8> {
-        let (w, h) = CLIP_SIZE;
+        let (w, h) = MADE_SIZE;
         let mut p = vec![128u8; w * h * 3 / 2];
         let v = w * h * 5 / 4;
         for y in 0..h / 2 {

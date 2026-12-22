@@ -100,10 +100,15 @@ from the index), and it is the path most plays will take.
   restarted in software at the same segment without the viewer seeing more than a short wait.
 - The start-up test converts two half-second films (HDR10 and HLG, in `crates/ar-stream/assets`) with
   each way this machine has, and looks at the picture. A way that leaves the colours as they were does
-  not count as working: Quick Sync on a Celeron J4125 reports no error and changes nothing. The order
+  not count as working: Quick Sync on a Celeron J4125 reports no error and changes nothing. Each way
+  that gets the colours right then converts three seconds of 4K to 1080p, and must do it at 1.5 times
+  the speed it plays, or it is not used: on that Celeron the tone curve on the processor ran at 0.2.
+  The log has both ("HDR to SDR tested"). The order
   is the chosen hardware, the same Intel chip through VA-API, then decoding on the GPU with the tone
-  curve on the processor. Dolby Vision without a base layer (profile 5) always takes the last one, and
-  so do HDR10 files without light data on Intel, whose tone mapper needs it. The results are in
+  curve on the processor. Dolby Vision without a base layer (profile 5) always takes the last one. HDR10
+  without light data is tested by itself (`hdr10-plain`), as some tone mappers refuse it. When no
+  right way is fast enough, HDR10 and HLG are converted without a tone curve and look pale, and
+  Dolby Vision 5 does not start: `not_playable` with a sentence that says why. The results are in
   `GET /play/capabilities` under `toneMaps`.
 - Tone mapping: hardware where tested good (VideoToolbox measured 13x at 0.3 cores for 4K to 1080p),
   else software, else (weak CPU, no working hardware) the decision offers the HDR original to clients

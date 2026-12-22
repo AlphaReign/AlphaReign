@@ -433,11 +433,17 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
                 chain.push(format!("vpp_qsv={}", parts.join(":")));
             }
             Hardware::Vaapi => {
-                if e.tone_map.is_some() {
-                    chain.push("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709".into());
-                }
                 let scale = height.map(|h| format!("w=-2:h={h}:")).unwrap_or_default();
-                chain.push(format!("scale_vaapi={scale}format={}", if e.ten_bit { "p010" } else { "nv12" }));
+                if e.tone_map.is_some() {
+                    // Smaller first: changing the colours of a 4K picture took a small chip as long
+                    // as everything else together.
+                    if height.is_some() {
+                        chain.push(format!("scale_vaapi={scale}format=p010"));
+                    }
+                    chain.push("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709".into());
+                } else {
+                    chain.push(format!("scale_vaapi={scale}format={}", if e.ten_bit { "p010" } else { "nv12" }));
+                }
             }
             Hardware::Nvenc => {
                 if e.tone_map.is_some() {
@@ -765,7 +771,7 @@ mod tests {
         assert!(qsv.contains("-hwaccel qsv") && qsv.contains("vpp_qsv=format=nv12:w=-1:h=1080:tonemap=1"), "{qsv}");
         assert!(qsv.contains("-c:v h264_qsv") && qsv.contains("-forced_idr 1"), "{qsv}");
         let va = joined(&encode(Hardware::Vaapi, Some(ToneMap::Hardware), None));
-        assert!(va.contains("tonemap_vaapi=format=nv12") && va.contains("scale_vaapi=w=-2:h=1080:format=nv12"), "{va}");
+        assert!(va.contains("-vf scale_vaapi=w=-2:h=1080:format=p010,tonemap_vaapi=format=nv12"), "{va}");
         let nv = joined(&encode(Hardware::Nvenc, None, None));
         assert!(
             nv.contains("-hwaccel cuda") && nv.contains("scale_cuda=w=-2:h=1080") && nv.contains("-forced-idr 1"),

@@ -391,7 +391,7 @@ impl Streaming {
         if let Some(version) = &caps.ffmpeg {
             let working: Vec<&str> = caps.encoders.iter().filter(|e| e.works).map(|e| e.encoder.as_str()).collect();
             for t in &caps.tone_maps {
-                tracing::info!(source = %t.source, hardware = %t.hardware, method = ?t.method, works = t.works, error = t.error.as_deref().unwrap_or(""), "streaming: HDR to SDR tested");
+                tracing::info!(source = %t.source, hardware = %t.hardware, method = ?t.method, works = t.works, speed = t.speed.map(|s| (s * 10.0).round() / 10.0), error = t.error.as_deref().unwrap_or(""), "streaming: HDR to SDR tested");
             }
             tracing::info!(ffmpeg = %version, hardware = caps.hardware.as_deref().unwrap_or("none"), encoders = %working.join(", "), "streaming: ffmpeg tested");
         } else {
@@ -459,23 +459,13 @@ impl Streaming {
     }
 
     /// The hardware and the way to turn this picture into SDR: the first that passed the test for
-    /// its kind of HDR. `metadata`: whether the file has HDR10's light data, which Intel's tone
-    /// mapper needs. Dolby Vision without a base layer goes to the processor, where the filter reads
-    /// the Dolby Vision data.
-    fn tone_path(&self, source: &facts::Stream, codec: VideoCodec, metadata: bool) -> (Hardware, ToneMap) {
-        let Some(caps) = self.capabilities() else { return (Hardware::None, ToneMap::Basic) };
-        let base = source.hdr_base().unwrap_or("hdr10");
-        let tested = if base == "hlg" { "hlg" } else { "hdr10" };
-        caps.tone_maps
-            .iter()
-            .filter(|t| t.works && t.source == tested)
-            .map(|t| (Hardware::from_name(&t.hardware), t.method))
-            .filter(|(hw, _)| caps.encoder_works(codec.encoder(*hw)))
-            .find(|(hw, method)| {
-                *method != ToneMap::Hardware
-                    || (base != "dovi" && (metadata || !matches!(hw, Hardware::Qsv | Hardware::Vaapi)))
-            })
-            .unwrap_or((Hardware::None, caps.software_tone_map()))
+    /// its kind of HDR. `metadata`: whether the file has HDR10's light data, which some tone
+    /// mappers need. Dolby Vision without a base layer goes to the processor, where the filter reads
+    /// the Dolby Vision data. No tone map: every right way is too slow to watch here, and the picture
+    /// stays pale (or, for that Dolby Vision, cannot be made: see `start`).
+    fn tone_path(&self, source: &facts::Stream, codec: VideoCodec, metadata: bool) -> (Hardware, Option<ToneMap>) {
+        let Some(caps) = self.capabilities() else { return (Hardware::None, Some(ToneMap::Basic)) };
+        tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
     }
 
     /// Whether a file's pictures carry HDR10's light data; asked once for each file, and only where
@@ -483,9 +473,10 @@ impl Streaming {
     async fn hdr_metadata(&self, media_file_id: i64, path: &Path, source: Option<&facts::Stream>) -> bool {
         let matters = source.is_some_and(|s| s.hdr_base() == Some("hdr10"))
             && self.capabilities().is_some_and(|c| {
-                c.tone_maps
-                    .iter()
-                    .any(|t| t.works && t.method == ToneMap::Hardware && matches!(t.hardware.as_str(), "qsv" | "vaapi"))
+                let on_the_gpu = |source: &str| {
+                    c.tone_maps.iter().any(|t| t.works && t.method == ToneMap::Hardware && t.source == source)
+                };
+                on_the_gpu("hdr10") && !on_the_gpu("hdr10-plain")
             });
         if !matters {
             return true;
@@ -669,6 +660,18 @@ impl Streaming {
         } else {
             true
         };
+        // Dolby Vision without a base layer comes out green when its own data is not read, and only
+        // the processor reads it.
+        if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video())
+            && source.hdr_base() == Some("dovi")
+        {
+            let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
+            if self.tone_path(source, codec, metadata).1.is_none() {
+                return Err(Error::NotPlayable(
+                    "This film is in Dolby Vision only, and this server is not fast enough to convert it. It plays on a device that shows Dolby Vision, or get a version in HDR10 or SDR.",
+                ));
+            }
+        }
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
         // The work is reserved at once, under one lock, so viewers who start together do not all
@@ -780,7 +783,7 @@ impl Streaming {
                         (true, true) => (self.hardware_for(codec), Some(self.software_tone_map())),
                         (true, false) => {
                             let (hardware, how) = self.tone_path(source, codec, metadata);
-                            (hardware, Some(how))
+                            (hardware, how)
                         }
                     };
                     hardware_used = Some(hardware.name().to_string());
@@ -1475,6 +1478,94 @@ fn with_time_map(text: &str, mpegts: u64) -> String {
     format!("{header}\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n\n{rest}")
 }
 
+/// The choice itself (see `Streaming::tone_path`): `hardware` is what encodes this codec here.
+fn tone_path_on(
+    caps: &Capabilities,
+    hardware: Hardware,
+    source: &facts::Stream,
+    codec: VideoCodec,
+    metadata: bool,
+) -> (Hardware, Option<ToneMap>) {
+    let base = source.hdr_base().unwrap_or("hdr10");
+    let tested = match base {
+        "hlg" => "hlg",
+        "hdr10" if !metadata => "hdr10-plain",
+        _ => "hdr10",
+    };
+    let too_slow = caps
+        .tone_maps
+        .iter()
+        .any(|t| t.source == tested && t.error.as_deref().is_some_and(|e| e.starts_with("too slow")));
+    caps.tone_maps
+        .iter()
+        .filter(|t| t.works && t.source == tested)
+        .map(|t| (Hardware::from_name(&t.hardware), t.method))
+        .filter(|(hw, _)| caps.encoder_works(codec.encoder(*hw)))
+        .find(|(_, method)| *method != ToneMap::Hardware || base != "dovi")
+        .map(|(hw, method)| (hw, Some(method)))
+        .unwrap_or(if too_slow && hardware != Hardware::None {
+            (hardware, None)
+        } else {
+            (Hardware::None, Some(caps.software_tone_map()))
+        })
+}
+
+#[cfg(test)]
+mod tone_path_tests {
+    use super::*;
+    use crate::caps::{EncoderTest, ToneMapTest};
+
+    /// What a Celeron J4125 said: Quick Sync changes nothing, the same chip through VA-API does HDR10
+    /// and not HLG, and the filter on the processor runs at a fifth of the speed.
+    fn celeron(plain: bool) -> Capabilities {
+        let way = |source: &str, hardware: &str, method, error: Option<&str>| ToneMapTest {
+            source: source.into(),
+            hardware: hardware.into(),
+            method,
+            speed: None,
+            works: error.is_none(),
+            error: error.map(str::to_string),
+        };
+        let mut tone_maps = Vec::new();
+        for source in ["hdr10", "hdr10-plain", "hlg"] {
+            let vaapi = source == "hdr10" || (source == "hdr10-plain" && plain);
+            tone_maps.push(way(source, "qsv", ToneMap::Hardware, Some("the colours were not changed")));
+            tone_maps.push(way(source, "vaapi", ToneMap::Hardware, (!vaapi).then_some("no packets")));
+            tone_maps.push(way(source, "vaapi", ToneMap::Tonemapx, Some("too slow: 4K at 0.2 times")));
+            tone_maps.push(way(source, "qsv", ToneMap::Tonemapx, Some("too slow: 4K at 0.1 times")));
+        }
+        let encoders = ["h264_qsv", "h264_vaapi"].map(|e| EncoderTest {
+            encoder: e.into(),
+            hardware: None,
+            works: true,
+            fps: None,
+            error: None,
+        });
+        Capabilities { tone_maps, encoders: encoders.to_vec(), hardware: Some("qsv".into()), ..Default::default() }
+    }
+
+    fn film(hdr: &str, profile: Option<u32>) -> facts::Stream {
+        facts::Stream { hdr: Some(hdr.into()), dovi_profile: profile, ..Default::default() }
+    }
+
+    #[test]
+    fn a_small_chip_uses_the_way_that_works_and_never_the_slow_one() {
+        let path =
+            |c: &Capabilities, f: &facts::Stream, light| tone_path_on(c, Hardware::Qsv, f, VideoCodec::H264, light);
+        let (both, only) = (celeron(true), celeron(false));
+        let on_chip = (Hardware::Vaapi, Some(ToneMap::Hardware));
+        assert_eq!(path(&both, &film("hdr10", None), true), on_chip);
+        assert_eq!(path(&both, &film("hdr10", None), false), on_chip);
+        assert_eq!(path(&both, &film("dovi", Some(8)), true).1, None, "no word of its base layer");
+        assert_eq!(path(&both, &film("dovi", Some(7)), true), on_chip);
+        // Pale, but it plays.
+        assert_eq!(path(&only, &film("hdr10", None), false), (Hardware::Qsv, None));
+        assert_eq!(path(&both, &film("hlg", None), true), (Hardware::Qsv, None));
+        // Dolby Vision alone: the start says no.
+        assert_eq!(path(&both, &film("dovi", Some(5)), true).1, None);
+    }
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
@@ -1594,7 +1685,7 @@ impl Streaming {
         if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video()) {
             let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
             let (hardware, how) = self.tone_path(source, codec, metadata);
-            if hardware != Hardware::None && how != ToneMap::Hardware {
+            if hardware != Hardware::None && how.is_some_and(|h| h != ToneMap::Hardware) {
                 units += (plan.height.unwrap_or(1080) as f64 / 1080.0).powi(2);
             }
         }
