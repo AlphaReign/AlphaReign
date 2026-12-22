@@ -352,3 +352,98 @@ fn a_stream_goes_on_with_another_encoder_under_the_first_ones_header() {
     assert!(read.stderr.is_empty(), "{}", String::from_utf8_lossy(&read.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// How often `needle` stands in `bytes`.
+fn count(bytes: &[u8], needle: &[u8]) -> usize {
+    bytes.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// ffmpeg gives an MP4 a text track for the chapters and a data track for the timecode of its
+/// source, unasked. Apple's player refuses a stream whose init piece names more than its one track.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_piece_has_one_track_from_a_film_with_chapters_and_timecode() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        return;
+    }
+    let dir = dir("one-track");
+    let chapters = dir.join("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=12000\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=12000\nEND=30000\ntitle=Two\n",
+    )
+    .unwrap();
+    let plain = make(&dir, "plain.mkv", &[]);
+    for name in ["film.mkv", "film.mp4"] {
+        let film = dir.join(name);
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&plain)
+            .arg("-i")
+            .arg(&chapters)
+            .args(["-map", "0", "-map_chapters", "1", "-c", "copy", "-timecode", "01:00:00:00"])
+            .args(["-metadata:s:v:0", "timecode=01:00:00:00"])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let probed = facts::probe(Path::new("ffprobe"), &film).await.unwrap();
+        assert_eq!(probed.chapters.len(), 2, "{name} has chapters");
+        let source = probed.video().cloned().unwrap();
+        let index = keyframes::read_index(&film).unwrap();
+        let grid = Arc::new(Grid::from_keyframes(&index.times, probed.duration, 3.0));
+        let encode = VideoOp::Encode(Box::new(VideoEncode {
+            codec: VideoCodec::H264,
+            hardware: Hardware::None,
+            max_height: Some(240),
+            bitrate: Some(500_000),
+            quality: None,
+            tone_map: None,
+            ten_bit: false,
+            keyframes_at: grid.starts.clone(),
+            burn: None,
+            slow: false,
+            inline_headers: false,
+        }));
+        let aac = AudioOp::Encode { codec: "aac".into(), channels: 2, bitrate: 128 };
+        let video = |op| Map::Video { index: 0, op, source: Box::new(source.clone()) };
+        for (way, map) in [
+            ("copied picture", video(VideoOp::Copy)),
+            ("converted picture", video(encode)),
+            ("copied sound", Map::Audio { index: 1, op: AudioOp::Copy, default: true }),
+            ("converted sound", Map::Audio { index: 1, op: aac, default: true }),
+        ] {
+            let key = format!("{name}-{way}").replace(' ', "-");
+            let r = Arc::new(Rendition::new(
+                key.clone(),
+                dir.join(key),
+                Spec {
+                    input: film.clone(),
+                    ffmpeg: PathBuf::from("ffmpeg"),
+                    grid: grid.clone(),
+                    map,
+                    fallback: None,
+                    ahead: 100,
+                    ahead_idle: 100,
+                    max_runs: 1,
+                    load: ar_stream::session::Load::new(4),
+                    cost: 100,
+                },
+            ));
+            r.attach();
+            // From the start, and again in the middle as after a jump.
+            for n in [0, 3] {
+                r.segment(n).await.unwrap();
+                let piece = std::fs::read(r.segment_path(n)).unwrap();
+                let (moof, traf) = (count(&piece, b"moof"), count(&piece, b"traf"));
+                assert!(moof > 0 && moof == traf, "{name}, {way}, piece {n}: {moof} moof, {traf} traf");
+            }
+            let init = std::fs::read(r.init_path()).unwrap();
+            assert_eq!(count(&init, b"trak"), 1, "{name}, {way}: tracks in the init piece");
+            assert_eq!(count(&init, b"trex"), 1, "{name}, {way}: tracks promised by the init piece");
+            assert_eq!(count(&init, b"tref"), 0, "{name}, {way}: the track points at another one");
+            r.detach();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

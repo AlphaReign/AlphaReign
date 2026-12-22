@@ -45,8 +45,8 @@ const MIN_SEGMENT: f64 = 3.0;
 /// Transcode segments, after a one-second first one.
 const TRANSCODE_SEGMENT: f64 = 3.0;
 /// Raised when what ffmpeg writes changes for the same stream map, so older pieces are not used
-/// (2: copied HEVC is tagged hvc1).
-const CACHE_FORMAT: u32 = 2;
+/// (2: copied HEVC is tagged hvc1; 3: no track for chapters or timecode).
+const CACHE_FORMAT: u32 = 3;
 
 /// A playing session with no request and no report for this long is ended.
 const IDLE: Duration = Duration::from_secs(90);

@@ -246,7 +246,7 @@ cookies or headers. These responses are never compressed and never logged as slo
 | `/stream/{t}/master.m3u8` | Master playlist: one video variant and every audio track as a rendition |
 | `/stream/{t}/v/index.m3u8` | Video playlist |
 | `/stream/{t}/v/init.mp4`, `/stream/{t}/v/{n}.m4s` | Video init segment and segment `n` |
-| `/stream/{t}/a/{track}/index.m3u8`, `.../init.mp4`, `.../{n}.m4s` | One audio track |
+| `/stream/{t}/a/{track}/index.m3u8`, `.../init.mp4`, `.../{n}.m4s` | One audio track. Every init segment and segment, picture or sound, holds exactly one track, and all answer `Range` |
 | `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it |
 | `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
 | `/stream/{t}/fonts/{file}` | Font attachment extracted from an MKV container, for client ASS subtitle renderers |

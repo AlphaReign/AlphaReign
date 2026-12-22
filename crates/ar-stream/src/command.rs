@@ -363,6 +363,9 @@ pub fn args(job: &Job) -> Vec<String> {
                 "+empty_moov+default_base_moof+frag_discont+dash+delay_moov+skip_sidx"
             };
             a.extend(["-movflags".into(), flags.into()]);
+            // One track in every piece. Unasked, ffmpeg adds a text track for the film's chapters
+            // and a data track for its timecode, and Apple's player then refuses the whole stream.
+            a.extend(["-map_chapters", "-1", "-write_tmcd", "0"].map(String::from));
             if video.is_none() {
                 // Sound in quarter-second fragments; it is grouped into segments by time.
                 a.extend(["-frag_duration".into(), "250000".into()]);

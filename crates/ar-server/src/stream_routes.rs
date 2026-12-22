@@ -333,10 +333,14 @@ fn playlist(text: String) -> Response {
         .into_response()
 }
 
-async fn send_file(path: std::path::PathBuf, kind: &'static str) -> Response {
-    let Ok(req) = axum::http::Request::builder().uri("/").body(Body::empty()) else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
+/// A made file, whole or the part the player asks for with `Range`.
+async fn send_file(path: std::path::PathBuf, kind: &'static str, asked: &HeaderMap) -> Response {
+    let mut req = Request::new(Body::empty());
+    // `If-Range` names a version of the file, which these answers do not carry: then the whole
+    // file is the right answer.
+    if let Some(range) = asked.get(header::RANGE).filter(|_| !asked.contains_key(header::IF_RANGE)) {
+        req.headers_mut().insert(header::RANGE, range.clone());
+    }
     match tower_http::services::ServeFile::new(&path).oneshot(req).await {
         Ok(res) if res.status().is_success() => {
             let mut response = res.map(Body::new);
@@ -344,6 +348,8 @@ async fn send_file(path: std::path::PathBuf, kind: &'static str) -> Response {
             response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
             response
         }
+        // A part past the end; the answer says how long the file is.
+        Ok(res) if res.status() == StatusCode::RANGE_NOT_SATISFIABLE => res.map(Body::new),
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => match e {},
     }
@@ -396,19 +402,19 @@ async fn audio_playlist(State(state): State<AppState>, Path((token, track)): Pat
     }
 }
 
-async fn init_of(state: &AppState, token: &str, video: bool, track: u32) -> Response {
+async fn init_of(state: &AppState, token: &str, video: bool, track: u32, asked: &HeaderMap) -> Response {
     let s = match session(state, token) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
     match r.init_for(&s.id, s.first_segment()).await {
-        Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }).await,
+        Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }, asked).await,
         Err(e) => failed(e),
     }
 }
 
-async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name: &str) -> Response {
+async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name: &str, asked: &HeaderMap) -> Response {
     let s = match session(state, token) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
@@ -418,28 +424,37 @@ async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
     match r.segment_for(&s.id, n).await {
-        Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }).await,
+        Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }, asked).await,
         Err(e) => failed(e),
     }
 }
 
-async fn video_init(State(state): State<AppState>, Path(token): Path<String>) -> Response {
-    init_of(&state, &token, true, 0).await
+async fn video_init(State(state): State<AppState>, Path(token): Path<String>, asked: HeaderMap) -> Response {
+    init_of(&state, &token, true, 0, &asked).await
 }
 
-async fn video_segment(State(state): State<AppState>, Path((token, name)): Path<(String, String)>) -> Response {
-    segment_of(&state, &token, true, 0, &name).await
+async fn video_segment(
+    State(state): State<AppState>,
+    Path((token, name)): Path<(String, String)>,
+    asked: HeaderMap,
+) -> Response {
+    segment_of(&state, &token, true, 0, &name, &asked).await
 }
 
-async fn audio_init(State(state): State<AppState>, Path((token, track)): Path<(String, u32)>) -> Response {
-    init_of(&state, &token, false, track).await
+async fn audio_init(
+    State(state): State<AppState>,
+    Path((token, track)): Path<(String, u32)>,
+    asked: HeaderMap,
+) -> Response {
+    init_of(&state, &token, false, track, &asked).await
 }
 
 async fn audio_segment(
     State(state): State<AppState>,
     Path((token, track, name)): Path<(String, u32, String)>,
+    asked: HeaderMap,
 ) -> Response {
-    segment_of(&state, &token, false, track, &name).await
+    segment_of(&state, &token, false, track, &name, &asked).await
 }
 
 /// A WebVTT rendition for HLS players: the whole subtitle as one segment.
@@ -452,7 +467,11 @@ async fn subtitle_playlist(State(state): State<AppState>, Path((token, track)): 
 
 /// A subtitle as a file: `3.vtt` (WebVTT), `3.hls.vtt` (WebVTT timed for the stream), `3.ass`,
 /// `3.sup` (PGS pictures).
-async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<(String, String)>) -> Response {
+async fn subtitle_file(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    asked: HeaderMap,
+) -> Response {
     use ar_stream::command::SubtitleFormat;
     let s = match session(&state, &token) {
         Ok(s) => s,
@@ -474,13 +493,17 @@ async fn subtitle_file(State(state): State<AppState>, Path((token, file)): Path<
         return StatusCode::NOT_FOUND.into_response();
     }
     match state.streaming.subtitle(&s, index, format, for_hls).await {
-        Ok(path) => send_file(path, kind).await,
+        Ok(path) => send_file(path, kind, &asked).await,
         Err(e) => failed(e),
     }
 }
 
 /// An embedded MKV font attachment extracted on demand for JASSUB.
-async fn font_file(State(state): State<AppState>, Path((token, file)): Path<(String, String)>) -> Response {
+async fn font_file(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    asked: HeaderMap,
+) -> Response {
     let s = match session(&state, &token) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
@@ -495,7 +518,7 @@ async fn font_file(State(state): State<AppState>, Path((token, file)): Path<(Str
         "font/ttf"
     };
     match state.streaming.font(&s, &file).await {
-        Ok(path) => send_file(path, kind).await,
+        Ok(path) => send_file(path, kind, &asked).await,
         Err(e) => failed(e),
     }
 }
@@ -626,4 +649,46 @@ async fn clear_position(State(state): State<AppState>, user: User, Path(item_id)
     crate::access::ensure_item(&state.db, &user, item_id)?;
     state.streaming.clear_position(user.id, item_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn ask(path: &std::path::Path, headers: &[(header::HeaderName, &str)]) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut asked = HeaderMap::new();
+        for (name, value) in headers {
+            asked.insert(name.clone(), value.parse().unwrap());
+        }
+        let (parts, body) = send_file(path.to_path_buf(), "video/iso.segment", &asked).await.into_parts();
+        (parts.status, parts.headers, axum::body::to_bytes(body, 10_000).await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_piece_is_sent_whole_or_in_the_part_asked_for() {
+        let path = std::env::temp_dir().join(format!("ar-piece-{}.m4s", std::process::id()));
+        let bytes: Vec<u8> = (0..1000u32).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let (status, headers, body) = ask(&path, &[]).await;
+        assert_eq!((status, body), (StatusCode::OK, bytes.clone()));
+        assert_eq!(headers[header::CONTENT_TYPE], "video/iso.segment");
+
+        let (status, headers, body) = ask(&path, &[(header::RANGE, "bytes=100-199")]).await;
+        assert_eq!((status, body), (StatusCode::PARTIAL_CONTENT, bytes[100..200].to_vec()));
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes 100-199/1000");
+        assert_eq!(headers[header::CONTENT_LENGTH], "100");
+        assert_eq!(headers[header::CONTENT_TYPE], "video/iso.segment");
+
+        let (status, headers, _) = ask(&path, &[(header::RANGE, "bytes=5000-")]).await;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[header::CONTENT_RANGE], "bytes */1000");
+        assert!(!headers.contains_key(header::CACHE_CONTROL), "a refusal is not kept");
+
+        let (status, _, body) = ask(&path, &[(header::RANGE, "bytes=0-9"), (header::IF_RANGE, "\"old\"")]).await;
+        assert_eq!((status, body.len()), (StatusCode::OK, 1000));
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ask(&path, &[]).await.0, StatusCode::NOT_FOUND);
+    }
 }
