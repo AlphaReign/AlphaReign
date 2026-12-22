@@ -3,7 +3,7 @@
 //! The schema version is SQLite's `user_version`. A database newer than this
 //! build is refused, and the file is copied aside before any migration runs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
@@ -72,6 +72,22 @@ pub fn latest_version() -> i64 {
     MIGRATIONS.last().map(|m| m.0).unwrap_or(0)
 }
 
+/// Copy the database to `<name>.vN.bak`. When that copy is there already, because an earlier
+/// upgrade failed or an older database was put back, it stays and the new one is `<name>.vN.2.bak`:
+/// the first and the latest are kept, so a start that fails over and over does not fill the disk.
+fn keep_copy(conn: &Connection, path: &Path, current: i64) -> DbResult<PathBuf> {
+    let first = path.with_extension(format!("v{current}.bak"));
+    let backup = if first.exists() { path.with_extension(format!("v{current}.2.bak")) } else { first };
+    // SQLite does not write over a file. A copy cut off half-way never gets the name of a whole one.
+    let partial = path.with_extension(format!("v{current}.bak.part"));
+    if partial.exists() {
+        std::fs::remove_file(&partial)?;
+    }
+    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy().as_ref()])?;
+    std::fs::rename(&partial, &backup)?;
+    Ok(backup)
+}
+
 pub fn run(conn: &mut Connection, path: &Path) -> DbResult<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let latest = latest_version();
@@ -84,8 +100,7 @@ pub fn run(conn: &mut Connection, path: &Path) -> DbResult<()> {
 
     // Keep a copy of an existing database before changing its schema.
     if current > 0 && path.exists() {
-        let backup = path.with_extension(format!("v{current}.bak"));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])?;
+        let backup = keep_copy(conn, path, current)?;
         tracing::info!(backup = %backup.display(), "backed up database before migration");
     }
 
@@ -109,4 +124,62 @@ pub fn run(conn: &mut Connection, path: &Path) -> DbResult<()> {
     })();
     conn.pragma_update(None, "foreign_keys", "ON")?;
     result
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// A database of the version before the newest, with one row to know it by.
+    fn older(path: &Path, mark: &str) {
+        let conn = Connection::open(path).unwrap();
+        for (_, sql) in MIGRATIONS.iter().filter(|m| m.0 < latest_version()) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", latest_version() - 1).unwrap();
+        conn.execute("INSERT INTO setting (key, value, updated_at) VALUES ('mark', ?1, 0)", [mark]).unwrap();
+    }
+
+    fn mark(path: &Path) -> String {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("SELECT value FROM setting WHERE key = 'mark'", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_after_a_failed_one_or_after_going_back_starts_and_keeps_both_copies() {
+        let dir = std::env::temp_dir().join(format!("ar-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alphareign.db");
+        let before = latest_version() - 1;
+        let first = dir.join(format!("alphareign.v{before}.bak"));
+        let second = dir.join(format!("alphareign.v{before}.2.bak"));
+
+        // Something in the database stops the migration: twice the same answer, about the migration.
+        older(&path, "first");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE request ADD COLUMN watched_from INTEGER;").unwrap();
+        for _ in 0..3 {
+            let error = run(&mut conn, &path).unwrap_err().to_string();
+            assert!(error.contains("watched_from"), "{error}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().path().to_string_lossy().ends_with(".bak"))
+                .count(),
+            2
+        );
+        conn.execute_batch("ALTER TABLE request DROP COLUMN watched_from;").unwrap();
+        run(&mut conn, &path).unwrap();
+        drop(conn);
+        assert_eq!(mark(&first), "first");
+
+        // An older database is put back, used, and upgraded again.
+        std::fs::remove_file(&path).unwrap();
+        older(&path, "later");
+        run(&mut Connection::open(&path).unwrap(), &path).unwrap();
+        assert_eq!((mark(&first).as_str(), mark(&second).as_str(), mark(&path).as_str()), ("first", "later", "later"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
