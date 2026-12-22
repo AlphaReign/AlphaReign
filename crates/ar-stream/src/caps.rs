@@ -295,6 +295,7 @@ async fn try_tone_map(
         keyframes_at: Vec::new(),
         burn: None,
         slow: false,
+        inline_headers: false,
     };
     let made = file.with_extension(format!("{}.sdr.mp4", hardware.name()));
     let job = Job {

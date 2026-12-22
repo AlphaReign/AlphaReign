@@ -123,6 +123,10 @@ pub struct VideoEncode {
     pub burn: Option<Burn>,
     /// Slower and smaller (files) instead of fast (streams).
     pub slow: bool,
+    /// Repeat the encoder's headers at every keyframe. For a stream that goes on after another
+    /// encoder failed in the middle: the player keeps the first one's init segment, and without
+    /// these it cannot read a picture made by the second.
+    pub inline_headers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -501,6 +505,9 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         }
     }
     a.extend(["-c:v".into(), e.codec.encoder(e.hardware).into()]);
+    if e.inline_headers {
+        a.extend(["-bsf:v".into(), "dump_extra=freq=keyframe".into()]);
+    }
     match (e.codec, e.hardware) {
         (VideoCodec::H264, Hardware::None) => {
             a.extend(["-preset".into(), if e.slow { "medium".into() } else { "veryfast".into() }]);
@@ -722,6 +729,7 @@ mod tests {
                     keyframes_at: vec![13.013, 16.5],
                     burn,
                     slow: false,
+                    inline_headers: false,
                 })),
                 source: Box::new(hdr_4k()),
             }],

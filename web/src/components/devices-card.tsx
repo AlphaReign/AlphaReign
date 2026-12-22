@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2Icon, MonitorSmartphoneIcon, XIcon } from 'lucide-react'
 import { useId, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
@@ -14,13 +15,23 @@ import { formatRelative } from '@/lib/format'
 export function DevicesCard({ isAdmin }: { isAdmin: boolean }) {
   const queryClient = useQueryClient()
   const devices = useQuery({ queryKey: ['devices'], queryFn: api.devices })
-  const [code, setCode] = useState('')
+  // The QR code on a TV opens /account?device=ABCD-2345. It only fills in the field: the person
+  // still presses the button, as anybody can send such a link.
+  const [params, setParams] = useSearchParams()
+  const [linked] = useState(() =>
+    (params.get('device') ?? '')
+      .replace(/[^a-z0-9-]/gi, '')
+      .slice(0, 9)
+      .toUpperCase(),
+  )
+  const [code, setCode] = useState(linked)
   const codeId = useId()
   const confirm = useMutation({
     mutationFn: () => api.confirmDeviceCode(code),
     onSuccess: ({ name }) => {
       toast.success(`${name} is signed in`)
       setCode('')
+      setParams({}, { replace: true })
       // The TV picks its token up on its next ask, within a few seconds.
       setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['devices'] }), 4000)
     },
@@ -59,6 +70,7 @@ export function DevicesCard({ isAdmin }: { isAdmin: boolean }) {
               placeholder="For example ABCD-2345"
               autoComplete="off"
               autoCapitalize="characters"
+              autoFocus={linked !== ''}
               value={code}
               onChange={(e) => setCode(e.target.value)}
             />
@@ -66,6 +78,11 @@ export function DevicesCard({ isAdmin }: { isAdmin: boolean }) {
           <Button type="submit" disabled={confirm.isPending || code.replace(/[^a-z0-9]/gi, '').length !== 8}>
             {confirm.isPending && <Loader2Icon className="animate-spin" />} Sign in the TV
           </Button>
+          {linked !== '' && code !== '' && (
+            <p className="text-sm text-muted-foreground sm:col-span-2">
+              Only go on when this code is on your own TV now. Whoever shows it will be signed in as you.
+            </p>
+          )}
         </form>
         {list.length === 0 ? (
           <p className="text-sm text-muted-foreground">No app is signed in.</p>

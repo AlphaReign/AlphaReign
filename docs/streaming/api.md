@@ -20,7 +20,8 @@ the person to update the app.
     the web sign-in.
   - By a code, for a TV: `POST /api/v1/auth/devices/code` with `{"name"}` (no sign-in): 201
     `{"code": "ABCD-2345", "pollToken", "expiresIn": 600, "interval": 3}`. The TV shows the code;
-    the person types it on My settings, Devices (`POST /api/v1/auth/devices/code/confirm` with
+    the person types it on My settings, Devices, or scans a QR code of
+    `<server>/account?device=ABCD-2345`, which fills it in and still asks them to press the button (`POST /api/v1/auth/devices/code/confirm` with
     `{"code"}`, signed in). The TV asks every `interval` seconds with
     `POST /api/v1/auth/devices/code/poll` and `{"pollToken"}`: 202 `{"waiting": true}`, then once 200
     `{"token", "deviceId", "user"}`, or 404 when the code expired.

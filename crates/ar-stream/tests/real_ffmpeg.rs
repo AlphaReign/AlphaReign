@@ -175,6 +175,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
             keyframes_at: fixed.starts.clone(),
             burn: None,
             slow: false,
+            inline_headers: false,
         })),
         source: Box::new(source.clone()),
     };
@@ -298,5 +299,56 @@ async fn the_hdr_test_runs_on_this_machine() {
         };
         assert!(gpu("hdr10") && gpu("hlg"), "{:?}", caps.tone_maps);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The hardware fails in the middle of a stream: the player has the init segment of the first
+/// encoder and gets pictures of the second. They must decode without an error. (Two software
+/// encoders with other settings stand in for the two.)
+#[test]
+fn a_stream_goes_on_with_another_encoder_under_the_first_ones_header() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = dir("inline-headers");
+    let input = make(&dir, "in.mkv", &[]);
+    let one = |inline: bool, extra: &[&str]| {
+        let mut args = ar_stream::command::args(&ar_stream::command::Job {
+            input: input.clone(),
+            start: None,
+            maps: vec![Map::Video {
+                index: 0,
+                op: VideoOp::Encode(Box::new(VideoEncode {
+                    codec: VideoCodec::H264,
+                    hardware: Hardware::None,
+                    max_height: None,
+                    bitrate: Some(2_000_000),
+                    quality: None,
+                    tone_map: None,
+                    ten_bit: false,
+                    keyframes_at: vec![0.0, 3.0, 6.0],
+                    burn: None,
+                    slow: false,
+                    inline_headers: inline,
+                })),
+                source: Box::new(ar_stream::facts::Stream { codec: "h264".into(), ..Default::default() }),
+            }],
+            output: ar_stream::command::Output::Stream { offset: 10.0 },
+        });
+        let at = args.iter().position(|a| a == "-movflags").unwrap();
+        args.splice(at..at, extra.iter().map(|s| s.to_string()));
+        let out = Command::new("ffmpeg").args(&args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let moof = out.stdout.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        (out.stdout[..moof].to_vec(), out.stdout[moof..].to_vec())
+    };
+    // No CABAC and one reference: the header differs in what a decoder must know.
+    let (first_init, _) = one(false, &["-coder", "0", "-refs", "1"]);
+    let (_, pieces) = one(true, &[]);
+    let mixed = dir.join("mixed.mp4");
+    std::fs::write(&mixed, [first_init, pieces].concat()).unwrap();
+    let read =
+        Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&mixed).args(["-f", "null", "-"]).output().unwrap();
+    assert!(read.stderr.is_empty(), "{}", String::from_utf8_lossy(&read.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }

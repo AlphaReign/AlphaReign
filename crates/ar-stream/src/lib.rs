@@ -795,6 +795,7 @@ impl Streaming {
                         keyframes_at: grid.starts.clone(),
                         burn,
                         slow: false,
+                        inline_headers: false,
                     }))
                 };
                 let shown = plan::shown_as(source, plan);
@@ -803,6 +804,7 @@ impl Streaming {
                     VideoOp::Encode(e) if e.hardware != Hardware::None => {
                         let mut software = (**e).clone();
                         software.hardware = Hardware::None;
+                        software.inline_headers = true;
                         if software.tone_map.is_some() {
                             software.tone_map = Some(self.software_tone_map());
                         }
