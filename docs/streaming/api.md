@@ -41,6 +41,12 @@ the person to update the app.
     the question on. Only https stops that.
   - A copy of the database (a restored backup) is the same server, with the same id.
 
+- **Finding the server** at home: Bonjour, type `_alphareign._tcp`, the name is the instance name, the
+  port is the server's; TXT `id` (the `serverId` above), `version`, `https` (`0`: what is announced is
+  the server itself, not a proxy before it) and `path` (empty). **Built.** Off with the setting
+  `network.announce`; from Docker it gets out only with the host's network, so an app keeps its field
+  for an address. Anybody can announce any id: the proof above decides, not the announcement.
+
 Remote use is through the owner's own reverse proxy or VPN; there is no relay service.
 
 ## Control: `/api/v1/play/...`

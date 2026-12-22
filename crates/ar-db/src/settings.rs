@@ -162,6 +162,16 @@ pub fn definitions() -> &'static [SettingDef] {
             max: Some(500),
         },
         SettingDef {
+            key: "network.announce",
+            kind: SettingKind::Bool,
+            group: "General",
+            label: "Show on the home network",
+            help: "AlphaReign's apps find this server by themselves (Bonjour). In Docker this works only with the host's network. Start AlphaReign again after a change.",
+            default: || json!(true),
+            min: None,
+            max: None,
+        },
+        SettingDef {
             key: "jit.enabled",
             kind: SettingKind::Bool,
             group: "Just-in-time",

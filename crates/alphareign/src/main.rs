@@ -1,6 +1,7 @@
 //! The AlphaReign binary: read the start-up config, open the database, start the job
 //! queue and the HTTP server, and stop cleanly on a signal.
 
+mod announce;
 mod config;
 mod seed;
 
@@ -1875,6 +1876,19 @@ async fn run(
         }
     });
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
+    let announcer = if state.settings.get_bool("network.announce") {
+        match ar_server::devices::server_id(&state) {
+            Ok(id) => announce::Announcer::start(
+                &state.settings.get_text("general.instance_name"),
+                &id,
+                env!("CARGO_PKG_VERSION"),
+                addr,
+            ),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let server = page.spawn(ar_server::serve(state.clone(), addr, shutdown));
 
     tokio::select! {
@@ -1889,6 +1903,7 @@ async fn run(
         }
     }
 
+    drop(announcer);
     state.streaming.end_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.anidb.sign_out()).await;
     let _ = stop.send(true);
