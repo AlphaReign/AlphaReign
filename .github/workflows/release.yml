@@ -25,7 +25,7 @@ jobs:
         uses: actions/setup-node@v7
         continue-on-error: true
         with:
-          node-version: 26
+          node-version: '^26.15.1'
           cache: npm
           cache-dependency-path: web/package-lock.json
       - if: steps.node-first.outcome == 'failure'
@@ -35,7 +35,7 @@ jobs:
       - if: steps.node-first.outcome == 'failure'
         uses: actions/setup-node@v7
         with:
-          node-version: 26
+          node-version: '^26.15.1'
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
