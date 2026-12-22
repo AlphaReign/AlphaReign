@@ -76,6 +76,21 @@ pub struct Client {
     http: reqwest::Client,
 }
 
+/// Follow a redirect only on the same host, as from http to https: the token goes along in a
+/// header of Plex's own, which is not taken off for another server.
+pub(crate) fn same_host_only() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from = attempt.previous().last().and_then(|url| url.host_str()).map(str::to_string);
+        if attempt.previous().len() > 5 {
+            attempt.error("too many redirects")
+        } else if attempt.url().host_str().map(str::to_string) == from {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 impl Client {
     pub fn new(kind: Kind, url: &str, token: &str) -> Self {
         Self::with_timeout(kind, url, token, Duration::from_secs(30))
@@ -85,6 +100,8 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("AlphaReign/", env!("CARGO_PKG_VERSION")))
             .timeout(timeout)
+            .referer(false)
+            .redirect(same_host_only())
             .build()
             .unwrap_or_default();
         Self { kind, base: url.trim().trim_end_matches('/').to_string(), token: token.trim().to_string(), http }

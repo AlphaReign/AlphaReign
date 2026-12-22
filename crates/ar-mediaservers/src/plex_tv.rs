@@ -58,6 +58,8 @@ impl PlexTv {
         let http = reqwest::Client::builder()
             .user_agent(concat!("AlphaReign/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
+            .referer(false)
+            .redirect(crate::client::same_host_only())
             .build()
             .unwrap_or_default();
         Self {

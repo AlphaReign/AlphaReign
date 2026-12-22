@@ -1226,9 +1226,114 @@ fn re_requesting_a_finished_ended_series_fetches_it_again_and_specials_follow_re
     assert_eq!(w.lifecycle.request(first.id).unwrap().state, "done");
     assert_eq!(w.states(&e), ["deleted"; 3]);
 
+    // The first viewing was a while ago.
+    w.db.write().execute("UPDATE watch_state SET played_at = played_at - 86400", []).unwrap();
+
     // Re-requesting with specials enabled starts fresh at S01E01 and S01E02 (not Season 0 and not 'done').
     let scope = ar_lifecycle::RequestScope { specials: true, ..Default::default() };
     let rewatch = w.lifecycle.request_title_scoped(ana, false, title, Some(&scope)).unwrap();
     assert_eq!(rewatch.state, "active");
     assert_eq!(w.states(&e), ["wanted", "wanted", "deleted"]);
+    // The marks of the first viewing are kept.
+    assert_eq!(w.lifecycle.watched_items(ana, title).unwrap().len(), 3);
+
+    // Watching the first one again moves on to the third, and the request ends after the last.
+    w.import(e[0], "Shows", library, "Dark/Season 01/Dark - S01E01.mkv");
+    w.lifecycle.record_watched(ana, e[0], now(), None).unwrap();
+    assert_eq!(w.states(&e), ["watched", "wanted", "wanted"]);
+    for n in [1, 2] {
+        w.import(e[n], "Shows", library, &format!("Dark/Season 01/Dark - S01E0{}.mkv", n + 1));
+        // By hand this time: an old mark is brought up to date.
+        w.lifecycle.mark_watched_many(ana, title, &[e[n]], true).unwrap();
+    }
+    assert_eq!(w.lifecycle.request(rewatch.id).unwrap().state, "active");
+    let special = w.catalog.title(title).unwrap().items.iter().find(|i| i.season_number == Some(0)).unwrap().id;
+    w.lifecycle.record_watched(ana, special, now(), None).unwrap();
+    assert_eq!(w.lifecycle.request(rewatch.id).unwrap().state, "done");
+}
+
+#[test]
+fn a_movie_asked_for_again_is_not_deleted_for_a_viewing_of_years_ago() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.library("Now", "jit");
+    let (title, item) = w.movie("Heat", library);
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    let years_ago = now() - 3 * 365 * 86_400;
+
+    // Seen years ago on the media server, which says so before the file arrives and after.
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    w.lifecycle.record_watched(ana, item, years_ago, None).unwrap();
+    let file = w.import(item, "Now", library, "Heat (1995)/Heat.mkv");
+    w.lifecycle.record_watched(ana, item, years_ago, None).unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert!(file.exists());
+    // The old viewing is on record all the same.
+    assert_eq!(w.lifecycle.watched_items(ana, title).unwrap(), [item]);
+
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn asking_for_a_watched_title_in_a_library_that_keeps_files_leaves_the_marks() {
+    let w = world(true);
+    let ana = w.user("ana", "admin");
+    let (movies, shows) = (w.library("Kept", "keep"), w.series_library("Shows", "keep"));
+    let (movie, item) = w.movie("Heat", movies);
+    let (series, e) = w.series("Dark", shows, 3, "Ended");
+    let before = now() - 86_400;
+    for item in e.iter().chain([&item]) {
+        w.lifecycle.record_watched(ana, *item, before, None).unwrap();
+    }
+    w.lifecycle.request_title(ana, true, movie).unwrap();
+    w.lifecycle.request_title(ana, true, series).unwrap();
+    assert_eq!(w.lifecycle.watched_items(ana, movie).unwrap().len(), 1);
+    assert_eq!(w.lifecycle.watched_items(ana, series).unwrap().len(), 3);
+    // They come back: that is what was asked.
+    assert_eq!(w.states(&e), ["wanted"; 3]);
+}
+
+#[test]
+fn a_person_far_behind_does_not_hold_the_files_of_one_far_ahead() {
+    let w = world(true);
+    let (ana, ben) = (w.user("ana", "user"), w.user("ben", "user"));
+    let library = w.series_library("Shows", "jit");
+    let (title, e) = w.series("Dark", library, 8, "Returning Series");
+    w.settings.set("jit.keep_ahead", json!(2)).unwrap();
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    for item in &e[..5] {
+        w.lifecycle.record_watched(ana, *item, now() - 60, None).unwrap();
+    }
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    w.lifecycle.request_title(ben, false, title).unwrap();
+    let ahead = w.import(e[5], "Shows", library, "Dark/Season 01/Dark - S01E06.mkv");
+    let first = w.import(e[0], "Shows", library, "Dark/Season 01/Dark - S01E01.mkv");
+    w.lifecycle.record_watched(ana, e[5], now(), None).unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert!(!ahead.exists(), "Ben is five episodes from it");
+    assert!(first.exists(), "Ben is about to watch it");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_library_folder_that_is_a_link_to_another_disk_is_not_taken_for_gone() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.library("Now", "jit");
+    let (title, item) = w.movie("Heat", library);
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    let elsewhere = w.data_dir.join("other-disk/Heat (1995)");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(w.data_dir.join("libraries/Now")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.data_dir.join("libraries/Now/Heat (1995)")).unwrap();
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    let file = w.import(item, "Now", library, "Heat (1995)/Heat.mkv");
+
+    assert_eq!(w.lifecycle.forget_vanished_files().unwrap().gone, 0);
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk);
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert!(!file.exists());
 }

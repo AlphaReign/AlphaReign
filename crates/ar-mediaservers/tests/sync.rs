@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 struct Fake {
     /// TMDB ids the user has played.
     played: Arc<Mutex<Vec<&'static str>>>,
+    /// When Plex says the movies were watched.
+    viewed_at: Arc<std::sync::atomic::AtomicI64>,
     scans: Arc<AtomicUsize>,
 }
 
@@ -80,7 +82,7 @@ async fn plex(fake: Fake) -> String {
                     .iter()
                     .map(|id| {
                         json!({
-                "title": "x", "viewCount": 1, "lastViewedAt": 1_700_000_000,
+                "title": "x", "viewCount": 1, "lastViewedAt": fake.viewed_at.load(Ordering::SeqCst),
                 "Guid": [{"id": "imdb://tt0000000"}, {"id": format!("tmdb://{id}")}]})
                     })
                     .collect();
@@ -124,7 +126,7 @@ async fn jellyfin(fake: Fake) -> String {
                     .map(|id| {
                         json!({
                 "Name": "x", "ProviderIds": {"Tmdb": id},
-                "UserData": {"Played": true, "LastPlayedDate": "2026-01-21T10:00:00.0000000Z"}})
+                "UserData": {"Played": true, "LastPlayedDate": "2099-01-21T10:00:00.0000000Z"}})
                     })
                     .collect();
                 Json(json!({"Items": items}))
@@ -225,6 +227,7 @@ async fn plex_played_marks_reach_the_lifecycle_and_scans_are_sent() {
 
     assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 0);
     fake.played.lock().unwrap().push("100");
+    fake.viewed_at.store(now(), Ordering::SeqCst);
     let report = w.servers.sync_watched().await.unwrap();
     assert_eq!((report.servers, report.newly_watched, report.errors.len()), (1, 1, 0));
     assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
@@ -342,7 +345,8 @@ async fn watched_episodes_are_matched_by_series_id_season_and_number() {
 async fn historical_pre_import_plex_play_does_not_wipe_newly_imported_file() {
     let fake = Fake::default();
     fake.played.lock().unwrap().push("100");
-    let url = plex(fake).await;
+    fake.viewed_at.store(1_700_000_000, Ordering::SeqCst);
+    let url = plex(fake.clone()).await;
     let w = world();
 
     // Record a newly imported media_file on disk whose added_at is newer than Plex's 2023 lastViewedAt.
@@ -361,6 +365,13 @@ async fn historical_pre_import_plex_play_does_not_wipe_newly_imported_file() {
     w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
 
     let report = w.servers.sync_watched().await.unwrap();
-    assert_eq!(report.newly_watched, 0);
+    // The viewing of 2023 is on record, but it was before the movie was asked for.
+    assert_eq!(report.newly_watched, 1);
     assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::OnDisk);
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 0);
+
+    // Watched now: this one counts.
+    fake.viewed_at.store(now() + 1, Ordering::SeqCst);
+    w.servers.sync_watched().await.unwrap();
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
 }

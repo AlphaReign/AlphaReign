@@ -626,46 +626,54 @@ impl MediaServers {
                     Err(error) => return Err(error),
                 };
                 let mut played_items: HashMap<i64, i64> = HashMap::new();
+                let mut timed: HashSet<i64> = HashSet::new();
                 for entry in played {
                     let ids = [("tmdb", entry.tmdb), ("tvdb", entry.tvdb), ("imdb", entry.imdb)];
                     let item = ids
                         .into_iter()
                         .find_map(|(source, id)| items.get(&(source.to_string(), id?, entry.episode)).copied());
                     if let Some(item) = item {
-                        played_items.insert(item, entry.played_at.unwrap_or_else(now));
+                        if entry.played_at.is_some() {
+                            timed.insert(item);
+                        }
+                        // The same title twice on the server: the newest viewing.
+                        let at = entry.played_at.unwrap_or_else(now);
+                        played_items.entry(item).and_modify(|known| *known = at.max(*known)).or_insert(at);
                     }
                 }
-                // What AlphaReign already recorded for this user (from any source), and from this server.
-                let (known_any, known_here): (HashSet<i64>, HashSet<i64>) = {
+                // What AlphaReign already recorded for this user, with the time, and which of it came
+                // from this server.
+                let (known, known_here): (HashMap<i64, i64>, HashSet<i64>) = {
                     let conn = self.db.read()?;
                     let mut stmt =
-                        conn.prepare("SELECT item_id, media_server_id FROM watch_state WHERE user_id = ?1")?;
-                    let mut any = HashSet::new();
-                    let mut here = HashSet::new();
-                    let rows =
-                        stmt.query_map([account.user_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+                        conn.prepare("SELECT item_id, played_at, media_server_id FROM watch_state WHERE user_id = ?1")?;
+                    let rows = stmt.query_map([account.user_id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+                    })?;
+                    let (mut all, mut here) = (HashMap::new(), HashSet::new());
                     for row in rows {
-                        let (item, from_server) = row?;
+                        let (item, at, from_server) = row?;
                         if item_ids.contains(&item) {
-                            any.insert(item);
+                            all.insert(item, at);
                             if from_server == Some(server.id) {
                                 here.insert(item);
                             }
                         }
                     }
-                    (any, here)
+                    (all, here)
                 };
                 for (&item, &played_at) in &played_items {
-                    if !known_any.contains(&item) {
-                        self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
-                        let recorded: bool = self.db.read()?.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2)",
-                            params![account.user_id, item],
-                            |r| r.get(0),
-                        )?;
-                        if recorded {
+                    match known.get(&item) {
+                        None => {
+                            self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
                             report.newly_watched += 1;
                         }
+                        // Watched once more. A server that gives no time said "now" above, which is
+                        // no second viewing.
+                        Some(&at) if played_at > at && timed.contains(&item) => {
+                            self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
+                        }
+                        Some(_) => {}
                     }
                 }
                 for item in known_here.difference(&played_items.keys().copied().collect()) {

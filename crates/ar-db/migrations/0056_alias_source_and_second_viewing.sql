@@ -29,3 +29,12 @@ UPDATE release SET grabbed_at = NULL
         WHERE d.release_id = release.id
           AND d.state NOT IN ('failed', 'cancelled')
    );
+
+-- Someone who asks again for what they have seen wants to watch it again. From this moment on
+-- (seconds) a watched mark counts for the request; NULL: every mark counts. The marks stay.
+ALTER TABLE request ADD COLUMN watched_from INTEGER;
+
+-- Files whose index of keyframes was not found are read once more: more kinds of index are
+-- understood now, and without one a file is converted instead of only repackaged. So are files
+-- that were called unreadable because the disk was slow to answer.
+DELETE FROM media_facts WHERE keyframes IS NULL OR length(keyframes) = 0 OR error IS NOT NULL;

@@ -72,6 +72,9 @@ pub struct Request {
     pub from_date: Option<String>,
     /// For a series: whether the specials (season 0) are asked for as well.
     pub specials: bool,
+    /// Set on a request for a second viewing: only what was watched from then on counts for it.
+    #[serde(skip)]
+    pub watched_from: Option<i64>,
     pub item_ids: Vec<i64>,
 }
 
@@ -642,14 +645,34 @@ impl Lifecycle {
             }
         }
 
+        let created_at = now();
+        let watched_from = {
+            let asked = Request {
+                id: 0,
+                user_id,
+                username: String::new(),
+                title_id,
+                title_name: String::new(),
+                state: String::new(),
+                created_at,
+                keep_ahead: None,
+                seasons: seasons.as_deref().and_then(|text| serde_json::from_str(text).ok()),
+                from_date: from_date.clone(),
+                specials,
+                watched_from: None,
+                item_ids: Vec::new(),
+            };
+            self.counts_from(user_id, &title, &asked)?
+        };
+
         // A household user's request may have to wait for an admin.
         if !is_admin && self.settings.get_bool("requests.need_approval") {
             let request_id = {
                 let conn = self.db.write();
                 conn.execute(
-                    "INSERT INTO request (user_id, title_id, state, created_at, seasons, from_date, specials)
-                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
-                    params![user_id, title_id, now(), seasons, from_date, specials],
+                    "INSERT INTO request (user_id, title_id, state, created_at, seasons, from_date, specials, watched_from)
+                     VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7)",
+                    params![user_id, title_id, created_at, seasons, from_date, specials, watched_from],
                 )?;
                 conn.last_insert_rowid()
             };
@@ -660,67 +683,58 @@ impl Lifecycle {
         let request_id = {
             let conn = self.db.write();
             conn.execute(
-                "INSERT INTO request (user_id, title_id, state, created_at, seasons, from_date, specials)
-                 VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6)",
-                params![user_id, title_id, now(), seasons, from_date, specials],
+                "INSERT INTO request (user_id, title_id, state, created_at, seasons, from_date, specials, watched_from)
+                 VALUES (?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7)",
+                params![user_id, title_id, created_at, seasons, from_date, specials, watched_from],
             )?;
             conn.last_insert_rowid()
         };
-        self.reset_rewatch_if_finished(request_id)?;
         self.record("requested", Some(title_id), None, Some(user_id), &format!("Requested {}", title.name))?;
         self.top_up(request_id)?;
         self.request(request_id)
     }
 
-    /// When a user re-requests a movie they previously watched, or re-requests a series where
-    /// every aired episode in the requested scope was already watched before this request, clear
-    /// their old watch marks on those items so the rewatch actually fetches and keeps them.
-    fn reset_rewatch_if_finished(&self, request_id: i64) -> LifecycleResult<()> {
-        let request = self.request(request_id)?;
-        let title = self.catalog.title(request.title_id)?;
-        if title.kind == "movie" {
-            let conn = self.db.write();
-            conn.execute(
-                "DELETE FROM watch_state WHERE user_id = ?1 AND item_id IN (SELECT id FROM item WHERE title_id = ?2)",
-                params![request.user_id, title.id],
-            )?;
-            conn.execute(
-                "DELETE FROM play_position WHERE user_id = ?1 AND item_id IN (SELECT id FROM item WHERE title_id = ?2)",
-                params![request.user_id, title.id],
-            )?;
-            return Ok(());
-        }
-        if title.kind != "series" {
-            return Ok(());
+    /// From when a watched mark counts for a new request, or `None` when every mark does.
+    ///
+    /// Someone who asks again for a movie they have seen, or for a series they have finished, wants
+    /// to watch it again: only what they watch from now on counts for that request. The marks of
+    /// the first viewing stay. A series that is partly watched goes on where the person was.
+    fn counts_from(
+        &self,
+        user_id: i64,
+        title: &ar_catalog::TitleDetail,
+        scope: &Request,
+    ) -> LifecycleResult<Option<i64>> {
+        match title.kind.as_str() {
+            "movie" => return Ok(Some(scope.created_at)),
+            "series" => {}
+            _ => return Ok(None),
         }
         let today = ar_catalog::today();
-        let scoped_aired: Vec<&ar_catalog::Item> =
-            title.items.iter().filter(|i| request.asks_for(i) && i.has_aired(&today)).collect();
-        if scoped_aired.is_empty() {
-            return Ok(());
+        let asked: Vec<&ar_catalog::Item> =
+            title.items.iter().filter(|i| scope.asks_for(i) && i.has_aired(&today)).collect();
+        let watched: std::collections::HashSet<i64> = self.watched_items(user_id, title.id)?.into_iter().collect();
+        // Specials nobody watched do not make a finished series unfinished.
+        let mut counted: Vec<_> = asked.iter().filter(|i| i.season_number.unwrap_or(0) > 0).collect();
+        if counted.is_empty() {
+            counted = asked.iter().collect();
         }
-        let watched: std::collections::HashSet<i64> =
-            self.watched_items(request.user_id, title.id)?.into_iter().collect();
-        let regular_aired: Vec<i64> =
-            scoped_aired.iter().filter(|i| i.season_number.unwrap_or(0) > 0).map(|i| i.id).collect();
-        let all_regular_watched = !regular_aired.is_empty() && regular_aired.iter().all(|id| watched.contains(id));
-        let all_scoped_watched = scoped_aired.iter().all(|i| watched.contains(&i.id));
-        if all_regular_watched || all_scoped_watched {
-            let mut conn = self.db.write();
-            let tx = conn.transaction()?;
-            for item in &scoped_aired {
-                tx.execute(
-                    "DELETE FROM watch_state WHERE user_id = ?1 AND item_id = ?2",
-                    params![request.user_id, item.id],
-                )?;
-                tx.execute(
-                    "DELETE FROM play_position WHERE user_id = ?1 AND item_id = ?2",
-                    params![request.user_id, item.id],
-                )?;
-            }
-            tx.commit()?;
-        }
-        Ok(())
+        let finished = !counted.is_empty() && counted.iter().all(|i| watched.contains(&i.id));
+        Ok(finished.then_some(scope.created_at))
+    }
+
+    /// The items of the request's title that its user has watched, as far as it counts for the request.
+    fn watched_for(&self, request: &Request) -> LifecycleResult<std::collections::HashSet<i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
+              WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= ?3",
+        )?;
+        Ok(stmt
+            .query_map(params![request.user_id, request.title_id, request.watched_from.unwrap_or(i64::MIN)], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// The requests that wait for an admin, oldest first. `user_id` limits the list to one user.
@@ -740,7 +754,6 @@ impl Lifecycle {
             return Err(LifecycleError::Invalid("That request is not waiting any more.".into()));
         }
         self.db.write().execute("UPDATE request SET state = 'active' WHERE id = ?1", [request_id])?;
-        self.reset_rewatch_if_finished(request_id)?;
         self.record(
             "requested",
             Some(request.title_id),
@@ -1019,14 +1032,7 @@ impl Lifecycle {
             let day = ar_catalog::date_at(now() - wait_days * 86_400);
             title.items.iter().filter(|i| i.kind != "movie" || i.has_aired(&day)).map(|i| i.id).collect()
         } else {
-            let watched: std::collections::HashSet<i64> = {
-                let conn = self.db.read()?;
-                let mut stmt = conn.prepare(
-                    "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
-                     WHERE w.user_id = ?1 AND i.title_id = ?2",
-                )?;
-                stmt.query_map(params![request.user_id, title.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-            };
+            let watched = self.watched_for(&request)?;
             // Specials (season 0) are not part of the running order unless requested, and when
             // requested they follow regular seasons so Season 0 never starves S01E01 in JIT mode.
             let mut aired: Vec<&ar_catalog::Item> =
@@ -1183,7 +1189,7 @@ impl Lifecycle {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT r.id, r.user_id, u.username, r.title_id, t.name, r.state, r.created_at, r.keep_ahead,
-                    r.seasons, r.from_date, r.specials
+                    r.seasons, r.from_date, r.specials, r.watched_from
              FROM request r JOIN user u ON u.id = r.user_id JOIN title t ON t.id = r.title_id
              WHERE {condition} ORDER BY r.id DESC"
         ))?;
@@ -1201,6 +1207,7 @@ impl Lifecycle {
                     seasons: r.get::<_, Option<String>>(8)?.and_then(|text| serde_json::from_str(&text).ok()),
                     from_date: r.get(9)?,
                     specials: r.get(10)?,
+                    watched_from: r.get(11)?,
                     item_ids: vec![],
                 })
             })?
@@ -1235,38 +1242,16 @@ impl Lifecycle {
             .optional()?)
     }
 
-    /// Every active request asking for `item_id` (via `request_item`, or via an active series
-    /// request whose scope includes this episode), as `(request_id, user_id)` oldest first.
-    fn active_requesters_of(&self, item_id: i64) -> LifecycleResult<Vec<(i64, i64)>> {
-        let mut requesters: Vec<(i64, i64)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT r.id, r.user_id FROM request r JOIN request_item ri ON ri.request_id = r.id
-                 WHERE ri.item_id = ?1 AND r.state = 'active' ORDER BY r.id",
-            )?;
-            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        let ep_title: Option<i64> = self
-            .db
-            .read()?
-            .query_row("SELECT title_id FROM item WHERE id = ?1 AND kind = 'episode'", [item_id], |r| r.get(0))
-            .optional()?;
-        if let Some(title_id) = ep_title {
-            let mut series_reqs = self.requests_where("r.state = 'active' AND r.title_id = ?1", title_id)?;
-            series_reqs.sort_by_key(|r| r.id);
-            if !series_reqs.is_empty()
-                && let Ok(title) = self.catalog.title(title_id)
-                && let Some(cat_item) = title.items.iter().find(|i| i.id == item_id)
-            {
-                for req in series_reqs {
-                    if req.asks_for(cat_item) && !requesters.iter().any(|(id, _)| *id == req.id) {
-                        requesters.push((req.id, req.user_id));
-                    }
-                }
-                requesters.sort_by_key(|(id, _)| *id);
-            }
-        }
-        Ok(requesters)
+    /// The active requests this item is held for, oldest first: those it is one of the next items
+    /// of. A person who is seasons behind does not keep a file for months; it is fetched again
+    /// when they get there.
+    fn active_requesters_of(&self, item_id: i64) -> LifecycleResult<Vec<Request>> {
+        let mut requests = self.requests_where(
+            "r.state = 'active' AND r.id IN (SELECT request_id FROM request_item WHERE item_id = ?1)",
+            item_id,
+        )?;
+        requests.sort_by_key(|r| r.id);
+        Ok(requests)
     }
 
     /// Recompute whether a just-in-time item on disk should be `Watched` (every active requester
@@ -1280,12 +1265,10 @@ impl Lifecycle {
         if requesters.is_empty() {
             return Ok(());
         }
-        let watched_users: std::collections::HashSet<i64> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare("SELECT user_id FROM watch_state WHERE item_id = ?1")?;
-            stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
-        let all_watched = requesters.iter().all(|(_, uid)| watched_users.contains(uid));
+        let mut all_watched = true;
+        for request in &requesters {
+            all_watched &= self.watched_for(request)?.contains(&item_id);
+        }
         if all_watched && item.state == ItemState::OnDisk {
             let (on_disk_at, file_added_at): (i64, Option<i64>) = self.db.read()?.query_row(
                 "SELECT i.state_changed_at,
@@ -1494,20 +1477,6 @@ impl Lifecycle {
         media_server_id: Option<i64>,
     ) -> LifecycleResult<()> {
         let item = self.item(item_id)?;
-        // Ignore a historical play timestamp from an external media server that predates when the
-        // current file on disk was imported (e.g. a movie watched years ago and newly re-requested).
-        if media_server_id.is_some() {
-            let file_added_at: Option<i64> = self.db.read()?.query_row(
-                "SELECT max(added_at) FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL",
-                [item_id],
-                |r| r.get(0),
-            )?;
-            if let Some(added_at) = file_added_at
-                && played_at.saturating_add(60) < added_at
-            {
-                return Ok(());
-            }
-        }
         let first_time = {
             let conn = self.db.write();
             let existed: bool = conn.query_row(
@@ -1518,8 +1487,7 @@ impl Lifecycle {
             conn.execute(
                 "INSERT INTO watch_state (user_id, item_id, played_at, media_server_id) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(user_id, item_id) DO UPDATE SET
-                   played_at = max(watch_state.played_at, excluded.played_at),
-                   media_server_id = coalesce(excluded.media_server_id, watch_state.media_server_id)",
+                   played_at = max(watch_state.played_at, excluded.played_at)",
                 params![user_id, item_id, played_at, media_server_id],
             )?;
             !existed
@@ -1587,9 +1555,14 @@ impl Lifecycle {
                 changed += usize::from(had);
                 continue;
             }
+            // A mark that is there keeps its day, unless it is of an earlier viewing than the one
+            // an open request is for.
             let first_time = self.db.write().execute(
                 "INSERT INTO watch_state (user_id, item_id, played_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(user_id, item_id) DO NOTHING",
+                 ON CONFLICT(user_id, item_id) DO UPDATE SET played_at = excluded.played_at
+                  WHERE EXISTS (SELECT 1 FROM request r JOIN item i ON i.title_id = r.title_id
+                                 WHERE i.id = excluded.item_id AND r.user_id = excluded.user_id
+                                   AND r.state = 'active' AND r.watched_from > watch_state.played_at)",
                 params![user_id, item.id, now()],
             )? > 0;
             changed += usize::from(first_time);
@@ -1854,11 +1827,9 @@ impl Lifecycle {
         let Some(me) = title.items.iter().find(|i| i.id == item_id && i.kind == "episode") else {
             return Ok(true);
         };
-        let requests = self.requests_where("r.state = 'active' AND r.title_id = ?1", item.title_id)?;
         let today = ar_catalog::today();
-        for req in requests.iter().filter(|r| r.asks_for(me)) {
-            let watched: std::collections::HashSet<i64> =
-                self.watched_items(req.user_id, item.title_id)?.into_iter().collect();
+        for req in &self.active_requesters_of(item_id)? {
+            let watched = self.watched_for(req)?;
             let unfinished = title.items.iter().any(|other| {
                 other.kind == "episode"
                     && other.season_number == me.season_number
@@ -1928,7 +1899,8 @@ impl Lifecycle {
             if !item.jit {
                 continue;
             }
-            if item.state == ItemState::OnDisk && !self.active_requesters_of(item_id)?.is_empty() {
+            // Deleting it would give no room: a torrent that seeds holds the same file.
+            if self.only_linked_files(item_id)? {
                 continue;
             }
             let (count, bytes) = self.delete_item_files(item_id, &item, "Made room: deleted the file of")?;
@@ -1954,6 +1926,12 @@ impl Lifecycle {
         let item = self.item(item_id)?;
         if !matches!(item.state, ItemState::OnDisk | ItemState::Watched) {
             return Err(LifecycleError::Invalid("There is no file to delete.".into()));
+        }
+        // Before anything is changed: the release must not end up blocked while its file stays.
+        if self.is_item_active(item_id) {
+            return Err(LifecycleError::Invalid(
+                "Someone is watching this right now. Stop that playback first, or try again later.".into(),
+            ));
         }
         if block {
             self.db.write().execute(
@@ -2186,6 +2164,23 @@ impl Lifecycle {
         Ok(started)
     }
 
+    /// True when the item has files and each of them has another name on the disk (a hard link).
+    fn only_linked_files(&self, item_id: i64) -> LifecycleResult<bool> {
+        let files: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT library_id, path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (library_id, relative) in &files {
+            let root = self.catalog.library_path(&self.catalog.library(*library_id)?);
+            if !resolve_inside(&root, relative).is_some_and(|path| has_other_links(&path)) {
+                return Ok(false);
+            }
+        }
+        Ok(!files.is_empty())
+    }
+
     /// Take an item's files off the disk and mark them deleted. Gives the number of files, the
     /// bytes freed, whether every file could be deleted, and the library.
     fn unlink_files(&self, item_id: i64, item: &ItemRow) -> LifecycleResult<(usize, u64, bool, i64)> {
@@ -2225,12 +2220,8 @@ impl Lifecycle {
             let mut freed = size.max(0) as u64;
             match resolve_inside(&root, &relative) {
                 Some(path) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if std::fs::metadata(&path).is_ok_and(|m| m.nlink() > 1) {
-                            freed = 0;
-                        }
+                    if has_other_links(&path) {
+                        freed = 0;
                     }
                     // The subtitle files of the video go with it.
                     for subtitle in ar_catalog::subtitle_siblings(&path) {
@@ -2311,6 +2302,20 @@ impl Lifecycle {
     }
 }
 
+/// Whether the file has another name on the disk, so that deleting this one frees nothing.
+fn has_other_links(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).is_ok_and(|m| m.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Copy a single file atomically via a sibling `.part` file, removing any partial write on error.
 fn copy_file_atomic(source: &Path, target: &Path) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
@@ -2363,12 +2368,17 @@ fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
             copy_file_atomic(source, target)?;
             std::fs::remove_file(source)
         }
-        Err(_) if source.is_dir() => {
+        // Never into a folder that is there: clearing up after a failed copy would take its files too.
+        Err(_) if source.is_dir() && !target.exists() => {
             if let Err(err) = copy_dir_recursive(source, target) {
                 let _ = std::fs::remove_dir_all(target);
                 return Err(err);
             }
-            std::fs::remove_dir_all(source)
+            // The copy is whole. Leftovers of the old folder are no reason to go back.
+            if let Err(error) = std::fs::remove_dir_all(source) {
+                tracing::warn!(folder = %source.display(), %error, "the old folder could not be removed after its move");
+            }
+            Ok(())
         }
         Err(error) => Err(error),
     }
@@ -2386,45 +2396,22 @@ fn may_become_wanted(state: ItemState, again: bool) -> bool {
     }
 }
 
-/// `relative` joined to `root`, or `None` when the result would leave `root` (including via symlinks).
+/// `relative` joined to `root`, or `None` when the result would leave `root`. A link inside the
+/// library is followed: people keep folders of a library on another disk that way.
 fn resolve_inside(root: &Path, relative: &str) -> Option<PathBuf> {
     let relative = Path::new(relative);
     if relative.is_absolute() {
         return None;
     }
     let mut path = root.to_path_buf();
-    let check_symlinks = root.exists();
     for part in relative.components() {
         match part {
-            std::path::Component::Normal(name) => {
-                path.push(name);
-                if check_symlinks
-                    && let Ok(meta) = std::fs::symlink_metadata(&path)
-                    && meta.file_type().is_symlink()
-                {
-                    return None;
-                }
-            }
+            std::path::Component::Normal(name) => path.push(name),
             std::path::Component::CurDir => {}
             _ => return None,
         }
     }
-    if path == root {
-        return None;
-    }
-    if check_symlinks && let Ok(canon_root) = std::fs::canonicalize(root) {
-        let mut probe = path.as_path();
-        while !probe.exists() {
-            let Some(parent) = probe.parent() else { break };
-            probe = parent;
-        }
-        if let Ok(canon_probe) = std::fs::canonicalize(probe)
-            && !canon_probe.starts_with(&canon_root)
-        {
-            return None;
-        }
-    }
-    Some(path)
+    (path != root).then_some(path)
 }
 
 /// Remove the folders a deleted file leaves empty, up to but not including `root`.
@@ -2451,7 +2438,7 @@ fn remove_album_leftovers(file: &Path, root: &Path) {
         }
     };
     let Some(folder) = file.parent() else { return };
-    if clean_dir(folder) {
+    if folder != root && clean_dir(folder) {
         let _ = std::fs::remove_dir(folder);
         // For multi-disc albums (`Artist/Album/Disc 1/track.flac`), once the last disc folder is
         // gone, also clean cover/cue/log leftovers in the parent album folder (never in `Artist` or `root`).
