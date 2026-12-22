@@ -14,15 +14,15 @@ interface VideoProbe {
 
 const VIDEO: VideoProbe[] = [
   { codec: 'h264', mime: 'video/mp4; codecs="avc1.640028"', maxWidth: 1920, maxHeight: 1080 },
-  { codec: 'h264', mime: 'video/mp4; codecs="avc1.640033"', maxWidth: 3840, maxHeight: 2160 },
+  { codec: 'h264', mime: 'video/mp4; codecs="avc1.640033"', maxWidth: 4096, maxHeight: 2160 },
   { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.1.6.L123.B0"', maxWidth: 1920, maxHeight: 1080 },
-  { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.1.6.L153.B0"', maxWidth: 3840, maxHeight: 2160 },
+  { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.1.6.L153.B0"', maxWidth: 4096, maxHeight: 2160 },
   { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.2.4.L123.B0"', depth10: true, hdr: true, maxWidth: 1920, maxHeight: 1080 },
-  { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.2.4.L153.B0"', depth10: true, hdr: true, maxWidth: 3840, maxHeight: 2160 },
+  { codec: 'hevc', mime: 'video/mp4; codecs="hvc1.2.4.L153.B0"', depth10: true, hdr: true, maxWidth: 4096, maxHeight: 2160 },
   { codec: 'av1', mime: 'video/mp4; codecs="av01.0.08M.08"', maxWidth: 1920, maxHeight: 1080 },
-  { codec: 'av1', mime: 'video/mp4; codecs="av01.0.12M.08"', maxWidth: 3840, maxHeight: 2160 },
-  { codec: 'av1', mime: 'video/mp4; codecs="av01.0.12M.10"', depth10: true, hdr: true, maxWidth: 3840, maxHeight: 2160 },
-  { codec: 'vp9', mime: 'video/mp4; codecs="vp09.00.40.08"', maxWidth: 3840, maxHeight: 2160 },
+  { codec: 'av1', mime: 'video/mp4; codecs="av01.0.12M.08"', maxWidth: 4096, maxHeight: 2160 },
+  { codec: 'av1', mime: 'video/mp4; codecs="av01.0.12M.10"', depth10: true, hdr: true, maxWidth: 4096, maxHeight: 2160 },
+  { codec: 'vp9', mime: 'video/mp4; codecs="vp09.00.40.08"', maxWidth: 4096, maxHeight: 2160 },
 ]
 
 const AUDIO: { codec: string; mime: string; channels: number[] }[] = [
@@ -81,9 +81,8 @@ async function showsHdr(mime: string): Promise<boolean> {
 
 function currentDisplayHeight(): number {
   const dpr = window.devicePixelRatio || 1
-  // On a portrait phone or tablet, fullscreen video rotates to landscape where the shorter screen side is the vertical height.
-  const screenShort = Math.min(window.screen.width || 0, window.screen.height || 0)
-  const cssHeight = Math.max(screenShort, window.innerHeight || 0) || window.screen.height || 1080
+  // The shorter side: a phone or tablet held upright turns for a film.
+  const cssHeight = Math.min(window.screen.width || 0, window.screen.height || 0) || window.innerHeight || 1080
   return Math.round(cssHeight * dpr)
 }
 

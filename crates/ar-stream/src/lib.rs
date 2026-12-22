@@ -48,8 +48,11 @@ const CACHE_FORMAT: u32 = 2;
 
 /// A playing session with no request and no report for this long is ended.
 const IDLE: Duration = Duration::from_secs(90);
-/// A paused session stays resumable for half an hour before expiring.
+/// The same for a paused one, whose page reports less often and may be asleep.
 const PAUSED_IDLE: Duration = Duration::from_secs(30 * 60);
+/// A paused session is ended after this long even when its page goes on reporting. It holds no
+/// room by then (see `Session::is_resting`), only its file, which is not deleted meanwhile.
+const LONGEST_PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -431,11 +434,10 @@ impl Streaming {
     }
 
     fn release(&self, r: &Arc<Rendition>, viewer: Option<&str>) {
-        if r.detach_viewer(viewer) {
-            let mut map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
-            if map.get(&r.key).is_some_and(|m| Arc::ptr_eq(m, r)) {
-                map.remove(&r.key);
-            }
+        // Under the lock a new session attaches with, so none takes hold of it in between.
+        let mut map = self.inner.renditions.lock().unwrap_or_else(|p| p.into_inner());
+        if r.detach_viewer(viewer) && map.get(&r.key).is_some_and(|m| Arc::ptr_eq(m, r)) {
+            map.remove(&r.key);
         }
     }
 
@@ -480,7 +482,9 @@ impl Streaming {
             let budget = self.budget() as f64;
             let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
             let used = self.units_in_use() + *reserved;
-            let fits = |d: &Decision| used + self.cost(&facts, d) <= budget + 0.01;
+            // Watching what is being made for someone already costs nothing more.
+            let cost = |d: &Decision| if self.is_made(media_file_id, d) { 0.0 } else { self.cost(&facts, d) };
+            let fits = |d: &Decision| used + cost(d) <= budget + 0.01;
             if !fits(&decision) {
                 let auto = choice.max_height.is_none();
                 // One size down at a time, the first that fits: a 4K film on a small server becomes
@@ -505,7 +509,7 @@ impl Streaming {
                     return Err(Error::Busy);
                 }
             }
-            let units = self.cost(&facts, &decision);
+            let units = cost(&decision);
             *reserved += units;
             _reservation = Some(Reservation { reserved: self.inner.reserved.clone(), units });
         }
@@ -695,7 +699,7 @@ impl Streaming {
             audio,
             created: Instant::now(),
             last_seen: Mutex::new(Instant::now()),
-            paused: std::sync::atomic::AtomicBool::new(false),
+            paused: Mutex::new(None),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
             cost: self.cost(&facts, &decision),
@@ -779,6 +783,9 @@ impl Streaming {
     }
 
     /// A subtitle of a session's file as a file: extracted once, kept in the cache.
+    ///
+    /// The whole file is read for it, which takes minutes for a large one on a slow disk. It is
+    /// a task of its own: a player that gives up waiting finds it ready the next time.
     pub async fn subtitle(
         &self,
         session: &Session,
@@ -786,9 +793,27 @@ impl Streaming {
         format: SubtitleFormat,
         for_hls: bool,
     ) -> Result<PathBuf> {
-        let stamp = facts::file_stamp(&session.path).map_err(|e| Error::Unreadable(e.to_string()))?;
+        let this = self.clone();
+        let (path, media_file_id, start_time) = (session.path.clone(), session.media_file_id, session.start_time);
+        tokio::spawn(
+            async move { this.extract_subtitle(&path, media_file_id, start_time, index, format, for_hls).await },
+        )
+        .await
+        .map_err(|e| Error::Io(e.to_string()))?
+    }
+
+    async fn extract_subtitle(
+        &self,
+        path: &Path,
+        media_file_id: i64,
+        start_time: f64,
+        index: u32,
+        format: SubtitleFormat,
+        for_hls: bool,
+    ) -> Result<PathBuf> {
+        let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let dir = self.cache_dir().join("subs");
-        let name = format!("{}-{}-{}-{index}", session.media_file_id, stamp.0, stamp.1);
+        let name = format!("{}-{}-{}-{index}", media_file_id, stamp.0, stamp.1);
         let plain = dir.join(format!("{name}.{}", format.extension()));
         let hls = dir.join(format!("{name}.hls.vtt"));
         let want_hls = for_hls && format == SubtitleFormat::WebVtt;
@@ -800,11 +825,11 @@ impl Streaming {
             std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
             let tmp = dir.join(format!(".{name}.{}.part.{}", std::process::id(), format.extension()));
             let fut = tokio::process::Command::new(self.ffmpeg())
-                .args(command::subtitle_args(&session.path, index, format, &tmp))
+                .args(command::subtitle_args(path, index, format, &tmp))
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .output();
-            let out = match tokio::time::timeout(Duration::from_secs(90), fut).await {
+            let out = match tokio::time::timeout(facts::time_to_read(stamp.0), fut).await {
                 Ok(Ok(out)) => out,
                 Ok(Err(e)) => {
                     let _ = std::fs::remove_file(&tmp);
@@ -835,7 +860,7 @@ impl Streaming {
                 Some((first, rest)) if first.trim_start().starts_with("WEBVTT") => (first.trim_end_matches('\r'), rest),
                 _ => ("WEBVTT", trimmed),
             };
-            let mpegts = ((session::TIMELINE_OFFSET + session.start_time.max(0.0)) * 90_000.0).round() as u64;
+            let mpegts = ((session::TIMELINE_OFFSET + start_time.max(0.0)) * 90_000.0).round() as u64;
             let mapped = format!(
                 "{header}\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n{}",
                 rest.trim_start_matches(['\r', '\n'])
@@ -939,14 +964,31 @@ impl Streaming {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .filter(|s| s.idle_for() > if s.is_paused() { PAUSED_IDLE } else { IDLE })
+            .filter(|s| {
+                s.idle_for() > if s.is_paused() { PAUSED_IDLE } else { IDLE }
+                    || s.paused_for().is_some_and(|time| time > LONGEST_PAUSE)
+            })
             .map(|s| s.id.clone())
             .collect();
         for id in idle {
             self.end(&id);
         }
+        self.rest_paused();
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
         self.keep_cache_under(cap);
+    }
+
+    /// Stop making what only people who paused a while ago would watch.
+    fn rest_paused(&self) {
+        let sessions: Vec<Arc<Session>> =
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        let watched: std::collections::HashSet<*const Rendition> =
+            sessions.iter().filter(|s| !s.is_resting()).flat_map(|s| s.renditions()).map(Arc::as_ptr).collect();
+        for r in sessions.iter().filter(|s| s.is_resting()).flat_map(|s| s.renditions()) {
+            if !watched.contains(&Arc::as_ptr(r)) {
+                r.rest();
+            }
+        }
     }
 
     /// Remove what nobody uses, oldest first, then what lies far from the viewers, until the
@@ -1217,12 +1259,26 @@ impl Streaming {
         (budget.floor() as usize).max(1)
     }
 
+    /// Whether the very same conversion of the file runs for someone now.
+    fn is_made(&self, media_file_id: i64, decision: &Decision) -> bool {
+        let burned = |d: &Decision| d.subtitle.as_ref().filter(|s| s.action == "burn").map(|s| s.index);
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.values().any(|s| {
+            s.media_file_id == media_file_id
+                && !s.is_resting()
+                && s.decision.method == decision.method
+                && s.decision.video == decision.video
+                && burned(&s.decision) == burned(decision)
+        })
+    }
+
     /// The conversion work of the unique video renditions now playing, in 1080p conversions.
+    /// Someone who paused a while ago is not counted.
     fn units_in_use(&self) -> f64 {
         let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let mut seen = std::collections::HashSet::new();
         let mut sum = 0.0;
-        for s in sessions.values() {
+        for s in sessions.values().filter(|s| !s.is_resting()) {
             match &s.video {
                 Some(v) => {
                     if seen.insert(Arc::as_ptr(v) as usize) {

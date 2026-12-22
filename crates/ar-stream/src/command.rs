@@ -545,16 +545,9 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         (None, None) => {}
     }
     if !e.keyframes_at.is_empty() {
-        let times: Vec<String> = e
-            .keyframes_at
-            .iter()
-            .copied()
-            .filter(|t| *t + 1e-3 >= start_at)
-            .take(2000)
-            .map(|t| format!("{t:.3}"))
-            .collect();
+        let times: Vec<f64> = e.keyframes_at.iter().copied().filter(|t| *t + 1e-3 >= start_at).collect();
         if !times.is_empty() {
-            a.extend(["-force_key_frames".into(), times.join(",")]);
+            a.extend(["-force_key_frames".into(), key_frame_places(&times)]);
             // Long gaps between the forced ones; the encoder adds no keyframes of its own.
             a.extend(["-g".into(), "600".into()]);
         }
@@ -578,6 +571,29 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
     } else if e.tone_map.is_some() {
         a.extend(["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"].map(String::from));
     }
+}
+
+/// Where ffmpeg must make keyframes, for `-force_key_frames`: every time in `times`, however long
+/// the film, or the segments after the last one would have no place to begin. (Not as a formula:
+/// ffmpeg counts the time in one from the first frame it makes, which is up to a frame off.)
+///
+/// Windows takes a command line of 32,767 characters. The list stops short of that there, which
+/// only a film of well over three hours reaches.
+pub fn key_frame_places(times: &[f64]) -> String {
+    let longest = if cfg!(windows) { 27_000 } else { usize::MAX };
+    let mut list = String::new();
+    for time in times {
+        if list.len() > longest {
+            break;
+        }
+        if !list.is_empty() {
+            list.push(',');
+        }
+        // "1203" for 1203.000: short, as there are thousands.
+        let text = format!("{time:.3}");
+        list.push_str(text.trim_end_matches('0').trim_end_matches('.'));
+    }
+    list
 }
 
 /// The format a subtitle is extracted to for a client.
@@ -697,7 +713,7 @@ mod tests {
         assert!(a.contains("-c:v libx264 -preset veryfast"), "{a}");
         assert!(a.contains("-x264opts subme=0:me_range=16:rc_lookahead=10:me=hex:open_gop=0"), "{a}");
         assert!(a.contains("-crf 23 -maxrate 8000000 -bufsize 16000000"), "{a}");
-        assert!(a.contains("-force_key_frames 13.013,16.500"), "{a}");
+        assert!(a.contains("-force_key_frames 13.013,16.5 "), "{a}");
         assert!(a.contains("-color_trc bt709"), "{a}");
         assert!(a.ends_with("-output_ts_offset 10 -avoid_negative_ts disabled -f mp4 pipe:1"), "{a}");
     }

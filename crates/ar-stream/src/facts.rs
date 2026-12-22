@@ -221,6 +221,12 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
     Some(out)
 }
 
+/// The longest a program may take to read a whole file of this many bytes: as if the disk gave
+/// 15 MB a second, and never under five minutes.
+pub(crate) fn time_to_read(bytes: i64) -> Duration {
+    Duration::from_secs((bytes.max(0) as u64 / 15_000_000).max(300))
+}
+
 /// Run ffprobe on a file.
 pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
     let fut = tokio::process::Command::new(ffprobe)
@@ -229,9 +235,10 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_secs(30), fut)
+    // A disk that slept takes a while. Running out of time says nothing about the file.
+    let output = tokio::time::timeout(Duration::from_secs(90), fut)
         .await
-        .map_err(|_| Error::Unreadable("ffprobe timed out reading the file".into()))?
+        .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started ({}): {e}", ffprobe.display())))?;
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
@@ -250,7 +257,8 @@ pub async fn keyframes_from_packets(ffprobe: &Path, file: &Path) -> Result<Keyfr
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_secs(300), fut)
+    let bytes = std::fs::metadata(file).map(|m| m.len() as i64).unwrap_or(0);
+    let output = tokio::time::timeout(time_to_read(bytes), fut)
         .await
         .map_err(|_| Error::Unreadable("ffprobe timed out scanning packets".into()))?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started: {e}")))?;
@@ -369,6 +377,7 @@ pub async fn read_and_store(
             }
         }
         Err(Error::Tool(why)) => return Err(Error::Tool(why)),
+        Err(Error::Timeout) => return Err(Error::Timeout),
         Err(other) => stored.error = Some(other.to_string()),
     }
     save(db, media_file_id, &stored)?;

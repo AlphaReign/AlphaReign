@@ -133,7 +133,7 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 
 ## Segment cache
 
-- Folder: `<data>/cache/stream/` by default (`r/`, `subs/`, `fonts/`), 10 GB (`streaming.cache_max_gb`), both settings (**built**: shared by `(file, mtime, grid, rendition)` across concurrent viewers, with multi-viewer prune protection and LRU eviction).
+- Folder: `<data>/cache/stream/` by default (`r/`, `subs/`, `fonts/`), 10 GB (`streaming.cache_gb`), both settings (**built**: shared by `(file, mtime, grid, rendition)` across concurrent viewers, with multi-viewer prune protection and LRU eviction).
 - Keyed by file, plan (codec, size, bitrate, tone map, burned subtitle) and segment number, so two
   viewers of the same file and plan share segments, and seeking back is free.
 - Size cap (default 10 GB), least recently used out first; segments of a live session are kept

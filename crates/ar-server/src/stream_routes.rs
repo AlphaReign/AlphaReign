@@ -139,11 +139,43 @@ fn owned(state: &AppState, user: &User, id: &str) -> ApiResult<std::sync::Arc<ar
     Ok(session)
 }
 
-async fn end(State(state): State<AppState>, user: User, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    owned(&state, &user, &id)?;
+#[derive(Deserialize)]
+struct EndAt {
+    /// Where the viewer was. Given with the end, it cannot arrive after it.
+    position: Option<f64>,
+}
+
+async fn end(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<String>,
+    Query(at): Query<EndAt>,
+) -> ApiResult<StatusCode> {
+    let session = owned(&state, &user, &id)?;
+    if let Some(position) = at.position.filter(|p| p.is_finite() && *p >= 0.0) {
+        note_progress(&state, &session, position, true)?;
+    }
     state.streaming.end(&id);
     state.publish("playback", json!({"sessionId": id, "state": "ended"}));
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Store where the viewer is, and mark the item watched when that is far enough. True the first
+/// time it is.
+fn note_progress(
+    state: &AppState,
+    session: &ar_stream::session::Session,
+    position: f64,
+    paused: bool,
+) -> ApiResult<bool> {
+    let watched = state.streaming.progress(session, position, paused)?;
+    if watched {
+        if let Err(e) = state.lifecycle.record_watched(session.user_id, session.item_id, ar_db::now(), None) {
+            tracing::warn!(error = %e, item = session.item_id, "could not mark an item watched after playing it");
+        }
+        state.publish("titles", json!({}));
+    }
+    Ok(watched)
 }
 
 #[derive(Deserialize)]
@@ -171,15 +203,7 @@ async fn progress(
         return Err(ApiError::bad_request("The position must be a number of seconds."));
     }
     let paused = body.paused.unwrap_or_else(|| body.state.as_deref() == Some("paused"));
-    let watched = state.streaming.progress(&session, body.position, paused)?;
-    if watched {
-        let now =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if let Err(e) = state.lifecycle.record_watched(session.user_id, session.item_id, now, None) {
-            tracing::warn!(error = %e, item = session.item_id, "could not mark an item watched after playing it");
-        }
-        state.publish("titles", json!({}));
-    }
+    let watched = note_progress(&state, &session, body.position, paused)?;
     if body.stalls.unwrap_or(0) > 0 {
         tracing::debug!(session = %id, stalls = body.stalls, stall_ms = body.stall_ms, state = ?body.state, "playback stalled");
     }

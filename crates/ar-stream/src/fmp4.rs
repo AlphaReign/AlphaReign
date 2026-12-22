@@ -25,7 +25,7 @@ pub struct Splitter<R> {
     pending_span: (f64, f64),
 }
 
-const MAX_BOX: u64 = 128 << 20;
+const MAX_BOX: u64 = 512 << 20;
 const MAX_INIT: usize = 32 << 20;
 const READ_CHUNK: usize = 64 * 1024;
 

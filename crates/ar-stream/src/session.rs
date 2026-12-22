@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,9 @@ const WAIT: Duration = Duration::from_secs(30);
 const NEAR: usize = 3;
 /// While the run serving the viewer is fewer segments than this ahead of them, other runs wait.
 const CUSHION: usize = 3;
+/// How long a pause may last before the conversion behind it stops and its room is given back. It
+/// starts again by itself when the viewer goes on.
+const REST_AFTER: Duration = Duration::from_secs(120);
 /// Seconds a stream prepares ahead of its viewer while the machine has no room to spare.
 const BUSY_AHEAD: f64 = 30.0;
 
@@ -239,6 +242,15 @@ impl Rendition {
         left == 0
     }
 
+    /// Stop the runs, as nobody watches for now. The next request starts one again.
+    pub fn rest(&self) {
+        let stopped = !std::mem::take(&mut self.lock().running).is_empty();
+        if stopped {
+            tracing::debug!(rendition = %self.key, "every viewer has paused for a while: ffmpeg stops");
+            self.changed.notify_waiters();
+        }
+    }
+
     pub fn users(&self) -> usize {
         self.users.load(Ordering::SeqCst)
     }
@@ -308,7 +320,13 @@ impl Rendition {
         let deadline = Instant::now() + WAIT;
         let ready = |state: &RenditionState| if init_only { state.init } else { state.done.contains(&n) };
         let observed_gen = self.lock().generation;
-        let mut spawned = false;
+        // The run this request started. When that one fails the answer is known, whatever else runs.
+        let mut mine: Option<u64> = None;
+        let failed = |state: &RenditionState, mine: Option<u64>| {
+            let (failed_gen, err) = state.error.as_ref()?;
+            let told = mine == Some(*failed_gen) || (*failed_gen > observed_gen && state.running.is_empty());
+            told.then(|| Error::Ffmpeg(err.clone()))
+        };
         loop {
             if self.unused() {
                 return Err(Error::NotFound);
@@ -322,11 +340,8 @@ impl Rendition {
                     }
                     return Ok(());
                 }
-                if let Some((failed_gen, err)) = &state.error
-                    && (spawned || *failed_gen > observed_gen)
-                    && state.running.is_empty()
-                {
-                    return Err(Error::Ffmpeg(err.clone()));
+                if let Some(error) = failed(&state, mine) {
+                    return Err(error);
                 }
                 // The viewer is here now: the running ffmpeg may go on (or must wait).
                 let prev = if viewer.is_empty() { Some(state.wanted) } else { state.viewers.get(viewer).copied() };
@@ -343,7 +358,7 @@ impl Rendition {
                 if !near {
                     state.error = None;
                     self.spawn_run(&mut state, n);
-                    spawned = true;
+                    mine = Some(state.generation);
                 }
                 moved
             };
@@ -359,11 +374,8 @@ impl Rendition {
                 if ready(&state) {
                     return Ok(());
                 }
-                if let Some((failed_gen, err)) = &state.error
-                    && (spawned || *failed_gen > observed_gen)
-                    && state.running.is_empty()
-                {
-                    return Err(Error::Ffmpeg(err.clone()));
+                if let Some(error) = failed(&state, mine) {
+                    return Err(error);
                 }
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -412,10 +424,14 @@ impl Rendition {
                 if let Err(e) = result {
                     let made_nothing = made_this_run.load(Ordering::SeqCst) == 0;
                     let mut spec = rendition.spec.lock().unwrap_or_else(|p| p.into_inner());
-                    match spec.fallback.take() {
+                    // Taken only when it is used: a run that made something first leaves it for later.
+                    let software = if made_nothing { spec.fallback.take() } else { None };
+                    match software {
                         // The hardware failed before making a segment: replace with software and
-                        // discard any hardware init.mp4 so headers match the software encoder.
-                        Some(software) if made_nothing => {
+                        // discard any hardware init.mp4 so headers match the software encoder. Other
+                        // hardware runs stop: their segments would not go with the new header.
+                        Some(software) => {
+                            state.running.clear();
                             tracing::warn!(rendition = %rendition.key, error = %e, "hardware run failed; trying the processor");
                             spec.map = software;
                             state.init = false;
@@ -632,13 +648,14 @@ impl Rendition {
                 let busy = ((BUSY_AHEAD / spec.grid.average()).ceil() as usize).clamp(2, spec.ahead.max(2));
                 let ahead = if spec.load.has_room() { spec.ahead_idle.max(spec.ahead) } else { busy };
                 let mine = state.running.iter().any(|r| r.id == generation);
-                // Track whichever active viewer this run is feeding (closest viewer at or behind `n + 1`,
+                // Track whichever active viewer this run is feeding (the furthest viewer at or before `n + 1 + NEAR`,
                 // falling back to `state.wanted`).
                 let target_wanted = state
                     .viewers
                     .values()
                     .copied()
-                    .filter(|&w| w <= n + 1)
+                    // A viewer a little further on waits for this run too (see `NEAR`).
+                    .filter(|&w| w <= n + 1 + NEAR)
                     .max()
                     .or_else(|| state.viewers.values().copied().min())
                     .unwrap_or(state.wanted);
@@ -691,7 +708,8 @@ pub struct Session {
     pub audio: Vec<Arc<Rendition>>,
     pub created: Instant,
     pub last_seen: Mutex<Instant>,
-    pub paused: AtomicBool,
+    /// Since when the viewer has it paused.
+    pub paused: Mutex<Option<Instant>>,
     pub position: Mutex<f64>,
     pub watched_marked: Mutex<bool>,
     /// What it costs the machine, in 1080p conversions (see `cost`).
@@ -704,11 +722,22 @@ impl Session {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
+        self.paused_for().is_some()
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::SeqCst);
+        let mut since = self.paused.lock().unwrap_or_else(|p| p.into_inner());
+        *since = if paused { since.or_else(|| Some(Instant::now())) } else { None };
+    }
+
+    pub fn paused_for(&self) -> Option<Duration> {
+        self.paused.lock().unwrap_or_else(|p| p.into_inner()).map(|since| since.elapsed())
+    }
+
+    /// Paused for long enough that nothing is made for it and it holds no room: someone who went
+    /// to answer the door keeps their place, someone who went to bed does not keep others out.
+    pub fn is_resting(&self) -> bool {
+        self.paused_for().is_some_and(|time| time > REST_AFTER)
     }
 
     pub fn idle_for(&self) -> Duration {

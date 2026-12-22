@@ -109,7 +109,7 @@ Every 10 s while playing, every ~45 s while paused (`"paused": true`), and at pa
 { "position": 1350.2, "state": "playing", "paused": false, "stalls": 0, "stallMs": 0 }
 ```
 
-Keeps the session alive (an active session with no request or report for 90 s is ended; a paused session stays alive up to 30 minutes while paused heartbeats continue), saves the resume
+Keeps the session alive (an active session with no request or report for 90 s is ended; a paused session stays alive while paused heartbeats continue, up to 12 hours, and 30 minutes without them; after a pause of 2 minutes its conversion stops and its room is free for others, and it starts again by itself at the next segment request), saves the resume
 position, and marks the item watched at the "Watched after" setting (90 percent by default) through
 the same path as a watch on Plex or Jellyfin, so delete-after-watching applies. Answer:
 `{"watched": true}` the first time the mark is passed.

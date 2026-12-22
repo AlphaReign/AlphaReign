@@ -4,7 +4,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import Hls from 'hls.js'
 import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, MaximizeIcon, MinimizeIcon, SettingsIcon } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { Button } from '@/components/ui/button'
@@ -44,6 +44,11 @@ function isClientStyledOrImage(codec: string): boolean {
   return lower === 'ass' || lower === 'ssa' || lower === 'pgs' || lower === 'hdmv_pgs_subtitle'
 }
 
+/** Pictures of DVD and broadcast subtitles: the server can only draw them into the picture. */
+function mustBeBurned(codec: string): boolean {
+  return ['dvd_subtitle', 'dvb_subtitle', 'vobsub', 'dvb'].includes(codec.toLowerCase())
+}
+
 function sameLang(a: string | null | undefined, b: string | null | undefined): boolean {
   if (!a || !b) return false
   const norm = (s: string) => s.toLowerCase().split(/[-_]/)[0].slice(0, 2)
@@ -65,20 +70,36 @@ export function WatchPage() {
   const fromStart = search.get('from') === 'start'
   const t = Number(search.get('t'))
   const initialStart = fromStart ? 0 : Number.isFinite(t) && t > 0 ? t : undefined
-  return <WatchPlayer key={`${id}:${fromStart ? 'start' : ''}`} id={id} title={title} initialStart={initialStart} />
+  // This element is what goes full screen. It stays while the next episode takes the place of the
+  // one before, so full screen stays too.
+  const container = useRef<HTMLDivElement>(null)
+  return (
+    <div ref={container} className="fixed inset-0 z-50 bg-black text-white">
+      <WatchPlayer key={`${id}:${fromStart ? 'start' : ''}`} id={id} title={title} initialStart={initialStart} container={container} />
+    </div>
+  )
 }
 
-function WatchPlayer({ id, title, initialStart }: { id: number; title: string; initialStart: number | undefined }) {
+function WatchPlayer({
+  id,
+  title,
+  initialStart,
+  container,
+}: {
+  id: number
+  title: string
+  initialStart: number | undefined
+  container: RefObject<HTMLDivElement | null>
+}) {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const container = useRef<HTMLDivElement>(null)
   const video = useRef<HTMLVideoElement>(null)
   const hls = useRef<Hls | null>(null)
   const autoForcedChecked = useRef(false)
   const [session, setSession] = useState<PlaySession | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [fullscreenRoot, setFullscreenRoot] = useState<HTMLElement | null>(null)
+  const [fullscreenRoot, setFullscreenRoot] = useState<HTMLElement | null>(() => (document.fullscreenElement as HTMLElement | null) ?? null)
   const fullscreen = fullscreenRoot !== null
   const [controlsShown, setControlsShown] = useState(true)
   const hideControlsTimer = useRef<number | null>(null)
@@ -146,9 +167,10 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
         // Auto-select a forced subtitle matching the active audio language once if the viewer hasn't chosen one.
         if (!autoForcedChecked.current && choice.subtitle === undefined && !started.subtitle) {
           autoForcedChecked.current = true
-          const audioLang =
-            started.tracks.audio.find((a) => a.index === (choice.audio ?? started.audio?.index))?.language ?? started.tracks.audio[0]?.language
-          const forced = started.tracks.subtitles.find((s) => s.forced && sameLang(s.language, audioLang))
+          const audioLang = started.tracks.audio.find((a) => a.index === (choice.audio ?? started.audio?.index))?.language ?? started.tracks.audio[0]?.language
+          // Only one the player can show: a track that must be drawn into the picture would turn a
+          // file that plays as it is into a conversion nobody asked for.
+          const forced = started.tracks.subtitles.find((s) => s.forced && sameLang(s.language, audioLang) && !mustBeBurned(s.codec))
           if (forced) {
             setChoice((c) => ({ ...c, subtitle: forced.index, start: started.start }))
             return
@@ -191,36 +213,28 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
       if (!current || endedSent) return
       endedSent = true
       const position = element.currentTime
-      const base = `${serverBase()}/api/v1/play/sessions/${encodeURIComponent(current.sessionId)}`
-      if (position > 0 && Math.abs(position - current.start) > 1) {
-        void fetch(`${base}/progress`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          keepalive: true,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ position, state: 'stopped' }),
-        }).catch(() => {})
-      }
-      void fetch(base, { method: 'DELETE', credentials: 'same-origin', keepalive: true }).catch(() => {})
+      const moved = position > 0 && Math.abs(position - current.start) > 1
+      const url = `${serverBase()}/api/v1/play/sessions/${encodeURIComponent(current.sessionId)}${moved ? `?position=${position}` : ''}`
+      void fetch(url, { method: 'DELETE', credentials: 'same-origin', keepalive: true }).catch(() => {})
     }
+    // The browser may show this page again as it was left; its session has ended by then.
+    const cameBack = (event: PageTransitionEvent) => {
+      if (event.persisted) setChoice((c) => ({ ...c, start: element.currentTime || c.start }))
+    }
+    window.addEventListener('pageshow', cameBack)
     window.addEventListener('pagehide', flushOnLeave)
 
     return () => {
       alive = false
       window.removeEventListener('pagehide', flushOnLeave)
+      window.removeEventListener('pageshow', cameBack)
       const position = element.currentTime
       hls.current?.destroy()
       hls.current = null
       if (current && !endedSent) {
         endedSent = true
-        if (position > 0 && Math.abs(position - current.start) > 1) {
-          void api
-            .playProgress(current.sessionId, { position, state: 'stopped' })
-            .then(() => invalidatePlaybackQueries())
-            .catch(() => {})
-        }
         void api
-          .playEnd(current.sessionId)
+          .playEnd(current.sessionId, position > 0 && Math.abs(position - current.start) > 1 ? position : undefined)
           .then(() => invalidatePlaybackQueries())
           .catch(() => {})
       }
@@ -243,7 +257,13 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
         .then((res) => {
           if (res.watched) invalidatePlaybackQueries()
         })
-        .catch(() => {})
+        .catch((e) => {
+          // The session ended during a long pause: go on in a new one from the same place.
+          if (state === 'playing' && e instanceof ApiError && e.status === 404) {
+            setError(null)
+            setChoice((c) => ({ ...c, start: element.currentTime }))
+          }
+        })
     },
     [session, invalidatePlaybackQueries],
   )
@@ -272,10 +292,13 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
     if (!target) return
     if (document.fullscreenElement) {
       void document.exitFullscreen().catch(() => {})
-    } else {
+    } else if (typeof target.requestFullscreen === 'function') {
       void target.requestFullscreen().catch(() => {})
+    } else {
+      // An iPhone shows only the video itself in full screen.
+      ;(video.current as unknown as { webkitEnterFullscreen?: () => void } | null)?.webkitEnterFullscreen?.()
     }
-  }, [])
+  }, [container])
 
   // Keys: space or K, arrows, F, M. Ignore modified keys and interactive/editable controls.
   useEffect(() => {
@@ -422,14 +445,9 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
   const portalContainer = fullscreenRoot ?? undefined
 
   return (
-    <div
-      ref={container}
-      onMouseMove={revealControls}
-      onTouchStart={revealControls}
-      className="fixed inset-0 z-50 flex flex-col bg-black text-white"
-    >
+    <div onMouseMove={revealControls} onTouchStart={revealControls} className="absolute inset-0 flex flex-col">
       <div
-        className={`flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
+        className={`${fullscreen ? 'absolute inset-x-0 top-0 z-10' : ''} flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
           controlsShown ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
@@ -463,9 +481,7 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
             <DropdownMenuContent align="end" container={portalContainer}>
               <DropdownMenuGroup>
                 <DropdownMenuLabel>Subtitles</DropdownMenuLabel>
-                <DropdownMenuItem onClick={() => pickSubtitle(null)}>
-                  Off{activeSubIndex === null ? ' ✓' : ''}
-                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => pickSubtitle(null)}>Off{activeSubIndex === null ? ' ✓' : ''}</DropdownMenuItem>
                 {session.tracks.subtitles.map((t) => (
                   <DropdownMenuItem key={t.index} onClick={() => pickSubtitle(t)}>
                     {trackName(t)}
@@ -520,7 +536,10 @@ function WatchPlayer({ id, title, initialStart }: { id: number; title: string; i
           controls
           playsInline
           autoPlay
-          onPlay={revealControls}
+          onPlay={() => {
+            revealControls()
+            report('playing', false)
+          }}
           onPause={(e) => {
             setControlsShown(true)
             if (!e.currentTarget.ended) report('paused', true)

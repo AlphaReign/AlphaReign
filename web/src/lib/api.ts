@@ -1178,7 +1178,9 @@ export const api = {
   playStart: (body: PlayStart) => request<PlaySession>('POST', '/play/sessions', body),
   playProgress: (sessionId: string, body: { position: number; state: string; paused?: boolean; stalls?: number; stallMs?: number }) =>
     request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
-  playEnd: (sessionId: string) => request<void>('DELETE', `/play/sessions/${sessionId}`),
+  /** `position` is stored with the end, so a report on its way cannot come too late. */
+  playEnd: (sessionId: string, position?: number) =>
+    request<void>('DELETE', `/play/sessions/${sessionId}${position === undefined ? '' : `?position=${position}`}`),
   playSessions: () => request<{ sessions: NowPlayingSession[]; load?: StreamingLoad }>('GET', '/play/sessions'),
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),

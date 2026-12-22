@@ -249,3 +249,32 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A film of almost two hours: every place gets its keyframe, to the end.
+#[test]
+fn a_long_film_has_a_keyframe_at_every_place() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        return;
+    }
+    let dir = dir("long");
+    for start in [0.0, 1201.0] {
+        let grid = Grid::fixed(0.0, 6600.0, 3.0);
+        let times: Vec<f64> = grid.starts.iter().copied().filter(|t| *t >= start).collect();
+        let places = ar_stream::command::key_frame_places(&times);
+        let out = dir.join(format!("{start}.mp4"));
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=size=64x36:rate=5:duration={}", 6600.0 - start))
+            .args(["-vf", &format!("setpts=PTS+{start}/TB"), "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-g", "600", "-sc_threshold", "0", "-force_key_frames", &places])
+            .args(["-copyts", "-video_track_timescale", "90000"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let made: Vec<f64> = packets(&out).into_iter().filter(|(_, key)| *key).map(|(t, _)| t).collect();
+        assert_eq!(made.len(), times.len());
+        assert!(made.iter().zip(&times).all(|(a, b)| (a - b).abs() < 0.21), "from {start}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
