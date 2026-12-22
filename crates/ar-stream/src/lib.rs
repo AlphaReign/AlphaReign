@@ -14,6 +14,7 @@ pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
 pub mod plan;
+pub mod plays;
 pub mod session;
 pub mod tools;
 
@@ -141,6 +142,9 @@ pub struct StartRequest {
     pub profile: Profile,
     /// The session this one takes the place of, because playing it failed.
     pub previous: Option<Previous>,
+    /// Set by the server, not by the client.
+    #[serde(skip)]
+    pub viewer: plays::Viewer,
 }
 
 /// What a client says about a session that did not play.
@@ -942,6 +946,8 @@ impl Streaming {
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
             cost: self.cost(&facts, &decision, metadata),
+            viewer: request.viewer.clone(),
+            record: Mutex::default(),
         });
         if let Some(hw) = &hardware_used {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
@@ -1374,7 +1380,11 @@ impl Streaming {
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
         self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
         let percent = self.inner.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;
-        if session.duration > 0.0 && position >= session.duration * percent {
+        let finished = session.duration > 0.0 && position >= session.duration * percent;
+        if let Err(e) = self.record_play(session, position, paused, finished) {
+            tracing::warn!(error = %e, item = session.item_id, "a play could not be recorded");
+        }
+        if finished {
             let mut marked = session.watched_marked.lock().unwrap_or_else(|p| p.into_inner());
             if !*marked {
                 *marked = true;
@@ -1382,6 +1392,10 @@ impl Streaming {
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn db(&self) -> &Db {
+        &self.inner.db
     }
 
     /// Forget where a person stopped in an item: it leaves Continue watching.

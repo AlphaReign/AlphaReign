@@ -415,6 +415,12 @@ impl Tmdb {
         self.get(&path, &[("append_to_response", "credits,videos,recommendations,watch/providers,external_ids")]).await
     }
 
+    /// A movie or a series with its people and its age ratings in every country.
+    pub async fn ratings_and_people(&self, series: bool, id: i64) -> CatalogResult<serde_json::Value> {
+        let (path, more) = if series { ("tv", "credits,content_ratings") } else { ("movie", "credits,release_dates") };
+        self.get(&format!("/{path}/{id}"), &[("append_to_response", more)]).await
+    }
+
     /// What TMDB recommends to people who liked a movie or a series, as it sends it.
     pub async fn recommendations(&self, series: bool, id: i64) -> CatalogResult<Vec<serde_json::Value>> {
         let path = format!("/{}/{id}/recommendations", if series { "tv" } else { "movie" });

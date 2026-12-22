@@ -12,6 +12,7 @@ mod file_import_routes;
 pub mod home;
 mod import_routes;
 mod indexer_routes;
+mod library_list;
 pub mod login_guard;
 mod media_server_routes;
 mod notice_routes;

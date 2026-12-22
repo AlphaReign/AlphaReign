@@ -120,19 +120,55 @@ pub fn proof(state: &AppState, device_id: i64, challenge: &str) -> ApiResult<Str
     Ok(hmac(&server_key(state, device_id)?, challenge))
 }
 
+/// The device a request comes from (id and name), when it was sent with a device's token.
+pub fn device_of(db: &Db, headers: &HeaderMap) -> ApiResult<Option<(i64, String)>> {
+    let Some(token) =
+        headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return Ok(None);
+    };
+    Ok(db
+        .read()?
+        .query_row("SELECT id, name FROM device WHERE token_hash = ?1", [auth::token_hash(token.trim())], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?)
+}
+
+/// "Chrome on macOS", from what a browser says of itself: enough to know one device from another,
+/// and no more.
+pub fn browser_name(headers: &HeaderMap) -> String {
+    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let first =
+        |list: &[(&str, &'static str)]| list.iter().find(|(mark, _)| agent.contains(mark)).map(|(_, name)| *name);
+    // In this order: Edge and Chrome say Safari too, and an iPhone says Mac OS X.
+    let browser = first(&[
+        ("Edg/", "Edge"),
+        ("OPR/", "Opera"),
+        ("Firefox/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]);
+    let system = first(&[
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Android", "Android"),
+        ("Windows", "Windows"),
+        ("Mac OS X", "macOS"),
+        ("CrOS", "ChromeOS"),
+        ("Linux", "Linux"),
+    ]);
+    match (browser, system) {
+        (Some(b), Some(s)) => format!("{b} on {s}"),
+        (Some(b), None) => b.into(),
+        _ => "Unknown device".into(),
+    }
+}
+
 /// The server's id and key for a device that signed in before there were any.
 async fn own_key(State(state): State<AppState>, _user: User, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+    let (id, _) = device_of(&state.db, &headers)?
         .ok_or_else(|| ApiError::bad_request("Only a device that is signed in has a key."))?;
-    let id: i64 = state
-        .db
-        .read()?
-        .query_row("SELECT id FROM device WHERE token_hash = ?1", [auth::token_hash(token.trim())], |r| r.get(0))
-        .optional()?
-        .ok_or_else(ApiError::unauthorized)?;
     Ok(Json(json!({"deviceId": id, "serverId": server_id(&state)?, "serverKey": server_key(&state, id)?})))
 }
 

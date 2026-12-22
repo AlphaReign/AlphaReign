@@ -183,8 +183,42 @@ The event stream sends `playback` events when sessions start and end.
   are in `home.md`. A client that wants its own layout may pick rows by `id`.
   `?library=ID` keeps every row to one library the person may see (404 otherwise); without it,
   libraries the person switched off are left out of every row.
+- `GET /api/v1/play/library`: titles as a list, in the tiles of Home:
+  `{"tiles": [...], "total": 412, "nextCursor": "60"}`, `nextCursor` null on the last page. All optional:
+  - `library` (404 when the person may not see it; without it, all but the ones switched off),
+    `q` (part of a name, also the original and other names), `genre`, `person` (a TMDB id or part of a
+    name), `year`, `watched` (`yes`, `started`, `no`), `show=all` (titles without a file too).
+  - `sort`: `name` (the default), `added`, `year`, `rating`, `played` (last watched by this person);
+    `order`: `asc` or `desc` (by itself A to Z for `name`, the most first for the others). What is not
+    known comes last.
+  - `limit` (60, at most 200) and `cursor` (the last `nextCursor`; keep the other parameters).
+  - A tile's `progress` is 1 when all is watched; a series has `note` "3 of 10 watched" in between.
+    Specials and episodes still to come do not count.
+- `GET /api/v1/play/library/filters[?library=N]`: `{"genres": [{"name", "count"}], "years": [1937, 2026],
+  "sorts": [...]}`, from titles with a file. `years` is null when there are none. After an update the
+  server fetches genres, ratings and people over some hours; until then titles lack them.
 - `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
   `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
+
+### The record of plays: **built**, no screen or call yet
+
+The server keeps one row for one sitting: who, what, when, how many seconds were really watched, the
+device, inside or outside the home, and how it was played. It comes from the progress reports, so a
+client that sends none leaves no trace; a new stream of the same item on the same device within half
+an hour goes on in the same row. The name of a device is the one it signed in with.
+
+### Profiles: shape only, **not built**
+
+The tables are there; nothing is enforced, so the calls do not exist yet (404: the server has no
+profiles). A client may prepare for:
+
+- `GET /api/v1/profiles`: `{"profiles": [{"id", "name", "colour", "child", "current"}], "leavePinNeeded": bool}`.
+- `POST /api/v1/profiles/{id}/enter` with `{"pin"}` when leaving a child's profile: 200, or 403
+  `wrong_pin` with `triesLeft` and `lockedUntil`. The server ties the profile to the device's token or
+  the browser's session; no header chooses it, so a child's device cannot name another profile.
+- 409 `profile_needed` on any call when an account has profiles and none is chosen.
+- A child's profile is limited by age rating and by library, on every call. Titles without a rating
+  are hidden from it unless the parent says otherwise.
 
 ### Admin: **built**
 

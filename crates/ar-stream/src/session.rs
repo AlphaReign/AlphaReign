@@ -714,9 +714,19 @@ pub struct Session {
     pub watched_marked: Mutex<bool>,
     /// What it costs the machine, in 1080p conversions (see `cost`).
     pub cost: f64,
+    pub viewer: crate::plays::Viewer,
+    pub record: Mutex<crate::plays::Record>,
 }
 
 impl Session {
+    /// The hardware its picture is made with; None when nothing is converted.
+    pub fn hardware(&self) -> Option<String> {
+        match self.video.as_ref()?.spec().map {
+            Map::Video { op: crate::command::VideoOp::Encode(e), .. } => Some(e.hardware.name().to_string()),
+            _ => None,
+        }
+    }
+
     pub fn touch(&self) {
         *self.last_seen.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
     }

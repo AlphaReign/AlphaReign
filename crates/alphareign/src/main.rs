@@ -1073,6 +1073,23 @@ impl JobHandler for RefreshSeries {
                 }
             }
         }
+        // Ratings, genres and people, for the library's sorting and filters: a few hundred at each run
+        // until every title has them, then again once a month.
+        for title_id in self.catalog.titles_without_details(300).map_err(|e| e.to_string())? {
+            match self.catalog.fetch_details(title_id).await {
+                Ok(()) => {}
+                Err(ar_catalog::CatalogError::Upstream(error)) => {
+                    tracing::warn!(title = title_id, %error, "could not fetch ratings and genres; will retry next run");
+                    break;
+                }
+                // No key: nothing to ask with.
+                Err(ar_catalog::CatalogError::NotConfigured(_)) => break,
+                Err(error) => {
+                    tracing::warn!(title = title_id, %error, "a title has no ratings and genres");
+                    let _ = self.catalog.save_details(title_id, None);
+                }
+            }
+        }
         // Series that AniDB alone knows are read from AniDB again, a few at each run. That goes
         // with adding titles from AniDB, not with hashing files.
         if self.anidb.why_no_titles().is_none() {

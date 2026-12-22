@@ -63,7 +63,7 @@ pub struct Viewer {
 
 impl Viewer {
     /// Whether things of this library belong on the home as it is shown now.
-    fn shows(&self, library: Option<i64>) -> bool {
+    pub fn shows(&self, library: Option<i64>) -> bool {
         let may = match (&self.libraries, library) {
             (Some(allowed), Some(l)) => allowed.contains(&l),
             (Some(_), None) => false,

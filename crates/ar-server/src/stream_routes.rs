@@ -77,13 +77,19 @@ async fn start(
     user: User,
     PeerIp(peer): PeerIp,
     headers: HeaderMap,
-    Json(body): Json<ar_stream::StartRequest>,
+    Json(mut body): Json<ar_stream::StartRequest>,
 ) -> ApiResult<Json<Value>> {
     if !crate::access::may_see_item(&state.db, &user, body.item_id)? {
         return Err(ApiError::not_found("That item has no file to play."));
     }
     let remote = crate::access::is_remote_for(peer, &headers, &state.settings);
     let limit = crate::access::stream_limit(&state.db, &state.settings, &user, remote)?;
+    let device = crate::devices::device_of(&state.db, &headers)?;
+    body.viewer = ar_stream::plays::Viewer {
+        device_id: device.as_ref().map(|d| d.0),
+        device: device.map_or_else(|| crate::devices::browser_name(&headers), |d| d.1),
+        remote,
+    };
     let before = body.previous.as_ref().map(|p| p.session_id.clone());
     let started = state.streaming.start(user.id, body, limit).await?;
     if let Some(id) = before {
@@ -556,7 +562,7 @@ async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Va
     Ok(Json(json!({"items": items})))
 }
 
-fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
+pub(crate) fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Viewer> {
     let now =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     Ok(crate::home::Viewer {

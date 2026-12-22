@@ -3,6 +3,7 @@
 //! A title stays in the catalogue for good. Whether a file is on disk is a
 //! property of its items, so deleting a file never removes metadata.
 
+pub mod details;
 pub mod musicbrainz;
 mod subtitles;
 pub mod tmdb;
