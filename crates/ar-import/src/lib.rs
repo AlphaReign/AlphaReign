@@ -639,11 +639,6 @@ impl Importer {
             let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
             stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
-        for old in old_paths.iter().filter(|old| !placed.iter().any(|(new_path, _)| new_path == *old)) {
-            if !old.split(['/', '\\']).any(|part| part == "..") && !Path::new(old).is_absolute() {
-                let _ = std::fs::remove_file(library_root.join(old));
-            }
-        }
         {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
@@ -663,6 +658,17 @@ impl Importer {
                 params![now(), download_id],
             )?;
             tx.commit()?;
+        }
+        // The tracks this download replaces go last, once the new ones are on record. On a disk that
+        // does not tell case apart an old name can be the very file that was just put there.
+        for old in &old_paths {
+            let old_file = library_root.join(old);
+            let is_new = placed
+                .iter()
+                .any(|(path, _)| path == old || crate::rename::same_entry(&library_root.join(path), &old_file));
+            if !is_new && !old.split(['/', '\\']).any(|part| part == "..") && !Path::new(old).is_absolute() {
+                let _ = std::fs::remove_file(old_file);
+            }
         }
         self.lifecycle.transition(item_id, ItemState::OnDisk, None)?;
         self.lifecycle.record(
@@ -834,25 +840,6 @@ impl Importer {
                 tracing::warn!(file = %subtitle.display(), %error, "a subtitle file could not be put in the library");
             }
         }
-        for old in replaced.iter().filter(|old| **old != relative) {
-            // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
-            if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
-                let old_file = place.library_root.join(old);
-                if let Some(aside) = &place.keep_replaced {
-                    if old_file.is_file()
-                        && let Err(error) = set_aside(&place.library_root, old, aside)
-                    {
-                        tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
-                    }
-                    continue;
-                }
-                for subtitle in ar_catalog::subtitle_siblings(&old_file) {
-                    let _ = std::fs::remove_file(subtitle);
-                }
-                let _ = std::fs::remove_file(old_file);
-            }
-        }
-
         let mut conn = self.db.write();
         let tx = conn.transaction()?;
         for item_id in item_ids {
@@ -878,6 +865,29 @@ impl Importer {
             )?;
         }
         tx.commit()?;
+        drop(conn);
+        for old in replaced.iter().filter(|old| **old != relative) {
+            // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
+            if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
+                let old_file = place.library_root.join(old);
+                // The same name in other letters, on a disk that does not tell case apart.
+                if crate::rename::same_entry(&old_file, &target) {
+                    continue;
+                }
+                if let Some(aside) = &place.keep_replaced {
+                    if old_file.is_file()
+                        && let Err(error) = set_aside(&place.library_root, old, aside)
+                    {
+                        tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
+                    }
+                    continue;
+                }
+                for subtitle in ar_catalog::subtitle_siblings(&old_file) {
+                    let _ = std::fs::remove_file(subtitle);
+                }
+                let _ = std::fs::remove_file(old_file);
+            }
+        }
         Ok((relative, size_bytes, file_name))
     }
 }
@@ -1134,6 +1144,23 @@ pub fn find_video_file(folder: &Path, min_bytes: u64) -> ImportResult<PathBuf> {
     Ok(largest)
 }
 
+/// Whether a folder in an album is one of its discs: "CD1", "Disc 2", "disk-03".
+fn is_disc_folder(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["cd", "disc", "disk"].iter().any(|word| {
+        name.strip_prefix(word).is_some_and(|rest| {
+            let number = rest.trim_start_matches([' ', '-', '_', '.']);
+            number.starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+/// The album folder of a track that is in a disc folder: `Artist/Album/CD 1/01.flac`.
+fn disc_album(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    (parts.len() == 4 && is_disc_folder(parts[2])).then(|| parts[..2].join("/"))
+}
+
 fn temp_part_path(to: &Path) -> PathBuf {
     static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1144,22 +1171,18 @@ fn temp_part_path(to: &Path) -> PathBuf {
 /// Put a file in the library and leave the original where it is. On the same filesystem this
 /// is a hard link: one file on disk under two names, with no second copy. Else it is a copy.
 fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        std::fs::remove_file(to)?;
-    }
-    if std::fs::hard_link(from, to).is_ok() {
-        readable_by_all(to);
-        return Ok(());
-    }
+    // Made under another name first: what is at `to` stays until the new file is whole.
     let partial = temp_part_path(to);
-    if let Err(err) = std::fs::copy(from, &partial) {
+    if std::fs::hard_link(from, &partial).is_err()
+        && let Err(err) = std::fs::copy(from, &partial)
+    {
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&partial, to) {
-        let _ = std::fs::remove_file(&partial);
-        return Err(err);
-    }
+    let renamed = std::fs::rename(&partial, to);
+    // When `to` is this very file already, renaming one link onto the other leaves both.
+    let _ = std::fs::remove_file(&partial);
+    renamed?;
     readable_by_all(to);
     Ok(())
 }
@@ -1208,24 +1231,20 @@ fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Resu
 }
 
 /// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
+/// What is at `to` is replaced, and stays until the new file is whole.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        std::fs::remove_file(to)?;
-    }
-    match std::fs::rename(from, to) {
-        Ok(()) => {}
-        Err(_) => {
-            let partial = temp_part_path(to);
-            if let Err(err) = std::fs::copy(from, &partial) {
-                let _ = std::fs::remove_file(&partial);
-                return Err(err);
-            }
-            if let Err(err) = std::fs::rename(&partial, to) {
-                let _ = std::fs::remove_file(&partial);
-                return Err(err);
-            }
+    if std::fs::rename(from, to).is_ok() {
+        // Two names of one file: the rename changed nothing, and the old name is still there.
+        if from.exists() && !crate::rename::same_entry(from, to) {
             std::fs::remove_file(from)?;
         }
+    } else {
+        let partial = temp_part_path(to);
+        if let Err(err) = std::fs::copy(from, &partial).and_then(|_| std::fs::rename(&partial, to)) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(err);
+        }
+        std::fs::remove_file(from)?;
     }
     readable_by_all(to);
     Ok(())
@@ -1234,6 +1253,38 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_file_is_there_until_the_new_one_is_whole() {
+        let dir = std::env::temp_dir().join(format!("ar-import-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("new.mkv"), dir.join("film.mkv"));
+        std::fs::write(&to, b"old").unwrap();
+        // The source is gone: the old file is not.
+        assert!(move_file(&from, &to).is_err());
+        assert!(link_or_copy(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        std::fs::write(&from, b"new").unwrap();
+        link_or_copy(&from, &to).unwrap();
+        // Again, now that both names are one file.
+        link_or_copy(&from, &to).unwrap();
+        move_file(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-made is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disc_folders_are_told_from_other_folders_of_an_album() {
+        for name in ["CD1", "cd 02", "Disc 1", "disk-3", "CD1 - Live"] {
+            assert!(is_disc_folder(name), "{name}");
+        }
+        for name in ["FLAC", "MP3", "Scans", "CD", "Discography"] {
+            assert!(!is_disc_folder(name), "{name}");
+        }
+        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/CD1/01.flac").as_deref(), Some("Pink Floyd/The Wall (1979)"));
+        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/01.flac"), None);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1534,9 +1585,13 @@ impl Importer {
                 continue;
             }
             let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-            // Group multi-disc subfolders (`Artist/Album/CD 1/track.flac`) under `Artist/Album`.
-            let folder =
-                if parts.len() >= 3 { parts[..2].join("/") } else { parts[..parts.len().saturating_sub(1)].join("/") };
+            // The discs of an album (`Artist/Album/CD 1/track.flac`) are one album. Another folder in it,
+            // such as `MP3` beside `FLAC`, is another copy and is looked at by itself.
+            let folder = if parts.len() == 4 && is_disc_folder(&parts[2]) {
+                parts[..2].join("/")
+            } else {
+                parts[..parts.len().saturating_sub(1)].join("/")
+            };
             albums.entry(folder).or_default().push((relative, size));
         }
         // One search at MusicBrainz for each artist folder.
@@ -1578,17 +1633,21 @@ impl Importer {
                 miss(format!("MusicBrainz lists no album “{album_name}” for {}", title.name), report);
                 continue;
             };
-            let has_files: i64 = self.db.read()?.query_row(
-                "SELECT count(*) FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL",
-                [item.id],
-                |r| r.get(0),
-            )?;
-            if has_files > 0 {
+            let its_files: Vec<String> = {
+                let conn = self.db.read()?;
+                let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
+                stmt.query_map([item.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            // More discs of the album that is known, in the same folder, are taken in.
+            let more_discs = !its_files.is_empty()
+                && its_files.iter().all(|path| disc_album(path).is_some_and(|album| album == folder))
+                && tracks.iter().all(|(path, _)| disc_album(path).is_some_and(|album| album == folder));
+            if !its_files.is_empty() && !more_discs {
                 miss("AlphaReign already has files for this album in another folder".into(), report);
                 continue;
             }
             let state = self.lifecycle.item_state(item.id)?;
-            if !state.can_become(ItemState::OnDisk) {
+            if !more_discs && !state.can_become(ItemState::OnDisk) {
                 miss(format!("the album is {} in AlphaReign", state.as_str().replace('_', " ")), report);
                 continue;
             }
@@ -1609,7 +1668,9 @@ impl Importer {
                 }
                 tx.commit()?;
             }
-            self.lifecycle.transition(item.id, ItemState::OnDisk, None)?;
+            if !more_discs {
+                self.lifecycle.transition(item.id, ItemState::OnDisk, None)?;
+            }
             report.added += tracks.len();
         }
         Ok(())

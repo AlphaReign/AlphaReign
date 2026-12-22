@@ -302,7 +302,7 @@ impl Importer {
 
 /// Whether two paths are the same thing on disk: on a disk that does not tell case apart,
 /// "Show - A" and "show - a" are one folder.
-fn same_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

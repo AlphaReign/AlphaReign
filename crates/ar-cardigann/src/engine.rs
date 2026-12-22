@@ -380,7 +380,6 @@ fn http(
     base: &str,
 ) -> Result<reqwest::Client, CardigannError> {
     let clearance = host_clearance(base);
-    let mut headers = reqwest::header::HeaderMap::new();
     let mut cookie_parts: Vec<String> = Vec::new();
     if definition.login == "cookie"
         && let Some(cookie) = config.get("cookie").filter(|c| !c.trim().is_empty())
@@ -392,10 +391,17 @@ fn http(
     {
         cookie_parts.push(c.cookies.clone());
     }
-    if !cookie_parts.is_empty()
-        && let Ok(value) = reqwest::header::HeaderValue::from_str(&cookie_parts.join("; "))
-    {
-        headers.insert(reqwest::header::COOKIE, value);
+    // In the store that also takes the cookies of the sign-in. Given as a header they would keep
+    // the store's own from being sent, and would go to every other server too.
+    let jar = reqwest::cookie::Jar::default();
+    if let Ok(site) = reqwest::Url::parse(base) {
+        let domain = match site.domain() {
+            Some(domain) if domain.contains('.') => format!("; Domain={domain}"),
+            _ => String::new(),
+        };
+        for cookie in cookie_parts.iter().flat_map(|part| part.split(';')).map(str::trim).filter(|c| c.contains('=')) {
+            jar.add_cookie_str(&format!("{cookie}; Path=/{domain}"), &site);
+        }
     }
     let agent = config
         .get("useragent")
@@ -405,8 +411,7 @@ fn http(
         .unwrap_or_else(|| "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0".to_string());
     reqwest::Client::builder()
         .user_agent(agent)
-        .default_headers(headers)
-        .cookie_store(true)
+        .cookie_provider(std::sync::Arc::new(jar))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| CardigannError::Unreachable(e.to_string()))

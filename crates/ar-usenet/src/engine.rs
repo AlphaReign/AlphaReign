@@ -812,6 +812,8 @@ impl Usenet {
         // Hidden names are put right first: repair and unpacking go by the names.
         let renamed = post::restore_names(folder);
         if renamed > 0 {
+            // The note names files that are gone now: a restart from here begins anew.
+            crate::fetch::clear_resume_note(folder);
             tracing::info!(download = id, renamed, "files got their real names back from the par2 set");
         }
         let mut repaired = false;
@@ -857,6 +859,7 @@ impl Usenet {
         }
         if !post::archives(folder).is_empty() {
             self.set_state(id, "unpacking", None)?;
+            crate::fetch::clear_resume_note(folder);
             let evened = post::even_volume_numbers(folder);
             if evened > 0 {
                 tracing::info!(download = id, evened, "archive volumes got the number width of their set");

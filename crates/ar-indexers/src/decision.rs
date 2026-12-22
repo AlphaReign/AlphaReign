@@ -603,7 +603,7 @@ fn evaluate_anime_episode(release_title: &str, size_bytes: i64, wanted: &WantedE
         release_group: parsed.group,
         proper: parsed.version > 1,
         repack: false,
-        hdr: lower_release.contains("hdr") || lower_release.contains("dovi") || lower_release.contains("dolby vision"),
+        hdr: ar_parser::says_hdr(release_title),
         hardcoded_subs: ["korsub", "hardsub", "hardcoded"].iter().any(|w| lower_release.contains(w)),
         three_d: false,
     };
@@ -653,7 +653,10 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
     }
     // What follows the album's name must not carry it on to another album: "II", "2", "Live".
     let rest = after_artist.find(&album).map(|at| &after_artist[at + album.len()..]).unwrap_or("");
-    let bare_two = rest.starts_with('2') && !rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+    // "(2CD)" and "2xLP" count what the album came on.
+    let media = rest.strip_prefix('2').map(|more| more.strip_prefix('x').unwrap_or(more));
+    let two_discs = media.is_some_and(|m| ["cd", "lp", "disc", "vinyl", "dvd"].iter().any(|w| m.starts_with(w)));
+    let bare_two = rest.starts_with('2') && !two_discs && !rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
     if bare_two
         || rest.starts_with("ii")
         || rest.starts_with("live")
@@ -663,6 +666,9 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
         return reject("It looks like another album whose name starts the same".into());
     }
     let lower = release_title.to_lowercase();
+    // A pressing of another year often says nothing but the year: it goes after one of the right
+    // year. An album named after its artist is refused, as bands have several of those.
+    let mut other_year = false;
     if let Some(wanted_year) = wanted.year {
         let is_reissue = ["remaster", "deluxe", "anniversary", "reissue", "edition"].iter().any(|w| lower.contains(w));
         let release_years: Vec<i64> = lower
@@ -676,7 +682,10 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
             })
             .collect();
         if !is_reissue && !release_years.is_empty() && !release_years.iter().any(|y| (*y - wanted_year).abs() <= 2) {
-            return reject(format!("It names another year than {wanted_year}"));
+            if artist == album {
+                return reject(format!("It names another year than {wanted_year}"));
+            }
+            other_year = true;
         }
     }
     if ["discography", "collection", "anthology", "greatest hits", "best of"].iter().any(|w| lower.contains(w))
@@ -693,7 +702,7 @@ pub fn evaluate_album(release_title: &str, size_bytes: i64, wanted: &WantedAlbum
         "MP3-320" => 2000,
         "MP3" => 1000,
         _ => 500,
-    };
+    } - if other_year { 400 } else { 0 };
     Verdict { parsed: None, score, rejected: None }
 }
 
@@ -710,6 +719,21 @@ mod tests {
     }
 
     const GB: i64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn an_album_on_two_discs_or_of_another_pressing_is_the_album() {
+        let wall = WantedAlbum { artist: "Pink Floyd", album: "The Wall", year: Some(1979) };
+        let judge = |name: &str, wanted: &WantedAlbum| evaluate_album(name, 400 * 1024 * 1024, wanted);
+        let right = judge("Pink Floyd - The Wall (1979) FLAC", &wall);
+        for name in ["Pink Floyd - The Wall (2CD) FLAC", "Pink Floyd - The Wall 2xLP FLAC"] {
+            assert!(judge(name, &wall).rejected.is_none(), "{name}");
+        }
+        let pressing = judge("Pink_Floyd-The_Wall-CD-FLAC-1994-GRP", &wall);
+        assert!(pressing.rejected.is_none() && pressing.score < right.score);
+        assert!(judge("Pink Floyd - The Wall 2 FLAC", &wall).rejected.is_some());
+        let weezer = WantedAlbum { artist: "Weezer", album: "Weezer", year: Some(1994) };
+        assert!(judge("Weezer - Weezer (2008) FLAC", &weezer).rejected.is_some());
+    }
 
     #[test]
     fn better_quality_scores_higher_and_propers_win_ties() {

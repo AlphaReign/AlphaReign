@@ -128,23 +128,31 @@ const NOT_A_GROUP: &[&str] = &["DL", "RIP", "HD", "DTS", "HDR", "X264", "X265", 
 pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
     let name = EXTENSION.replace(name.trim(), "");
     let name = WEBSITE_PREFIX.replace(name.as_ref(), "");
-    let mut leading_group: Option<String> = None;
-    let stripped = if let Some(m) = LEADING_BRACKET.find(name.as_ref()) {
-        let inside = m.as_str().trim().trim_start_matches('[').split(']').next().unwrap_or("").trim();
-        let is_year = inside.len() == 4 && inside.parse::<u32>().is_ok_and(|y| (1880..=2099).contains(&y));
-        if is_year {
-            name.as_ref().to_string()
-        } else {
-            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
-                leading_group = Some(inside.to_string());
+    let name = name.as_ref();
+    // "[Group] Movie Name 2019": the group in front is not part of the title. "[REC] 2007" and
+    // "[Movie Name] [2019]" have their title in the brackets: nothing but a year is left after them.
+    if let Some(bracket) = LEADING_BRACKET.find(name) {
+        let inside = bracket.as_str().trim().trim_start_matches('[').split(']').next().unwrap_or("").trim();
+        let is_year = |text: &str| text.len() == 4 && text.parse::<u32>().is_ok_and(|y| (1880..=2099).contains(&y));
+        if !is_year(inside)
+            && !inside.eq_ignore_ascii_case("rec")
+            && let Some(mut parsed) = parse_movie_name(&name[bracket.end()..], name)
+            && !(parsed.year.is_none() && is_year(&parsed.title))
+        {
+            let names_group = !inside.is_empty()
+                && !inside.chars().all(|c| c.is_ascii_digit())
+                && quality::parse(inside) == quality::parse("");
+            if parsed.release_group.is_none() && names_group {
+                parsed.release_group = Some(inside.to_string());
             }
-            name[m.end()..].to_string()
+            return Some(parsed);
         }
-    } else {
-        name.as_ref().to_string()
-    };
-    let name = stripped.as_str();
+    }
+    parse_movie_name(name, name)
+}
 
+/// `name` is what the title is read from, `full_name` what the quality is read from.
+fn parse_movie_name(name: &str, full_name: &str) -> Option<ParsedRelease> {
     // The title ends at the release year. Without a year it ends at the first quality word.
     let year_match = last_year(name);
     let mut year = year_match.and_then(|(start, end)| name[start..end].parse::<i32>().ok());
@@ -159,7 +167,9 @@ pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
             let marker =
                 first_marker(after, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC, &LANGUAGE_MARK]);
             let candidate_end = year_end + marker.unwrap_or(after.len());
-            if marker.is_some() && clean_title(&name[year_end..candidate_end]).is_empty() {
+            // "(1995) Web of Lies": a number in brackets is a year, and "Web" is a word of the title.
+            let in_brackets = name[..year_start].ends_with(['(', '[']);
+            if !in_brackets && marker.is_some() && clean_title(&name[year_end..candidate_end]).is_empty() {
                 year = None;
                 year_end
             } else {
@@ -175,7 +185,10 @@ pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
             let before = &name[..year_start];
             first_marker(before, &[&RESOLUTION, &CODEC, &STRICT_SOURCE]).unwrap_or(year_start)
         }
-        None => first_marker(name, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC, &COMPLETE])?,
+        None => [first_marker(name, &[&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC]), complete_mark(name)]
+            .into_iter()
+            .flatten()
+            .min()?,
     };
     let title = trim_title_tail(&clean_title(&name[title_start..title_end]));
     if title.is_empty() {
@@ -183,11 +196,29 @@ pub fn parse_movie(name: &str) -> Option<ParsedRelease> {
     }
     // Everything after the title describes the release. Looking only there keeps
     // words in the title ("Cam", "TS", "Web of Lies") from being read as a source.
-    let mut parsed = details(title, year, name, &name[title_end..]);
-    if parsed.release_group.is_none() {
-        parsed.release_group = leading_group;
-    }
-    Some(parsed)
+    Some(details(title, year, full_name, &name[title_end..]))
+}
+
+/// Where a name says the release is complete ("Film Complete 1080p", "Film Complete Collection").
+/// The word is part of many titles too, such as "A Complete Unknown".
+fn complete_mark(name: &str) -> Option<usize> {
+    COMPLETE.find_iter(name).map(|m| m.start()).find(|start| {
+        let after = name[*start..].to_lowercase();
+        let rest = after
+            .split_once("complete")
+            .map_or("", |(_, rest)| rest)
+            .trim_start_matches(|c: char| !c.is_alphanumeric());
+        rest.is_empty()
+            || ["series", "collection", "season", "saga", "trilogy", "box"].iter().any(|word| rest.starts_with(word))
+            || [&RESOLUTION, &REMUX, &BLURAY, &WEB, &HDTV, &DVD, &CODEC]
+                .iter()
+                .any(|mark| mark.find(rest).is_some_and(|m| m.start() == 0))
+    })
+}
+
+/// Whether a name says the picture is HDR or Dolby Vision.
+pub fn says_hdr(name: &str) -> bool {
+    HDR.is_match(name)
 }
 
 /// Read the quality from the whole name, and the codec, group and flags from the part after the title.
@@ -838,5 +869,40 @@ mod tests {
         assert_eq!(season_named("Other Show IV", &names), None);
         // A number that is part of the name is no season.
         assert_eq!(season_named("Made Up Show 100", &["Made Up Show 100"]), None);
+    }
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::parse_movie;
+
+    #[test]
+    fn a_title_in_brackets_is_told_from_a_group_in_brackets() {
+        let read = |name: &str| {
+            let parsed = parse_movie(name).unwrap_or_else(|| panic!("{name}"));
+            (parsed.title, parsed.year, parsed.quality, parsed.release_group)
+        };
+        let cases = [
+            ("[REC] 2007 1080p BluRay x264-GRP", "REC", Some(2007), Some("GRP")),
+            ("[Rec] 3 Genesis 2012 1080p BluRay x264", "Rec 3 Genesis", Some(2012), None),
+            ("[Movie Name] [2019] [1080p] [BluRay]", "Movie Name", Some(2019), None),
+            ("[BluRay 1080p] Made Up Movie 2019", "Made Up Movie", Some(2019), None),
+            ("[Group] Made Up Movie 2019 1080p BluRay", "Made Up Movie", Some(2019), Some("Group")),
+            ("(1995) Web of Lies 1080p BluRay", "Web of Lies", Some(1995), None),
+        ];
+        for (name, title, year, group) in cases {
+            let found = read(name);
+            assert_eq!((found.0.as_str(), found.1, found.3.as_deref()), (title, year, group), "{name}");
+            assert_eq!(found.2, "Bluray-1080p", "{name}");
+        }
+        assert_eq!(read("1917.1080p.BluRay.x264-GRP").0, "1917");
+    }
+
+    #[test]
+    fn complete_is_a_word_of_a_title_too() {
+        assert_eq!(parse_movie("A Complete Unknown 1080p WEB-DL").unwrap().title, "A Complete Unknown");
+        assert_eq!(parse_movie("The Complete Walk 720p HDTV").unwrap().title, "The Complete Walk");
+        assert_eq!(parse_movie("Made Up Film Complete 1080p BluRay").unwrap().title, "Made Up Film");
+        assert_eq!(parse_movie("Made Up Film Complete Collection 1080p BluRay").unwrap().title, "Made Up Film");
     }
 }

@@ -125,6 +125,15 @@ struct State {
     tag: u32,
 }
 
+impl State {
+    /// Forget the session, its key and its connection.
+    fn sign_off(&mut self) {
+        self.session = None;
+        self.key = None;
+        self.socket = None;
+    }
+}
+
 #[derive(Clone)]
 pub struct AniDb {
     settings: Settings,
@@ -289,7 +298,7 @@ impl AniDb {
             match code {
                 555 => {
                     state.quiet_until = Some(Instant::now() + Duration::from_secs(2 * 3600));
-                    state.session = None;
+                    state.sign_off();
                     return Err(AniDbError::Banned(message.to_string()));
                 }
                 600..=604 => {
@@ -303,11 +312,21 @@ impl AniDb {
         }
     }
 
-    /// Make sure there is a session: encrypt when a UDP API key is set, then sign in.
+    /// Make sure there is a session.
     async fn sign_in(&self, state: &mut State) -> Result<(), AniDbError> {
         if state.session.is_some() {
             return Ok(());
         }
+        let done = self.start_session(state).await;
+        if done.is_err() {
+            // A half-made session leaves nothing: its key would make the next try unreadable.
+            state.sign_off();
+        }
+        done
+    }
+
+    /// Encrypt when a UDP API key is set, then sign in.
+    async fn start_session(&self, state: &mut State) -> Result<(), AniDbError> {
         let need = |key: &str, what: &str| {
             let value = self.settings.get_text(key);
             if value.trim().is_empty() {

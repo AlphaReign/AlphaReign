@@ -449,6 +449,19 @@ impl Sources {
                                 ));
                             }
                             for (title_id, from) in wanted {
+                                // The other app has it and AlphaReign does not see it: most likely the
+                                // folders differ. Asking for it would download a whole library again.
+                                if from.has_file && !self.has_any_file(*title_id)? {
+                                    report.skip(
+                                        from.name.clone(),
+                                        format!(
+                                            "it was not requested: {} has files of it, and none are in AlphaReign's \
+                                             library folder. Request it by hand if it should be downloaded",
+                                            kind.label()
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 if self.request_from(*title_id, from, by_user)? {
                                     report.requested += 1;
                                 }
@@ -467,6 +480,16 @@ impl Sources {
         }
         self.finish(&report, by_user)?;
         Ok(report)
+    }
+
+    /// Whether AlphaReign has any file of the title.
+    fn has_any_file(&self, title_id: i64) -> SourceResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
+                            WHERE i.title_id = ?1 AND f.deleted_at IS NULL)",
+            [title_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// Put one title of another app in the catalogue. Returns its id, or `None` when it was not taken.

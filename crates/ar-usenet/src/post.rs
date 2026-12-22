@@ -97,7 +97,7 @@ fn all_files_in(folder: &Path) -> Vec<PathBuf> {
 
 /// Remove any symlinks an archive tool extracted inside `folder`.
 fn remove_symlinks(folder: &Path) {
-    fn sweep(dir: &Path, depth: usize) {
+    fn sweep(dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -107,12 +107,12 @@ fn remove_symlinks(folder: &Path) {
                 if std::fs::remove_file(&path).is_err() {
                     let _ = std::fs::remove_dir(&path);
                 }
-            } else if ft.is_dir() && depth < 8 {
-                sweep(&path, depth + 1);
+            } else if ft.is_dir() {
+                sweep(&path);
             }
         }
     }
-    sweep(folder, 0);
+    sweep(folder);
 }
 
 fn lower_name(path: &Path) -> String {
@@ -309,69 +309,146 @@ fn is_archive_volume(path: &Path) -> bool {
     rar_volume || numbered_7z || name.ends_with(".7z") || name.ends_with(".zip")
 }
 
-/// Unpack every archive in `folder` into it, then remove the archive volumes.
+/// The folder one archive is unpacked in, inside the folder the archive is in.
+const UNPACK_FOLDER: &str = ".alphareign-unpack";
+
+/// Unpack every archive in `folder`, each into the folder it is in, then remove its volumes.
 /// Returns how many archive sets were unpacked.
+///
+/// An archive in the post itself must unpack. One that came out of another, or that is in a
+/// folder of extras, may fail (a password, a fault) as long as there is something to watch or hear.
 pub async fn unpack(folder: &Path, password: Option<&str>) -> Result<usize, String> {
     // An archive can hold another archive: what comes out is looked at again, a few times at most.
     let mut total = 0;
-    for _ in 0..3 {
-        let unpacked = unpack_once(folder, password).await?;
-        if unpacked == 0 {
+    let mut failed: Vec<(PathBuf, String)> = Vec::new();
+    for pass in 0..3 {
+        let sets: Vec<PathBuf> =
+            archives(folder).into_iter().filter(|set| !failed.iter().any(|(path, _)| path == set)).collect();
+        if sets.is_empty() {
             break;
         }
-        total += unpacked;
+        for archive in sets {
+            match unpack_one(folder, &archive, password).await {
+                Ok(()) => total += 1,
+                Err(reason) if pass == 0 && archive.parent() == Some(folder) => return Err(reason),
+                Err(reason) => {
+                    tracing::warn!(archive = %archive.display(), %reason, "an archive inside the post is left as it is");
+                    failed.push((archive, reason));
+                }
+            }
+        }
     }
-    Ok(total)
+    match failed.into_iter().next() {
+        Some((_, reason)) if !all_files_in(folder).iter().any(|path| is_media(path)) => Err(reason),
+        _ => Ok(total),
+    }
 }
 
-async fn unpack_once(folder: &Path, password: Option<&str>) -> Result<usize, String> {
-    let sets = archives(folder);
-    if sets.is_empty() {
-        return Ok(0);
-    }
-    // Snapshot the archive volumes that exist before this pass so any nested archives extracted
-    // during this pass survive to be unpacked on the next pass instead of being wiped early.
-    let pre_existing_volumes: Vec<PathBuf> =
-        all_files_in(folder).into_iter().filter(|path| is_archive_volume(path)).collect();
-    let unrar = find_tool(&["unrar"]);
-    let seven_zip = find_tool(&["7zz", "7z", "7za"]);
-    let bsdtar = find_tool(&["bsdtar"]);
+fn is_media(path: &Path) -> bool {
+    const MEDIA: &[&str] = &[
+        "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "wmv", "mov", "mpg", "mpeg", "webm", "iso", "flac", "mp3", "m4a",
+        "ogg", "opus", "wav", "ape", "wv", "alac", "aac",
+    ];
+    path.extension().is_some_and(|e| MEDIA.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
 
-    for archive in &sets {
-        let safe_archive = if archive.is_relative() { Path::new(".").join(archive) } else { archive.clone() };
-        let safe_folder = if folder.is_relative() { Path::new(".").join(folder) } else { folder.to_path_buf() };
-        let is_rar = lower_name(archive).ends_with(".rar");
-        let command = if let (true, Some(tool)) = (is_rar, &unrar) {
-            let mut c = Command::new(tool);
-            // -o+ overwrite, -y yes to all, -p- never ask for a password on the terminal.
-            c.arg("x").arg("-o+").arg("-y").arg(password.map(|p| format!("-p{p}")).unwrap_or_else(|| "-p-".into()));
-            c.arg("--").arg(&safe_archive).arg(&safe_folder);
-            c
-        } else if let Some(tool) = &seven_zip {
-            let mut c = Command::new(tool);
-            c.arg("x").arg("-y").arg(format!("-p{}", password.unwrap_or("")));
-            c.arg(format!("-o{}", safe_folder.display())).arg("--").arg(&safe_archive);
-            c
-        } else if let (Some(tool), None) = (&bsdtar, password) {
-            let mut c = Command::new(tool);
-            c.arg("-C").arg(&safe_folder).arg("-xf").arg(&safe_archive);
-            c
+/// The name all volumes of an archive set share: "film" for film.part1.rar, film.r00 and film.7z.001.
+fn set_name(path: &Path) -> String {
+    let name = lower_name(path);
+    let mut stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    stem = stem.strip_suffix(".7z").unwrap_or(stem);
+    if let Some((before, number)) = stem.rsplit_once(".part")
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        stem = before;
+    }
+    stem.to_string()
+}
+
+/// Unpack one archive set in an empty folder of its own, remove its volumes, and put what came
+/// out beside where they were. So nothing it holds can take the place of a volume.
+async fn unpack_one(post: &Path, archive: &Path, password: Option<&str>) -> Result<(), String> {
+    let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder = archive.parent().unwrap_or(post);
+    let out = folder.join(UNPACK_FOLDER);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{name} could not be unpacked: {e}"))?;
+    let result = run_unpacker(archive, &out, password).await;
+    remove_symlinks(&out);
+    if let Err(reason) = result {
+        let _ = std::fs::remove_dir_all(&out);
+        return Err(format!("{name} could not be unpacked: {reason}"));
+    }
+    let kind = |path: &Path| {
+        let name = lower_name(path);
+        if name.ends_with(".zip") {
+            "zip"
+        } else if name.contains(".7z") {
+            "7z"
         } else {
-            return Err(if password.is_some() {
-                "the archive has a password and no unrar or 7-Zip program is installed".into()
-            } else {
-                "no program to unpack archives is installed (unrar, 7-Zip or bsdtar)".into()
-            });
-        };
-        let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let result = run(command).await;
-        remove_symlinks(folder);
-        result.map_err(|e| format!("{name} could not be unpacked: {e}"))?;
+            "rar"
+        }
+    };
+    for volume in files_in(folder) {
+        if is_archive_volume(&volume) && set_name(&volume) == set_name(archive) && kind(&volume) == kind(archive) {
+            let _ = std::fs::remove_file(volume);
+        }
     }
-    for path in pre_existing_volumes {
-        let _ = std::fs::remove_file(path);
+    move_up(&out, folder).map_err(|e| format!("what {name} holds could not be put in place: {e}"))?;
+    let _ = std::fs::remove_dir_all(&out);
+    Ok(())
+}
+
+/// Move everything in `from` into `to`. Folders of one name are joined; a file takes the place
+/// of another of its name, except of an archive that still waits.
+fn move_up(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, mut target) = (entry.path(), to.join(entry.file_name()));
+        if source.is_dir() && target.is_dir() {
+            move_up(&source, &target)?;
+            continue;
+        }
+        if target.exists() && (target.is_dir() != source.is_dir() || is_archive_volume(&target)) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let free = (2..).map(|n| to.join(format!("{n}-{name}"))).find(|path| !path.exists());
+            target = free.unwrap_or(target);
+        }
+        std::fs::rename(source, target)?;
     }
-    Ok(sets.len())
+    Ok(())
+}
+
+async fn run_unpacker(archive: &Path, out: &Path, password: Option<&str>) -> Result<(), String> {
+    // A name that starts with a dash must not be read as a switch.
+    let plain = |path: &Path| if path.is_relative() { Path::new(".").join(path) } else { path.to_path_buf() };
+    let (archive, out) = (plain(archive), plain(out));
+    let is_rar = lower_name(&archive).ends_with(".rar");
+    let command = if let (true, Some(tool)) = (is_rar, find_tool(&["unrar"])) {
+        let mut c = Command::new(tool);
+        // -o+ overwrite, -y yes to all, -p- never ask for a password on the terminal.
+        c.arg("x").arg("-o+").arg("-y").arg(password.map(|p| format!("-p{p}")).unwrap_or_else(|| "-p-".into()));
+        // The slash says it is a folder.
+        c.arg("--").arg(&archive).arg(out.join(""));
+        c
+    } else if let Some(tool) = find_tool(&["7zz", "7z", "7za"]) {
+        let mut c = Command::new(tool);
+        c.arg("x").arg("-y").arg(format!("-p{}", password.unwrap_or("")));
+        c.arg(format!("-o{}", out.display())).arg("--").arg(&archive);
+        c
+    } else if let (Some(tool), None) = (find_tool(&["bsdtar"]), password) {
+        let mut c = Command::new(tool);
+        c.arg("-C").arg(&out).arg("-xf").arg(&archive);
+        c
+    } else {
+        return Err(if password.is_some() {
+            "the archive has a password and no unrar or 7-Zip program is installed".into()
+        } else {
+            "no program to unpack archives is installed (unrar, 7-Zip or bsdtar)".into()
+        });
+    };
+    run(command).await
 }
 
 /// The names and sizes of what `folder` holds, and one level down, for the log. At most 80 entries.
@@ -532,6 +609,73 @@ mod tests {
         assert_eq!(unpack(&dir, None).await, Ok(0));
         assert_eq!(files_in(&dir).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Make a zip of `files` (name in the archive, content) with 7-Zip. False when it is not here.
+    fn zip(to: &Path, files: &[(&str, &[u8])], password: Option<&str>) -> bool {
+        let Some(tool) = find_tool(&["7zz", "7z", "7za"]) else { return false };
+        let from = to.with_extension("content");
+        for (name, content) in files {
+            let path = from.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let mut c = std::process::Command::new(tool);
+        c.arg("a").arg("-tzip").arg(to).arg(".").current_dir(&from).stdout(std::process::Stdio::null());
+        if let Some(password) = password {
+            c.arg(format!("-p{password}"));
+        }
+        assert!(c.status().unwrap().success());
+        std::fs::remove_dir_all(from).unwrap();
+        true
+    }
+
+    #[tokio::test]
+    async fn an_archive_in_an_archive_of_the_same_name_is_not_lost() {
+        let (dir, work) = (folder_with(&[]), folder_with(&[]));
+        if !zip(&work.join("same.zip"), &[("film.mkv", b"film")], None) {
+            return;
+        }
+        let inner = std::fs::read(work.join("same.zip")).unwrap();
+        zip(&dir.join("same.zip"), &[("same.zip", &inner)], None);
+        assert_eq!(unpack(&dir, None).await, Ok(2));
+        assert_eq!(names(all_files_in(&dir)), ["film.mkv"]);
+        // Two discs with the same file names in archives of the same name.
+        for disc in ["CD1", "CD2"] {
+            std::fs::create_dir_all(dir.join(disc)).unwrap();
+            zip(&dir.join(disc).join("a.zip"), &[("01.flac", disc.as_bytes())], None);
+        }
+        assert_eq!(unpack(&dir, None).await, Ok(2));
+        assert_eq!(std::fs::read(dir.join("CD1/01.flac")).unwrap(), b"CD1");
+        assert_eq!(std::fs::read(dir.join("CD2/01.flac")).unwrap(), b"CD2");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[tokio::test]
+    async fn a_locked_archive_of_extras_does_not_fail_the_film() {
+        let (dir, work) = (folder_with(&[]), folder_with(&[]));
+        if !zip(&work.join("extra.zip"), &[("extra.txt", b"x")], Some("secret")) {
+            return;
+        }
+        let extra = std::fs::read(work.join("extra.zip")).unwrap();
+        zip(&dir.join("rel.zip"), &[("film.mkv", b"film"), ("Extras/extra.zip", &extra)], None);
+        assert_eq!(unpack(&dir, None).await, Ok(1));
+        assert!(dir.join("film.mkv").is_file());
+        // With nothing else in the post it is a failure.
+        std::fs::remove_file(dir.join("film.mkv")).unwrap();
+        assert!(unpack(&dir, None).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    #[test]
+    fn the_volumes_of_a_set_share_its_name() {
+        for (volume, set) in
+            [("Film.part01.rar", "film"), ("film.r07", "film"), ("film.7z.003", "film"), ("a.b.zip", "a.b")]
+        {
+            assert_eq!(set_name(Path::new(volume)), set, "{volume}");
+        }
     }
 
     #[test]

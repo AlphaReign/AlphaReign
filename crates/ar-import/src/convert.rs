@@ -174,6 +174,13 @@ impl Importer {
         convert: &Conversion,
     ) -> ImportResult<String> {
         let source = root.join(relative);
+        if !source.is_file() {
+            // The disk of the library may not be connected now. Nothing is said about the file.
+            if std::fs::read_dir(root).map_or(true, |mut entries| entries.next().is_none()) {
+                return Err(ImportError::Unusable("the folder of the library cannot be read now".into()));
+            }
+            return Ok("the file is not there now".into());
+        }
         let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let mark = |media_info: Option<&Value>, path: &str, size: Option<u64>| -> ImportResult<()> {
             // A file that holds two episodes has a row for each: all of them follow the file.

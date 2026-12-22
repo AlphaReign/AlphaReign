@@ -134,7 +134,7 @@ async fn sonarr(seen: Seen) -> String {
                     "path": "/tv/Breaking Bad", "rootFolderPath": "/tv/",
                     "seasons": [{"seasonNumber": 0, "monitored": false}, {"seasonNumber": 1, "monitored": true},
                                 {"seasonNumber": 2, "monitored": false}],
-                    "statistics": {"episodeFileCount": 1}
+                    "statistics": {"episodeFileCount": 0}
                 }])))
             }),
         )
@@ -175,7 +175,7 @@ async fn radarr(seen: Seen) -> String {
                 Ok::<_, StatusCode>(Json(json!([
                     // On disk, in the AlphaReign Movies folder as Radarr sees it under /movies.
                     {"id": 1, "title": "Heat", "year": 1995, "tmdbId": 949, "imdbId": "tt0113277", "monitored": true,
-                     "hasFile": true, "rootFolderPath": "/movies", "path": "/movies/Heat (1995)", "qualityProfileId": 1,
+                     "hasFile": false, "rootFolderPath": "/movies", "path": "/movies/Heat (1995)", "qualityProfileId": 1,
                      "movieFile": {"id": 5, "relativePath": "Heat.1995.1080p.BluRay.x264-GRP.mkv",
                                    "path": "/movies/Heat (1995)/Heat.1995.1080p.BluRay.x264-GRP.mkv", "size": 1000}},
                     // Looked out for, not there yet.
@@ -334,14 +334,16 @@ async fn sonarr_radarr_and_shoko_bring_in_metadata_as_requested_once() {
     // Radarr: what it looks out for is requested; Se7en, which it does not, only comes in.
     let report = w.sources.import_app(r.id, w.admin, ImportMode::Requested).await.unwrap();
     assert_eq!((report.titles, report.added, report.known), (4, 4, 0));
-    assert_eq!((report.requested, report.watched, report.files_added), (3, 0, 0), "{:?}", report.skipped);
+    // Alien is not: Radarr has its file and AlphaReign does not see it.
+    assert_eq!((report.requested, report.watched, report.files_added), (2, 0, 0), "{:?}", report.skipped);
+    assert!(report.skipped.iter().any(|skipped| format!("{skipped:?}").contains("Radarr has files of it")));
     let heat = w.title("tmdb_movie", "949").unwrap();
     assert_eq!(heat.library_id, Some(w.movies));
     assert!(heat.files.is_empty());
     assert_eq!(w.state(&heat, None, None), ItemState::Wanted);
     assert_eq!(w.state(&w.title("tmdb_movie", "603").unwrap(), None, None), ItemState::Wanted);
     assert_eq!(w.state(&w.title("tmdb_movie", "807").unwrap(), None, None), ItemState::NotOnDisk);
-    assert_eq!(w.state(&w.title("tmdb_movie", "348").unwrap(), None, None), ItemState::Wanted);
+    assert_eq!(w.state(&w.title("tmdb_movie", "348").unwrap(), None, None), ItemState::NotOnDisk);
 
     // Sonarr: season 1 is looked out for, season 2 is not.
     let report = w.sources.import_app(s.id, w.admin, ImportMode::Requested).await.unwrap();
