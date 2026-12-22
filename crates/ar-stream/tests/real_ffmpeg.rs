@@ -278,3 +278,25 @@ fn a_long_film_has_a_keyframe_at_every_place() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Every way to turn HDR into SDR that passed the test gives a picture; the clip that tells them
+/// apart is measured in `caps`. Prints what this machine can do (`--nocapture`).
+#[tokio::test]
+async fn the_hdr_test_runs_on_this_machine() {
+    if !have("ffmpeg") {
+        return;
+    }
+    let dir = dir("hdr-test");
+    let caps = ar_stream::caps::detect(Path::new("ffmpeg"), Path::new("ffprobe"), "auto", &dir).await;
+    for t in &caps.tone_maps {
+        println!("{t:?}");
+    }
+    assert!(!dir.join("tone-map-test").exists(), "the test films are cleaned up");
+    if caps.hardware.as_deref() == Some("videotoolbox") {
+        let gpu = |s: &str| {
+            caps.tone_maps.iter().any(|t| t.source == s && t.works && t.method == ar_stream::command::ToneMap::Hardware)
+        };
+        assert!(gpu("hdr10") && gpu("hlg"), "{:?}", caps.tone_maps);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

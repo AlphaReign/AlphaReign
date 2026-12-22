@@ -259,8 +259,14 @@ pub fn args(job: &Job) -> Vec<String> {
         VideoOp::Encode(e) => Some(e.as_ref()),
         VideoOp::Copy => None,
     });
-    // A burned-in subtitle needs the frames in memory: the hardware then only encodes.
-    let hw_frames = encode.is_some_and(|e| e.hardware != Hardware::None && e.burn.is_none());
+    // A burned-in subtitle needs the frames in memory: the hardware then only encodes. So does tone
+    // mapping on the processor with Quick Sync, whose decoder drops the HDR data; the others decode
+    // and make the picture smaller first.
+    let hw_frames = encode.is_some_and(|e| {
+        e.hardware != Hardware::None
+            && e.burn.is_none()
+            && !(e.hardware == Hardware::Qsv && e.tone_map.is_some_and(|t| t != ToneMap::Hardware))
+    });
 
     // Input options.
     if let Some(e) = encode {
@@ -368,12 +374,28 @@ pub fn args(job: &Job) -> Vec<String> {
     a
 }
 
+fn join_options(options: &[&str]) -> String {
+    options.iter().copied().filter(|o| !o.is_empty()).collect::<Vec<_>>().join(":")
+}
+
 fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Stream, hw_frames: bool, start_at: f64) {
     let height = e.max_height.filter(|h| source.height.is_some_and(|s| s > *h));
     let mut chain: Vec<String> = Vec::new();
     let mut upload_tail: Vec<String> = Vec::new();
     let hdr_out = e.tone_map.is_none() && source.hdr.is_some();
-    if hw_frames {
+    if let (true, Some(how)) = (hw_frames, e.tone_map.filter(|t| *t != ToneMap::Hardware)) {
+        // Decoded and made smaller on the GPU, tone mapped on the processor, encoded on the GPU.
+        let size = |w: &str| height.map(|h| format!("w={w}:h={h}")).unwrap_or_default();
+        match e.hardware {
+            Hardware::VideoToolbox if height.is_some() => chain.push(format!("scale_vt={}", size("-2"))),
+            Hardware::Vaapi => chain.push(format!("scale_vaapi={}", join_options(&[&size("-2"), "format=p010"]))),
+            Hardware::Nvenc => chain.push(format!("scale_cuda={}", join_options(&[&size("-2"), "format=p010le"]))),
+            _ => {}
+        }
+        chain.push("hwdownload,format=p010le".into());
+        chain.push(software_tone_map(how).into());
+        upload_tail.push(if e.hardware == Hardware::Vaapi { "format=nv12,hwupload" } else { "format=yuv420p" }.into());
+    } else if hw_frames {
         match e.hardware {
             Hardware::VideoToolbox => {
                 let mut f = String::from("scale_vt");
@@ -735,6 +757,19 @@ mod tests {
             nv.contains("-hwaccel cuda") && nv.contains("scale_cuda=w=-2:h=1080") && nv.contains("-forced-idr 1"),
             "{nv}"
         );
+    }
+
+    #[test]
+    fn tone_mapping_on_the_processor_decodes_on_the_gpu_where_the_hdr_data_survives() {
+        let va = joined(&encode(Hardware::Vaapi, Some(ToneMap::Tonemapx), None));
+        assert!(va.contains("-hwaccel vaapi"), "{va}");
+        assert!(va.contains("-vf scale_vaapi=w=-2:h=1080:format=p010,hwdownload,format=p010le,tonemapx="), "{va}");
+        assert!(va.contains("format=yuv420p,format=nv12,hwupload"), "{va}");
+        let qsv = joined(&encode(Hardware::Qsv, Some(ToneMap::Tonemapx), None));
+        assert!(!qsv.contains("-hwaccel qsv") && qsv.contains("-c:v h264_qsv"), "{qsv}");
+        assert!(qsv.contains("-vf scale=w=-2:h=1080,tonemapx=") && qsv.contains("hwupload=extra"), "{qsv}");
+        let nv = joined(&encode(Hardware::Nvenc, Some(ToneMap::Zscale), None));
+        assert!(nv.contains("scale_cuda=w=-2:h=1080:format=p010le,hwdownload"), "{nv}");
     }
 
     #[test]

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use crate::command::{Hardware, Job, Map, Output, ToneMap, VideoCodec, VideoEncode, VideoOp};
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
@@ -21,8 +23,25 @@ pub struct Capabilities {
     pub hardware: Option<String>,
     /// Frames per second of 1080p the chosen encoder makes (6 s test, start-up taken off).
     pub fps_1080: Option<f64>,
+    /// Ways to turn HDR into SDR on the chosen hardware, best first, and whether the picture that
+    /// came out was really SDR.
+    #[serde(default)]
+    pub tone_maps: Vec<ToneMapTest>,
     /// When the test ran, seconds since 1970.
     pub tested_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToneMapTest {
+    /// hdr10 or hlg.
+    pub source: String,
+    /// The hardware that decodes and encodes.
+    pub hardware: String,
+    /// How the colours are changed: on that hardware, or with a filter on the processor.
+    pub method: ToneMap,
+    pub works: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -40,6 +59,17 @@ pub struct EncoderTest {
 impl Capabilities {
     pub fn has_filter(&self, name: &str) -> bool {
         self.filters.iter().any(|(f, has)| f == name && *has)
+    }
+
+    /// How HDR becomes SDR on the processor with this ffmpeg: the best filter it has.
+    pub fn software_tone_map(&self) -> ToneMap {
+        if self.has_filter("tonemapx") {
+            ToneMap::Tonemapx
+        } else if self.has_filter("zscale") {
+            ToneMap::Zscale
+        } else {
+            ToneMap::Basic
+        }
     }
 
     pub fn encoder_works(&self, name: &str) -> bool {
@@ -144,8 +174,8 @@ async fn run(program: &Path, args: &[&str], limit: Duration) -> Result<(String, 
 }
 
 /// Ask ffmpeg what it has and test each encoder. `wanted` is the setting streaming.hardware:
-/// auto, none, or a hardware name.
-pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str) -> Capabilities {
+/// auto, none, or a hardware name. `work` is a folder for the small test films.
+pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str, work: &Path) -> Capabilities {
     let mut caps = Capabilities { tested_at: crate::facts::now(), ..Default::default() };
     let Ok((version, _)) = run(ffmpeg, &["-hide_banner", "-version"], Duration::from_secs(10)).await else {
         return caps;
@@ -189,8 +219,134 @@ pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str) -> Capabilities
         .filter(|e| e.works && e.encoder.starts_with("h264_"))
         .filter_map(|e| e.hardware.clone())
         .find(|h| wanted == "auto" || wanted == h);
+    caps.tone_maps = tone_maps(ffmpeg, &caps, work).await;
     caps.fps_1080 = throughput(ffmpeg, caps.hardware.as_deref()).await;
     caps
+}
+
+/// Two half-second films, one HDR10 and one HLG: the left half grey, the right half red.
+const HDR10_CLIP: &[u8] = include_bytes!("../assets/hdr10.mp4");
+const HLG_CLIP: &[u8] = include_bytes!("../assets/hlg.mp4");
+const CLIP_SIZE: (usize, usize) = (640, 360);
+
+/// Try each way to turn HDR into SDR on the chosen hardware with a real conversion, and look at
+/// the picture. A filter that says nothing may still have passed the picture on unchanged: Quick
+/// Sync does that on older chips.
+async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneMapTest> {
+    let Some(chosen) = caps.hardware.as_deref().map(Hardware::from_name) else { return Vec::new() };
+    let soft = caps.software_tone_map();
+    let mut ways = vec![(chosen, ToneMap::Hardware)];
+    if chosen == Hardware::Qsv && caps.encoder_works("h264_vaapi") {
+        // The same chip by its other door.
+        ways.push((Hardware::Vaapi, ToneMap::Hardware));
+        ways.push((Hardware::Vaapi, soft));
+    }
+    ways.push((chosen, soft));
+    let mut out = Vec::new();
+    let dir = work.join("tone-map-test");
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        tracing::warn!(error = %e, folder = %dir.display(), "streaming: the HDR test could not write its films");
+        return out;
+    }
+    for (source, clip) in [("hdr10", HDR10_CLIP), ("hlg", HLG_CLIP)] {
+        let file = dir.join(format!("{source}.mp4"));
+        if tokio::fs::write(&file, clip).await.is_err() {
+            break;
+        }
+        for (hardware, method) in &ways {
+            let result = try_tone_map(ffmpeg, &file, source, *hardware, *method).await;
+            out.push(ToneMapTest {
+                source: source.into(),
+                hardware: hardware.name().into(),
+                method: *method,
+                works: result.is_ok(),
+                error: result.err(),
+            });
+        }
+    }
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    out
+}
+
+async fn try_tone_map(
+    ffmpeg: &Path,
+    file: &Path,
+    source: &str,
+    hardware: Hardware,
+    method: ToneMap,
+) -> Result<(), String> {
+    let stream = crate::facts::Stream {
+        kind: "video".into(),
+        codec: "hevc".into(),
+        width: Some(CLIP_SIZE.0 as u32),
+        height: Some(CLIP_SIZE.1 as u32),
+        bit_depth: Some(10),
+        hdr: Some(source.into()),
+        ..Default::default()
+    };
+    let encode = VideoEncode {
+        codec: VideoCodec::H264,
+        hardware,
+        max_height: None,
+        bitrate: Some(2_000_000),
+        quality: None,
+        tone_map: Some(method),
+        ten_bit: false,
+        keyframes_at: Vec::new(),
+        burn: None,
+        slow: false,
+    };
+    let made = file.with_extension(format!("{}.sdr.mp4", hardware.name()));
+    let job = Job {
+        input: file.to_path_buf(),
+        start: None,
+        maps: vec![Map::Video { index: 0, op: VideoOp::Encode(Box::new(encode)), source: Box::new(stream) }],
+        output: Output::File { path: made.clone(), container: crate::command::Container::Mp4 },
+    };
+    let args = crate::command::args(&job);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(ffmpeg, &args, Duration::from_secs(30)).await?;
+    let read = tokio::process::Command::new(ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(&made)
+        .args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let picture = tokio::time::timeout(Duration::from_secs(15), read)
+        .await
+        .map_err(|_| "took too long".to_string())?
+        .map_err(|e| e.to_string())?
+        .stdout;
+    is_sdr(source, &picture)
+}
+
+/// Whether the test picture was turned into SDR. The red half says it: its red difference is 160
+/// in both files as they are, and BT.709's smaller colour space and the tone curve push it to
+/// about 237 from HDR10 and 171 to 184 from HLG. The grey half must stay grey.
+fn is_sdr(source: &str, picture: &[u8]) -> Result<(), String> {
+    let (w, h) = CLIP_SIZE;
+    if picture.len() < w * h * 3 / 2 {
+        return Err("no picture came out".into());
+    }
+    let chroma = |plane: usize, x: usize| {
+        let start = w * h + plane * (w / 2) * (h / 2);
+        let mut sum = 0usize;
+        for y in h / 4 - 8..h / 4 + 8 {
+            sum += picture[start + y * (w / 2) + x - 8..][..16].iter().map(|v| *v as usize).sum::<usize>();
+        }
+        sum / 256
+    };
+    let grey = [chroma(0, w / 8), chroma(1, w / 8)];
+    let red = chroma(1, w * 3 / 8);
+    let wanted = if source == "hlg" { 166 } else { 200 };
+    if grey.iter().any(|v| !(122..=134).contains(v)) {
+        return Err(format!("grey did not stay grey ({}, {})", grey[0], grey[1]));
+    }
+    if red < wanted {
+        return Err(format!("the colours were not changed (red {red}, {wanted} or more expected)"));
+    }
+    Ok(())
 }
 
 /// Frames per second of 1080p from the chosen path (hardware, else libx264 veryfast): one short
@@ -245,4 +401,28 @@ async fn throughput(ffmpeg: &Path, hardware: Option<&str>) -> Option<f64> {
         best = Some(best.map_or(fps, |b| b.max(fps)));
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(red: u8) -> Vec<u8> {
+        let (w, h) = CLIP_SIZE;
+        let mut p = vec![128u8; w * h * 3 / 2];
+        let v = w * h * 5 / 4;
+        for y in 0..h / 2 {
+            p[v + y * w / 2 + w / 4..v + (y + 1) * w / 2].fill(red);
+        }
+        p
+    }
+
+    #[test]
+    fn a_picture_passed_on_unchanged_is_not_sdr() {
+        assert!(is_sdr("hdr10", &picture(160)).is_err());
+        assert!(is_sdr("hlg", &picture(160)).is_err());
+        assert!(is_sdr("hdr10", &picture(237)).is_ok());
+        assert!(is_sdr("hlg", &picture(173)).is_ok());
+        assert!(is_sdr("hdr10", &[]).is_err());
+    }
 }

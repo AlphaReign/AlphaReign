@@ -98,6 +98,13 @@ from the index), and it is the path most plays will take.
 - Hardware: tested at start-up with a one-second encode per path (VideoToolbox, Quick Sync, VAAPI,
   NVENC, AMF). A path that fails the test is not offered. A job whose hardware fails mid-way is
   restarted in software at the same segment without the viewer seeing more than a short wait.
+- The start-up test converts two half-second films (HDR10 and HLG, in `crates/ar-stream/assets`) with
+  each way this machine has, and looks at the picture. A way that leaves the colours as they were does
+  not count as working: Quick Sync on a Celeron J4125 reports no error and changes nothing. The order
+  is the chosen hardware, the same Intel chip through VA-API, then decoding on the GPU with the tone
+  curve on the processor. Dolby Vision without a base layer (profile 5) always takes the last one, and
+  so do HDR10 files without light data on Intel, whose tone mapper needs it. The results are in
+  `GET /play/capabilities` under `toneMaps`.
 - Tone mapping: hardware where tested good (VideoToolbox measured 13x at 0.3 cores for 4K to 1080p),
   else software, else (weak CPU, no working hardware) the decision offers the HDR original to clients
   that can show it, and a clear "this needs a stronger server" otherwise.

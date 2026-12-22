@@ -104,6 +104,8 @@ struct Inner {
     extracting: tokio::sync::Mutex<()>,
     /// One ffmpeg test at a time: a start that needs it waits for the one already running.
     testing: tokio::sync::Mutex<()>,
+    /// Files whose pictures were asked for HDR10's light data (see `hdr_metadata`).
+    hdr_metadata: Mutex<HashMap<i64, bool>>,
     /// Conversion work let in but not yet a session: starts at the same moment see each other.
     reserved: Arc<Mutex<f64>>,
 }
@@ -244,6 +246,7 @@ impl Streaming {
                 load: session::Load::new(2),
                 extracting: tokio::sync::Mutex::new(()),
                 testing: tokio::sync::Mutex::new(()),
+                hdr_metadata: Mutex::default(),
                 reserved: Arc::new(Mutex::new(0.0)),
             }),
         }
@@ -281,10 +284,13 @@ impl Streaming {
 
     async fn run_test(&self) -> Capabilities {
         let wanted = self.inner.settings.get_text("streaming.hardware");
-        let mut caps = caps::detect(&self.ffmpeg(), &self.ffprobe(), wanted.trim()).await;
+        let mut caps = caps::detect(&self.ffmpeg(), &self.ffprobe(), wanted.trim(), &self.cache_dir()).await;
         caps.fps_1080 = self.remember_throughput(&caps);
         if let Some(version) = &caps.ffmpeg {
             let working: Vec<&str> = caps.encoders.iter().filter(|e| e.works).map(|e| e.encoder.as_str()).collect();
+            for t in &caps.tone_maps {
+                tracing::info!(source = %t.source, hardware = %t.hardware, method = ?t.method, works = t.works, error = t.error.as_deref().unwrap_or(""), "streaming: HDR to SDR tested");
+            }
             tracing::info!(ffmpeg = %version, hardware = caps.hardware.as_deref().unwrap_or("none"), encoders = %working.join(", "), "streaming: ffmpeg tested");
         } else {
             tracing::warn!(path = %self.ffmpeg().display(), "streaming: ffmpeg cannot be run");
@@ -347,11 +353,49 @@ impl Streaming {
 
     /// How HDR becomes SDR on the processor with this ffmpeg: the best filter it has.
     pub fn software_tone_map(&self) -> ToneMap {
-        match self.capabilities() {
-            Some(c) if c.has_filter("tonemapx") => ToneMap::Tonemapx,
-            Some(c) if c.has_filter("zscale") => ToneMap::Zscale,
-            _ => ToneMap::Basic,
+        self.capabilities().map_or(ToneMap::Basic, |c| c.software_tone_map())
+    }
+
+    /// The hardware and the way to turn this picture into SDR: the first that passed the test for
+    /// its kind of HDR. `metadata`: whether the file has HDR10's light data, which Intel's tone
+    /// mapper needs. Dolby Vision without a base layer goes to the processor, where the filter reads
+    /// the Dolby Vision data.
+    fn tone_path(&self, source: &facts::Stream, codec: VideoCodec, metadata: bool) -> (Hardware, ToneMap) {
+        let Some(caps) = self.capabilities() else { return (Hardware::None, ToneMap::Basic) };
+        let base = source.hdr_base().unwrap_or("hdr10");
+        let tested = if base == "hlg" { "hlg" } else { "hdr10" };
+        caps.tone_maps
+            .iter()
+            .filter(|t| t.works && t.source == tested)
+            .map(|t| (Hardware::from_name(&t.hardware), t.method))
+            .filter(|(hw, _)| caps.encoder_works(codec.encoder(*hw)))
+            .find(|(hw, method)| {
+                *method != ToneMap::Hardware
+                    || (base != "dovi" && (metadata || !matches!(hw, Hardware::Qsv | Hardware::Vaapi)))
+            })
+            .unwrap_or((Hardware::None, caps.software_tone_map()))
+    }
+
+    /// Whether a file's pictures carry HDR10's light data; asked once for each file, and only where
+    /// the answer matters.
+    async fn hdr_metadata(&self, media_file_id: i64, path: &Path, source: Option<&facts::Stream>) -> bool {
+        let matters = source.is_some_and(|s| s.hdr_base() == Some("hdr10"))
+            && self.capabilities().is_some_and(|c| {
+                c.tone_maps
+                    .iter()
+                    .any(|t| t.works && t.method == ToneMap::Hardware && matches!(t.hardware.as_str(), "qsv" | "vaapi"))
+            });
+        if !matters {
+            return true;
         }
+        let known =
+            |s: &Self| s.inner.hdr_metadata.lock().unwrap_or_else(|p| p.into_inner()).get(&media_file_id).copied();
+        if let Some(has) = known(self) {
+            return has;
+        }
+        let has = facts::has_hdr_metadata(&self.ffprobe(), path).await;
+        self.inner.hdr_metadata.lock().unwrap_or_else(|p| p.into_inner()).insert(media_file_id, has);
+        has
     }
 
     /// The folder for stream pieces.
@@ -473,6 +517,11 @@ impl Streaming {
             choice.allow_hevc_encode = Some(self.can_transcode_hevc(&request.profile));
             decision = plan::decide(&facts, &request.profile, &choice);
         }
+        let metadata = if decision.video.as_ref().is_some_and(|v| v.tone_map) {
+            self.hdr_metadata(media_file_id, &path, facts.video()).await
+        } else {
+            true
+        };
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
         // The work is reserved at once, under one lock, so viewers who start together do not all
@@ -483,7 +532,7 @@ impl Streaming {
             let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
             let used = self.units_in_use() + *reserved;
             // Watching what is being made for someone already costs nothing more.
-            let cost = |d: &Decision| if self.is_made(media_file_id, d) { 0.0 } else { self.cost(&facts, d) };
+            let cost = |d: &Decision| if self.is_made(media_file_id, d) { 0.0 } else { self.cost(&facts, d, metadata) };
             let fits = |d: &Decision| used + cost(d) <= budget + 0.01;
             if !fits(&decision) {
                 let auto = choice.max_height.is_none();
@@ -547,7 +596,7 @@ impl Streaming {
                 },
                 max_runs: 3,
                 load: self.inner.load.clone(),
-                cost: if encode { (self.cost(&facts, &decision) * 100.0) as usize } else { 0 },
+                cost: if encode { (self.cost(&facts, &decision, metadata) * 100.0) as usize } else { 0 },
             }
         };
 
@@ -566,8 +615,14 @@ impl Streaming {
                             Burn::Text { nth: facts.subtitles().position(|x| x.index == s.index).unwrap_or(0) as u32 }
                         }
                     });
-                    let hardware = self.hardware_for(codec);
-                    let hw_tone = hardware != Hardware::None && burn.is_none();
+                    let (hardware, tone_map) = match (plan.tone_map, burn.is_some()) {
+                        (false, _) => (self.hardware_for(codec), None),
+                        (true, true) => (self.hardware_for(codec), Some(self.software_tone_map())),
+                        (true, false) => {
+                            let (hardware, how) = self.tone_path(source, codec, metadata);
+                            (hardware, Some(how))
+                        }
+                    };
                     hardware_used = Some(hardware.name().to_string());
                     VideoOp::Encode(Box::new(VideoEncode {
                         codec,
@@ -575,9 +630,7 @@ impl Streaming {
                         max_height: plan.height,
                         bitrate: plan.bitrate,
                         quality: None,
-                        tone_map: plan
-                            .tone_map
-                            .then(|| if hw_tone { ToneMap::Hardware } else { self.software_tone_map() }),
+                        tone_map,
                         ten_bit: codec == VideoCodec::Hevc && !plan.tone_map && source.hdr.is_some(),
                         keyframes_at: grid.starts.clone(),
                         burn,
@@ -702,7 +755,7 @@ impl Streaming {
             paused: Mutex::new(None),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
-            cost: self.cost(&facts, &decision),
+            cost: self.cost(&facts, &decision, metadata),
         });
         if let Some(hw) = &hardware_used {
             tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
@@ -1262,8 +1315,17 @@ impl Streaming {
     }
 
     /// What a session costs here (see `cost` and `cost_on`).
-    fn cost(&self, facts: &MediaFacts, decision: &Decision) -> f64 {
-        cost_on(facts, decision, self.intel_gpu())
+    fn cost(&self, facts: &MediaFacts, decision: &Decision, metadata: bool) -> f64 {
+        let mut units = cost_on(facts, decision, self.intel_gpu());
+        // Tone mapping on the processor beside the GPU: counted as one conversion of that size more.
+        if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video()) {
+            let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
+            let (hardware, how) = self.tone_path(source, codec, metadata);
+            if hardware != Hardware::None && how != ToneMap::Hardware {
+                units += (plan.height.unwrap_or(1080) as f64 / 1080.0).powi(2);
+            }
+        }
+        units
     }
 
     /// 1080p conversions this machine keeps up with, from the encoder test.

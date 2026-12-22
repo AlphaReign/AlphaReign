@@ -77,6 +77,30 @@ pub struct Chapter {
     pub title: Option<String>,
 }
 
+impl Stream {
+    /// What a screen without Dolby Vision gets from the picture: hdr10, hlg or sdr, or dovi when
+    /// there is no such base layer (profile 5, whose colours only Dolby Vision explains). None for
+    /// an SDR picture.
+    pub fn hdr_base(&self) -> Option<&str> {
+        match self.hdr.as_deref()? {
+            "dovi" => Some(match (self.dovi_profile, self.dovi_compat) {
+                (Some(5), _) => "dovi",
+                // Profile 7 (UHD Blu-ray) says 6; its base layer is HDR10.
+                (_, Some(1 | 6)) | (Some(7), _) => "hdr10",
+                (_, Some(2)) => "sdr",
+                (_, Some(4)) => "hlg",
+                _ => match self.color_transfer.as_deref() {
+                    Some("arib-std-b67") => "hlg",
+                    Some("smpte2084") if self.color_space.as_deref() == Some("bt2020nc") => "hdr10",
+                    _ => "dovi",
+                },
+            }),
+            "hdr10plus" => Some("hdr10"),
+            other => Some(other),
+        }
+    }
+}
+
 impl MediaFacts {
     /// The first video stream that is a real picture (not cover art).
     pub fn video(&self) -> Option<&Stream> {
@@ -246,6 +270,25 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
     }
     let report: Value = serde_json::from_slice(&output.stdout).map_err(|e| Error::Unreadable(e.to_string()))?;
     from_ffprobe(&report).ok_or_else(|| Error::Unreadable("ffprobe listed no streams".into()))
+}
+
+/// Whether the first picture carries HDR10's mastering or light level data. Intel's tone mapper
+/// needs it and passes the picture on unchanged without it.
+pub async fn has_hdr_metadata(ffprobe: &Path, file: &Path) -> bool {
+    let fut = tokio::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_frames"])
+        .args(["-show_entries", "frame=pts:frame_side_data=side_data_type", "-of", "csv=p=0"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(10), fut).await {
+        Ok(Ok(out)) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.contains("Mastering display metadata") || text.contains("Content light level metadata")
+        }
+        _ => false,
+    }
 }
 
 /// Keyframe times of the first video stream from its packets. Reads the whole file, so it is

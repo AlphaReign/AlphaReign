@@ -183,10 +183,9 @@ fn video_ok(stream: &Stream, profile: &Profile, reasons: &mut Vec<&'static str>)
 }
 
 fn shows_hdr(stream: &Stream, hdr: &str, support: &VideoSupport) -> bool {
-    // Dolby Vision with an HDR10 base layer plays as HDR10; HDR10+ plays as HDR10.
-    support.hdr.iter().any(|h| h == hdr)
-        || (hdr == "dovi" && stream.dovi_compat == Some(1) && support.hdr.iter().any(|h| h == "hdr10"))
-        || (hdr == "hdr10plus" && support.hdr.iter().any(|h| h == "hdr10"))
+    // Dolby Vision plays as its base layer (HDR10, HLG or SDR) where there is one; HDR10+ as HDR10.
+    let base = stream.hdr_base();
+    base == Some("sdr") || support.hdr.iter().any(|h| h == hdr || Some(h.as_str()) == base)
 }
 
 /// The audio track to play when the person did not pick one: an Atmos track the client plays as
@@ -333,6 +332,7 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
         plan.height = Some(height);
         plan.bitrate = Some(bitrate);
         plan.tone_map = match &v.hdr {
+            Some(_) if v.hdr_base() == Some("sdr") => false,
             Some(hdr) => target == "h264" || !hevc.is_some_and(|s| shows_hdr(v, hdr, s)),
             None => false,
         };
@@ -574,10 +574,10 @@ pub fn master_playlist(video: &Stream, bandwidth: u64, audio: &[AudioEntry], sub
         (Some(w), Some(h)) => format!(",RESOLUTION={w}x{h}"),
         _ => String::new(),
     };
-    let range = match video.hdr.as_deref() {
+    let range = match video.hdr_base() {
         Some("hlg") => ",VIDEO-RANGE=HLG",
+        Some("sdr") | None => "",
         Some(_) => ",VIDEO-RANGE=PQ",
-        None => "",
     };
     let rate = video.frame_rate.map(|r| format!(",FRAME-RATE={r:.3}")).unwrap_or_default();
     let audio_group = if audio.is_empty() { "" } else { ",AUDIO=\"audio\"" };
@@ -744,6 +744,24 @@ mod tests {
         assert_eq!(d.reasons, vec!["video_codec_not_supported"]);
         let v = d.video.unwrap();
         assert_eq!((v.codec.as_str(), v.height, v.bitrate), ("h264", Some(1080), Some(8_000_000)));
+    }
+
+    #[test]
+    fn dolby_vision_is_copied_when_the_screen_shows_its_base_layer() {
+        let show = |profile, compat, hdr: &str| {
+            let mut f = facts("matroska,webm", "hevc", "aac");
+            let v = &mut f.streams[0];
+            (v.hdr, v.dovi_profile, v.dovi_compat) = (Some("dovi".into()), Some(profile), Some(compat));
+            let mut p = browser();
+            p.video = vec![VideoSupport { codec: "hevc".into(), hdr: vec![hdr.into()], ..Default::default() }];
+            decide(&f, &p, &none()).video.is_some_and(|v| v.action == "copy")
+        };
+        assert!(show(7, 6, "hdr10"));
+        assert!(show(8, 1, "hdr10"));
+        assert!(show(8, 4, "hlg"));
+        assert!(!show(8, 4, "hdr10"));
+        assert!(!show(5, 0, "hdr10"));
+        assert!(show(5, 0, "dovi"));
     }
 
     #[test]

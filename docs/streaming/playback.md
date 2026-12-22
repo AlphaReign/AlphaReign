@@ -63,7 +63,8 @@ For the chosen video, audio and subtitle tracks:
    limit: video can be copied. Otherwise transcode video, to the best codec the client lists (HEVC when
    offered and the encoder exists, else H.264), at the size and bitrate the limit allows.
 2. HDR source and client without HDR: transcode with tone mapping. Dolby Vision profile 5 without
-   client support: transcode. Dolby Vision 7 or 8 with an HDR10 base layer: copy the base layer.
+   client support: transcode. Dolby Vision 7 or 8 with a base layer the client shows (HDR10, HLG for 8.4,
+   SDR for 8.2): copy the base layer.
 3. Audio codec and channels in the profile: copy. Otherwise convert to the best listed codec,
    keeping 5.1 when the client allows it.
 4. Subtitle: text format the client draws: send it beside the video. Text it cannot draw: convert
