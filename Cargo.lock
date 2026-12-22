@@ -36,7 +36,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alphareign"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "anyhow",
  "ar-anidb",
@@ -133,7 +133,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "ar-anidb"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "aes",
  "ar-db",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "ar-cardigann"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "chrono",
  "fancy-regex",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ar-catalog"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-db",
  "axum",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "ar-db"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "r2d2",
  "r2d2_sqlite",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "ar-import"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-catalog",
  "ar-db",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "ar-indexers"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-cardigann",
  "ar-catalog",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "ar-jobs"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-db",
  "async-trait",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "ar-lifecycle"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-catalog",
  "ar-db",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "ar-mediaservers"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-catalog",
  "ar-db",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "ar-parser"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "fancy-regex",
  "regex",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "ar-server"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-anidb",
  "ar-cardigann",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "ar-sources"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-anidb",
  "ar-catalog",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "ar-stream"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-db",
  "hex",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "ar-subtitles"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-catalog",
  "ar-db",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "ar-torrent"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-db",
  "fs4",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "ar-usenet"
-version = "0.2.0-pre.6"
+version = "0.2.0-pre.7"
 dependencies = [
  "ar-db",
  "ar-parser",
