@@ -71,6 +71,23 @@ limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
 
+`previous`, optional: this start takes the place of a session that did not play. **Built.**
+
+```json
+"previous": { "sessionId": "8f2c...", "failed": "decode", "detail": "the player's own words" }
+```
+
+- `failed`: `open` (it never began), `decode`, `stalled` (it stops again and again) or `network`.
+- The server ends that session and picks what to do: after `open` or `decode` the next way for the
+  same file (as it is, repackaged, converted, converted to H.264 on the processor), then the item's
+  other files; after `stalled` a smaller picture; after `network` the same way again. The answer has
+  the reason `previous_failed` when the way changed.
+- Always name the last session, not the first: the server remembers what failed before it (for some
+  hours; after a restart of the server it begins again).
+- 409 `no_way_left`: everything was tried. Show the error. After `network` the server never says so:
+  a client counts those itself.
+- Send `start` with the position to go on from.
+
 Answer:
 
 ```json
@@ -85,9 +102,12 @@ Answer:
   "start": 0.0,
   "urls": { "hls": "/stream/6b1e.../master.m3u8", "file": null, "subtitle": null, "fonts": ["/stream/6b1e.../fonts/0-font.ttf"] },
   "tracks": {
-    "audio": [{ "index": 1, "language": "eng", "title": "Surround", "codec": "dts", "channels": 6, "default": true, "forced": false }],
-    "subtitles": [{ "index": 2, "language": "eng", "title": null, "codec": "subrip", "default": false, "forced": false }]
-  }
+    "audio": [{ "index": 1, "language": "eng", "title": "Surround", "codec": "dts", "channels": 6, "default": true, "forced": false,
+      "plan": { "action": "convert", "index": 1, "codec": "aac", "from": "dts", "channels": 2 } }],
+    "subtitles": [{ "index": 2, "language": "eng", "title": null, "codec": "subrip", "default": false, "forced": false, "plan": null }]
+  },
+  "chapters": [{ "start": 0.0, "end": 92.5, "title": "Intro" }],
+  "marks": [{ "kind": "intro", "start": 0.0, "end": 92.5 }]
 }
 ```
 
@@ -101,12 +121,20 @@ Answer:
   client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
   playlist and at `urls.subtitle`) or `burn` (in the picture). Tracks have `atmos` when the file's
   track carries it.
+- `video.dolbyVision`: 5 or 8 when the copied picture keeps its Dolby Vision; only for a client whose
+  `hdr` for that codec has `dovi`. Profile 7 is sent as its HDR10 base layer.
+- `tracks.audio[].plan`: what the server does with that track when it is chosen, in the shape of
+  `audio`; null for direct play. For a client that changes sound inside the stream.
+- `chapters`: seconds on the player's timeline, `title` may be null; empty when the file has none.
+- `marks`: parts to offer to skip, `kind` one of `intro`, `recap`, `credits`, `preview`. For now only
+  from chapters whose names say so; more kinds and sources may come. When there is a `credits` mark,
+  Up next begins there, else 30 s before the end.
 - `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
   A client shows Up next near the end and starts it when the episode ends.
 - `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
 - Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
   `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
-  converting as much as it can; try a lower quality or later).
+  converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`).
 
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
@@ -182,6 +210,12 @@ cookies or headers. These responses are never compressed and never logged as slo
 | `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
 | `/stream/{t}/fonts/{file}` | Font attachment extracted from an MKV container, for client ASS subtitle renderers |
 | `/stream/{t}/trickplay/...` | Seek-bar pictures (0.2.x) |
+
+The master playlist names its tracks for players that choose by it: every name in a group is
+different (title or language, then channels and codec, then a number), `LANGUAGE` is a BCP 47 tag
+(`en`, `pt-BR`), every sound track has `AUTOSELECT=YES` and the chosen one `DEFAULT=YES`. Atmos in
+E-AC-3 is `CHANNELS="16/JOC"` for a client that plays it. Dolby Vision 5 has `CODECS="dvh1.05.xx"`; 8 has its
+base layer in `CODECS` and `SUPPLEMENTAL-CODECS="dvh1.08.xx/db1p"` (`db4h` over HLG).
 
 Playlists are complete VOD playlists from the first request (`#EXT-X-PLAYLIST-TYPE:VOD`,
 `#EXT-X-ENDLIST`), version 7, fMP4 segments, so every player can seek anywhere at once.

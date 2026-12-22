@@ -69,6 +69,8 @@ pub struct Choice {
     pub allow_hevc_encode: Option<bool>,
     /// Force video conversion on a fixed grid (e.g. when a remux source lacks a keyframe index).
     pub force_transcode: bool,
+    /// Not as the file it is: playing it that way failed.
+    pub no_direct: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +104,9 @@ pub struct StreamPlan {
     pub bitrate: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tone_map: bool,
+    /// Video when copied: the Dolby Vision profile the client gets (5 or 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dolby_vision: Option<u32>,
 }
 
 impl StreamPlan {
@@ -116,6 +121,7 @@ impl StreamPlan {
             height: None,
             bitrate: None,
             tone_map: false,
+            dolby_vision: None,
         }
     }
 }
@@ -186,6 +192,27 @@ fn shows_hdr(stream: &Stream, hdr: &str, support: &VideoSupport) -> bool {
     // Dolby Vision plays as its base layer (HDR10, HLG or SDR) where there is one; HDR10+ as HDR10.
     let base = stream.hdr_base();
     base == Some("sdr") || support.hdr.iter().any(|h| h == hdr || Some(h.as_str()) == base)
+}
+
+/// The Dolby Vision profile this client gets when the video is copied to HLS: 5 and 8, the two a
+/// single-layer stream can carry. Profile 7 has a second layer and plays as its HDR10 base.
+fn dolby_vision(stream: &Stream, profile: &Profile) -> Option<u32> {
+    let shows = profile
+        .video
+        .iter()
+        .any(|v| v.codec == stream.codec && v.hdr.iter().any(|h| h == "dovi" || h == "dolbyvision"));
+    stream.dovi_profile.filter(|p| shows && stream.codec == "hevc" && matches!(p, 5 | 8))
+}
+
+/// The video stream as this client is told of it: with its Dolby Vision data only when it is
+/// copied to a client that shows it, else as its base layer.
+pub fn shown_as(source: &Stream, plan: &StreamPlan) -> Stream {
+    let mut out = source.clone();
+    if out.hdr.as_deref() == Some("dovi") && plan.dolby_vision.is_none() {
+        out.hdr = source.hdr_base().filter(|b| !matches!(*b, "sdr" | "dovi")).map(str::to_string);
+        (out.dovi_profile, out.dovi_compat) = (None, None);
+    }
+    out
 }
 
 /// The audio track to play when the person did not pick one: an Atmos track the client plays as
@@ -303,7 +330,9 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
 
     let video_plan = video.map(|v| {
         if !transcode {
-            return StreamPlan::new("copy", v.index, &v.codec);
+            let mut plan = StreamPlan::new("copy", v.index, &v.codec);
+            plan.dolby_vision = dolby_vision(v, profile);
+            return plan;
         }
         // Convert: HEVC when the client plays it and the server can encode it fast enough, else H.264.
         let hevc =
@@ -340,7 +369,11 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
     });
     let method = if transcode {
         Method::Transcode
-    } else if container_ok && audio_direct && subtitle.as_ref().is_none_or(|s| s.action == "client") {
+    } else if !choice.no_direct
+        && container_ok
+        && audio_direct
+        && subtitle.as_ref().is_none_or(|s| s.action == "client")
+    {
         Method::Direct
     } else {
         if !container_ok {
@@ -526,47 +559,105 @@ pub fn video_out(source: &Stream, plan: &StreamPlan) -> Stream {
     }
 }
 
+/// The Dolby Vision name of a stream for a playlist, such as dvh1.08.06: its level goes by the
+/// pictures a second and their size.
+fn dolby_vision_name(video: &Stream) -> Option<String> {
+    let profile = video.dovi_profile.filter(|_| video.hdr.as_deref() == Some("dovi"))?;
+    let rate = video.frame_rate.unwrap_or(24.0);
+    let level = match (video.width.unwrap_or(1920), rate) {
+        (w, r) if w <= 1280 => {
+            if r <= 24.5 {
+                1
+            } else {
+                2
+            }
+        }
+        (w, r) if w <= 1920 => {
+            if r <= 24.5 {
+                3
+            } else if r <= 30.5 {
+                4
+            } else {
+                5
+            }
+        }
+        (_, r) if r <= 24.5 => 6,
+        (_, r) if r <= 30.5 => 7,
+        (_, r) if r <= 48.5 => 8,
+        (_, r) if r <= 60.5 => 9,
+        _ => 10,
+    };
+    Some(format!("dvh1.{profile:02}.{level:02}"))
+}
+
 /// One audio choice in the master playlist.
-pub struct AudioEntry<'a> {
+pub struct AudioEntry {
     pub index: u32,
+    /// Unlike every other name in the group (`labels::make_unique`).
     pub name: String,
-    pub language: Option<&'a str>,
+    /// A BCP 47 tag.
+    pub language: Option<String>,
     pub default: bool,
     pub codecs: String,
     pub channels: u32,
+    /// The client gets Dolby Atmos in E-AC-3.
+    pub atmos: bool,
 }
 
 /// One subtitle choice in the master playlist (WebVTT).
-pub struct SubtitleEntry<'a> {
+pub struct SubtitleEntry {
     pub index: u32,
     pub name: String,
-    pub language: Option<&'a str>,
+    pub language: Option<String>,
     pub forced: bool,
+    /// For people who hear badly: it names speakers and sounds.
+    pub hearing_impaired: bool,
 }
 
 pub fn master_playlist(video: &Stream, bandwidth: u64, audio: &[AudioEntry], subtitles: &[SubtitleEntry]) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     for a in audio {
-        let language = a.language.map(|l| format!(",LANGUAGE=\"{l}\"")).unwrap_or_default();
-        let name = a.name.replace('"', "'");
+        let language = a.language.as_ref().map(|l| format!(",LANGUAGE=\"{l}\"")).unwrap_or_default();
+        let name = &a.name;
+        // Apple's way to say Atmos; 16 is what every such track is made with.
+        let channels = if a.atmos { "16/JOC".to_string() } else { a.channels.to_string() };
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"{name}\"{language},DEFAULT={yes},AUTOSELECT={yes},CHANNELS=\"{ch}\",URI=\"a/{i}/index.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"{name}\"{language},DEFAULT={yes},AUTOSELECT=YES,CHANNELS=\"{channels}\",URI=\"a/{i}/index.m3u8\"\n",
             yes = if a.default { "YES" } else { "NO" },
-            ch = a.channels,
             i = a.index,
         ));
     }
     for s in subtitles {
-        let language = s.language.map(|l| format!(",LANGUAGE=\"{l}\"")).unwrap_or_default();
-        let name = s.name.replace('"', "'");
+        let language = s.language.as_ref().map(|l| format!(",LANGUAGE=\"{l}\"")).unwrap_or_default();
+        let name = &s.name;
+        let about = if s.hearing_impaired {
+            ",CHARACTERISTICS=\"public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound\""
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\"{language},DEFAULT=NO,AUTOSELECT={},FORCED={},URI=\"s/{}/index.m3u8\"\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{name}\"{language},DEFAULT=NO,AUTOSELECT={},FORCED={}{about},URI=\"s/{}/index.m3u8\"\n",
             if s.forced { "YES" } else { "NO" },
             if s.forced { "YES" } else { "NO" },
             s.index,
         ));
     }
-    let mut codecs = vec![codecs_name(video).unwrap_or_else(|| "avc1.640028".into())];
+    // Profile 5 is Dolby Vision or nothing; profile 8 is named beside its base layer, for players
+    // that show only that.
+    let dolby = dolby_vision_name(video);
+    let own = dolby.clone().filter(|_| video.dovi_profile == Some(5));
+    let mut codecs = vec![own.or_else(|| codecs_name(video)).unwrap_or_else(|| "avc1.640028".into())];
+    let supplemental = match (dolby, video.dovi_profile, video.hdr_base()) {
+        (Some(name), Some(8), Some(base)) => {
+            let brand = match base {
+                "hlg" => "db4h",
+                "sdr" => "db2g",
+                _ => "db1p",
+            };
+            format!(",SUPPLEMENTAL-CODECS=\"{name}/{brand}\"")
+        }
+        _ => String::new(),
+    };
     if let Some(first) = audio.iter().find(|a| a.default).or(audio.first()) {
         codecs.push(first.codecs.clone());
     }
@@ -583,7 +674,7 @@ pub fn master_playlist(video: &Stream, bandwidth: u64, audio: &[AudioEntry], sub
     let audio_group = if audio.is_empty() { "" } else { ",AUDIO=\"audio\"" };
     let subtitle_group = if subtitles.is_empty() { "" } else { ",SUBTITLES=\"subs\"" };
     out.push_str(&format!(
-        "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},CODECS=\"{}\"{resolution}{rate}{range}{audio_group}{subtitle_group}\nv/index.m3u8\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},CODECS=\"{}\"{supplemental}{resolution}{rate}{range}{audio_group}{subtitle_group}\nv/index.m3u8\n",
         codecs.join(",")
     ));
     out
@@ -744,6 +835,41 @@ mod tests {
         assert_eq!(d.reasons, vec!["video_codec_not_supported"]);
         let v = d.video.unwrap();
         assert_eq!((v.codec.as_str(), v.height, v.bitrate), ("h264", Some(1080), Some(8_000_000)));
+    }
+
+    #[test]
+    fn the_playlist_names_dolby_vision_atmos_and_languages() {
+        let mut f = facts("matroska,webm", "hevc", "eac3");
+        let v = &mut f.streams[0];
+        (v.hdr, v.dovi_profile, v.dovi_compat) = (Some("dovi".into()), Some(8), Some(1));
+        (v.width, v.height, v.frame_rate, v.profile) = (Some(3840), Some(2160), Some(23.976), Some("Main 10".into()));
+        let master = |f: &MediaFacts, p: &Profile| {
+            let d = decide(f, p, &none());
+            let (source, plan) = (f.video().unwrap(), d.video.unwrap());
+            let sound = [AudioEntry {
+                index: 1,
+                name: "English".into(),
+                language: Some("en".into()),
+                default: true,
+                codecs: "ec-3".into(),
+                channels: 6,
+                atmos: true,
+            }];
+            master_playlist(&video_out(&shown_as(source, &plan), &plan), 20_000_000, &sound, &[])
+        };
+        let tv = devices::apple_tv_4k();
+        let m = master(&f, &tv);
+        assert!(m.contains(r#"CODECS="hvc1.2.4.L"#) && m.contains(r#"SUPPLEMENTAL-CODECS="dvh1.08.06/db1p""#), "{m}");
+        assert!(m.contains(r#"LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="16/JOC""#), "{m}");
+        assert!(m.contains("VIDEO-RANGE=PQ"), "{m}");
+        // A screen with HDR10 only is told of the base layer and nothing else.
+        let mut plain = devices::apple_tv_4k();
+        plain.video[1].hdr = vec!["hdr10".into()];
+        let m = master(&f, &plain);
+        assert!(!m.contains("dvh1") && m.contains("VIDEO-RANGE=PQ"), "{m}");
+        (f.streams[0].dovi_profile, f.streams[0].dovi_compat) = (Some(5), Some(0));
+        let m = master(&f, &tv);
+        assert!(m.contains(r#"CODECS="dvh1.05.06,ec-3""#) && !m.contains("SUPPLEMENTAL"), "{m}");
     }
 
     #[test]

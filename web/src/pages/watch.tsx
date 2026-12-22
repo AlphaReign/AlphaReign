@@ -9,7 +9,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { ApiError, api, type PlaySession, type PlayTrack } from '@/lib/api'
+import { ApiError, api, type PlayFailure, type PlaySession, type PlayTrack } from '@/lib/api'
 import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverBase, serverUrl } from '@/lib/server'
@@ -103,7 +103,7 @@ function WatchPlayer({
   const fullscreen = fullscreenRoot !== null
   const [controlsShown, setControlsShown] = useState(true)
   const hideControlsTimer = useRef<number | null>(null)
-  const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number | null; start?: number }>(() => ({
+  const [choice, setChoice] = useState<{ quality: string; audio?: number; subtitle?: number | null; start?: number; previous?: PlayFailure }>(() => ({
     quality: 'auto',
     start: initialStart,
   }))
@@ -142,6 +142,7 @@ function WatchPlayer({
     let alive = true
     let current: PlaySession | null = null
     let endedSent = false
+    let onMediaError: (() => void) | null = null
     const element = video.current
     if (!element || !Number.isFinite(id)) return
     ;(async () => {
@@ -154,6 +155,7 @@ function WatchPlayer({
           audioTrack: choice.audio,
           subtitleTrack: choice.subtitle ?? undefined,
           profile,
+          previous: choice.previous,
         })
         if (!alive) {
           void api.playEnd(started.sessionId).catch(() => {})
@@ -181,13 +183,33 @@ function WatchPlayer({
         }
         autoForcedChecked.current = true
 
+        // Playing failed: say so to the server, which picks another way, and go on from here. A lost
+        // connection gets one more try the same way; the server ends the rest when none is left.
+        const fail = (failed: PlayFailure['failed'], detail: string) => {
+          if (!alive || live.current !== started.sessionId) return
+          const again = choice.previous?.failed === 'network' && failed === 'network' && element.currentTime - (choice.start ?? 0) < 30
+          if (again) {
+            setError(`The stream stopped: ${detail}.`)
+            return
+          }
+          live.current = null
+          setChoice((c) => ({ ...c, start: element.currentTime || started.start, previous: { sessionId: started.sessionId, failed, detail } }))
+        }
         if (started.urls.hls && Hls.isSupported()) {
           const player = new Hls({ startPosition: started.start, maxBufferLength: 60 })
           hls.current = player
           player.loadSource(serverUrl(started.urls.hls))
           player.attachMedia(element)
+          let repaired = false
           player.on(Hls.Events.ERROR, (_e, data) => {
-            if (data.fatal) setError(`The stream stopped: ${data.details}.`)
+            if (!data.fatal) return
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !repaired) {
+              // hls.js's own repair first: it is quicker than a new stream.
+              repaired = true
+              player.recoverMediaError()
+              return
+            }
+            fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'decode', data.details)
           })
         } else {
           const mediaUrl = serverUrl((started.urls.hls ?? started.urls.file) as string)
@@ -201,6 +223,12 @@ function WatchPlayer({
             }
           }
           element.addEventListener('loadedmetadata', applySeek, { once: true })
+          onMediaError = () => {
+            const code = element.error?.code
+            const kind = code === MediaError.MEDIA_ERR_NETWORK ? 'network' : code === MediaError.MEDIA_ERR_DECODE ? 'decode' : 'open'
+            fail(kind, element.error?.message || kind)
+          }
+          element.addEventListener('error', onMediaError)
           element.src = mediaUrl
           if (element.readyState >= 1) applySeek()
         }
@@ -233,6 +261,7 @@ function WatchPlayer({
       window.removeEventListener('pagehide', flushOnLeave)
       window.removeEventListener('pageshow', cameBack)
       const position = element.currentTime
+      if (onMediaError) element.removeEventListener('error', onMediaError)
       hls.current?.destroy()
       hls.current = null
       if (current && !endedSent) {

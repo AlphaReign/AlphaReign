@@ -30,6 +30,7 @@ impl From<ar_stream::Error> for ApiError {
             E::NotFound => Self::not_found("That item has no file to play."),
             E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
             E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
+            E::NoWayLeft => Self::new(StatusCode::CONFLICT, "no_way_left", e.to_string()),
             E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
             E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
             E::Tool(why) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg_missing", why),
@@ -83,7 +84,11 @@ async fn start(
     }
     let remote = crate::access::is_remote_for(peer, &headers, &state.settings);
     let limit = crate::access::stream_limit(&state.db, &state.settings, &user, remote)?;
+    let before = body.previous.as_ref().map(|p| p.session_id.clone());
     let started = state.streaming.start(user.id, body, limit).await?;
+    if let Some(id) = before {
+        state.publish("playback", json!({"sessionId": id, "state": "ended"}));
+    }
     state.publish("playback", json!({"sessionId": started.session_id, "state": "started"}));
     Ok(Json(serde_json::to_value(started).unwrap_or(Value::Null)))
 }

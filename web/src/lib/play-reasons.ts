@@ -10,6 +10,7 @@ export const PLAY_REASONS: Record<string, string> = {
   bitrate_over_limit: 'the file is above the limit for this connection',
   quality_chosen: 'a lower quality was chosen',
   subtitle_burn_in: 'the subtitles are drawn into the picture',
+  previous_failed: 'another way of playing did not work here',
   keyframes_not_read: 'the file is not read yet',
   server_busy: 'the server is busy, so a lighter picture is made',
 }

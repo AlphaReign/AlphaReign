@@ -920,6 +920,14 @@ export interface PlayStart {
   start?: number
   quality?: string
   profile: PlayProfile
+  /** The session this one takes the place of, because playing it failed. */
+  previous?: PlayFailure
+}
+
+export interface PlayFailure {
+  sessionId: string
+  failed: 'open' | 'decode' | 'network' | 'stalled'
+  detail?: string
 }
 
 export interface StreamPlan {
@@ -932,6 +940,7 @@ export interface StreamPlan {
   height?: number
   bitrate?: number
   toneMap?: boolean
+  dolbyVision?: number
 }
 
 export interface PlayTrack {
@@ -957,6 +966,8 @@ export interface PlaySession {
   start: number
   urls: { hls: string | null; file: string | null; subtitle: string | null; fonts?: string[] }
   tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
+  chapters: { start: number; end: number; title: string | null }[]
+  marks: { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number }[]
   /** The next episode, for Up next. */
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }

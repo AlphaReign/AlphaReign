@@ -314,7 +314,13 @@ pub fn args(job: &Job) -> Vec<String> {
                 a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
                 // The playlist says hvc1 (what Apple players need); ffmpeg writes hev1 unless told.
                 if source.codec == "hevc" {
-                    a.extend(["-tag:v".into(), "hvc1".into()]);
+                    // With Dolby Vision, ffmpeg writes its record only when told that unofficial
+                    // things are fine. Profile 5 has no other name than dvh1.
+                    let dolby = source.dovi_profile.filter(|_| source.hdr.as_deref() == Some("dovi") && stream);
+                    a.extend(["-tag:v".into(), if dolby == Some(5) { "dvh1".into() } else { "hvc1".into() }]);
+                    if dolby.is_some() {
+                        a.extend(["-strict".into(), "unofficial".into()]);
+                    }
                 }
             }
             Map::Video { index, op: VideoOp::Encode(e), source } => {
