@@ -279,6 +279,19 @@ allow it first (a setting), else `active`. With that setting, more episodes than
 second request that waits; once allowed, the two are one, with the `id` of the first. 409 `limit_reached`
 when the person has as many titles in progress as they may.
 
+### Pictures of people: **built**
+
+With `avatars` in `capabilities`. `user.avatar` in `GET /api/v1/auth/me` and in the admin's
+`GET /api/v1/users` is `null` (show the first letters of the name) or `{"id", "url"}`.
+
+- `GET <url>`: a JPEG of 256 by 256, signed in. A new picture has a new id, so keep it as long as you like.
+- `GET /api/v1/avatars/ready`: `{"avatars": [{"id", "url"}]}`, the ready-made ones.
+- `PUT /api/v1/auth/avatar`: the picture as the body (JPEG, PNG or WebP, at most 10 MB), or JSON
+  `{"ready": "cat"}`. Answer: `{"avatar": {"id", "url"}}`. The server cuts the middle square, turns it
+  upright and encodes it anew, so the place it was taken does not stay in it. 415 `not_a_picture` for
+  anything else, HEIC as well: an app sends a JPEG. 413 when the file is too large.
+- `DELETE /api/v1/auth/avatar`: no picture.
+
 ### Profiles: shape only, **not built**
 
 The tables are there; nothing is enforced, so the calls do not exist yet (404: the server has no

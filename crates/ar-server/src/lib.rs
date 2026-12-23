@@ -4,6 +4,7 @@
 pub mod access;
 mod anidb_routes;
 pub mod auth;
+mod avatars;
 mod catalog_routes;
 pub mod devices;
 pub mod download_routes;

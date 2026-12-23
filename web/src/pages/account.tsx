@@ -1,4 +1,5 @@
 import { AppearanceCard } from '@/components/appearance-card'
+import { AvatarCard } from '@/components/avatar-card'
 import { DevicesCard } from '@/components/devices-card'
 import { HomeChoiceCard } from '@/components/home-choice-card'
 import { LibraryViewCard } from '@/components/library-view-card'
@@ -26,6 +27,7 @@ export function AccountPage({ user }: { user: User }) {
             Your requests are on Home. AlphaReign removes a just-in-time file after you, its requester, have watched it.
           </CardContent>
         </Card>
+        <AvatarCard user={user} />
         <LinksCard />
         <NotifyCard />
         <HomeChoiceCard user={user} />

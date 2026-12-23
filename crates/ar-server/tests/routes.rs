@@ -848,7 +848,7 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
         }
     };
     let me = server.get(&sam, "/auth/me").await;
-    assert_eq!(me["capabilities"], json!(["request_items"]));
+    assert_eq!(me["capabilities"], json!(["request_items", "avatars"]));
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
 
     let (status, answer) = post(sam.clone(), "/requests", json!({"titleId": 1, "itemIds": [12]})).await;

@@ -16,8 +16,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   const response = await fetch(`${serverBase()}/api/v1${path}`, {
     method,
     credentials: 'same-origin',
-    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    // A picture goes as it is, with its own type.
+    headers: body === undefined || body instanceof Blob ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
   })
   const text = await response.text()
   let data: unknown = null
@@ -38,6 +39,16 @@ export interface User {
   username: string
   displayName: string | null
   role: 'admin' | 'user'
+  avatar: PersonPicture | null
+}
+
+export interface PersonPicture {
+  id: string
+  url: string
+}
+
+export function avatarUrl(avatar: PersonPicture): string {
+  return `${serverBase()}${avatar.url}`
 }
 
 export interface NotificationTarget {
@@ -106,6 +117,7 @@ export interface Account {
   id: number
   username: string
   displayName: string | null
+  avatar: PersonPicture | null
   role: 'admin' | 'user'
   disabled: boolean
   titleLimit: number | null
@@ -1237,6 +1249,10 @@ export const api = {
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
   watchHome: (library?: number | null) => request<{ rows: HomeRow[] }>('GET', `/play/home${library ? `?library=${library}` : ''}`),
+  readyAvatars: () => request<{ avatars: PersonPicture[] }>('GET', '/avatars/ready'),
+  uploadAvatar: (picture: Blob) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', picture),
+  setReadyAvatar: (ready: string) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', { ready }),
+  clearAvatar: () => request<{ avatar: PersonPicture | null }>('DELETE', '/auth/avatar'),
   devices: () => request<{ devices: Device[] }>('GET', '/auth/devices'),
   revokeDevice: (id: number) => request<{ ok: boolean }>('DELETE', `/auth/devices/${id}`),
   confirmDeviceCode: (code: string) => request<{ name: string }>('POST', '/auth/devices/code/confirm', { code }),

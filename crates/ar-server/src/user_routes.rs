@@ -43,7 +43,8 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                    FROM linked_account a JOIN media_server m ON m.id = a.media_server_id WHERE a.user_id = u.id),
                 u.all_libraries, u.remote_max_mbps,
                 (SELECT group_concat(ul.library_id) FROM user_library ul WHERE ul.user_id = u.id),
-                (SELECT group_concat(h.library_id) FROM library_hidden h WHERE h.user_id = u.id)
+                (SELECT group_concat(h.library_id) FROM library_hidden h WHERE h.user_id = u.id),
+                u.avatar
          FROM user u ORDER BY u.role = 'admin' DESC, u.username COLLATE NOCASE",
     )?;
     let rows = stmt
@@ -51,6 +52,7 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "username": r.get::<_, String>(1)?,
+                "avatar": crate::avatars::shape(r.get::<_, Option<String>>(15)?.as_deref()),
                 "displayName": r.get::<_, Option<String>>(2)?,
                 "role": r.get::<_, String>(3)?,
                 "disabled": r.get::<_, bool>(4)?,

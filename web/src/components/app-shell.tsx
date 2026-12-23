@@ -19,7 +19,7 @@ import { useActiveDownloadCount } from '@/lib/activity-utils'
 import { Logo } from '@/components/logo'
 import { SERVER_VERSION_KEY, versionLabel } from '@/lib/version'
 import { NoticesBell } from '@/components/notices-bell'
-import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { PersonAvatar } from '@/components/person-avatar'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -123,9 +123,7 @@ function UserMenu({ user }: { user: User }) {
       <DropdownMenuTrigger
         render={
           <SidebarMenuButton size="lg" className="data-popup-open:bg-sidebar-accent">
-            <Avatar className="size-8 rounded-lg">
-              <AvatarFallback className="rounded-lg bg-primary/15 text-primary">{name.slice(0, 2).toUpperCase()}</AvatarFallback>
-            </Avatar>
+            <PersonAvatar person={user} />
             <div className="grid flex-1 text-left text-sm leading-tight">
               <span className="truncate font-medium">{name}</span>
               <span className="truncate text-xs text-muted-foreground">{user.role === 'admin' ? 'Admin' : 'User'}</span>

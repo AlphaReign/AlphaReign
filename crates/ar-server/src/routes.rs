@@ -54,6 +54,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::stream_routes::routes())
         .merge(crate::library_list::routes())
         .merge(crate::play_history::routes())
+        .merge(crate::avatars::routes())
         .merge(crate::devices::routes())
 }
 
@@ -138,14 +139,16 @@ async fn logout(
     Ok((jar.add(auth::expired_cookie_for(&headers)), Json(json!({"ok": true}))))
 }
 
-async fn me(State(state): State<AppState>, user: User) -> Json<Value> {
+async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let mut person = serde_json::to_value(&user).unwrap_or(Value::Null);
+    person["avatar"] = crate::avatars::of(&state.db, user.id)?;
     // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
     // `capabilities`: what an app cannot see otherwise and must know before it asks.
-    Json(json!({
-        "user": user,
+    Ok(Json(json!({
+        "user": person,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items"],
-    }))
+        "capabilities": ["request_items", "avatars"],
+    })))
 }
 
 /// What the signed-in person chose for themself: light or dark, the colour scheme, and whether
