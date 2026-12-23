@@ -78,7 +78,8 @@ fn conditions(user: &User, q: &HistoryQuery) -> ApiResult<(String, Vec<Bind>)> {
         parts.push(sql.replace('$', &format!("?{}", binds.len())));
     };
     if !user.is_admin() {
-        add("p.user_id = $", user.id.into());
+        // With their children's, whose profiles are under the account.
+        add("p.user_id IN (SELECT id FROM user WHERE id = $ OR parent_id = $)", user.id.into());
     }
     if let Some(id) = q.user {
         add("p.user_id = $", id.into());

@@ -59,6 +59,8 @@ pub struct Viewer {
     pub only: Option<i64>,
     /// The person's order of the libraries (ids); empty: the server's order.
     pub order: Vec<i64>,
+    /// What a title (`t`) must meet for the person's age, see `access::age_sql`.
+    pub age: String,
 }
 
 impl Viewer {
@@ -95,21 +97,22 @@ struct TitleFacts {
     library: Option<i64>,
 }
 
-fn title_facts(conn: &Connection, title_id: i64) -> Sql<Option<TitleFacts>> {
-    conn.query_row(
-        "SELECT name, kind, year, poster_path, backdrop_path, library_id FROM title WHERE id = ?1",
-        [title_id],
-        |r| {
-            Ok(TitleFacts {
-                name: r.get(0)?,
-                kind: r.get(1)?,
-                year: r.get(2)?,
-                poster: r.get(3)?,
-                backdrop: r.get(4)?,
-                library: r.get(5)?,
-            })
-        },
-    )
+/// None when there is no such title, or it is not for the viewer's age.
+fn title_facts(conn: &Connection, v: &Viewer, title_id: i64) -> Sql<Option<TitleFacts>> {
+    let sql = format!(
+        "SELECT name, kind, year, poster_path, backdrop_path, library_id FROM title t WHERE id = ?1 AND {}",
+        v.age
+    );
+    conn.query_row(&sql, [title_id], |r| {
+        Ok(TitleFacts {
+            name: r.get(0)?,
+            kind: r.get(1)?,
+            year: r.get(2)?,
+            poster: r.get(3)?,
+            backdrop: r.get(4)?,
+            library: r.get(5)?,
+        })
+    })
     .optional()
 }
 
@@ -238,7 +241,7 @@ fn episode_tile(title_id: i64, t: &TitleFacts, e: &Episode, today: &str) -> Tile
 
 /// What to play next in a series, for its Play button and for Next up. `season` keeps to one season.
 pub fn series_play(conn: &Connection, v: &Viewer, title_id: i64, season: Option<i64>) -> Sql<Option<SeriesPlay>> {
-    let Some(t) = title_facts(conn, title_id)? else { return Ok(None) };
+    let Some(t) = title_facts(conn, v, title_id)? else { return Ok(None) };
     let mut all = episodes(conn, v, title_id)?;
     if let Some(s) = season {
         all.retain(|e| e.season == s);
@@ -299,7 +302,7 @@ pub fn continue_watching(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         .collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (item_id, title_id, kind, position, duration) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -328,7 +331,7 @@ pub fn continue_watching(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
 pub fn series_rows(conn: &Connection, v: &Viewer) -> Sql<(Vec<Tile>, Vec<Tile>)> {
     let (mut ready, mut coming, mut started) = (Vec::new(), Vec::new(), Vec::new());
     for (title_id, _) in series_touched(conn, v)? {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -367,8 +370,9 @@ pub fn recently_added(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         "SELECT t.id, max(f.added_at), count(DISTINCT i.id), min(i.season_number), max(i.season_number),
                 min(i.id), sum(CASE WHEN t.kind = 'movie' AND {WATCHED} THEN 1 ELSE 0 END)
            FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
-          WHERE f.deleted_at IS NULL AND f.added_at > ?3 AND t.kind IN ('movie', 'series')
-          GROUP BY t.id ORDER BY max(f.added_at) DESC LIMIT 80"
+          WHERE f.deleted_at IS NULL AND f.added_at > ?3 AND t.kind IN ('movie', 'series') AND {age}
+          GROUP BY t.id ORDER BY max(f.added_at) DESC LIMIT 80",
+        age = v.age
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let found: Vec<Added> = stmt
@@ -378,7 +382,7 @@ pub fn recently_added(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         .collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (title_id, _, count, first_season, last_season, first_item, watched_films) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) || (t.kind == "movie" && watched_films > 0) {
             continue;
         }
@@ -414,7 +418,7 @@ pub fn new_episodes(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let since = date_days_ago(v.now, 21);
     let mut tiles = Vec::new();
     for (title_id, _) in series_touched(conn, v)? {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -440,11 +444,12 @@ pub fn unwatched(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let seed = v.user_id * 7919 + v.now / DAY;
     let sql = format!(
         "SELECT t.id, min(i.id) FROM title t JOIN item i ON i.title_id = t.id
-          WHERE t.kind IN ('movie', 'series') AND {HAS_FILE}
+          WHERE t.kind IN ('movie', 'series') AND {HAS_FILE} AND {age}
           GROUP BY t.id
          HAVING sum(CASE WHEN {WATCHED} OR EXISTS (SELECT 1 FROM play_position p
                      WHERE p.user_id = ?1 AND p.item_id = i.id AND p.position >= 1) THEN 1 ELSE 0 END) = 0
-          ORDER BY (t.id * 2654435761 + ?3) % 1000003 LIMIT 200"
+          ORDER BY (t.id * 2654435761 + ?3) % 1000003 LIMIT 200",
+        age = v.age
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let found: Vec<(i64, i64)> = stmt
@@ -452,7 +457,7 @@ pub fn unwatched(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         .collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -482,7 +487,7 @@ pub fn watch_again(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         stmt.query_map(params![v.user_id, v.now - 30 * DAY], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (title_id, item_id) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -498,18 +503,19 @@ pub fn watch_again(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
 }
 
 /// The titles of one library with a file, the newest file first.
-pub fn library_row(conn: &Connection, library_id: i64) -> Sql<Vec<Tile>> {
-    let mut stmt = conn.prepare_cached(
+pub fn library_row(conn: &Connection, v: &Viewer, library_id: i64) -> Sql<Vec<Tile>> {
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT t.id, min(i.id), t.kind FROM title t JOIN item i ON i.title_id = t.id
            JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
-          WHERE t.library_id = ?1 AND t.kind IN ('movie', 'series')
+          WHERE t.library_id = ?1 AND t.kind IN ('movie', 'series') AND {}
           GROUP BY t.id ORDER BY max(f.added_at) DESC LIMIT 40",
-    )?;
+        v.age
+    ))?;
     let found: Vec<(i64, i64, String)> =
         stmt.query_map([library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (title_id, item_id, kind) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         let mut tile = title_tile(title_id, &t);
         if kind == "movie" {
             tile.item_id = Some(item_id);
@@ -539,7 +545,7 @@ pub fn on_the_way(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
         .collect::<Sql<_>>()?;
     let mut tiles = Vec::new();
     for (title_id, downloading, wanted, _) in found {
-        let Some(t) = title_facts(conn, title_id)? else { continue };
+        let Some(t) = title_facts(conn, v, title_id)? else { continue };
         if !v.shows(t.library) {
             continue;
         }
@@ -610,7 +616,7 @@ pub fn rows(conn: &Connection, v: &Viewer) -> Sql<Vec<Row>> {
     libraries.sort_by_key(|(id, _): &(i64, String)| v.order.iter().position(|o| o == id).unwrap_or(usize::MAX));
     for (id, name) in libraries {
         if v.shows(Some(id)) {
-            rows.push((format!("library-{id}"), name, library_row(conn, id)?));
+            rows.push((format!("library-{id}"), name, library_row(conn, v, id)?));
         }
     }
     rows.push(("on-the-way".into(), "On the way".into(), on_the_way(conn, v)?));
@@ -712,6 +718,7 @@ mod tests {
                 hidden: vec![],
                 only: None,
                 order: vec![],
+                age: "1".into(),
             }
         }
     }

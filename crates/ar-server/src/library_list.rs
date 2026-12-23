@@ -73,7 +73,7 @@ fn visible(conn: &Connection, v: &Viewer) -> Result<String, ar_db::rusqlite::Err
     if v.shows(None) {
         out.push_str(" OR t.library_id IS NULL");
     }
-    out.push(')');
+    out.push_str(&format!(") AND {}", v.age));
     Ok(out)
 }
 
@@ -350,6 +350,7 @@ mod tests {
             hidden: vec![],
             only: None,
             order: vec![],
+            age: "1".into(),
         }
     }
 

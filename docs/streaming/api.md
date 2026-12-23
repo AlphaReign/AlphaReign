@@ -292,18 +292,37 @@ With `avatars` in `capabilities`. `user.avatar` in `GET /api/v1/auth/me` and in 
   anything else, HEIC as well: an app sends a JPEG. 413 when the file is too large.
 - `DELETE /api/v1/auth/avatar`: no picture.
 
-### Profiles: shape only, **not built**
+### Children's profiles: **built**
 
-The tables are there; nothing is enforced, so the calls do not exist yet (404: the server has no
-profiles). A client may prepare for:
+With `profiles` in `capabilities`. A profile is under an account and has no sign-in of its own. The
+server ties it to the device's token or the browser's session, so there is no header to send and a
+child's device cannot name another profile. What a child watched, where it stopped, its history and
+its picture are its own. `GET /api/v1/auth/me` has `profile`: null in the account itself, else
+`{"id", "name", "child": true}`, and `user` is then the child (its own `id`, `role` `user`).
 
-- `GET /api/v1/profiles`: `{"profiles": [{"id", "name", "colour", "child", "current"}], "leavePinNeeded": bool}`.
-- `POST /api/v1/profiles/{id}/enter` with `{"pin"}` when leaving a child's profile: 200, or 403
-  `wrong_pin` with `triesLeft` and `lockedUntil`. The server ties the profile to the device's token or
-  the browser's session; no header chooses it, so a child's device cannot name another profile.
-- 409 `profile_needed` on any call when an account has profiles and none is chosen.
-- A child's profile is limited by age rating and by library, on every call. Titles without a rating
-  are hidden from it unless the parent says otherwise.
+- `GET /api/v1/profiles`: `{"profiles": [{"id", "name", "avatar", "child", "locked", "current"}], "leavePinNeeded", "pinSet"}`,
+  for "Who's watching?". The first, `id` 0, is the account itself; `locked`: it asks for the PIN. With
+  one entry there is nothing to choose. Outside a child's profile the children also have `maxAge`,
+  `showUnrated` and `libraries` (null: all the account sees).
+- `POST /api/v1/profiles/{id}/enter` with `{"pin"}`: 200 with the same list. The PIN is asked to enter the
+  account (0), and to go from one child's profile to another; not from the account to a child's. 403
+  `pin_needed` without one; 403 `wrong_pin` with `triesLeft` and `lockedUntil` (Unix seconds, null while
+  there are tries left). After five wrong ones each further one waits, a minute first and an hour at
+  most. Load everything anew after a change of profile.
+- A new sign-in is always in the account itself: signing in with the password is the way out when the
+  PIN is locked. An app for a shared TV shows the choice when it starts.
+- From the account only: `PUT /api/v1/profiles/pin` with `{"pin", "current"}` or `{"pin", "password"}` (4 to 8
+  digits; the first time only `pin`); `POST /api/v1/profiles` and `PUT /api/v1/profiles/{id}` with `{"name",
+  "maxAge", "showUnrated", "libraries", "avatar"}` (409 `pin_not_set` before there is a PIN);
+  `DELETE /api/v1/profiles/{id}`, which signs out every device and browser that is in it.
+
+In a child's profile the server refuses every call with 403 `child_profile` except: `auth/me`,
+`auth/preferences`, `events`, `images`, `avatars`, `libraries`, `notices`, `titles` and one title, marking as
+watched, everything a player needs under `play/` (home, library, positions, sessions, history), `profiles`
+and entering one. So no searching beyond the library, no adding, no requests, no settings. Titles of
+other libraries, titles rated above `maxAge`, and titles without a rating (unless `showUnrated`) are a 404
+and are left out of every list. Ratings are fetched over some hours after an update; until then a
+title counts as unrated.
 
 ### Admin: **built**
 

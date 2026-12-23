@@ -15,6 +15,9 @@ pub fn libraries_of(db: &Db, user: &User) -> ApiResult<Option<Vec<i64>>> {
     if user.is_admin() {
         return Ok(None);
     }
+    if let Some(child) = &user.child {
+        return child_libraries(db, child).map(Some);
+    }
     let conn = db.read()?;
     let all: bool = conn
         .query_row("SELECT all_libraries FROM user WHERE id = ?1", [user.id], |r| r.get::<_, i64>(0))
@@ -26,6 +29,34 @@ pub fn libraries_of(db: &Db, user: &User) -> ApiResult<Option<Vec<i64>>> {
     let mut stmt = conn.prepare("SELECT library_id FROM user_library WHERE user_id = ?1")?;
     let ids = stmt.query_map([user.id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
     Ok(Some(ids))
+}
+
+/// The libraries of a child's profile: the chosen ones, and never one the account itself does not see.
+fn child_libraries(db: &Db, child: &crate::profiles::Child) -> ApiResult<Vec<i64>> {
+    let account = crate::auth::user_by_id(db, child.account_id)?.ok_or_else(ApiError::unauthorized)?;
+    let of_account = libraries_of(db, &account)?;
+    let conn = db.read()?;
+    let mut stmt = conn.prepare(
+        "SELECT l.id FROM library l WHERE (SELECT all_libraries FROM profile WHERE id = ?1) = 1
+            OR EXISTS (SELECT 1 FROM profile_library p WHERE p.profile_id = ?1 AND p.library_id = l.id)",
+    )?;
+    let mut ids = stmt.query_map([child.profile_id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+    if let Some(allowed) = of_account {
+        ids.retain(|id| allowed.contains(id));
+    }
+    Ok(ids)
+}
+
+/// The condition a title (`t`) must meet for the person's age: `1` for anybody but a child. A title
+/// without a rating is hidden from a child unless the grown-up said otherwise.
+pub fn age_sql(user: &User) -> String {
+    let Some(child) = &user.child else { return "1".into() };
+    let unrated = i64::from(child.show_unrated);
+    let rated = child.max_age.map_or("1".into(), |max| format!("d.age <= {max}"));
+    format!(
+        "coalesce((SELECT CASE WHEN d.age IS NULL THEN {unrated} ELSE {rated} END
+                     FROM title_details d WHERE d.title_id = t.id), {unrated})"
+    )
 }
 
 /// Libraries the user leaves out of "All libraries" and the home (they still open on their own).
@@ -52,8 +83,12 @@ pub fn set_hidden_libraries(db: &Db, user_id: i64, hidden: &[i64]) -> ApiResult<
 /// Whether a user may see a title (by its library). A user restricted to specific libraries
 /// cannot see titles outside those libraries (including unassigned ones).
 pub fn may_see_title(db: &Db, user: &User, title_id: i64) -> ApiResult<bool> {
-    let row: Option<Option<i64>> =
-        db.read()?.query_row("SELECT library_id FROM title WHERE id = ?1", [title_id], |r| r.get(0)).optional()?;
+    let row: Option<Option<i64>> = db
+        .read()?
+        .query_row(&format!("SELECT library_id FROM title t WHERE id = ?1 AND {}", age_sql(user)), [title_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
     let Some(library) = row else { return Ok(false) };
     let Some(allowed) = libraries_of(db, user)? else { return Ok(true) };
     Ok(library.is_some_and(|l| allowed.contains(&l)))
@@ -268,7 +303,7 @@ pub fn stream_limit(db: &Db, settings: &ar_db::Settings, user: &User, remote: bo
     }
     let own: Option<i64> = db
         .read()?
-        .query_row("SELECT remote_max_mbps FROM user WHERE id = ?1", [user.id], |r| r.get(0))
+        .query_row("SELECT remote_max_mbps FROM user WHERE id = ?1", [user.account_id()], |r| r.get(0))
         .optional()?
         .flatten();
     let mbps = own.unwrap_or_else(|| settings.get_int("streaming.remote_max_mbps")).max(0) as u64;

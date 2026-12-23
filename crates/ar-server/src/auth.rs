@@ -35,9 +35,17 @@ pub struct User {
     #[serde(rename = "displayName")]
     pub display_name: Option<String>,
     pub role: String,
+    /// Set when a child's profile acts, not the account itself: then `id` is the child's own.
+    #[serde(skip)]
+    pub child: Option<crate::profiles::Child>,
 }
 
 impl User {
+    /// The account that signed in.
+    pub fn account_id(&self) -> i64 {
+        self.child.as_ref().map_or(self.id, |c| c.account_id)
+    }
+
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
     }
@@ -114,6 +122,7 @@ pub fn create_initial_admin(db: &Db, username: &str, password: &str) -> ApiResul
         username: username.to_string(),
         display_name: None,
         role: "admin".to_string(),
+        child: None,
     })
 }
 
@@ -144,6 +153,7 @@ pub fn create_user(db: &Db, username: &str, password: &str, role: &str) -> ApiRe
         username: username.to_string(),
         display_name: None,
         role: role.to_string(),
+        child: None,
     })
 }
 
@@ -155,12 +165,7 @@ pub fn check_login(db: &Db, username: &str, password: &str) -> ApiResult<Option<
         .query_row(
             "SELECT id, username, display_name, role, password_hash FROM user WHERE username = ?1 AND disabled = 0",
             [username.trim()],
-            |r| {
-                Ok((
-                    User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? },
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
+            |r| Ok((account(r)?, r.get::<_, Option<String>>(4)?)),
         )
         .optional()?;
     match row {
@@ -224,25 +229,37 @@ pub fn prune_sessions(db: &Db) -> ApiResult<usize> {
 }
 
 fn user_for_session(db: &Db, token: &str) -> ApiResult<Option<User>> {
-    Ok(db
-        .read()?
+    let conn = db.read()?;
+    let found: Option<(User, Option<i64>)> = conn
         .query_row(
-            "SELECT u.id, u.username, u.display_name, u.role
+            "SELECT u.id, u.username, u.display_name, u.role, s.profile_id
              FROM session s JOIN user u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled = 0",
             params![token_hash(token), now()],
-            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }),
+            |r| Ok((account(r)?, r.get(4)?)),
         )
-        .optional()?)
+        .optional()?;
+    match found {
+        Some((user, profile)) => crate::profiles::acting(&conn, user, profile),
+        None => Ok(None),
+    }
+}
+
+/// An account from a row that begins with id, username, display_name, role.
+fn account(r: &ar_db::rusqlite::Row<'_>) -> ar_db::rusqlite::Result<User> {
+    Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)?, child: None })
 }
 
 /// An active user by id.
 pub fn user_by_id(db: &Db, id: i64) -> ApiResult<Option<User>> {
     Ok(db
         .read()?
-        .query_row("SELECT id, username, display_name, role FROM user WHERE id = ?1 AND disabled = 0", [id], |r| {
-            Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? })
-        })
+        .query_row(
+            "SELECT id, username, display_name, role FROM user WHERE id = ?1 AND disabled = 0
+                AND NOT EXISTS (SELECT 1 FROM user p WHERE p.id = user.parent_id AND p.disabled = 1)",
+            [id],
+            account,
+        )
         .optional()?)
 }
 
@@ -252,7 +269,7 @@ fn first_admin(db: &Db) -> ApiResult<Option<User>> {
         .query_row(
             "SELECT id, username, display_name, role FROM user WHERE role = 'admin' AND disabled = 0 ORDER BY id LIMIT 1",
             [],
-            |r| Ok(User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }),
+            account,
         )
         .optional()?)
 }
@@ -264,25 +281,33 @@ impl FromRequestParts<AppState> for User {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        if let Some(given) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-            let key = state.settings.get_text("general.api_key");
-            if !key.is_empty() && constant_time_eq(given, &key) {
-                return first_admin(&state.db)?.ok_or_else(ApiError::unauthorized);
-            }
-            return Err(ApiError::unauthorized());
-        }
-        if let Some(token) = parts
-            .headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-        {
-            return crate::devices::user_for_device(&state.db, token.trim())?.ok_or_else(ApiError::unauthorized);
-        }
-        let jar = CookieJar::from_headers(&parts.headers);
-        let token = session_token(&jar, &parts.headers).ok_or_else(ApiError::unauthorized)?;
-        user_for_session(&state.db, &token)?.ok_or_else(ApiError::unauthorized)
+        let user = who(parts, state)?;
+        // Here, where every call that needs a sign-in passes, so that none can be forgotten.
+        let route = parts.extensions.get::<axum::extract::MatchedPath>().map(|p| p.as_str());
+        crate::profiles::guard(&user, parts.method.as_str(), route)?;
+        Ok(user)
     }
+}
+
+fn who(parts: &Parts, state: &AppState) -> ApiResult<User> {
+    if let Some(given) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let key = state.settings.get_text("general.api_key");
+        if !key.is_empty() && constant_time_eq(given, &key) {
+            return first_admin(&state.db)?.ok_or_else(ApiError::unauthorized);
+        }
+        return Err(ApiError::unauthorized());
+    }
+    if let Some(token) = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return crate::devices::user_for_device(&state.db, token.trim())?.ok_or_else(ApiError::unauthorized);
+    }
+    let jar = CookieJar::from_headers(&parts.headers);
+    let token = session_token(&jar, &parts.headers).ok_or_else(ApiError::unauthorized)?;
+    user_for_session(&state.db, &token)?.ok_or_else(ApiError::unauthorized)
 }
 
 /// A signed-in admin.

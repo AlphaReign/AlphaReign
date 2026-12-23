@@ -19,6 +19,7 @@ mod media_server_routes;
 mod notice_routes;
 pub mod notify;
 mod play_history;
+mod profiles;
 mod request_routes;
 mod routes;
 pub mod stream_routes;
@@ -71,6 +72,8 @@ pub struct AppState {
     pub started: Instant,
     /// Wrong sign-ins, counted to slow down guessing.
     pub login_guard: login_guard::LoginGuard,
+    /// Wrong PINs of the profiles.
+    pub pin_guard: profiles::PinGuard,
     /// Messages pushed to every connected browser.
     pub events: broadcast::Sender<Value>,
 }
@@ -160,6 +163,7 @@ impl AppState {
             data_dir: Arc::new(data_dir),
             started: Instant::now(),
             login_guard: Default::default(),
+            pin_guard: Default::default(),
             events,
         }
     }
@@ -326,6 +330,11 @@ mod cross_page_tests {
         // A key or a token is its own proof.
         assert!(!post(&[("host", "nas:8282"), ("origin", "http://nas:9000"), ("authorization", "Bearer t")]));
     }
+}
+
+/// The calls a child's profile may make: method and route.
+pub fn for_a_child() -> &'static [(&'static str, &'static str)] {
+    profiles::FOR_A_CHILD
 }
 
 pub fn router(state: AppState) -> Router {

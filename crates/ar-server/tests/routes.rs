@@ -848,7 +848,7 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
         }
     };
     let me = server.get(&sam, "/auth/me").await;
-    assert_eq!(me["capabilities"], json!(["request_items", "avatars"]));
+    assert_eq!(me["capabilities"], json!(["request_items", "avatars", "profiles"]));
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
 
     let (status, answer) = post(sam.clone(), "/requests", json!({"titleId": 1, "itemIds": [12]})).await;
@@ -884,4 +884,235 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
     let title = server.get(&admin, "/titles/1").await;
     assert_eq!(title["title"]["items"][1]["progress"], 0.25);
     assert!(title["title"]["items"][0].get("progress").is_none());
+}
+
+impl Server {
+    /// Any call; the status and the answer (null when it is not JSON).
+    async fn call(&self, cookie: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let answer = self
+            .http
+            .request(method.parse().unwrap(), format!("{}/api/v1{path}", self.base))
+            .header("cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status().as_u16();
+        // The event stream does not end.
+        if path == "/events" {
+            return (status, Value::Null);
+        }
+        (status, serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    /// Two libraries with films rated 6, 16 and not at all, and a person with a child's profile that
+    /// sees the first library up to 12. Gives the cookie, in the child's profile, and its id.
+    async fn child(&self, name: &str) -> (String, i64) {
+        self.db
+            .write()
+            .execute_batch(
+                "INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+                   SELECT 1, 'Kids Movies', 'movie', 'kids', id, 0 FROM quality_profile LIMIT 1;
+                 INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+                   SELECT 2, 'Movies', 'movie', 'movies', id, 0 FROM quality_profile LIMIT 1;
+                 INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES
+                   (1, 'movie', 1, 'Small', 'small', 1), (2, 'movie', 1, 'Scary', 'scary', 1),
+                   (3, 'movie', 1, 'Unknown', 'unknown', 1), (4, 'movie', 2, 'Elsewhere', 'elsewhere', 1);
+                 INSERT INTO title_details (title_id, age, fetched_at) VALUES (1, 6, 1), (2, 16, 1), (3, NULL, 1), (4, 6, 1);
+                 INSERT INTO item (id, title_id, kind, state, state_changed_at)
+                   SELECT id, id, 'movie', 'on_disk', 0 FROM title;
+                 INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+                   SELECT t.id, t.library_id, t.name, 1, strftime('%s', 'now') FROM title t;",
+            )
+            .unwrap();
+        let cookie = self.person(name).await;
+        let new = json!({"name": "Kim", "maxAge": 12, "libraries": [1]});
+        assert_eq!(self.call(&cookie, "POST", "/profiles", new.clone()).await.1["error"]["code"], "pin_not_set");
+        assert_eq!(self.call(&cookie, "PUT", "/profiles/pin", json!({"pin": "12a4"})).await.0, 400);
+        assert_eq!(self.call(&cookie, "PUT", "/profiles/pin", json!({"pin": "2468"})).await.0, 200);
+        let (status, made) = self.call(&cookie, "POST", "/profiles", new).await;
+        assert_eq!(status, 201, "{made}");
+        let id = made["profiles"][1]["id"].as_i64().unwrap();
+        let (status, entered) = self.call(&cookie, "POST", &format!("/profiles/{id}/enter"), json!({})).await;
+        assert_eq!((status, &entered["leavePinNeeded"]), (200, &json!(true)), "{entered}");
+        (cookie, id)
+    }
+}
+
+#[tokio::test]
+async fn a_child_sees_only_what_is_for_it() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let (cookie, _) = server.child("sam").await;
+    let me = server.get(&cookie, "/auth/me").await;
+    assert_eq!((&me["profile"]["name"], &me["user"]["role"]), (&json!("Kim"), &json!("user")));
+    let kim = me["user"]["id"].as_i64().unwrap();
+
+    let ids = |list: &Value, key: &str| -> Vec<i64> {
+        list.as_array().unwrap().iter().map(|t| t[key].as_i64().unwrap()).collect()
+    };
+    assert_eq!(ids(&server.get(&cookie, "/titles").await["titles"], "id"), [1]);
+    assert_eq!(ids(&server.get(&cookie, "/play/library?show=all").await["tiles"], "titleId"), [1]);
+    assert_eq!(ids(&server.get(&cookie, "/libraries").await["libraries"], "id"), [1]);
+    let rows = server.get(&cookie, "/play/home").await;
+    assert!(!rows["rows"].as_array().unwrap().is_empty());
+    for row in rows["rows"].as_array().unwrap() {
+        assert_eq!(ids(&row["tiles"], "titleId"), [1], "{}", row["id"]);
+    }
+    for title in [2, 3, 4] {
+        for (method, path) in [
+            ("GET", format!("/titles/{title}")),
+            ("GET", format!("/titles/{title}/watched")),
+            ("GET", format!("/play/titles/{title}/play")),
+            ("GET", format!("/play/positions/{title}")),
+            ("PUT", format!("/play/positions/{title}")),
+            ("POST", format!("/items/{title}/watched")),
+        ] {
+            let body = json!({"position": 5.0});
+            assert_eq!(server.call(&cookie, method, &path, body).await.0, 404, "{method} {path}");
+        }
+        let start = json!({"itemId": title, "profile": {}});
+        assert_eq!(server.call(&cookie, "POST", "/play/sessions", start).await.0, 404, "{title}");
+    }
+    assert_eq!(server.call(&cookie, "GET", "/play/library?library=2", json!({})).await.0, 404);
+
+    // Its own place in a film, not the grown-up's.
+    let place = json!({"position": 50.0, "duration": 100.0});
+    assert_eq!(server.call(&cookie, "PUT", "/play/positions/1", place).await.0, 204);
+    assert_eq!(server.get(&cookie, "/play/positions/1").await["position"]["position"], 50.0);
+    // It is no account: nobody can sign in as it, and it is not in the list of users.
+    let name: String =
+        server.db.read().unwrap().query_row("SELECT username FROM user WHERE id = ?1", [kim], |r| r.get(0)).unwrap();
+    let try_it = json!({"username": name, "password": ""});
+    assert_eq!(server.call("", "POST", "/auth/login", try_it).await.0, 401);
+    assert_eq!(server.get(&admin, "/users").await["users"].as_array().unwrap().len(), 2);
+
+    // The account loses the library: the child loses it too, though it was chosen for it.
+    server.db.write().execute("UPDATE user SET all_libraries = 0 WHERE username = 'sam'", []).unwrap();
+    assert!(ids(&server.get(&cookie, "/titles").await["titles"], "id").is_empty());
+}
+
+#[tokio::test]
+async fn a_child_cannot_call_anything_that_is_not_on_its_list() {
+    let server = Server::start().await;
+    server.admin().await;
+    let (cookie, _) = server.child("sam").await;
+    // Every route there is, from the source, so that a new one is looked at too.
+    let mut paths = std::collections::BTreeSet::new();
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(".route(") {
+            rest = &rest[at + 7..];
+            let path = rest.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()).unwrap();
+            if !path.starts_with("/stream/") {
+                paths.insert(path.to_string());
+            }
+        }
+    }
+    assert!(paths.len() > 150, "{}", paths.len());
+    // What needs no sign-in, so it is the same for anybody. (Signing out ends at the sign-in page.)
+    let open = [
+        ("GET", "/health"),
+        ("GET", "/setup"),
+        ("POST", "/setup"),
+        ("POST", "/auth/login"),
+        ("POST", "/auth/logout"),
+        ("GET", "/auth/providers"),
+        ("POST", "/auth/jellyfin"),
+        ("POST", "/auth/plex"),
+        ("GET", "/auth/plex/{ticket}"),
+        ("POST", "/auth/devices"),
+        ("POST", "/auth/devices/code"),
+        ("POST", "/auth/devices/code/poll"),
+        ("GET", "/calendar/feed/{token}"),
+        ("POST", "/webhooks/played/{token}"),
+    ];
+    let mut answered = Vec::new();
+    for path in &paths {
+        let real: String =
+            path.split('/').map(|part| if part.starts_with('{') { "1" } else { part }).collect::<Vec<_>>().join("/");
+        for method in ["GET", "POST", "PUT", "DELETE", "PATCH"] {
+            if open.contains(&(method, path.as_str())) {
+                continue;
+            }
+            let (status, answer) = server.call(&cookie, method, &real, json!({})).await;
+            if status != 405 && answer["error"]["code"] != "child_profile" {
+                answered.push(format!("{method} {path}"));
+            }
+        }
+    }
+    let allowed: std::collections::BTreeSet<String> =
+        ar_server::for_a_child().iter().map(|(method, path)| format!("{method} {path}")).collect();
+    let answered: std::collections::BTreeSet<String> = answered.into_iter().collect();
+    assert_eq!(answered, allowed);
+}
+
+#[tokio::test]
+async fn leaving_a_childs_profile_needs_the_pin() {
+    let server = Server::start().await;
+    server.admin().await;
+    let (cookie, id) = server.child("sam").await;
+    let leave = |pin: &str| json!({"pin": pin});
+    assert_eq!(server.call(&cookie, "POST", "/profiles/0/enter", json!({})).await.1["error"]["code"], "pin_needed");
+    for left in [4, 3, 2, 1] {
+        let (status, answer) = server.call(&cookie, "POST", "/profiles/0/enter", leave("0000")).await;
+        assert_eq!((status, &answer["triesLeft"]), (403, &json!(left)));
+        assert!(answer["lockedUntil"].is_null());
+    }
+    assert!(server.call(&cookie, "POST", "/profiles/0/enter", leave("0000")).await.1["lockedUntil"].is_i64());
+    // Now the right one waits too, and the profile is still the child's.
+    assert_eq!(server.call(&cookie, "POST", "/profiles/0/enter", leave("2468")).await.0, 403);
+    assert_eq!(server.get(&cookie, "/auth/me").await["profile"]["id"], id);
+
+    // The way out for a grown-up who is locked out: signing in with the password. The right PIN
+    // changes the PIN only from there, and somebody else's profile is nobody's.
+    let login = json!({"username": "sam", "password": "another made-up password"});
+    let answer = server.http.post(format!("{}/api/v1/auth/login", server.base)).json(&login).send().await.unwrap();
+    let grown_up = cookie_of(&answer);
+    assert!(server.get(&grown_up, "/auth/me").await["profile"].is_null());
+    let other = server.person("ben").await;
+    assert_eq!(server.call(&other, "POST", &format!("/profiles/{id}/enter"), json!({})).await.0, 404);
+    assert_eq!(server.call(&other, "DELETE", &format!("/profiles/{id}"), json!({})).await.0, 404);
+
+    // Removing the profile signs out what is in it; it never becomes the grown-up's.
+    let (status, left) = server.call(&grown_up, "DELETE", &format!("/profiles/{id}"), json!({})).await;
+    assert_eq!((status, left["profiles"].as_array().unwrap().len()), (200, 1));
+    assert_eq!(server.call(&cookie, "GET", "/auth/me", json!({})).await.0, 401);
+    let people: i64 = server
+        .db
+        .read()
+        .unwrap()
+        .query_row("SELECT count(*) FROM user WHERE parent_id IS NOT NULL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(people, 0);
+}
+
+#[tokio::test]
+async fn a_device_keeps_its_profile_and_the_right_pin_leaves_it() {
+    let server = Server::start().await;
+    server.admin().await;
+    let (_, id) = server.child("sam").await;
+    let sign_in = json!({"username": "sam", "password": "another made-up password", "name": "Living room TV"});
+    let token = server.call("", "POST", "/auth/devices", sign_in).await.1["token"].as_str().unwrap().to_string();
+    let ask = |method: &str, path: &str, body: Value| {
+        let url = format!("{}/api/v1{path}", server.base);
+        let request = server.http.request(method.parse().unwrap(), url).bearer_auth(&token).json(&body);
+        async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    assert!(ask("GET", "/auth/me", json!({})).await.1["profile"].is_null());
+    assert_eq!(ask("POST", &format!("/profiles/{id}/enter"), json!({})).await.0, 200);
+    assert_eq!(ask("GET", "/auth/me", json!({})).await.1["profile"]["name"], "Kim");
+    assert_eq!(ask("POST", "/requests", json!({"tmdbId": 1})).await.1["error"]["code"], "child_profile");
+    let (status, answer) = ask("POST", "/profiles/0/enter", json!({"pin": "2468"})).await;
+    assert_eq!((status, &answer["profiles"][0]["current"]), (200, &json!(true)));
+    assert!(ask("GET", "/auth/me", json!({})).await.1["profile"].is_null());
+    // Back at the account the limits can be changed, and they hold at once.
+    let wider = json!({"name": "Kim", "maxAge": 16, "showUnrated": true, "libraries": null});
+    assert_eq!(ask("PUT", &format!("/profiles/{id}"), wider).await.0, 200);
+    ask("POST", &format!("/profiles/{id}/enter"), json!({})).await;
+    assert_eq!(ask("GET", "/titles", json!({})).await.1["titles"].as_array().unwrap().len(), 4);
 }

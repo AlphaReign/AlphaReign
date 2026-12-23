@@ -303,6 +303,9 @@ async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResu
         {
             continue;
         }
+        if user.child.is_some() && !crate::access::may_see_title(&state.db, &user, title_id)? {
+            continue;
+        }
         items.push(json!({
             "itemId": p.item_id, "position": p.position, "duration": p.duration, "updatedAt": p.updated_at,
             "titleId": title_id, "titleName": name, "posterPath": poster, "backdropPath": backdrop,
@@ -612,6 +615,9 @@ async fn next_up(State(state): State<AppState>, user: User) -> ApiResult<Json<Va
         {
             continue;
         }
+        if user.child.is_some() && !crate::access::may_see_title(&state.db, &user, title_id)? {
+            continue;
+        }
         items.push(json!({
             "itemId": next.item_id, "titleId": title_id, "titleName": name, "posterPath": poster,
             "itemName": next.name, "seasonNumber": next.season_number, "episodeNumber": next.episode_number,
@@ -633,6 +639,7 @@ pub(crate) fn viewer(state: &AppState, user: &User) -> ApiResult<crate::home::Vi
         hidden: crate::access::hidden_libraries(&state.db, user.id)?,
         only: None,
         order: crate::access::library_order(&state.db, user.id)?,
+        age: crate::access::age_sql(user),
     })
 }
 

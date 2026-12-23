@@ -55,6 +55,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::library_list::routes())
         .merge(crate::play_history::routes())
         .merge(crate::avatars::routes())
+        .merge(crate::profiles::routes())
         .merge(crate::devices::routes())
 }
 
@@ -142,12 +143,15 @@ async fn logout(
 async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
     let mut person = serde_json::to_value(&user).unwrap_or(Value::Null);
     person["avatar"] = crate::avatars::of(&state.db, user.id)?;
+    // Null in the account itself.
+    let profile = user.child.as_ref().map(|c| json!({"id": c.profile_id, "name": user.username, "child": true}));
     // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
     // `capabilities`: what an app cannot see otherwise and must know before it asks.
     Ok(Json(json!({
         "user": person,
+        "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items", "avatars"],
+        "capabilities": ["request_items", "avatars", "profiles"],
     })))
 }
 

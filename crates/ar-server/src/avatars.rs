@@ -42,6 +42,10 @@ pub fn shape(id: Option<&str>) -> Value {
     id.map_or(Value::Null, |id| json!({"id": id, "url": format!("/api/v1/avatars/{id}")}))
 }
 
+pub fn is_ready(name: &str) -> bool {
+    READY.iter().any(|(known, _)| *known == name)
+}
+
 pub fn of(db: &Db, user_id: i64) -> ApiResult<Value> {
     let id: Option<String> =
         db.read()?.query_row("SELECT avatar FROM user WHERE id = ?1", [user_id], |r| r.get(0)).optional()?.flatten();
@@ -105,7 +109,7 @@ async fn set(State(state): State<AppState>, user: User, headers: HeaderMap, body
     if kind.starts_with("application/json") {
         let asked: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         let name = asked["ready"].as_str().unwrap_or_default();
-        if !READY.iter().any(|(known, _)| *known == name) {
+        if !is_ready(name) {
             return Err(ApiError::bad_request("There is no such ready-made picture."));
         }
         store(&state.db, user.id, Some(name), None)?;

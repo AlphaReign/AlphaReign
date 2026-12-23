@@ -45,7 +45,7 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
                 (SELECT group_concat(ul.library_id) FROM user_library ul WHERE ul.user_id = u.id),
                 (SELECT group_concat(h.library_id) FROM library_hidden h WHERE h.user_id = u.id),
                 u.avatar
-         FROM user u ORDER BY u.role = 'admin' DESC, u.username COLLATE NOCASE",
+         FROM user u WHERE u.parent_id IS NULL ORDER BY u.role = 'admin' DESC, u.username COLLATE NOCASE",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -70,6 +70,13 @@ fn all_users(state: &AppState) -> ApiResult<Vec<Value>> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// The hidden people of the profiles under an account.
+fn children_of(state: &AppState, id: i64) -> ApiResult<Vec<i64>> {
+    let conn = state.db.read()?;
+    let mut stmt = conn.prepare("SELECT id FROM user WHERE parent_id = ?1")?;
+    Ok(stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
 async fn list(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
@@ -193,7 +200,8 @@ async fn update(
     // when the viewer stops. So does a request for a title they may no longer see.
     if new_disabled || body.libraries.is_some() || body.all_libraries.is_some() {
         let user = crate::auth::user_by_id(&state.db, id)?;
-        for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
+        let children = children_of(&state, id)?;
+        for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id || children.contains(&s.user_id)) {
             let keep = match &user {
                 Some(user) => crate::access::may_see_item(&state.db, user, s.item_id)?,
                 None => false,
@@ -261,7 +269,8 @@ async fn remove(State(state): State<AppState>, Admin(admin): Admin, Path(id): Pa
     if other_admins(&state, id)? == 0 {
         return Err(ApiError::conflict("This is the only admin. Make another admin first."));
     }
-    for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id) {
+    let children = children_of(&state, id)?;
+    for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id || children.contains(&s.user_id)) {
         state.streaming.end(&s.session_id);
     }
     // The person's open requests end, so what only they asked for is no longer kept for them.
@@ -413,7 +422,10 @@ fn user_for_identities(state: &AppState, identities: &[ServerIdentity]) -> ApiRe
         .db
         .read()?
         .query_row("SELECT id, username, display_name, role, disabled FROM user WHERE id = ?1", [user_id], |r| {
-            Ok((User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)? }, r.get(4)?))
+            Ok((
+                User { id: r.get(0)?, username: r.get(1)?, display_name: r.get(2)?, role: r.get(3)?, child: None },
+                r.get(4)?,
+            ))
         })
         .optional()?;
     let Some((user, disabled)) = found else { return Err(ApiError::unauthorized()) };

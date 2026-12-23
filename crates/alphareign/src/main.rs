@@ -1509,7 +1509,7 @@ fn reset_password_of(config: &Config, username: &str) -> Result<()> {
     )?;
     if changed == 0 {
         let names: Vec<String> = conn
-            .prepare("SELECT username FROM user ORDER BY username")?
+            .prepare("SELECT username FROM user WHERE parent_id IS NULL ORDER BY username")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         if names.is_empty() {

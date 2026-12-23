@@ -631,6 +631,12 @@ async fn list_titles(
     if let Some(allowed) = crate::access::libraries_of(&state.db, &user)? {
         titles.retain(|t| t.library_id.is_some_and(|l| allowed.contains(&l)));
     }
+    if user.child.is_some() {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(&format!("SELECT t.id FROM title t WHERE {}", crate::access::age_sql(&user)))?;
+        let fit: std::collections::HashSet<i64> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        titles.retain(|t| fit.contains(&t.id));
+    }
     Ok(Json(json!({"titles": titles})))
 }
 

@@ -60,10 +60,10 @@ fn add_device(db: &Db, user_id: i64, name: &str) -> ApiResult<(i64, String)> {
 /// most every five minutes.
 pub fn user_for_device(db: &Db, token: &str) -> ApiResult<Option<User>> {
     let hash = auth::token_hash(token);
-    let found = db
-        .read()?
+    let conn = db.read()?;
+    let found = conn
         .query_row(
-            "SELECT d.id, d.last_used_at, u.id, u.username, u.display_name, u.role
+            "SELECT d.id, d.last_used_at, u.id, u.username, u.display_name, u.role, d.profile_id
                FROM device d JOIN user u ON u.id = d.user_id
               WHERE d.token_hash = ?1 AND u.disabled = 0",
             [&hash],
@@ -71,17 +71,20 @@ pub fn user_for_device(db: &Db, token: &str) -> ApiResult<Option<User>> {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<i64>>(1)?,
-                    User { id: r.get(2)?, username: r.get(3)?, display_name: r.get(4)?, role: r.get(5)? },
+                    User { id: r.get(2)?, username: r.get(3)?, display_name: r.get(4)?, role: r.get(5)?, child: None },
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, last, user)) = found else { return Ok(None) };
+    let Some((id, last, user, profile)) = found else { return Ok(None) };
+    let user = crate::profiles::acting(&conn, user, profile)?;
+    drop(conn);
     let t = now();
     if last.is_none_or(|l| t - l > 300) {
         db.write().execute("UPDATE device SET last_used_at = ?1 WHERE id = ?2", params![t, id])?;
     }
-    Ok(Some(user))
+    Ok(user)
 }
 
 /// The answer to a sign-in: the token, and what the app needs to know this server again.
