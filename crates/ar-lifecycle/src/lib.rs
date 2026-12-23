@@ -75,12 +75,23 @@ pub struct Request {
     /// Set on a request for a second viewing: only what was watched from then on counts for it.
     #[serde(skip)]
     pub watched_from: Option<i64>,
+    /// For a series: only the episodes in `item_ids`, not the series.
+    pub only_items: bool,
     pub item_ids: Vec<i64>,
+    /// The items the person chose one by one.
+    #[serde(skip)]
+    pub picked: Vec<i64>,
 }
 
 impl Request {
     /// Whether a series request asks for this episode.
     fn asks_for(&self, item: &ar_catalog::Item) -> bool {
+        if self.picked.contains(&item.id) {
+            return true;
+        }
+        if self.only_items {
+            return false;
+        }
         let season = item.season_number.unwrap_or(0);
         if season == 0 {
             return self.specials;
@@ -622,7 +633,8 @@ impl Lifecycle {
             .db
             .read()?
             .query_row(
-                "SELECT id FROM request WHERE user_id = ?1 AND title_id = ?2 AND state IN ('active', 'pending')",
+                "SELECT id FROM request WHERE user_id = ?1 AND title_id = ?2 AND state IN ('active', 'pending')
+                    AND only_items = 0 ORDER BY id",
                 params![user_id, title_id],
                 |r| r.get(0),
             )
@@ -630,19 +642,22 @@ impl Lifecycle {
         if let Some(id) = existing {
             return self.request(id);
         }
-        let jit = self.settings.get_bool("jit.enabled") && title.retention == "jit";
-        if jit && !is_admin {
-            // A limit set for this user wins over the limit for everyone. Count both active and
-            // pending JIT requests so approval queues cannot bypass the limit.
-            let own: Option<i64> =
-                self.db.read()?.query_row("SELECT title_limit FROM user WHERE id = ?1", [user_id], |r| r.get(0))?;
-            let limit = own.unwrap_or_else(|| self.settings.get_int("requests.active_title_limit"));
-            let open = self.open_jit_titles(user_id)?;
-            if open >= limit {
-                return Err(LifecycleError::LimitReached(format!(
-                    "You have {open} titles in progress and the limit is {limit}. Finish or cancel one first."
-                )));
-            }
+        // Who has a request for some episodes and now asks for the series gets that one made wider.
+        // With approval, a request that was allowed stays as it is, and the series waits.
+        let gated = self.needs_approval(is_admin);
+        let some_episodes = self.open_requests(user_id, title_id)?.into_iter().find(|r| r.state == "pending" || !gated);
+        if let Some(open) = some_episodes {
+            self.db.write().execute(
+                "UPDATE request SET only_items = 0, seasons = ?1, from_date = ?2, specials = ?3 WHERE id = ?4",
+                params![seasons, from_date, specials, open.id],
+            )?;
+            self.record("requested", Some(title_id), None, Some(user_id), &format!("Requested {}", title.name))?;
+            self.top_up(open.id)?;
+            return self.request(open.id);
+        }
+        // A request for some episodes of it holds the title's place already.
+        if self.open_requests(user_id, title_id)?.is_empty() {
+            self.check_limit(user_id, is_admin, &title)?;
         }
 
         let created_at = now();
@@ -660,13 +675,15 @@ impl Lifecycle {
                 from_date: from_date.clone(),
                 specials,
                 watched_from: None,
+                only_items: false,
                 item_ids: Vec::new(),
+                picked: Vec::new(),
             };
             self.counts_from(user_id, &title, &asked)?
         };
 
         // A household user's request may have to wait for an admin.
-        if !is_admin && self.settings.get_bool("requests.need_approval") {
+        if self.needs_approval(is_admin) {
             let request_id = {
                 let conn = self.db.write();
                 conn.execute(
@@ -692,6 +709,125 @@ impl Lifecycle {
         self.record("requested", Some(title_id), None, Some(user_id), &format!("Requested {}", title.name))?;
         self.top_up(request_id)?;
         self.request(request_id)
+    }
+
+    /// Whether this person's requests wait for an admin.
+    fn needs_approval(&self, is_admin: bool) -> bool {
+        !is_admin && self.settings.get_bool("requests.need_approval")
+    }
+
+    /// The person's requests for a title that are not closed: those that run before those that wait.
+    fn open_requests(&self, user_id: i64, title_id: i64) -> LifecycleResult<Vec<Request>> {
+        let mut list = self.requests_where("r.state IN ('active', 'pending') AND r.title_id = ?1", title_id)?;
+        list.retain(|r| r.user_id == user_id);
+        list.sort_by_key(|r| (r.state != "active", r.id));
+        Ok(list)
+    }
+
+    /// An error when the person has as many just-in-time titles in progress as they may.
+    fn check_limit(&self, user_id: i64, is_admin: bool, title: &ar_catalog::TitleDetail) -> LifecycleResult<()> {
+        if is_admin || title.retention != "jit" || !self.settings.get_bool("jit.enabled") {
+            return Ok(());
+        }
+        // A limit set for this user wins over the limit for everyone. Count both active and
+        // pending JIT requests so approval queues cannot bypass the limit.
+        let own: Option<i64> =
+            self.db.read()?.query_row("SELECT title_limit FROM user WHERE id = ?1", [user_id], |r| r.get(0))?;
+        let limit = own.unwrap_or_else(|| self.settings.get_int("requests.active_title_limit"));
+        let open = self.open_jit_titles(user_id)?;
+        if open >= limit {
+            return Err(LifecycleError::LimitReached(format!(
+                "You have {open} titles in progress and the limit is {limit}. Finish or cancel one first."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Ask for some episodes of a series and not for the rest. They are put on the person's open
+    /// request for the series when there is one. With approval switched on, episodes that an admin
+    /// has not allowed yet wait in a request of their own.
+    pub fn request_episodes(
+        &self,
+        user_id: i64,
+        is_admin: bool,
+        title_id: i64,
+        item_ids: &[i64],
+    ) -> LifecycleResult<Request> {
+        let title = self.catalog.title(title_id)?;
+        if title.kind != "series" {
+            return Err(LifecycleError::Invalid(format!("{} is not a series.", title.name)));
+        }
+        if title.library_id.is_none() {
+            return Err(LifecycleError::Invalid(format!("{} is not in a library.", title.name)));
+        }
+        let episodes: Vec<&ar_catalog::Item> = title.items.iter().filter(|i| item_ids.contains(&i.id)).collect();
+        if episodes.is_empty() {
+            return Err(LifecycleError::Invalid("Choose at least one episode of this series.".into()));
+        }
+        let open = self.open_requests(user_id, title_id)?;
+        let running = open.iter().find(|r| r.state == "active");
+        let waiting = open.iter().find(|r| r.state == "pending");
+        let gated = self.needs_approval(is_admin);
+        let (allowed, new): (Vec<_>, Vec<_>) = episodes
+            .into_iter()
+            .partition(|i| running.is_some_and(|r| !gated || r.asks_for(i) || r.item_ids.contains(&i.id)));
+        if let Some(running) = running
+            && !allowed.is_empty()
+        {
+            self.pick(running.id, &allowed)?;
+            self.top_up(running.id)?;
+        }
+        if new.is_empty()
+            && let Some(running) = running
+        {
+            return self.request(running.id);
+        }
+        let request_id = match waiting {
+            Some(r) => r.id,
+            None => {
+                if open.is_empty() {
+                    self.check_limit(user_id, is_admin, &title)?;
+                }
+                let conn = self.db.write();
+                conn.execute(
+                    "INSERT INTO request (user_id, title_id, state, created_at, only_items) VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![user_id, title_id, if gated { "pending" } else { "active" }, now()],
+                )?;
+                conn.last_insert_rowid()
+            }
+        };
+        self.pick(request_id, &new)?;
+        let names: Vec<String> = new
+            .iter()
+            .take(5)
+            .map(|i| format!("S{:02}E{:02}", i.season_number.unwrap_or(0), i.episode_number.unwrap_or(0)))
+            .collect();
+        let more = if new.len() > 5 { format!(" and {} more", new.len() - 5) } else { String::new() };
+        let verb = if gated { "Asked for" } else { "Requested" };
+        self.record(
+            "requested",
+            Some(title_id),
+            None,
+            Some(user_id),
+            &format!("{verb} {} {}{more}", title.name, names.join(", ")),
+        )?;
+        self.top_up(request_id)?;
+        self.request(request_id)
+    }
+
+    /// Put items a person chose by hand on a request.
+    fn pick(&self, request_id: i64, items: &[&ar_catalog::Item]) -> LifecycleResult<()> {
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        for item in items {
+            tx.execute(
+                "INSERT INTO request_item (request_id, item_id, picked_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(request_id, item_id) DO UPDATE SET picked_at = excluded.picked_at",
+                params![request_id, item.id, now()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// From when a watched mark counts for a new request, or `None` when every mark does.
@@ -728,12 +864,14 @@ impl Lifecycle {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
-              WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= ?3",
+               LEFT JOIN request_item ri ON ri.item_id = i.id AND ri.request_id = ?4
+              WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= coalesce(ri.picked_at, ?3)",
         )?;
         Ok(stmt
-            .query_map(params![request.user_id, request.title_id, request.watched_from.unwrap_or(i64::MIN)], |r| {
-                r.get(0)
-            })?
+            .query_map(
+                params![request.user_id, request.title_id, request.watched_from.unwrap_or(i64::MIN), request.id],
+                |r| r.get(0),
+            )?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -753,7 +891,17 @@ impl Lifecycle {
         if request.state != "pending" {
             return Err(LifecycleError::Invalid("That request is not waiting any more.".into()));
         }
-        self.db.write().execute("UPDATE request SET state = 'active' WHERE id = ?1", [request_id])?;
+        let running = self.open_requests(request.user_id, request.title_id)?.into_iter().find(|r| r.state == "active");
+        let request_id = match running {
+            Some(running) => {
+                self.join_requests(&request, &running)?;
+                running.id
+            }
+            None => {
+                self.db.write().execute("UPDATE request SET state = 'active' WHERE id = ?1", [request_id])?;
+                request_id
+            }
+        };
         self.record(
             "requested",
             Some(request.title_id),
@@ -769,6 +917,30 @@ impl Lifecycle {
         )?;
         self.top_up(request_id)?;
         self.request(request_id)
+    }
+
+    /// Put what `from` asks for on `into`, another request of the same person for the same title.
+    fn join_requests(&self, from: &Request, into: &Request) -> LifecycleResult<()> {
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO request_item (request_id, item_id, picked_at)
+             SELECT ?2, item_id, picked_at FROM request_item WHERE request_id = ?1
+             ON CONFLICT(request_id, item_id) DO UPDATE SET picked_at = coalesce(excluded.picked_at, picked_at)",
+            params![from.id, into.id],
+        )?;
+        if !from.only_items {
+            tx.execute(
+                "UPDATE request SET (only_items, seasons, from_date, specials, watched_from) =
+                        (SELECT 0, seasons, from_date, specials, watched_from FROM request WHERE id = ?1)
+                  WHERE id = ?2",
+                params![from.id, into.id],
+            )?;
+        }
+        tx.execute("DELETE FROM request_item WHERE request_id = ?1", [from.id])?;
+        tx.execute("UPDATE request SET state = 'done', closed_at = ?2 WHERE id = ?1", params![from.id, now()])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// An admin turns a waiting request down.
@@ -943,6 +1115,11 @@ impl Lifecycle {
         if title.kind != "series" {
             return Err(LifecycleError::Invalid("Only a series request can be narrowed.".into()));
         }
+        if request.only_items && request.state == "active" && self.needs_approval(is_admin) {
+            return Err(LifecycleError::Invalid(
+                "Only some episodes were allowed. Request the series to ask for more.".into(),
+            ));
+        }
         let seasons = match &scope.seasons {
             Some(list) if list.is_empty() => {
                 return Err(LifecycleError::Invalid("Choose at least one season.".into()));
@@ -962,7 +1139,7 @@ impl Lifecycle {
             (false, _) => None,
         };
         self.db.write().execute(
-            "UPDATE request SET seasons = ?1, from_date = ?2, specials = ?3 WHERE id = ?4",
+            "UPDATE request SET only_items = 0, seasons = ?1, from_date = ?2, specials = ?3 WHERE id = ?4",
             params![seasons, from_date, scope.specials, request_id],
         )?;
         let request = self.request(request_id)?;
@@ -1016,6 +1193,8 @@ impl Lifecycle {
         let jit = self.settings.get_bool("jit.enabled") && title.retention == "jit";
         let today = ar_catalog::today();
 
+        // Every chosen episode was watched: nothing more is asked for.
+        let mut done = false;
         let owed: Vec<i64> = if title.kind == "artist" {
             // Albums are asked for one by one: the request owes the albums that were put on it.
             let conn = self.db.read()?;
@@ -1041,11 +1220,25 @@ impl Lifecycle {
                 let s = i.season_number.unwrap_or(0);
                 (s == 0, s, i.episode_number.unwrap_or(0), i.id)
             });
-            if jit {
+            // What was chosen by hand is owed until it is watched, however far ahead it is.
+            let picked: Vec<i64> = aired
+                .iter()
+                .filter(|i| request.picked.contains(&i.id) && !watched.contains(&i.id))
+                .map(|i| i.id)
+                .collect();
+            let mut owed = if request.only_items {
+                if picked.is_empty() && request.picked.iter().all(|id| watched.contains(id)) {
+                    done = true;
+                }
+                Vec::new()
+            } else if jit {
                 let keep = self.keep_ahead_for(request_id)? as usize;
                 let unwatched_items: Vec<&ar_catalog::Item> =
                     aired.into_iter().filter(|i| !watched.contains(&i.id)).collect();
-                if unwatched_items.is_empty() && matches!(title.status.as_deref(), Some("Ended" | "Canceled")) {
+                if unwatched_items.is_empty()
+                    && request.picked.iter().all(|id| watched.contains(id))
+                    && matches!(title.status.as_deref(), Some("Ended" | "Canceled"))
+                {
                     // Everything was watched and no more will come: the request has run its course.
                     self.db.write().execute(
                         "UPDATE request SET state = 'done', closed_at = ?1 WHERE id = ?2",
@@ -1096,7 +1289,9 @@ impl Lifecycle {
                     })
                     .map(|i| i.id)
                     .collect()
-            }
+            };
+            owed.extend(picked.into_iter().filter(|id| !owed.contains(id)).collect::<Vec<_>>());
+            owed
         };
         // An episode this request asked for and does not ask for any more is not searched for
         // any longer: it was marked as watched, or the number to keep ahead went down. A
@@ -1118,6 +1313,14 @@ impl Lifecycle {
                     self.transition(item.id, ItemState::NotOnDisk, None)?;
                 }
             }
+        }
+
+        if done {
+            self.db.write().execute(
+                "UPDATE request SET state = 'done', closed_at = ?1 WHERE id = ?2",
+                params![now(), request_id],
+            )?;
+            return Ok(0);
         }
 
         // The episodes the request did not hold yet are added in one write. One write each took
@@ -1189,7 +1392,7 @@ impl Lifecycle {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT r.id, r.user_id, u.username, r.title_id, t.name, r.state, r.created_at, r.keep_ahead,
-                    r.seasons, r.from_date, r.specials, r.watched_from
+                    r.seasons, r.from_date, r.specials, r.watched_from, r.only_items
              FROM request r JOIN user u ON u.id = r.user_id JOIN title t ON t.id = r.title_id
              WHERE {condition} ORDER BY r.id DESC"
         ))?;
@@ -1208,13 +1411,20 @@ impl Lifecycle {
                     from_date: r.get(9)?,
                     specials: r.get(10)?,
                     watched_from: r.get(11)?,
+                    only_items: r.get(12)?,
                     item_ids: vec![],
+                    picked: vec![],
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut items = conn.prepare("SELECT item_id FROM request_item WHERE request_id = ?1 ORDER BY item_id")?;
+        let mut items = conn.prepare(
+            "SELECT item_id, picked_at IS NOT NULL FROM request_item WHERE request_id = ?1 ORDER BY item_id",
+        )?;
         for request in &mut requests {
-            request.item_ids = items.query_map([request.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let rows: Vec<(i64, bool)> =
+                items.query_map([request.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            request.picked = rows.iter().filter(|r| r.1).map(|r| r.0).collect();
+            request.item_ids = rows.into_iter().map(|r| r.0).collect();
         }
         Ok(requests)
     }
@@ -2151,17 +2361,25 @@ impl Lifecycle {
     pub fn search_items(&self, item_ids: &[i64]) -> LifecycleResult<usize> {
         let mut started = 0;
         for &item_id in item_ids {
-            match self.item(item_id)?.state {
-                ItemState::NotOnDisk | ItemState::Deleted | ItemState::Unavailable => {
-                    self.transition(item_id, ItemState::Wanted, None)?;
-                }
-                ItemState::Wanted => {}
-                _ => continue,
+            if !self.want_item(item_id)? {
+                continue;
             }
             self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), 20)?;
             started += 1;
         }
         Ok(started)
+    }
+
+    /// Make one item wanted, for a search somebody starts by hand. False when it has a file or a
+    /// download, which stay as they are.
+    pub fn want_item(&self, item_id: i64) -> LifecycleResult<bool> {
+        match self.item(item_id)?.state {
+            ItemState::NotOnDisk | ItemState::Deleted | ItemState::Unavailable => {
+                self.transition(item_id, ItemState::Wanted, None)?;
+                Ok(true)
+            }
+            state => Ok(state == ItemState::Wanted),
+        }
     }
 
     /// True when the item has files and each of them has another name on the disk (a hard link).

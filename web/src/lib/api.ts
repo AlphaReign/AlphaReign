@@ -592,6 +592,8 @@ export interface MediaRequest {
   /** For a series: episodes that aired before this day are not asked for. */
   fromDate: string | null
   specials: boolean
+  /** For a series: only the episodes in `itemIds`, chosen one by one. */
+  onlyItems: boolean
   itemIds: number[]
 }
 
@@ -613,6 +615,8 @@ export interface PendingRequest {
   kind: string
   posterPath: string | null
   createdAt: number
+  /** Like "S01E04", when it is for some episodes only. */
+  episodes: string[] | null
 }
 
 export interface HomeEntry {

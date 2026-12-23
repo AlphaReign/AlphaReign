@@ -198,13 +198,19 @@ The event stream sends `playback` events when sessions start and end.
   `{"tiles": [...], "total": 412, "nextCursor": "60"}`, `nextCursor` null on the last page. All optional:
   - `library` (404 when the person may not see it; without it, all but the ones switched off),
     `q` (part of a name, also the original and other names), `genre`, `person` (a TMDB id or part of a
-    name), `year`, `watched` (`yes`, `started`, `no`), `show=all` (titles without a file too).
+    name), `year`, `watched` (`yes`, `started`, `no`), `show=all` (titles without a file too) or `show=missing`
+    (only those).
   - `sort`: `name` (the default), `added`, `year`, `rating`, `played` (last watched by this person);
     `order`: `asc` or `desc` (by itself A to Z for `name`, the most first for the others). What is not
     known comes last.
   - `limit` (60, at most 200) and `cursor` (the last `nextCursor`; keep the other parameters).
   - A tile's `progress` is 1 when all is watched; a series has `note` "3 of 10 watched" in between.
     Specials and episodes still to come do not count.
+  - With `show`, a title without a file has `state`: `downloading`, `wanted` (being searched for),
+    `unavailable` (searched for, nothing found), `deleted`, `upcoming` (nothing of it is out yet) or
+    `not_on_disk`. `airDate` is the day a film comes out or the next episode airs, when that is still to
+    come. A series has `note` "8 episodes" or "3 of 8 on disk" when it has no "watched" note. By `added`,
+    a title without a file is sorted by the day it was added.
 - `GET /api/v1/play/library/filters[?library=N]`: `{"genres": [{"name", "count"}], "years": [1937, 2026],
   "sorts": [...]}`, from titles with a file. `years` is null when there are none. After an update the
   server fetches genres, ratings and people over some hours; until then titles lack them.
@@ -235,6 +241,43 @@ An admin gets everyone's plays, a user only their own, whatever `user` says.
 
 The server's log has one line for each: `play started`, `play stopped` and `play failed`, always with
 `user`, `title` and `device`.
+
+### Finding, adding and asking: **built**
+
+These calls are older than this contract; an app may rely on what is written here. "Anyone" is every
+person signed in, and always only for the libraries they may see: another library is a 404.
+
+| Call | Who | What |
+|---|---|---|
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series |
+| `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
+| `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
+| `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |
+| `GET /api/v1/titles/{id}` | anyone | A title with its `items`: `state`, `airDate`, and `progress` (0 to 1, null when not known) while `state` is `downloading` |
+| `POST /api/v1/requests` | anyone | Ask for a title: see below |
+| `GET /api/v1/requests` | anyone | The person's own that run, with `activeJitTitles` of `activeTitleLimit`; an admin gets all with `?all=true` |
+| `GET /api/v1/requests/pending` | anyone | The ones that wait for an admin: own, or all for an admin. `episodes` (["S01E04"]) when it is not for the whole series |
+| `DELETE /api/v1/requests/{id}` | its owner, an admin | Take it back. Files that are here stay |
+| `POST /api/v1/requests/{id}/approve`, `.../decline` | admin | Allow it, or turn it down |
+| `POST /api/v1/titles` | admin | Add a title without asking for anything: `{"tmdbId", "kind", "libraryId"}` |
+| `POST /api/v1/items/{id}/search` | admin | Search for one film or episode now: `{"jobId", "searching": 1}`; 0 when it has a file or a download |
+| `POST /api/v1/titles/{id}/search` | admin | The same for all of it, or `{"season": 2}` |
+
+So the button is "Add" for an admin and "Request" for the rest, and both may send `POST /requests`.
+
+`POST /api/v1/requests` takes `titleId`, or `tmdbId` with `kind` and, to choose the library,
+`libraryId` (else the default one for that kind). For a series, one of:
+
+- nothing more: the whole series, as the library is set up;
+- `scope`: `{"seasons": [1, 2], "onlyNew": false, "specials": false}`;
+- `itemIds`: only these episodes. A server without `request_items` in `capabilities` ignores this and
+  requests the whole series: check first. An open request of the person for the series gets them added.
+  An episode that has not aired is fetched when it has.
+
+Answer: `{"request": {"id", "state", "itemIds", "onlyItems", ...}}`. `state` is `pending` when an admin has to
+allow it first (a setting), else `active`. With that setting, more episodes than were allowed become a
+second request that waits; once allowed, the two are one, with the `id` of the first. 409 `limit_reached`
+when the person has as many titles in progress as they may.
 
 ### Profiles: shape only, **not built**
 

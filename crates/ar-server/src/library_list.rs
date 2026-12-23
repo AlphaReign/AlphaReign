@@ -30,7 +30,7 @@ pub struct ListQuery {
     person: Option<String>,
     year: Option<i64>,
     watched: Option<String>,
-    /// `all`: titles without a file too.
+    /// `all`: titles without a file too. `missing`: only those.
     show: Option<String>,
     cursor: Option<String>,
     limit: Option<i64>,
@@ -41,7 +41,7 @@ pub struct ListQuery {
 const FACTS: &str = "
   SELECT t.id, t.kind, t.name, t.sort_name, t.year, t.poster_path, t.backdrop_path, t.library_id, d.rating,
          min(CASE WHEN f.item_id IS NOT NULL THEN i.id END) AS file_item,
-         max(f.added_at) AS added,
+         coalesce(max(f.added_at), t.added_at) AS added,
          count(DISTINCT i.id) AS items,
          count(DISTINCT CASE WHEN w.item_id IS NOT NULL OR (p.duration > 0 AND p.position >= p.duration * ?2)
                         THEN i.id END) AS seen,
@@ -51,7 +51,7 @@ const FACTS: &str = "
          max(CASE WHEN i.kind = 'movie' THEN p.duration END) AS duration,
          count(DISTINCT f.item_id) AS files
     FROM title t
-    JOIN item i ON i.title_id = t.id
+    LEFT JOIN item i ON i.title_id = t.id
      AND (i.kind = 'movie' OR (i.kind = 'episode' AND i.season_number > 0
           AND (i.air_date <= ?3 OR EXISTS (SELECT 1 FROM media_file x WHERE x.item_id = i.id AND x.deleted_at IS NULL))))
     LEFT JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
@@ -118,12 +118,16 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
     }
     sql.push_str(" GROUP BY t.id");
     let mut keep = Vec::new();
-    if q.show.as_deref() != Some("all") {
-        keep.push("files > 0");
+    let show = given(&q.show);
+    match show.as_deref() {
+        None => keep.push("files > 0"),
+        Some("missing") => keep.push("files = 0"),
+        Some("all") => {}
+        Some(_) => return Err(ApiError::bad_request("show is all or missing.")),
     }
     match given(&q.watched).as_deref() {
         None => {}
-        Some("yes") => keep.push("seen >= items"),
+        Some("yes") => keep.push("items > 0 AND seen >= items"),
         Some("started") => keep.push("seen < items AND (seen > 0 OR begun = 1)"),
         Some("no") => keep.push("seen = 0 AND begun = 0"),
         Some(_) => return Err(ApiError::bad_request("watched is yes, no or started.")),
@@ -160,7 +164,7 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
           ORDER BY {column} IS NULL, {column} {direction}, sort_name COLLATE NOCASE, id LIMIT {limit} OFFSET {from}"
     ))?;
     let share = v.watched_share;
-    let tiles = stmt
+    let mut tiles = stmt
         .query_map(params_from_iter(binds.iter()), |r| {
             let movie = r.get::<_, String>("kind")? == "movie";
             let (items, seen): (i64, i64) = (r.get("items")?, r.get("seen")?);
@@ -182,7 +186,7 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
                 position: if along.is_some() { position.unwrap_or(0.0) } else { 0.0 },
                 duration,
                 playable: movie && file_item.is_some(),
-                state: file_item.is_none().then(|| "not_on_disk".to_string()),
+                state: None,
                 air_date: None,
                 note: (!movie && seen > 0 && seen < items).then(|| format!("{seen} of {items} watched")),
                 progress: if items > 0 && seen >= items {
@@ -195,8 +199,63 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    if show.is_some() {
+        for tile in &mut tiles {
+            how_far(conn, tile, &v.today)?;
+        }
+    }
     let after = from + tiles.len() as i64;
     Ok(Page { next: (!tiles.is_empty() && after < total).then(|| after.to_string()), tiles, total })
+}
+
+/// What a list with titles that are not here says about each: where it stands, when it comes, and
+/// how much of a series is here.
+fn how_far(conn: &Connection, tile: &mut Tile, today: &str) -> ApiResult<()> {
+    let movie = tile.title_kind == "movie";
+    // Episodes count without the specials. The state that says the most stands for the title, as in
+    // the web app's library.
+    let (episodes, files, aired, next, release, state): (
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .prepare_cached(
+            "SELECT count(i.id), count(CASE WHEN i.state IN ('on_disk', 'watched') THEN 1 END),
+                    count(CASE WHEN i.air_date <= ?2 THEN 1 END), min(CASE WHEN i.air_date > ?2 THEN i.air_date END),
+                    substr(t.release_date, 1, 10),
+                    (SELECT x.state FROM item x WHERE x.title_id = t.id AND x.state NOT IN ('on_disk', 'watched')
+                      ORDER BY CASE x.state WHEN 'downloading' THEN 0 WHEN 'wanted' THEN 1 WHEN 'unavailable' THEN 2
+                                            WHEN 'deleted' THEN 3 ELSE 4 END LIMIT 1)
+               FROM title t LEFT JOIN item i ON i.title_id = t.id AND (i.kind = 'movie' OR i.season_number > 0)
+              WHERE t.id = ?1",
+        )?
+        .query_row(ar_db::rusqlite::params![tile.title_id, today], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?;
+    if movie && files > 0 {
+        return Ok(());
+    }
+    let coming = if movie { release.filter(|d| d.as_str() > today) } else { next };
+    if files == 0 {
+        let state = state.unwrap_or_else(|| "not_on_disk".into());
+        // Nothing of it is out: that says more than that it is not here.
+        let upcoming = state == "not_on_disk" && coming.is_some() && (movie || aired == 0);
+        tile.state = Some(if upcoming { "upcoming".into() } else { state });
+    }
+    tile.air_date = coming;
+    if !movie && tile.note.is_none() && episodes > 0 {
+        tile.note = if files > 0 && files < episodes {
+            Some(format!("{files} of {episodes} on disk"))
+        } else if files == 0 {
+            Some(if episodes == 1 { "1 episode".into() } else { format!("{episodes} episodes") })
+        } else {
+            None
+        };
+    }
+    Ok(())
 }
 
 fn viewer_of(state: &AppState, user: &User, library: Option<i64>) -> ApiResult<Viewer> {
@@ -344,5 +403,46 @@ mod tests {
         assert_eq!((rest.tiles[0].title_id, rest.next), (4, None));
         assert_eq!(rest.tiles[0].note.as_deref(), Some("1 of 2 watched"));
         assert_eq!(first.tiles[2].position, 250.0);
+    }
+
+    #[test]
+    fn titles_that_are_not_here_say_where_they_stand() {
+        let (db, v) = (fixture(), viewer(None));
+        db.write()
+            .execute_batch(
+                "INSERT INTO title (id, kind, library_id, name, sort_name, release_date, added_at) VALUES
+                   (6, 'movie', 1, 'Soon', 'soon', '2026-05-05', 90), (7, 'series', 2, 'Unaired', 'unaired', NULL, 80),
+                   (8, 'series', 2, 'Empty', 'empty', NULL, 0), (9, 'movie', 1, 'Coming down', 'coming down', '1990-01-01', 0);
+                 INSERT INTO item (id, title_id, kind, season_number, episode_number, air_date, state, state_changed_at) VALUES
+                   (6, 6, 'movie', NULL, NULL, NULL, 'not_on_disk', 0), (71, 7, 'episode', 1, 1, '2026-02-01', 'not_on_disk', 0),
+                   (72, 7, 'episode', 1, 2, '2026-02-08', 'not_on_disk', 0), (9, 9, 'movie', NULL, NULL, NULL, 'downloading', 0);",
+            )
+            .unwrap();
+        let conn = db.read().unwrap();
+        let q = |show: &str, sort: &str| ListQuery { show: some(show), sort: some(sort), ..Default::default() };
+        let missing = page(&conn, &v, &q("missing", "name")).unwrap_or_else(|_| panic!("a page")).tiles;
+        let told: Vec<_> = missing
+            .iter()
+            .map(|t| (t.title_id, t.state.as_deref().unwrap(), t.air_date.as_deref(), t.note.as_deref()))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (9, "downloading", None, None),
+                (8, "not_on_disk", None, None),
+                (5, "not_on_disk", None, None),
+                (6, "upcoming", Some("2026-05-05"), None),
+                (7, "upcoming", Some("2026-02-01"), Some("2 episodes")),
+            ]
+        );
+        // With the ones that are here: a file has no state, and what was added last comes first.
+        let all = page(&conn, &v, &q("all", "added")).unwrap_or_else(|_| panic!("a page")).tiles;
+        assert_eq!(all.len(), 9);
+        assert_eq!(all[..3].iter().map(|t| t.title_id).collect::<Vec<_>>(), [6, 7, 4]);
+        assert_eq!((all[2].state.as_deref(), all[2].air_date.as_deref()), (None, Some("2990-01-01")));
+        assert!(page(&conn, &v, &q("some", "name")).is_err());
+        // Without asking for them they stay out, and an empty series was not watched.
+        assert_eq!(ids(&db, &v, ListQuery::default()), [1, 2, 3, 4]);
+        assert_eq!(ids(&db, &v, ListQuery { watched: some("yes"), show: some("all"), ..Default::default() }), [1]);
     }
 }

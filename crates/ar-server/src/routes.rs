@@ -140,7 +140,12 @@ async fn logout(
 
 async fn me(State(state): State<AppState>, user: User) -> Json<Value> {
     // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
-    Json(json!({"user": user, "streaming": state.settings.get_bool("streaming.enabled")}))
+    // `capabilities`: what an app cannot see otherwise and must know before it asks.
+    Json(json!({
+        "user": user,
+        "streaming": state.settings.get_bool("streaming.enabled"),
+        "capabilities": ["request_items"],
+    }))
 }
 
 /// What the signed-in person chose for themself: light or dark, the colour scheme, and whether

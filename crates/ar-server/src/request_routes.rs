@@ -42,7 +42,7 @@ struct NewRequest {
     /// `movie` (the default) or `series`, for `tmdb_id`.
     kind: Option<String>,
     library_id: Option<i64>,
-    /// For an artist: the albums that are asked for.
+    /// For an artist: the albums that are asked for. For a series: only these episodes.
     #[serde(default)]
     item_ids: Vec<i64>,
     /// For a series: only some seasons, only new episodes, or the specials as well.
@@ -65,8 +65,11 @@ async fn create_request(
         }
         (None, None) => return Err(ApiError::bad_request("Say which title to request.")),
     };
-    let request = if state.catalog.title(title_id)?.kind == "artist" {
+    let kind = state.catalog.title(title_id)?.kind;
+    let request = if kind == "artist" {
         state.lifecycle.request_albums(user.id, user.is_admin(), title_id, &body.item_ids)?
+    } else if kind == "series" && !body.item_ids.is_empty() {
+        state.lifecycle.request_episodes(user.id, user.is_admin(), title_id, &body.item_ids)?
     } else {
         state.lifecycle.request_title_scoped(user.id, user.is_admin(), title_id, body.scope.as_ref())?
     };
@@ -263,7 +266,15 @@ async fn pending_requests(State(state): State<AppState>, user: User) -> ApiResul
             continue;
         }
         let title = state.catalog.title(request.title_id)?;
+        // Which episodes, when it is not for the whole series.
+        let episodes: Option<Vec<String>> = request.only_items.then(|| {
+            let asked = title.items.iter().filter(|i| request.item_ids.contains(&i.id));
+            asked
+                .map(|i| format!("S{:02}E{:02}", i.season_number.unwrap_or(0), i.episode_number.unwrap_or(0)))
+                .collect()
+        });
         requests.push(json!({
+            "episodes": episodes,
             "id": request.id,
             "userId": request.user_id,
             "username": request.username,

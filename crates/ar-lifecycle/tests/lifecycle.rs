@@ -1337,3 +1337,111 @@ fn a_library_folder_that_is_a_link_to_another_disk_is_not_taken_for_gone() {
     w.lifecycle.sweep().unwrap();
     assert!(!file.exists());
 }
+
+#[test]
+fn some_episodes_can_be_requested_without_the_series() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "jit");
+    let (title, e) = w.series("Dark", library, 6, "Ended");
+    let (other, foreign) = w.series("Light", library, 1, "Ended");
+    w.settings.set("jit.keep_ahead", json!(2)).unwrap();
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+
+    let request = w.lifecycle.request_episodes(ana, false, title, &[e[3], foreign[0]]).unwrap();
+    assert!(request.only_items);
+    assert_eq!(request.item_ids, [e[3]], "an episode of another series is left out");
+    let far = "not_on_disk";
+    assert_eq!(w.states(&e), [far, far, far, "wanted", far, far]);
+    assert!(matches!(w.lifecycle.request_episodes(ana, false, title, &foreign), Err(LifecycleError::Invalid(_))));
+
+    // Another press goes on the same request, and the regular look adds nothing.
+    let again = w.lifecycle.request_episodes(ana, false, title, &[e[5]]).unwrap();
+    assert_eq!((again.id, again.item_ids), (request.id, vec![e[3], e[5]]));
+    w.lifecycle.top_up_all(None).unwrap();
+    assert_eq!(w.states(&e), [far, far, far, "wanted", far, "wanted"]);
+
+    // One is watched: its file goes, the request goes on. Both watched: it is done.
+    for item in [e[3], e[5]] {
+        w.import(item, "Shows", library, &format!("Dark/Season 01/{item}.mkv"));
+        assert_eq!(w.lifecycle.request(request.id).unwrap().state, "active");
+        w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+        w.lifecycle.sweep().unwrap();
+        assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Deleted);
+    }
+    assert_eq!(w.lifecycle.request(request.id).unwrap().state, "done");
+
+    // To see one again: the mark of the first time does not count.
+    w.db.write().execute("UPDATE watch_state SET played_at = played_at - 1000", []).unwrap();
+    let second = w.lifecycle.request_episodes(ana, false, title, &[e[3]]).unwrap();
+    assert_eq!(w.lifecycle.item_state(e[3]).unwrap(), ItemState::Wanted);
+
+    // The whole series now: the same request made wider, with the chosen episode still on it.
+    let whole = w.lifecycle.request_title(ana, false, title).unwrap();
+    assert_eq!((whole.id, whole.only_items), (second.id, false));
+    assert_eq!(w.states(&e), ["wanted", "wanted", far, "wanted", far, "deleted"]);
+
+    // On a request for the series, a choice reaches past the episodes it keeps ahead. Taking it back
+    // stops all of it.
+    w.lifecycle.request_title(ana, false, other).unwrap();
+    let ahead = w.lifecycle.request_episodes(ana, false, title, &[e[4]]).unwrap();
+    assert_eq!((ahead.id, w.lifecycle.item_state(e[4]).unwrap()), (whole.id, ItemState::Wanted));
+    w.lifecycle.cancel_request(ana, false, whole.id).unwrap();
+    assert!(w.states(&e).iter().all(|s| *s != "wanted"), "{:?}", w.states(&e));
+}
+
+#[test]
+fn a_chosen_episode_that_has_not_aired_waits_for_its_day() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "jit");
+    let (title, _) = w.series("Dark", library, 1, "Returning Series");
+    let coming: i64 =
+        w.db.read().unwrap().query_row("SELECT id FROM item WHERE air_date = '2099-01-01'", [], |r| r.get(0)).unwrap();
+    let request = w.lifecycle.request_episodes(ana, false, title, &[coming]).unwrap();
+    assert_eq!((request.state.as_str(), request.item_ids), ("active", vec![coming]));
+    assert_eq!(w.lifecycle.item_state(coming).unwrap(), ItemState::NotOnDisk);
+    w.db.write().execute("UPDATE item SET air_date = '2020-02-02' WHERE id = ?1", [coming]).unwrap();
+    w.lifecycle.top_up_all(None).unwrap();
+    assert_eq!(w.lifecycle.item_state(coming).unwrap(), ItemState::Wanted);
+}
+
+#[test]
+fn an_allowed_episode_does_not_open_the_rest_of_the_series() {
+    let w = world(false);
+    let (ana, boss) = (w.user("ana", "user"), w.user("boss", "admin"));
+    let library = w.series_library("Shows", "keep");
+    let (title, e) = w.series("Dark", library, 4, "Ended");
+    w.settings.set("requests.need_approval", json!(true)).unwrap();
+    let far = "not_on_disk";
+
+    let first = w.lifecycle.request_episodes(ana, false, title, &[e[0]]).unwrap();
+    assert_eq!((first.state.as_str(), w.states(&e)[0]), ("pending", far));
+    w.lifecycle.approve_request(first.id, boss).unwrap();
+    assert_eq!(w.states(&e), ["wanted", far, far, far]);
+
+    // More of it waits in a request of its own; the first goes on.
+    let more = w.lifecycle.request_episodes(ana, false, title, &[e[0], e[1]]).unwrap();
+    assert_ne!(more.id, first.id);
+    assert_eq!((more.state.as_str(), &more.item_ids), ("pending", &vec![e[1]]));
+    assert!(w.lifecycle.set_scope(ana, false, first.id, &Default::default()).is_err());
+    assert_eq!(w.states(&e), ["wanted", far, far, far]);
+
+    // The same waiting request takes the whole series.
+    let whole = w.lifecycle.request_title(ana, false, title).unwrap();
+    assert_eq!((whole.id, whole.state.as_str(), whole.only_items), (more.id, "pending", false));
+    assert_eq!(w.states(&e), ["wanted", far, far, far]);
+
+    // Allowed: one request holds it all.
+    let joined = w.lifecycle.approve_request(whole.id, boss).unwrap();
+    assert_eq!((joined.id, joined.only_items), (first.id, false));
+    assert_eq!(w.states(&e), ["wanted"; 4]);
+    assert_eq!(w.lifecycle.requests(Some(ana)).unwrap().len(), 1);
+    assert!(w.lifecycle.pending_requests(None).unwrap().is_empty());
+
+    // Turned down, nothing of it is fetched.
+    let (light, l) = w.series("Light", library, 2, "Ended");
+    let no = w.lifecycle.request_episodes(ana, false, light, &[l[0]]).unwrap();
+    w.lifecycle.decline_request(no.id, boss).unwrap();
+    assert_eq!(w.states(&l), [far, far]);
+}

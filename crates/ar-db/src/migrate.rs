@@ -67,6 +67,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (55, include_str!("../migrations/0055_library_position.sql")),
     (56, include_str!("../migrations/0056_alias_source_and_second_viewing.sql")),
     (57, include_str!("../migrations/0057_details_plays_profiles.sql")),
+    (58, include_str!("../migrations/0058_picked_episodes.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -156,13 +157,21 @@ mod copy_tests {
         let first = dir.join(format!("alphareign.v{before}.bak"));
         let second = dir.join(format!("alphareign.v{before}.2.bak"));
 
-        // Something in the database stops the migration (a column the newest one adds): twice the same answer, about the migration.
+        // Something in the database stops the migration (a column the newest one adds,
+        // read from its text): each time the same answer, about the migration.
+        let (table, column) = MIGRATIONS
+            .iter()
+            .filter(|m| m.0 == latest_version())
+            .flat_map(|m| m.1.lines())
+            .find_map(|l| l.strip_prefix("ALTER TABLE ")?.split_once(" ADD COLUMN "))
+            .map(|(table, rest)| (table, rest.split_whitespace().next().unwrap()))
+            .expect("the newest migration adds a column; if not, block it here some other way");
         older(&path, "first");
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE user ADD COLUMN profile_pin_hash TEXT;").unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;")).unwrap();
         for _ in 0..3 {
             let error = run(&mut conn, &path).unwrap_err().to_string();
-            assert!(error.contains("profile_pin_hash"), "{error}");
+            assert!(error.contains(column), "{error}");
         }
         assert_eq!(
             std::fs::read_dir(&dir)
@@ -171,7 +180,7 @@ mod copy_tests {
                 .count(),
             2
         );
-        conn.execute_batch("ALTER TABLE user DROP COLUMN profile_pin_hash;").unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};")).unwrap();
         run(&mut conn, &path).unwrap();
         drop(conn);
         assert_eq!(mark(&first), "first");

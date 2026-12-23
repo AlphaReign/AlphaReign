@@ -699,7 +699,25 @@ async fn get_title(State(state): State<AppState>, user: User, Path(id): Path<i64
     if !crate::access::may_see_title(&state.db, &user, id)? {
         return Err(ApiError::not_found("The title was not found."));
     }
-    Ok(Json(json!({"title": state.catalog.title(id)?})))
+    let title = state.catalog.title(id)?;
+    let downloading = title.items.iter().any(|i| i.state == "downloading");
+    let mut title = serde_json::to_value(title).unwrap_or(Value::Null);
+    // How far each download is. The list of downloads is the admin's; this much is for whoever sees
+    // the title.
+    if downloading {
+        let downloads = crate::download_routes::current(&state)?;
+        for item in title["items"].as_array_mut().into_iter().flatten() {
+            if item["state"] != "downloading" {
+                continue;
+            }
+            let share = downloads
+                .iter()
+                .find(|d| Some(d.item_id) == item["id"].as_i64() && d.total_bytes > 0)
+                .map(|d| (d.done_bytes as f64 / d.total_bytes as f64).clamp(0.0, 1.0));
+            item["progress"] = json!(share);
+        }
+    }
+    Ok(Json(json!({"title": title})))
 }
 
 #[derive(Deserialize)]

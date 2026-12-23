@@ -59,6 +59,7 @@ export function PendingRequests({ isAdmin }: { isAdmin: boolean }) {
                   <p className="truncate text-xs text-muted-foreground">
                     {isAdmin ? `Asked for by ${request.username} ` : 'Asked for '}
                     {formatRelative(request.createdAt)}
+                    {request.episodes ? `: only ${request.episodes.join(', ')}` : ''}
                   </p>
                 </div>
                 {isAdmin ? (

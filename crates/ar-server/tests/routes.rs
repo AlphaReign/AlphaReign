@@ -823,3 +823,65 @@ async fn the_watch_history_is_filtered_and_everyone_sees_only_their_own() {
     let nobody = server.http.get(format!("{}/api/v1/play/history", server.base)).send().await.unwrap();
     assert_eq!(nobody.status(), 401);
 }
+
+#[tokio::test]
+async fn one_episode_is_asked_for_and_the_admin_sees_which() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let sam = server.person("sam").await;
+    server
+        .db
+        .write()
+        .execute_batch(
+            "INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+               SELECT 1, 'Shows', 'series', 'shows', id, 0 FROM quality_profile LIMIT 1;
+             INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'series', 1, 'Dates', 'dates', 1);
+             INSERT INTO item (id, title_id, kind, season_number, episode_number, air_date, state, state_changed_at) VALUES
+               (11, 1, 'episode', 1, 1, '2010-01-01', 'not_on_disk', 0), (12, 1, 'episode', 1, 2, '2010-01-02', 'not_on_disk', 0);",
+        )
+        .unwrap();
+    let post = |cookie: String, path: &str, body: Value| {
+        let request = server.http.post(format!("{}/api/v1{path}", server.base)).header("cookie", cookie).json(&body);
+        async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.json::<Value>().await.unwrap())
+        }
+    };
+    let me = server.get(&sam, "/auth/me").await;
+    assert_eq!(me["capabilities"], json!(["request_items"]));
+    server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
+
+    let (status, answer) = post(sam.clone(), "/requests", json!({"titleId": 1, "itemIds": [12]})).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!((&answer["request"]["state"], &answer["request"]["onlyItems"]), (&json!("pending"), &json!(true)));
+    let pending = server.get(&admin, "/requests/pending").await;
+    assert_eq!(pending["requests"][0]["episodes"], json!(["S01E02"]));
+    let states = |title: &Value| -> Vec<String> {
+        title["title"]["items"].as_array().unwrap().iter().map(|i| i["state"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(states(&server.get(&sam, "/titles/1").await), ["not_on_disk", "not_on_disk"]);
+    let id = answer["request"]["id"].as_i64().unwrap();
+    assert_eq!(post(sam.clone(), &format!("/requests/{id}/approve"), json!({})).await.0, 403);
+    assert_eq!(post(admin.clone(), &format!("/requests/{id}/approve"), json!({})).await.0, 200);
+    assert_eq!(states(&server.get(&sam, "/titles/1").await), ["not_on_disk", "wanted"]);
+
+    // Searching for one by hand is the admin's, and starts from an episode nobody asked for.
+    assert_eq!(post(sam, "/items/11/search", json!({})).await.0, 403);
+    assert_eq!(post(admin.clone(), "/items/11/search", json!({})).await.1["searching"], 1);
+    server.db.write().execute("UPDATE item SET state = 'on_disk' WHERE id = 11", []).unwrap();
+    assert_eq!(post(admin.clone(), "/items/11/search", json!({})).await.1["searching"], 0);
+
+    // How far a download is, for whoever sees the title.
+    server
+        .db
+        .write()
+        .execute_batch(
+            "UPDATE item SET state = 'downloading' WHERE id = 12;
+             INSERT INTO download (item_id, protocol, name, state, total_bytes, done_bytes, created_at)
+               VALUES (12, 'usenet', 'x', 'downloading', 1000, 250, 1);",
+        )
+        .unwrap();
+    let title = server.get(&admin, "/titles/1").await;
+    assert_eq!(title["title"]["items"][1]["progress"], 0.25);
+    assert!(title["title"]["items"][0].get("progress").is_none());
+}

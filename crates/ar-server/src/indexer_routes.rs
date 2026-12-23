@@ -247,12 +247,16 @@ async fn releases(State(state): State<AppState>, _admin: Admin, Path(id): Path<i
 
 /// Queue a search for an item right now, ahead of its retry schedule.
 async fn search_now(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    state.lifecycle.item_state(id)?;
+    let searching = state.lifecycle.want_item(id)?;
     let job = state
         .jobs
         .enqueue(ar_lifecycle::JOB_SEARCH_ITEM, json!({"itemId": id, "byHand": true}), 20)
         .map_err(crate::error::ApiError::from)?;
-    Ok(Json(json!({"jobId": job})))
+    if searching {
+        state.publish("titles", json!({}));
+    }
+    // 0: it has a file or a download already.
+    Ok(Json(json!({"jobId": job, "searching": i64::from(searching)})))
 }
 
 /// Ask the indexers now and return what they have, without grabbing anything.

@@ -125,6 +125,11 @@ async fn delete_server(
 }
 
 async fn list_downloads(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"downloads": current(&state)?})))
+}
+
+/// The downloads as they stand this second.
+pub fn current(state: &AppState) -> ApiResult<Vec<ar_usenet::engine::Download>> {
     let mut downloads = state.usenet.downloads(100)?;
     for download in &mut downloads {
         if download.protocol == "torrent" {
@@ -135,7 +140,7 @@ async fn list_downloads(State(state): State<AppState>, _admin: Admin) -> ApiResu
             }
         }
     }
-    Ok(Json(json!({"downloads": downloads})))
+    Ok(downloads)
 }
 
 /// The line as a whole: how many are at each step, how many wait, and a rough time.

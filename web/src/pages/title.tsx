@@ -90,7 +90,7 @@ function RequestScopeControl({ request, seasons, hasSpecials }: { request: Media
     onError: (error) => toast.error(error.message),
   })
   const current: RequestScope = { seasons: request.seasons, onlyNew: request.fromDate !== null, specials: request.specials }
-  const mode = current.seasons ? 'seasons' : current.onlyNew ? 'new' : 'all'
+  const mode = request.onlyItems ? 'items' : current.seasons ? 'seasons' : current.onlyNew ? 'new' : 'all'
   const chosen = current.seasons ?? seasons
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
@@ -105,6 +105,11 @@ function RequestScopeControl({ request, seasons, hasSpecials }: { request: Media
             save.mutate({ seasons: next === 'seasons' ? seasons : null, onlyNew: next === 'new', specials: current.specials })
           }}
         >
+          {request.onlyItems && (
+            <option value="items" disabled>
+              Only the episodes you chose
+            </option>
+          )}
           <option value="all">Every episode</option>
           <option value="new">Only new episodes</option>
           {seasons.length > 1 && <option value="seasons">Chosen seasons</option>}
@@ -131,7 +136,7 @@ function RequestScopeControl({ request, seasons, hasSpecials }: { request: Media
           })}
         </div>
       )}
-      {hasSpecials && (
+      {hasSpecials && !request.onlyItems && (
         <label className="flex items-center gap-2">
           <input
             type="checkbox"
@@ -483,7 +488,7 @@ export function TitlePage({ user }: { user: User }) {
   // An artist is not requested as a whole: albums are, one by one, in the list below.
   // A request of this person that waits for an admin.
   const waiting = pending.data?.requests.find((r) => r.titleId === t.id && r.userId === user.id)
-  const canRequest = !mine && !waiting && !isArtist
+  const canRequest = (!mine || mine.onlyItems) && !waiting && !isArtist
   const tmdbId = t.kind === 'artist' ? 0 : Number(t.externalIds.tmdb_movie ?? t.externalIds.tmdb_tv ?? 0)
   const extrasKind = t.kind === 'movie' ? 'movie' : 'series'
   const backdrop = imageUrl(t.backdropPath, 'w1280')
