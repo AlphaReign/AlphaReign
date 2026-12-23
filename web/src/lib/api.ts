@@ -40,6 +40,35 @@ export interface User {
   displayName: string | null
   role: 'admin' | 'user'
   avatar: PersonPicture | null
+  /** Set from the answer's `profile`: this is a child's profile, not the account itself. */
+  child?: boolean
+}
+
+/** A choice on "Who's watching?". The limits come only outside a child's profile. */
+export interface ViewerProfile {
+  id: number
+  name: string
+  avatar: PersonPicture | null
+  child: boolean
+  locked: boolean
+  current: boolean
+  maxAge?: number | null
+  showUnrated?: boolean
+  libraries?: number[] | null
+}
+
+export interface ProfileList {
+  profiles: ViewerProfile[]
+  leavePinNeeded: boolean
+  pinSet: boolean
+}
+
+export interface ProfileInput {
+  name: string
+  maxAge: number | null
+  showUnrated: boolean
+  libraries: number[] | null
+  avatar: string | null
 }
 
 export interface PersonPicture {
@@ -1249,6 +1278,13 @@ export const api = {
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),
   watchHome: (library?: number | null) => request<{ rows: HomeRow[] }>('GET', `/play/home${library ? `?library=${library}` : ''}`),
+  profiles: () => request<ProfileList>('GET', '/profiles'),
+  createProfile: (body: ProfileInput) => request<ProfileList>('POST', '/profiles', body),
+  updateProfile: (id: number, body: ProfileInput) => request<ProfileList>('PUT', `/profiles/${id}`, body),
+  removeProfile: (id: number) => request<ProfileList>('DELETE', `/profiles/${id}`),
+  enterProfile: (id: number, pin?: string) => request<ProfileList>('POST', `/profiles/${id}/enter`, { pin }),
+  setProfilePin: (pin: string, proof: { current?: string; password?: string }) => request<{ ok: boolean }>('PUT', '/profiles/pin', { pin, ...proof }),
+  playLibrary: (q: string) => request<{ tiles: HomeTile[]; total: number }>('GET', `/play/library?limit=200&q=${encodeURIComponent(q)}`),
   readyAvatars: () => request<{ avatars: PersonPicture[] }>('GET', '/avatars/ready'),
   uploadAvatar: (picture: Blob) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', picture),
   setReadyAvatar: (ready: string) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', { ready }),
@@ -1378,7 +1414,7 @@ export const api = {
   ) => request<{ users: Account[] }>('PUT', `/users/${id}`, body),
   deleteUser: (id: number) => request<{ users: Account[] }>('DELETE', `/users/${id}`),
   setLibraryView: (hidden: number[]) => request<{ hidden: number[] }>('PUT', '/auth/library-view', { hidden }),
-  me: () => request<{ user: User; streaming?: boolean }>('GET', '/auth/me'),
+  me: () => request<{ user: User; streaming?: boolean; profile?: { id: number; name: string } | null }>('GET', '/auth/me'),
   systemStatus: () => request<SystemStatus>('GET', '/system/status'),
   siteDefinitions: () => request<{ definitions: SiteDefinition[] }>('GET', '/indexers/definitions'),
   updateSiteDefinitions: () => request<{ count: number }>('POST', '/indexers/definitions'),

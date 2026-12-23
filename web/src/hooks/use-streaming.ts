@@ -10,7 +10,7 @@ export interface SessionMe {
 export async function fetchSessionMe(): Promise<SessionMe> {
   try {
     const res = await api.me()
-    return { user: res.user, streaming: res.streaming === true }
+    return { user: { ...res.user, child: Boolean(res.profile) }, streaming: res.streaming === true }
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) return { user: null, streaming: false }
     throw error

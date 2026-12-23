@@ -12,6 +12,7 @@ import {
   LogOutIcon,
   SettingsIcon,
   UserRoundCogIcon,
+  UsersRoundIcon,
   type LucideIcon,
 } from 'lucide-react'
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
@@ -63,6 +64,8 @@ const MAIN: NavItem[] = [
   { to: '/calendar', label: 'Calendar', icon: CalendarDaysIcon },
 ]
 
+const CHILD: NavItem[] = MAIN.filter((item) => item.to === '/' || item.to === '/library')
+
 // Only with watching switched on: before that there is nothing in it.
 const WATCHED: NavItem = { to: '/history', label: 'Watch history', icon: HistoryIcon }
 
@@ -101,8 +104,9 @@ function NavGroup({ label, items, badges, className }: { label?: string; items: 
 
 /** The version of the server that is running, small under the profile. The live stream says it
  *  again after an update, so it changes without a reload. */
-function ServerVersion() {
-  const version = useQuery({ queryKey: SERVER_VERSION_KEY, queryFn: api.serverVersion, staleTime: Infinity, retry: false })
+function ServerVersion({ child }: { child?: boolean }) {
+  // A child's profile may not ask; the event stream says it anyway.
+  const version = useQuery({ queryKey: SERVER_VERSION_KEY, queryFn: api.serverVersion, enabled: !child, staleTime: Infinity, retry: false })
   const label = versionLabel(version.data)
   if (!label) return null
   return <p className="truncate px-2 text-[11px] text-muted-foreground/80 group-data-[collapsible=icon]:hidden">{label}</p>
@@ -118,6 +122,7 @@ function UserMenu({ user }: { user: User }) {
     },
   })
   const name = user.displayName ?? user.username
+  const profiles = useQuery({ queryKey: ['profiles'], queryFn: api.profiles, staleTime: 60_000 })
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -126,7 +131,7 @@ function UserMenu({ user }: { user: User }) {
             <PersonAvatar person={user} />
             <div className="grid flex-1 text-left text-sm leading-tight">
               <span className="truncate font-medium">{name}</span>
-              <span className="truncate text-xs text-muted-foreground">{user.role === 'admin' ? 'Admin' : 'User'}</span>
+              <span className="truncate text-xs text-muted-foreground">{user.child ? 'Child’s profile' : user.role === 'admin' ? 'Admin' : 'User'}</span>
             </div>
             <EllipsisVerticalIcon className="ml-auto size-4" />
           </SidebarMenuButton>
@@ -135,9 +140,16 @@ function UserMenu({ user }: { user: User }) {
       <DropdownMenuContent side="top" align="start" className="w-56">
         <DropdownMenuGroup>
           <DropdownMenuLabel>{name}</DropdownMenuLabel>
-          <DropdownMenuItem render={<Link to="/account" />}>
-            <UserRoundCogIcon /> My settings
-          </DropdownMenuItem>
+          {(profiles.data?.profiles.length ?? 0) > 1 && (
+            <DropdownMenuItem render={<Link to="/who" />}>
+              <UsersRoundIcon /> Who’s watching?
+            </DropdownMenuItem>
+          )}
+          {!user.child && (
+            <DropdownMenuItem render={<Link to="/account" />}>
+              <UserRoundCogIcon /> My settings
+            </DropdownMenuItem>
+          )}
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => logout.mutate()}>
@@ -183,23 +195,25 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
           </SidebarMenu>
         </SidebarHeader>
         <SidebarContent>
-          <SidebarGroup>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                <SidebarMenuItem>
-                  <SidebarMenuButton
-                    tooltip="Request a title"
-                    className="bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
-                    render={<Link to="/discover" />}
-                  >
-                    <CirclePlusIcon />
-                    <span>Request a title</span>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-          <NavGroup items={streaming ? [...MAIN, WATCHED] : MAIN} className="-mt-2" />
+          {!user.child && (
+            <SidebarGroup>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  <SidebarMenuItem>
+                    <SidebarMenuButton
+                      tooltip="Request a title"
+                      className="bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
+                      render={<Link to="/discover" />}
+                    >
+                      <CirclePlusIcon />
+                      <span>Request a title</span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          )}
+          <NavGroup items={user.child ? CHILD : streaming ? [...MAIN, WATCHED] : MAIN} className={user.child ? undefined : '-mt-2'} />
           {admin && <NavGroup label="Manage" items={MANAGE} badges={{ '/activity': activeDownloads }} />}
           {admin && <NavGroup items={FOOT} className="mt-auto" />}
         </SidebarContent>
@@ -209,7 +223,7 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
               <UserMenu user={user} />
             </SidebarMenuItem>
           </SidebarMenu>
-          <ServerVersion />
+          <ServerVersion child={user.child} />
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
@@ -224,7 +238,7 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
                 <DownloadIcon className="size-4" /> {activeDownloads} downloading
               </Link>
             )}
-            <NoticesBell />
+            {!user.child && <NoticesBell />}
           </div>
         </header>
         <div className="flex w-full flex-1 flex-col px-4 py-4 md:py-6 lg:px-6">

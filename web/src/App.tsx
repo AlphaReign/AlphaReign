@@ -26,7 +26,9 @@ import { CalendarPage } from '@/pages/calendar'
 import { TitlePage } from '@/pages/title'
 import { SettingsPage } from '@/pages/settings'
 import { WelcomePage } from '@/pages/welcome'
+import { ChildLibraryPage, ChildTitlePage } from '@/pages/child'
 import { WatchHomePage } from '@/pages/watch-home'
+import { WhoPage } from '@/pages/who'
 
 // The player and hls.js load only when someone presses Play.
 const WatchPage = lazy(() => import('@/pages/watch').then((m) => ({ default: m.WatchPage })))
@@ -102,18 +104,38 @@ function Gate() {
     return <SignIn instanceName={instanceName} />
   }
 
+  const watch = (
+    <Route
+      path="watch/:itemId"
+      element={
+        <Suspense fallback={<Loader2Icon className="m-auto mt-24 size-8 animate-spin" />}>
+          <WatchPage />
+        </Suspense>
+      }
+    />
+  )
+  // A child's profile has pages of its own; the server refuses the rest.
+  if (user.child) {
+    return (
+      <Routes>
+        {watch}
+        <Route path="who" element={<WhoPage />} />
+        <Route element={<AppShell user={user} instanceName={instanceName} />}>
+          <Route index element={<WatchHomePage user={user} />} />
+          <Route path="library" element={<ChildLibraryPage />} />
+          <Route path="titles/:id" element={<ChildTitlePage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
+    )
+  }
+
   const admin = user.role === 'admin'
   return (
     <Routes>
+      <Route path="who" element={<WhoPage />} />
       {admin && <Route path="welcome" element={<WelcomePage user={user} />} />}
-      <Route
-        path="watch/:itemId"
-        element={
-          <Suspense fallback={<Loader2Icon className="m-auto mt-24 size-8 animate-spin" />}>
-            <WatchPage />
-          </Suspense>
-        }
-      />
+      {watch}
       <Route element={<AppShell user={user} instanceName={instanceName} />}>
         <Route index element={<Home user={user} admin={admin} />} />
         <Route path="discover" element={<DiscoverPage isAdmin={admin} />} />

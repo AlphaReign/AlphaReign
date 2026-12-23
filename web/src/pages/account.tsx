@@ -1,5 +1,6 @@
 import { AppearanceCard } from '@/components/appearance-card'
 import { AvatarCard } from '@/components/avatar-card'
+import { ChildProfilesCard } from '@/components/child-profiles-card'
 import { DevicesCard } from '@/components/devices-card'
 import { HomeChoiceCard } from '@/components/home-choice-card'
 import { LibraryViewCard } from '@/components/library-view-card'
@@ -28,6 +29,7 @@ export function AccountPage({ user }: { user: User }) {
           </CardContent>
         </Card>
         <AvatarCard user={user} />
+        <ChildProfilesCard />
         <LinksCard />
         <NotifyCard />
         <HomeChoiceCard user={user} />
