@@ -17,6 +17,7 @@ pub mod login_guard;
 mod media_server_routes;
 mod notice_routes;
 pub mod notify;
+mod play_history;
 mod request_routes;
 mod routes;
 pub mod stream_routes;

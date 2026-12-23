@@ -91,7 +91,10 @@ async fn start(
         remote,
     };
     let before = body.previous.as_ref().map(|p| p.session_id.clone());
-    let started = state.streaming.start(user.id, body, limit).await?;
+    let (item, name) = (body.item_id, body.viewer.device.clone());
+    let started = state.streaming.start(user.id, body, limit).await.inspect_err(|e| {
+        state.streaming.log_failure(user.id, item, &name, None, &format!("could not start: {e}"));
+    })?;
     if let Some(id) = before {
         state.publish("playback", json!({"sessionId": id, "state": "ended"}));
     }
@@ -201,6 +204,18 @@ struct Progress {
     stalls: Option<u32>,
     #[serde(default)]
     stall_ms: Option<u64>,
+    /// With the state `failed`: what the player says about it.
+    #[serde(default)]
+    failure: Option<Failure>,
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    #[serde(default)]
+    codes: Vec<String>,
+    /// Which try it was: chosen, again, soundConverted or allConverted.
+    #[serde(default)]
+    way: Option<String>,
 }
 
 async fn progress(
@@ -212,6 +227,18 @@ async fn progress(
     let session = owned(&state, &user, &id)?;
     if !body.position.is_finite() || body.position < 0.0 {
         return Err(ApiError::bad_request("The position must be a number of seconds."));
+    }
+    if body.state.as_deref() == Some("failed") {
+        // Only for the log. The position is not stored: a film that does not start would lose its place.
+        let failure = body.failure.unwrap_or(Failure { codes: Vec::new(), way: None });
+        let error = format!(
+            "on the device: {} (try: {})",
+            if failure.codes.is_empty() { "no details".into() } else { failure.codes.join(", ") },
+            failure.way.as_deref().unwrap_or("not said"),
+        );
+        state.streaming.log_failure(session.user_id, session.item_id, &session.viewer.device, Some(&id), &error);
+        session.touch();
+        return Ok(Json(json!({"watched": false})));
     }
     let paused = body.paused.unwrap_or_else(|| body.state.as_deref() == Some("paused"));
     let watched = note_progress(&state, &session, body.position, paused)?;
@@ -359,6 +386,15 @@ fn failed(e: ar_stream::Error) -> Response {
     ApiError::from(e).into_response()
 }
 
+/// The same for a piece of the picture or the sound, with one line in the log for the play.
+fn piece_failed(state: &AppState, s: &ar_stream::session::Session, e: ar_stream::Error) -> Response {
+    if !s.failure_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let error = format!("the server could not make the stream: {e}");
+        state.streaming.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
+    }
+    failed(e)
+}
+
 /// The original file, with byte ranges, for direct play.
 async fn file(State(state): State<AppState>, Path(token): Path<String>, request: Request) -> Response {
     let s = match session(&state, &token) {
@@ -410,7 +446,7 @@ async fn init_of(state: &AppState, token: &str, video: bool, track: u32, asked: 
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
     match r.init_for(&s.id, s.first_segment()).await {
         Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }, asked).await,
-        Err(e) => failed(e),
+        Err(e) => piece_failed(state, &s, e),
     }
 }
 
@@ -425,7 +461,7 @@ async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
     match r.segment_for(&s.id, n).await {
         Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }, asked).await,
-        Err(e) => failed(e),
+        Err(e) => piece_failed(state, &s, e),
     }
 }
 

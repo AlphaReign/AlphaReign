@@ -1044,6 +1044,35 @@ export interface NowPlayingSession {
   }
 }
 
+/** One sitting in the watch history. */
+export interface WatchedPlay {
+  id: number
+  userId: number
+  userName: string
+  titleId: number | null
+  titleName: string
+  itemName: string | null
+  startedAt: number
+  endedAt: number
+  seconds: number
+  position: number
+  duration: number | null
+  finished: boolean
+  device: string
+  remote: boolean
+  method: 'direct' | 'remux' | 'transcode'
+  reasons: string[]
+  videoCodec: string | null
+  height: number | null
+  hardware: string | null
+}
+
+export interface WatchHistoryFilters {
+  users: { id: number; name: string }[]
+  libraries: { id: number; name: string }[]
+  devices: string[]
+}
+
 /** The conversion work, in 1080p conversions. */
 export interface StreamingLoad {
   budget: number
@@ -1193,6 +1222,13 @@ export const api = {
   playEnd: (sessionId: string, position?: number) =>
     request<void>('DELETE', `/play/sessions/${sessionId}${position === undefined ? '' : `?position=${position}`}`),
   playSessions: () => request<{ sessions: NowPlayingSession[]; load?: StreamingLoad }>('GET', '/play/sessions'),
+  watchHistory: (query: string, cursor: number | null) =>
+    request<{ plays: WatchedPlay[]; total: number; seconds: number; nextCursor: number | null }>(
+      'GET',
+      `/play/history?${query}${cursor === null ? '' : `&cursor=${cursor}`}`,
+    ),
+  watchHistoryFilters: () => request<WatchHistoryFilters>('GET', '/play/history/filters'),
+  watchHistoryFile: (query: string) => `${serverBase()}/api/v1/play/history.csv?${query}`,
   playPosition: (itemId: number) => request<{ position: PlayPosition | null }>('GET', `/play/positions/${itemId}`),
   continueWatching: () => request<{ items: ContinueItem[] }>('GET', '/play/continue'),
   nextUp: () => request<{ items: ContinueItem[] }>('GET', '/play/next-up'),

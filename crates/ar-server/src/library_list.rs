@@ -60,7 +60,7 @@ const FACTS: &str = "
     LEFT JOIN title_details d ON d.title_id = t.id
    WHERE t.kind IN ('movie', 'series')";
 
-fn like(text: &str) -> String {
+pub fn like(text: &str) -> String {
     format!("%{}%", text.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 

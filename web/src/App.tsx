@@ -15,6 +15,7 @@ import { fetchSessionMe, useStreaming } from '@/hooks/use-streaming'
 import { ApiError, api, type User } from '@/lib/api'
 import { AccountPage } from '@/pages/account'
 import { ActivityPage } from '@/pages/activity'
+import { HistoryPage } from '@/pages/history'
 import { HomePage } from '@/pages/home'
 import { DiscoverPage } from '@/pages/discover'
 import { DiscoverTitlePage } from '@/pages/discover-title'
@@ -121,6 +122,7 @@ function Gate() {
         <Route path="collections/:id" element={<CollectionPage />} />
         <Route path="library" element={<LibraryPage isAdmin={admin} />} />
         <Route path="calendar" element={<CalendarPage />} />
+        <Route path="history" element={<HistoryPage isAdmin={admin} />} />
         <Route path="account" element={<AccountPage user={user} />} />
         <Route path="titles/:id" element={<TitlePage user={user} />} />
         <Route path="activity" element={admin ? <ActivityPage /> : <Navigate to="/" replace />} />

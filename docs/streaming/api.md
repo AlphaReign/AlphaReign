@@ -161,6 +161,10 @@ position, and marks the item watched at the "Watched after" setting (90 percent 
 the same path as a watch on Plex or Jellyfin, so delete-after-watching applies. Answer:
 `{"watched": true}` the first time the mark is passed.
 
+When the player gives up: `"state": "failed"` with `"failure": {"codes": ["AVFoundationErrorDomain -11819"],
+"way": "chosen"}` (`way`: chosen, again, soundConverted or allConverted). It goes to the server's log as
+`play failed`; the position is not stored. To be given another way of playing, start again with `previous`.
+
 ### End: `DELETE /api/v1/play/sessions/{id}` **built**
 
 Stops ffmpeg and removes the session's pieces.
@@ -207,12 +211,30 @@ The event stream sends `playback` events when sessions start and end.
 - `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
   `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 
-### The record of plays: **built**, no screen or call yet
+### The record of plays: **built**
 
 The server keeps one row for one sitting: who, what, when, how many seconds were really watched, the
 device, inside or outside the home, and how it was played. It comes from the progress reports, so a
 client that sends none leaves no trace; a new stream of the same item on the same device within half
 an hour goes on in the same row. The name of a device is the one it signed in with.
+
+An admin gets everyone's plays, a user only their own, whatever `user` says.
+
+- `GET /api/v1/play/history`: `{"plays": [...], "total", "seconds", "nextCursor"}`, newest first.
+  All optional: `user`, `q` (a part of the title's or episode's name), `title`, `library`, `device`
+  (its name), `from` and `to` (Unix seconds: still going on at or after `from`, begun before `to`),
+  `method` (`direct`, `remux`, `transcode`, or `original` for the first two), `finished` (`true`,
+  `false`), `cursor`, `limit` (50, at most 200). `total` and `seconds` count every play that fits.
+  A play: `id`, `userId`, `userName`, `titleId` (null when the title is gone or may not be seen),
+  `titleName`, `itemName` ("S01E02 Name", null for a film), `startedAt`, `endedAt`, `seconds`
+  (watched, without pauses), `position`, `duration`, `finished`, `device`, `remote`, `method`,
+  `reasons`, `videoCodec`, `height`, `hardware`.
+- `GET /api/v1/play/history/filters`: `{"users": [{"id", "name"}], "libraries": [{"id", "name"}], "devices": ["name"]}`,
+  what there is to choose from.
+- `GET /api/v1/play/history.csv`: the same filters, every play that fits, as a file. Times in UTC.
+
+The server's log has one line for each: `play started`, `play stopped` and `play failed`, always with
+`user`, `title` and `device`.
 
 ### Profiles: shape only, **not built**
 

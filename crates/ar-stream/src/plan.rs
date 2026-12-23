@@ -81,6 +81,17 @@ pub enum Method {
     Transcode,
 }
 
+impl Method {
+    /// For the log.
+    pub fn words(self) -> &'static str {
+        match self {
+            Method::Direct => "as it is",
+            Method::Remux => "repackaged",
+            Method::Transcode => "converted",
+        }
+    }
+}
+
 /// What happens to one stream.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -751,3 +751,75 @@ async fn the_server_proves_itself_to_a_device() {
     assert_ne!(other.get("", "/setup").await["serverId"], setup["serverId"]);
     assert_ne!(other.get("", &ask(id)).await["proof"], proof.as_str());
 }
+
+#[tokio::test]
+async fn the_watch_history_is_filtered_and_everyone_sees_only_their_own() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let sam = server.person("sam").await;
+    let id = |name: &str| -> i64 {
+        server.db.read().unwrap().query_row("SELECT id FROM user WHERE username = ?1", [name], |r| r.get(0)).unwrap()
+    };
+    let (admin_id, sam_id) = (id("admin"), id("sam"));
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'movie', 'Harbour', 'harbour', 1);
+             INSERT INTO play (user_id, title_id, title_name, item_name, started_at, ended_at, seconds, from_position,
+                               to_position, duration, finished, device, method) VALUES
+               ({admin_id}, 1, 'Harbour', NULL, 1000, 2000, 900, 0, 950, 1000, 1, 'TV', 'direct'),
+               ({sam_id}, NULL, 'Lost Show', 'S01E02 The =Sum', 3000, 4000, 600, 0, 500, 1000, 0, '=1+1, phone', 'transcode'),
+               ({sam_id}, 1, 'Harbour', NULL, 5000, 6000, 300, 0, 300, 1000, 0, 'TV', 'remux');"
+        ))
+        .unwrap();
+    let names = |page: &Value| -> Vec<String> {
+        page["plays"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| format!("{} {}", p["userName"].as_str().unwrap(), p["titleName"].as_str().unwrap()))
+            .collect()
+    };
+    let all = server.get(&admin, "/play/history").await;
+    assert_eq!(names(&all), ["sam Harbour", "sam Lost Show", "admin Harbour"]);
+    assert_eq!((all["total"].as_i64(), all["seconds"].as_i64()), (Some(3), Some(1800)));
+    for (query, count) in [
+        (format!("user={sam_id}"), 2),
+        ("q=sum".into(), 1),
+        ("q=%25".into(), 0),
+        ("device=TV".into(), 2),
+        ("method=original".into(), 2),
+        ("method=transcode".into(), 1),
+        ("finished=true".into(), 1),
+        ("from=2001&to=5000".into(), 1),
+        ("title=1&finished=false".into(), 1),
+    ] {
+        let page = server.get(&admin, &format!("/play/history?{query}")).await;
+        assert_eq!(page["plays"].as_array().unwrap().len(), count, "{query}");
+        assert_eq!(page["total"], count, "{query}");
+    }
+    // In pages.
+    let first = server.get(&admin, "/play/history?limit=2").await;
+    let rest = server.get(&admin, &format!("/play/history?limit=2&cursor={}", first["nextCursor"])).await;
+    assert_eq!((names(&first).len(), names(&rest)), (2, vec!["admin Harbour".to_string()]));
+    assert!(rest["nextCursor"].is_null());
+
+    // Sam gets their own, also when asking for the admin's.
+    assert_eq!(server.get(&sam, "/play/history").await["total"], 2);
+    assert_eq!(server.get(&sam, &format!("/play/history?user={admin_id}")).await["total"], 0);
+    let filters = server.get(&sam, "/play/history/filters").await;
+    assert_eq!(filters["users"].as_array().unwrap().len(), 1);
+    assert_eq!(filters["devices"], json!(["=1+1, phone", "TV"]));
+
+    let file = |cookie: String| {
+        let request = server.http.get(format!("{}/api/v1/play/history.csv", server.base)).header("cookie", cookie);
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+    assert_eq!(file(admin.clone()).await.lines().count(), 4);
+    let mine = file(sam).await;
+    assert!(mine.contains("1970-01-01 00:50:00,1970-01-01 01:06:40,sam,Lost Show,S01E02 The =Sum,10.0,no,\"'=1+1, phone\",no,converted"), "{mine}");
+    assert!(!mine.contains("admin"));
+    let nobody = server.http.get(format!("{}/api/v1/play/history", server.base)).send().await.unwrap();
+    assert_eq!(nobody.status(), 401);
+}

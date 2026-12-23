@@ -716,6 +716,8 @@ pub struct Session {
     pub cost: f64,
     pub viewer: crate::plays::Viewer,
     pub record: Mutex<crate::plays::Record>,
+    /// A stream that fails is asked for again and again: the log says it once.
+    pub failure_logged: std::sync::atomic::AtomicBool,
 }
 
 impl Session {

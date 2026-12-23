@@ -560,10 +560,10 @@ impl Streaming {
 
     /// Where to go on when `previous` failed: None when it is not known (the server started anew, or
     /// it was another person's). The session itself is ended, so its room is free.
-    fn after_failure(&self, user_id: i64, item_id: i64, previous: &Previous) -> Result<Option<Next>> {
+    fn after_failure(&self, user_id: i64, item_id: i64, device: &str, previous: &Previous) -> Result<Option<Next>> {
         let tried = self.inner.tried.lock().unwrap_or_else(|p| p.into_inner()).get(&previous.session_id).cloned();
         let Some(tried) = tried.filter(|t| t.user_id == user_id && t.item_id == item_id) else { return Ok(None) };
-        self.end(&previous.session_id);
+        self.end_because(&previous.session_id, plays::Stop::Failed);
         let files: Vec<i64> = {
             let conn = self.inner.db.read()?;
             let mut list = conn
@@ -573,9 +573,15 @@ impl Streaming {
             rows.collect::<std::result::Result<_, _>>().map_err(ar_db::DbError::from)?
         };
         let next = next_way(&tried, &previous.failed, &files);
-        let detail: String =
-            previous.detail.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()).take(300).collect();
-        tracing::warn!(session = %previous.session_id, file = tried.file, way = ?tried.way, failed = %previous.failed.chars().take(20).collect::<String>(), %detail, next = ?next.as_ref().map(|n| (n.file, n.at_least)), "streaming: playing failed on the device");
+        let error = format!(
+            "{} on the device: {} (file {}, tried {:?}, next {:?})",
+            previous.failed.chars().take(20).collect::<String>(),
+            previous.detail.as_deref().unwrap_or("no details").chars().take(300).collect::<String>(),
+            tried.file,
+            tried.way,
+            next.as_ref().map(|n| (n.file, n.at_least)),
+        );
+        self.log_failure(user_id, item_id, device, Some(&previous.session_id), &error);
         next.map(Some).ok_or(Error::NoWayLeft)
     }
 
@@ -618,7 +624,7 @@ impl Streaming {
             return Err(Error::Disabled);
         }
         let after = match &request.previous {
-            Some(previous) => self.after_failure(user_id, request.item_id, previous)?,
+            Some(previous) => self.after_failure(user_id, request.item_id, &request.viewer.device, previous)?,
             None => None,
         };
         let asked = after.as_ref().map(|n| n.file).or(request.media_file_id);
@@ -953,10 +959,9 @@ impl Streaming {
             cost: self.cost(&facts, &decision, metadata),
             viewer: request.viewer.clone(),
             record: Mutex::default(),
+            failure_logged: Default::default(),
         });
-        if let Some(hw) = &hardware_used {
-            tracing::info!(session = %id, method = ?decision.method, hardware = %hw, reasons = ?decision.reasons, "streaming: session started");
-        }
+        self.log_start(&session);
         {
             // Listed and given back in one step (same lock order as admission), so the work is
             // never counted twice.
@@ -1209,12 +1214,17 @@ impl Streaming {
     }
 
     pub fn end(&self, id: &str) -> bool {
+        self.end_because(id, plays::Stop::Ended)
+    }
+
+    fn end_because(&self, id: &str, why: plays::Stop) -> bool {
         let session = {
             let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let Some(token) = sessions.values().find(|s| s.id == id).map(|s| s.token.clone()) else { return false };
             sessions.remove(&token)
         };
         if let Some(session) = session {
+            self.log_stop(&session, why);
             for r in session.renditions() {
                 self.release(r, Some(&session.id));
             }
@@ -1227,7 +1237,7 @@ impl Streaming {
         let ids: Vec<String> =
             self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().map(|s| s.id.clone()).collect();
         for id in ids {
-            self.end(&id);
+            self.end_because(&id, plays::Stop::Shutdown);
         }
     }
 
@@ -1247,7 +1257,7 @@ impl Streaming {
             .map(|s| s.id.clone())
             .collect();
         for id in idle {
-            self.end(&id);
+            self.end_because(&id, plays::Stop::Silent);
         }
         self.rest_paused();
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;

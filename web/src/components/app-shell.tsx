@@ -5,6 +5,7 @@ import {
   CompassIcon,
   DownloadIcon,
   EllipsisVerticalIcon,
+  HistoryIcon,
   HomeIcon,
   CalendarDaysIcon,
   LibraryIcon,
@@ -46,6 +47,7 @@ import {
   SidebarRail,
   SidebarTrigger,
 } from '@/components/ui/sidebar'
+import { useStreaming } from '@/hooks/use-streaming'
 import { api, type User } from '@/lib/api'
 
 interface NavItem {
@@ -60,6 +62,9 @@ const MAIN: NavItem[] = [
   { to: '/library', label: 'Library', icon: LibraryIcon },
   { to: '/calendar', label: 'Calendar', icon: CalendarDaysIcon },
 ]
+
+// Only with watching switched on: before that there is nothing in it.
+const WATCHED: NavItem = { to: '/history', label: 'Watch history', icon: HistoryIcon }
 
 // What only the admin sees: what AlphaReign is doing, in its own group; Settings sits at the foot of the side bar.
 const MANAGE: NavItem[] = [{ to: '/activity', label: 'Activity', icon: ActivityIcon }]
@@ -152,6 +157,7 @@ const TITLES: Record<string, string> = {
   '/titles': 'Library',
   '/calendar': 'Calendar',
   '/activity': 'Activity',
+  '/history': 'Watch history',
   '/account': 'My settings',
   '/settings': 'Settings',
 }
@@ -159,6 +165,7 @@ const TITLES: Record<string, string> = {
 export function AppShell({ user, instanceName }: { user: User; instanceName: string }) {
   const { pathname } = useLocation()
   const admin = user.role === 'admin'
+  const streaming = useStreaming()
   const activeDownloads = useActiveDownloadCount(admin)
   const section = TITLES[pathname] ?? TITLES[`/${pathname.split('/')[1]}`] ?? ''
   return (
@@ -194,7 +201,7 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
               </SidebarMenu>
             </SidebarGroupContent>
           </SidebarGroup>
-          <NavGroup items={MAIN} className="-mt-2" />
+          <NavGroup items={streaming ? [...MAIN, WATCHED] : MAIN} className="-mt-2" />
           {admin && <NavGroup label="Manage" items={MANAGE} badges={{ '/activity': activeDownloads }} />}
           {admin && <NavGroup items={FOOT} className="mt-auto" />}
         </SidebarContent>

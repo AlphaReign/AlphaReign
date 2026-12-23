@@ -20,7 +20,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   'usenet-servers': [['usenet-servers'], ['home']],
   settings: [['settings'], ['me'], ['setup'], ['home'], ['watch-home']],
   users: [['users'], ['me']],
-  playback: [['play-sessions'], ['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched']],
+  playback: [['play-sessions'], ['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched'], ['watch-history']],
   notices: [['notices']],
   problems: [['problems']],
   resync: [

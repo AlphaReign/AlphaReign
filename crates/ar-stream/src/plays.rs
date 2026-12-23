@@ -1,5 +1,6 @@
 //! The record of what was watched: who, what, when, for how long, on which device, and how it was
-//! played. One row for one sitting (table `play`). Nothing shows it yet.
+//! played. One row for one sitting (table `play`). And the same in the log, one line each for the start,
+//! the stop and a failure, always with the same names, so that a search finds them.
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,13 @@ pub struct Viewer {
     pub device: String,
     /// From outside the home.
     pub remote: bool,
+}
+
+/// "1:02:05" or "4:10".
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    let (h, m, s) = (s / 3600, s % 3600 / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
 /// How far the record of one session is.
@@ -39,7 +47,91 @@ const SAME_SITTING: i64 = 30 * 60;
 /// not play.
 const LONGEST_STEP: Duration = Duration::from_secs(60);
 
+/// Why a stream stopped, for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The player said so.
+    Ended,
+    /// Nothing was heard from the player for a while.
+    Silent,
+    /// It did not play, and the server tries another way.
+    Failed,
+    Shutdown,
+}
+
+impl Stop {
+    fn word(self) -> &'static str {
+        match self {
+            Stop::Ended => "ended",
+            Stop::Silent => "nothing heard from the player",
+            Stop::Failed => "failed",
+            Stop::Shutdown => "server stops",
+        }
+    }
+}
+
 impl Streaming {
+    /// The names of a person and of what they watch, for the log.
+    pub fn names(&self, user_id: i64, item_id: i64) -> (String, String) {
+        let Ok(conn) = self.db().read() else { return (format!("user {user_id}"), format!("item {item_id}")) };
+        let user = conn
+            .query_row("SELECT coalesce(display_name, username) FROM user WHERE id = ?1", [user_id], |r| r.get(0))
+            .unwrap_or_else(|_| format!("user {user_id}"));
+        let title = conn
+            .query_row(
+                "SELECT t.name || CASE WHEN i.kind = 'episode'
+                          THEN printf(' S%02dE%02d', i.season_number, i.episode_number) ELSE '' END
+                   FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| format!("item {item_id}"));
+        (user, title)
+    }
+
+    pub(crate) fn log_start(&self, s: &Session) {
+        let (user, title) = self.names(s.user_id, s.item_id);
+        let video = s.decision.video.as_ref();
+        tracing::info!(
+            user,
+            title,
+            device = s.viewer.device,
+            away = s.viewer.remote,
+            played = s.decision.method.words(),
+            reasons = s.decision.reasons.join(","),
+            video = video.map_or("", |v| v.codec.as_str()),
+            height = video.and_then(|v| v.height),
+            hardware = s.hardware(),
+            from = clock(s.start),
+            session = s.id,
+            "play started"
+        );
+    }
+
+    pub(crate) fn log_stop(&self, s: &Session, why: Stop) {
+        let (user, title) = self.names(s.user_id, s.item_id);
+        let at = *s.position.lock().unwrap_or_else(|p| p.into_inner());
+        tracing::info!(
+            user,
+            title,
+            device = s.viewer.device,
+            at = clock(at),
+            of = clock(s.duration),
+            open_for = clock(s.created.elapsed().as_secs_f64()),
+            why = why.word(),
+            session = s.id,
+            "play stopped"
+        );
+    }
+
+    /// One line when something did not play. `error` can come from a device: it is made short and
+    /// loses its control characters.
+    pub fn log_failure(&self, user_id: i64, item_id: i64, device: &str, session: Option<&str>, error: &str) {
+        let (user, title) = self.names(user_id, item_id);
+        let error: String = error.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
+        tracing::warn!(user, title, device, error, session, "play failed");
+    }
+
     /// Note a report in the record. The seconds since the last one count when it was playing.
     pub(crate) fn record_play(&self, session: &Session, position: f64, paused: bool, finished: bool) -> Result<()> {
         let mut record = session.record.lock().unwrap_or_else(|p| p.into_inner());
