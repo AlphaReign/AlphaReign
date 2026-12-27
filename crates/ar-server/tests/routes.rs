@@ -848,7 +848,7 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
         }
     };
     let me = server.get(&sam, "/auth/me").await;
-    assert_eq!(me["capabilities"], json!(["request_items", "avatars", "profiles"]));
+    assert_eq!(me["capabilities"], json!(["request_items", "avatars", "profiles", "offline_downloads"]));
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
 
     let (status, answer) = post(sam.clone(), "/requests", json!({"titleId": 1, "itemIds": [12]})).await;
@@ -1115,4 +1115,194 @@ async fn a_device_keeps_its_profile_and_the_right_pin_leaves_it() {
     assert_eq!(ask("PUT", &format!("/profiles/{id}"), wider).await.0, 200);
     ask("POST", &format!("/profiles/{id}/enter"), json!({})).await;
     assert_eq!(ask("GET", "/titles", json!({})).await.1["titles"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn offline_downloads_fetch_missing_episodes_serve_ranges_and_sync_offline_watching() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let _ = server.person("sam").await;
+    let sign_in = json!({"username": "sam", "password": "another made-up password", "name": "Sam iPhone"});
+    let token = server.call("", "POST", "/auth/devices", sign_in).await.1["token"].as_str().unwrap().to_string();
+
+    let ask = |method: &str, path: &str, body: Value| {
+        let url = format!("{}/api/v1{path}", server.base);
+        let request = server.http.request(method.parse().unwrap(), url).bearer_auth(&token).json(&body);
+        async move {
+            let answer = request.send().await.unwrap();
+            (answer.status().as_u16(), answer.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    let me = ask("GET", "/auth/me", json!({})).await.1;
+    assert!(me["capabilities"].as_array().unwrap().contains(&json!("offline_downloads")));
+    server.put(&admin, "/settings/jit.enabled", json!({"value": true})).await;
+    server.put(&admin, "/settings/streaming.enabled", json!({"value": true})).await;
+
+    // Create a series library with 4 aired episodes and no files on disk yet.
+    let lib = server.catalog.create_library("Series", "series", "jit", 2).unwrap();
+    let title_id: i64 = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, status, added_at)
+             VALUES ('series', ?1, 'Horizon', 'Horizon', 'Returning Series', 100)",
+            [lib.id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    let mut eps = Vec::new();
+    for ep in 1..=4i64 {
+        let id = {
+            let conn = server.db.write();
+            conn.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, name, air_date, state, state_changed_at)
+                 VALUES (?1, 'episode', 1, ?2, ?3, '2024-01-01', 'not_on_disk', 100)",
+                ar_db::rusqlite::params![title_id, ep, format!("Part {ep}")],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        eps.push(id);
+    }
+
+    // Device asks for a smart "Next 2 unwatched" rule; neither episode has a file yet, so the
+    // server immediately marks both wanted and reports waiting_for_server.
+    let profile = json!({
+        "containers": ["mp4", "mkv"],
+        "video": [{"codec": "h264", "bitDepth": [8]}],
+        "audio": [{"codec": "aac", "maxChannels": 2}],
+        "subtitles": {"text": ["webvtt"], "styled": ["ass"], "image": ["pgs"]},
+        "maxBitrate": 0
+    });
+    let (status, created) = ask(
+        "POST",
+        "/play/downloads",
+        json!({"titleId": title_id, "scope": "unwatched", "keepCount": 2, "quality": "original", "profile": profile}),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["rules"].as_array().unwrap().len(), 1);
+    let dls = created["downloads"].as_array().unwrap();
+    assert_eq!(dls.len(), 2);
+    assert_eq!(dls[0]["state"], "waiting_for_server");
+    assert_eq!(dls[0]["serverState"], "wanted");
+
+    // Simulate episode 1 arriving on disk with pre-stored MediaFacts so ffprobe isn't required.
+    let lib_root = server.catalog.library_path(&lib);
+    let ep1_rel = "Horizon/Season 01/S01E01.mp4";
+    let ep1_path = lib_root.join(ep1_rel);
+    std::fs::create_dir_all(ep1_path.parent().unwrap()).unwrap();
+    let payload_bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&ep1_path, &payload_bytes).unwrap();
+    let stamp = ar_stream::facts::file_stamp(&ep1_path).unwrap();
+    let media_file_id: i64 = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+             VALUES (?1, ?2, ?3, ?4, 200)",
+            ar_db::rusqlite::params![eps[0], lib.id, ep1_rel, stamp.0],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+        let facts = ar_stream::facts::MediaFacts {
+            container: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            duration: 1200.0,
+            start_time: 0.0,
+            bit_rate: Some(2_000_000),
+            streams: vec![
+                ar_stream::facts::Stream {
+                    index: 0,
+                    kind: "video".into(),
+                    codec: "h264".into(),
+                    width: Some(1920),
+                    height: Some(1080),
+                    bit_depth: Some(8),
+                    default: true,
+                    ..Default::default()
+                },
+                ar_stream::facts::Stream {
+                    index: 1,
+                    kind: "audio".into(),
+                    codec: "aac".into(),
+                    channels: Some(2),
+                    language: Some("eng".into()),
+                    default: true,
+                    ..Default::default()
+                },
+            ],
+            chapters: vec![],
+        };
+        conn.execute(
+            "INSERT INTO media_facts (media_file_id, size_bytes, modified_at, read_at, facts, keyframes_from)
+             VALUES (?1, ?2, ?3, 200, ?4, 'mp4-index')",
+            ar_db::rusqlite::params![fid, stamp.0, stamp.1, serde_json::to_string(&facts).unwrap()],
+        )
+        .unwrap();
+        conn.execute("UPDATE item SET state = 'on_disk' WHERE id = ?1", [eps[0]]).unwrap();
+        fid
+    };
+    let _ = media_file_id;
+
+    // Listing downloads reconciles episode 1 to `ready` and provides a byte-range file URL.
+    let (_, listed) = ask("GET", "/play/downloads", json!({})).await;
+    let ep1_dl = listed["downloads"].as_array().unwrap().iter().find(|d| d["itemId"] == eps[0]).unwrap();
+    assert_eq!(ep1_dl["state"], "ready", "{ep1_dl}");
+    let file_url = ep1_dl["urls"]["file"].as_str().unwrap();
+    let dl_id = ep1_dl["id"].as_i64().unwrap();
+
+    let range_res = server
+        .http
+        .get(format!("{}{file_url}", server.base))
+        .bearer_auth(&token)
+        .header("Range", "bytes=100-199")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_res.status().as_u16(), 206);
+    assert_eq!(range_res.bytes().await.unwrap().as_ref(), &payload_bytes[100..200]);
+
+    assert_eq!(ask("POST", &format!("/play/downloads/{dl_id}/complete"), json!({})).await.0, 200);
+
+    // Watch episode 1 to completion offline and stop partway through episode 2 offline, then sync!
+    let now_ts = ar_db::now();
+    let sync_payload = json!({
+        "plays": [{
+            "eventId": "offline-sitting-1",
+            "itemId": eps[0],
+            "startedAt": now_ts - 1200,
+            "endedAt": now_ts - 10,
+            "seconds": 1180,
+            "fromPosition": 0.0,
+            "toPosition": 1180.0,
+            "duration": 1200.0,
+            "finished": true,
+            "method": "direct"
+        }],
+        "positions": [{
+            "itemId": eps[1],
+            "position": 420.0,
+            "duration": 1200.0,
+            "updatedAt": now_ts - 5
+        }]
+    });
+    let (status, synced) = ask("POST", "/play/offline/sync", sync_payload.clone()).await;
+    assert_eq!(status, 200, "{synced}");
+    assert_eq!(synced["syncedPlays"], 1);
+    // Sending the exact same offline batch again on a flaky network is idempotent!
+    let (_, replay) = ask("POST", "/play/offline/sync", sync_payload).await;
+    assert_eq!(replay["syncedPlays"], 0);
+
+    // Watch history recorded the offline sitting once with `offline: true`, episode 1 is marked
+    // removeFromDevice by the smart rule, and episode 3 was rotated in and requested on the server!
+    let (_, history) = ask("GET", "/play/history", json!({})).await;
+    assert_eq!(history["total"], 1);
+    assert_eq!(history["plays"][0]["offline"], true);
+    assert_eq!(history["plays"][0]["seconds"], 1180);
+
+    let after_dls = synced["downloads"].as_array().unwrap();
+    let old_ep1 = after_dls.iter().find(|d| d["itemId"] == eps[0]).unwrap();
+    assert_eq!(old_ep1["removeFromDevice"], true);
+    assert!(after_dls.iter().any(|d| d["itemId"] == eps[2]), "episode 3 rotated into next-2-unwatched");
+    assert_eq!(ask("GET", &format!("/play/positions/{}", eps[1]), json!({})).await.1["position"]["position"], 420.0);
 }

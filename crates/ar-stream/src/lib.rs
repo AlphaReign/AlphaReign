@@ -13,6 +13,7 @@ pub mod facts;
 pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
+pub mod offline;
 pub mod plan;
 pub mod plays;
 pub mod session;
@@ -106,6 +107,10 @@ struct Inner {
     load: Arc<session::Load>,
     /// One subtitle extraction at a time; each reads the whole file.
     extracting: tokio::sync::Mutex<()>,
+    /// One offline full-file preparation at a time so live streams never starve.
+    preparing_offline: tokio::sync::Mutex<()>,
+    /// Items actively being read for offline preparation or transfer, by item id -> ref count.
+    active_offline: Mutex<HashMap<i64, usize>>,
     /// One ffmpeg test at a time: a start that needs it waits for the one already running.
     testing: tokio::sync::Mutex<()>,
     /// How the last sessions were played (see `Tried`), by session id.
@@ -346,6 +351,8 @@ impl Streaming {
                 caps: RwLock::new(None),
                 load: session::Load::new(2),
                 extracting: tokio::sync::Mutex::new(()),
+                preparing_offline: tokio::sync::Mutex::new(()),
+                active_offline: Mutex::default(),
                 testing: tokio::sync::Mutex::new(()),
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),
@@ -1155,8 +1162,18 @@ impl Streaming {
     pub async fn font(&self, session: &Session, file: &str) -> Result<PathBuf> {
         let &(stream_index, ref safe_name) =
             session.fonts.iter().find(|(_, name)| name == file).ok_or(Error::NotFound)?;
-        let stamp = facts::file_stamp(&session.path).map_err(|e| Error::Unreadable(e.to_string()))?;
-        let dir = self.cache_dir().join("fonts").join(format!("{}-{}-{}", session.media_file_id, stamp.0, stamp.1));
+        self.extract_font_from_path(&session.path, session.media_file_id, stream_index, safe_name).await
+    }
+
+    pub(crate) async fn extract_font_from_path(
+        &self,
+        path: &Path,
+        media_file_id: i64,
+        stream_index: u32,
+        safe_name: &str,
+    ) -> Result<PathBuf> {
+        let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
+        let dir = self.cache_dir().join("fonts").join(format!("{}-{}-{}", media_file_id, stamp.0, stamp.1));
         let plain = dir.join(safe_name);
         if plain.exists() {
             return Ok(plain);
@@ -1168,7 +1185,7 @@ impl Streaming {
         std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
         let tmp = dir.join(format!(".{safe_name}.part"));
         let fut = tokio::process::Command::new(self.ffmpeg())
-            .args(command::font_args(&session.path, stream_index, &tmp))
+            .args(command::font_args(path, stream_index, &tmp))
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
@@ -1208,9 +1225,10 @@ impl Streaming {
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().find(|s| s.id == id).cloned()
     }
 
-    /// True while anyone has an open play session for `item_id`.
+    /// True while anyone has an open play session or active offline preparation/transfer for `item_id`.
     pub fn has_active_session_for_item(&self, item_id: i64) -> bool {
         self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().any(|s| s.item_id == item_id)
+            || self.inner.active_offline.lock().unwrap_or_else(|p| p.into_inner()).get(&item_id).is_some_and(|c| *c > 0)
     }
 
     pub fn end(&self, id: &str) -> bool {
@@ -1262,6 +1280,7 @@ impl Streaming {
         self.rest_paused();
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
         self.keep_cache_under(cap);
+        self.prune_offline_cache();
     }
 
     /// Stop making what only people who paused a while ago would watch.

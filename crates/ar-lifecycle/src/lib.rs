@@ -215,6 +215,59 @@ impl Lifecycle {
         self.is_active.as_ref().is_some_and(|check| check(item_id))
     }
 
+    /// True while a device has queued or prepared an offline download for `item_id` and has not
+    /// finished transferring the file yet. Bounded to 14 days so an abandoned device cannot hold
+    /// just-in-time space forever.
+    pub fn has_pending_offline_download(&self, item_id: i64) -> LifecycleResult<bool> {
+        let cutoff = now() - 14 * 86_400;
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM offline_download
+                WHERE item_id = ?1
+                  AND state IN ('waiting_for_server', 'preparing', 'ready')
+                  AND updated_at > ?2
+             )",
+            params![item_id, cutoff],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Ensure missing items needed for a local device download are requested on the server so
+    /// AlphaReign fetches them from its indexers (bypassing just-in-time keep-ahead limits).
+    /// Items that already have a live file on disk need no acquisition request.
+    pub fn ensure_items_for_offline(
+        &self,
+        user_id: i64,
+        is_admin: bool,
+        title_id: i64,
+        item_ids: &[i64],
+    ) -> LifecycleResult<Option<Request>> {
+        if item_ids.is_empty() {
+            return Ok(None);
+        }
+        let title = self.catalog.title(title_id)?;
+        let missing: Vec<i64> = title
+            .items
+            .iter()
+            .filter(|i| item_ids.contains(&i.id) && !matches!(i.state.as_str(), "on_disk" | "watched"))
+            .map(|i| i.id)
+            .collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        if title.kind == "series" {
+            return self.request_episodes(user_id, is_admin, title_id, &missing).map(Some);
+        }
+        let req = self.request_title(user_id, is_admin, title_id)?;
+        if req.state == "active" {
+            // If an existing movie request was watched or unavailable before, refresh its window
+            // and re-trigger search so the user's device download gets its file.
+            self.db.write().execute("UPDATE request SET watched_from = ?1 WHERE id = ?2", params![now(), req.id])?;
+            self.top_up(req.id)?;
+        }
+        Ok(Some(self.request(req.id)?))
+    }
+
     // ----- item state -------------------------------------------------------
 
     fn item(&self, item_id: i64) -> LifecycleResult<ItemRow> {
@@ -1851,7 +1904,10 @@ impl Lifecycle {
                 report.kept_after_switch_off += 1;
                 continue;
             }
-            if watched_at + delay > now() || self.is_item_active(item_id) {
+            if watched_at + delay > now()
+                || self.is_item_active(item_id)
+                || self.has_pending_offline_download(item_id)?
+            {
                 continue;
             }
             // In a library that works a season at a time the file stays until the whole season is watched.
@@ -2102,7 +2158,7 @@ impl Lifecycle {
             if freed >= needed {
                 break;
             }
-            if self.is_item_active(item_id) {
+            if self.is_item_active(item_id) || self.has_pending_offline_download(item_id)? {
                 continue;
             }
             let item = self.item(item_id)?;

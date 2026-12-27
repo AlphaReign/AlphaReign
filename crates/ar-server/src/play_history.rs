@@ -59,6 +59,8 @@ pub struct Play {
     finished: bool,
     device: String,
     remote: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    offline: bool,
     method: String,
     reasons: Value,
     video_codec: Option<String>,
@@ -147,6 +149,7 @@ fn plays(
             finished: r.get("finished")?,
             device: r.get("device")?,
             remote: r.get("remote")?,
+            offline: r.get("offline")?,
             method: r.get("method")?,
             reasons: serde_json::from_str(&r.get::<_, String>("reasons")?).unwrap_or_else(|_| json!([])),
             video_codec: r.get("video_codec")?,

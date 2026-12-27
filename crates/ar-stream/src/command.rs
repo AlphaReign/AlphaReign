@@ -255,6 +255,7 @@ fn software_tone_map(how: ToneMap) -> &'static str {
 pub fn args(job: &Job) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
     let stream = matches!(job.output, Output::Stream { .. });
+    let mp4_out = matches!(job.output, Output::Stream { .. } | Output::File { container: Container::Mp4, .. });
     let video = job.maps.iter().find_map(|m| match m {
         Map::Video { index, op, source } => Some((*index, op, source)),
         _ => None,
@@ -320,7 +321,7 @@ pub fn args(job: &Job) -> Vec<String> {
                 if source.codec == "hevc" {
                     // With Dolby Vision, ffmpeg writes its record only when told that unofficial
                     // things are fine. Profile 5 has no other name than dvh1.
-                    let dolby = source.dovi_profile.filter(|_| source.hdr.as_deref() == Some("dovi") && stream);
+                    let dolby = source.dovi_profile.filter(|_| source.hdr.as_deref() == Some("dovi") && mp4_out);
                     a.extend(["-tag:v".into(), if dolby == Some(5) { "dvh1".into() } else { "hvc1".into() }]);
                     if dolby.is_some() {
                         a.extend(["-strict".into(), "unofficial".into()]);

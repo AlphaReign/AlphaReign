@@ -1,0 +1,1388 @@
+//! Offline device downloads and reconnect sync:
+//! - `/api/v1/play/downloads...` to queue movies, episodes, seasons, whole series, or "Next N
+//!   unwatched" smart rules, track server acquisition and MP4 preparation, and confirm or remove
+//!   device downloads.
+//! - `/api/v1/play/offline/sync` to report offline viewing sittings, resume positions, and
+//!   watched marks idempotently when a device reconnects.
+//! - `/stream/offline/{token}/...` outside the compression layer for resumable byte-range file,
+//!   subtitle, and font transfers.
+
+use std::collections::HashSet;
+
+use ar_db::now;
+use ar_db::rusqlite::{OptionalExtension, params};
+use ar_stream::command::SubtitleFormat;
+use ar_stream::offline::{JOB_PREPARE_OFFLINE, OfflinePlayRecord};
+use ar_stream::plan::Profile;
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::AppState;
+use crate::auth::User;
+use crate::error::{ApiError, ApiResult};
+use crate::login_guard::PeerIp;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/play/downloads", get(list_downloads).post(create_download))
+        .route("/play/downloads/{id}", delete(remove_download))
+        .route("/play/downloads/{id}/complete", post(complete_download))
+        .route("/play/downloads/rules/{id}", delete(remove_rule))
+        .route("/play/offline/sync", post(sync_offline))
+}
+
+/// Binary file, subtitle and font download routes, merged outside compression and slow-request logging.
+pub fn media() -> Router<AppState> {
+    Router::new()
+        .route("/stream/offline/{token}/file", get(download_file))
+        .route("/stream/offline/{token}/s/{file}", get(download_subtitle))
+        .route("/stream/offline/{token}/fonts/{file}", get(download_font))
+}
+
+fn device_identity(state: &AppState, user: &User, headers: &HeaderMap) -> ApiResult<(Option<i64>, String, String)> {
+    let dev = crate::devices::device_of(&state.db, headers)?;
+    let (device_id, device_name) = match dev {
+        Some((id, name)) => (Some(id), name),
+        None => (None, crate::devices::browser_name(headers)),
+    };
+    let key = match device_id {
+        Some(id) => format!("d:{id}"),
+        None => format!("u:{}", user.id),
+    };
+    Ok((device_id, key, device_name))
+}
+
+fn normalize_quality(raw: Option<&str>) -> ApiResult<&'static str> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("original" | "auto") => Ok("original"),
+        Some("1080p") => Ok("1080p"),
+        Some("720p") => Ok("720p"),
+        Some("480p") => Ok("480p"),
+        Some(_) => Err(ApiError::bad_request("Download quality must be original, 1080p, 720p or 480p.")),
+    }
+}
+
+fn ensure_streaming_on(state: &AppState) -> ApiResult<()> {
+    if !state.settings.get_bool("streaming.enabled") {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "streaming_off", "Watching in AlphaReign is switched off."));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CreateDownloadBody {
+    item_id: Option<i64>,
+    item_ids: Vec<i64>,
+    title_id: Option<i64>,
+    /// `movie`, `episode`, `season`, `all`, or `unwatched`.
+    scope: Option<String>,
+    season_number: Option<i64>,
+    keep_count: Option<i64>,
+    quality: Option<String>,
+    profile: Profile,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuleOut {
+    id: i64,
+    title_id: i64,
+    title_name: String,
+    poster_path: Option<String>,
+    scope: String,
+    season_number: Option<i64>,
+    keep_count: Option<i64>,
+    quality: String,
+    created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UrlsOut {
+    file: Option<String>,
+    subtitles: Vec<SubtitleUrlOut>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fonts: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleUrlOut {
+    index: u32,
+    format: &'static str,
+    url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadOut {
+    id: i64,
+    rule_id: Option<i64>,
+    title_id: i64,
+    title_name: String,
+    title_kind: String,
+    year: Option<i64>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    runtime_minutes: Option<i64>,
+    item_id: i64,
+    item_name: Option<String>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    air_date: Option<String>,
+    quality: String,
+    state: String,
+    /// While `state == "waiting_for_server"`, the item's acquisition status (`pending`, `wanted`, `downloading`, `unavailable`).
+    server_state: Option<String>,
+    /// 0 to 1 while the server is actively downloading the release from Usenet or torrents.
+    server_progress: Option<f64>,
+    method: String,
+    container: String,
+    size_bytes: Option<i64>,
+    duration: Option<f64>,
+    video: Option<ar_stream::plan::StreamPlan>,
+    audio: Option<ar_stream::plan::StreamPlan>,
+    tracks: Option<ar_stream::Tracks>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chapters: Vec<ar_stream::facts::Chapter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<ar_stream::labels::Mark>,
+    urls: UrlsOut,
+    /// True when a smart `unwatched` rule has moved past a watched episode that the device still holds.
+    remove_from_device: bool,
+    error: Option<String>,
+    position: Option<f64>,
+    watched: bool,
+    created_at: i64,
+    updated_at: i64,
+}
+
+/// Items a series rule currently wants on the device.
+fn items_for_rule(
+    state: &AppState,
+    user_id: i64,
+    title: &ar_catalog::TitleDetail,
+    scope: &str,
+    season_number: Option<i64>,
+    keep_count: Option<i64>,
+) -> ApiResult<Vec<i64>> {
+    let today = ar_catalog::today();
+    let split = title.items.iter().any(|i| i.alt_season.is_some());
+    let season_of = |i: &ar_catalog::Item| (if split { i.alt_season } else { None }).or(i.season_number).unwrap_or(0);
+    let episode_of =
+        |i: &ar_catalog::Item| (if split { i.alt_episode } else { None }).or(i.episode_number).unwrap_or(0);
+
+    let mut aired: Vec<&ar_catalog::Item> =
+        title.items.iter().filter(|i| i.kind == "episode" && i.has_aired(&today)).collect();
+    aired.sort_by_key(|i| {
+        let s = season_of(i);
+        (s == 0, s, episode_of(i), i.id)
+    });
+
+    match scope {
+        "season" => {
+            let wanted = season_number.unwrap_or(1);
+            Ok(aired.into_iter().filter(|i| season_of(i) == wanted).map(|i| i.id).collect())
+        }
+        "all" => Ok(aired.into_iter().filter(|i| season_of(i) > 0).map(|i| i.id).collect()),
+        "unwatched" => {
+            let watched: HashSet<i64> = state.lifecycle.watched_items(user_id, title.id)?.into_iter().collect();
+            let keep = keep_count.unwrap_or(3).clamp(1, 50) as usize;
+            Ok(aired
+                .into_iter()
+                .filter(|i| season_of(i) > 0 && !watched.contains(&i.id))
+                .take(keep)
+                .map(|i| i.id)
+                .collect())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+struct UpsertDownload<'a> {
+    user_id: i64,
+    device_id: Option<i64>,
+    device_key: &'a str,
+    rule_id: Option<i64>,
+    title_id: i64,
+    item_id: i64,
+    quality: &'a str,
+    profile_json: &'a str,
+    profile: &'a Profile,
+}
+
+/// Insert or refresh one `offline_download` row and advance it if the file is already on disk.
+async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResult<i64> {
+    let ts = now();
+    let existing: Option<(i64, String, String)> = state
+        .db
+        .read()?
+        .query_row(
+            "SELECT id, state, quality FROM offline_download
+              WHERE user_id = ?1 AND device_key = ?2 AND item_id = ?3",
+            params![d.user_id, d.device_key, d.item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let row_id = match existing {
+        Some((id, prev_state, prev_quality)) => {
+            let reset = prev_quality != d.quality || prev_state == "failed";
+            if reset {
+                state.db.write().execute(
+                    "UPDATE offline_download
+                        SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3,
+                            state = 'waiting_for_server', prepared_key = NULL, size_bytes = NULL,
+                            error = NULL, updated_at = ?4
+                      WHERE id = ?5",
+                    params![d.rule_id, d.quality, d.profile_json, ts, id],
+                )?;
+            } else if d.rule_id.is_some() {
+                state.db.write().execute(
+                    "UPDATE offline_download SET rule_id = coalesce(rule_id, ?1), updated_at = ?2 WHERE id = ?3",
+                    params![d.rule_id, ts, id],
+                )?;
+            }
+            id
+        }
+        None => {
+            let token = hex::encode(rand::random::<[u8; 16]>());
+            let conn = state.db.write();
+            conn.execute(
+                "INSERT INTO offline_download (
+                    token, user_id, device_id, device_key, rule_id, title_id, item_id,
+                    quality, profile_json, state, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10)",
+                params![
+                    token,
+                    d.user_id,
+                    d.device_id,
+                    d.device_key,
+                    d.rule_id,
+                    d.title_id,
+                    d.item_id,
+                    d.quality,
+                    d.profile_json,
+                    ts
+                ],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    advance_download_row(state, row_id, d.item_id, d.quality, d.profile).await?;
+    Ok(row_id)
+}
+
+/// Check whether an `offline_download` row can move from `waiting_for_server` to `ready` or
+/// `preparing` now that a file is on disk (or re-prepare if a cached `.mp4` was evicted).
+pub async fn advance_download_row(
+    state: &AppState,
+    download_id: i64,
+    item_id: i64,
+    quality: &str,
+    profile: &Profile,
+) -> ApiResult<()> {
+    let current: Option<(String, Option<String>)> = state
+        .db
+        .read()?
+        .query_row("SELECT state, prepared_key FROM offline_download WHERE id = ?1", [download_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((cur_state, cur_key)) = current else { return Ok(()) };
+    if cur_state == "downloaded" {
+        return Ok(());
+    }
+    // If a prepared file was evicted before the client transferred it, re-prepare it.
+    let evicted =
+        cur_state == "ready" && cur_key.as_deref().is_some_and(|key| !state.streaming.offline_file_path(key).is_file());
+    if cur_state == "ready" && !evicted {
+        // Also verify the underlying source file still exists for direct downloads.
+        if cur_key.is_none() {
+            let has_live_file: bool = state.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL)",
+                [item_id],
+                |r| r.get(0),
+            )?;
+            if has_live_file {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    if cur_state == "preparing" {
+        // Ensure a job is queued or running for this download.
+        let has_job: bool = state.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job WHERE kind = ?1 AND state IN ('queued', 'running')
+                           AND json_extract(payload, '$.offlineDownloadId') = ?2)",
+            params![JOB_PREPARE_OFFLINE, download_id],
+            |r| r.get(0),
+        )?;
+        if has_job {
+            return Ok(());
+        }
+    }
+
+    let has_file: bool = state.db.read()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL)",
+        [item_id],
+        |r| r.get(0),
+    )?;
+    if !has_file {
+        if cur_state != "waiting_for_server" {
+            state.db.write().execute(
+                "UPDATE offline_download SET state = 'waiting_for_server', media_file_id = NULL,
+                        prepared_key = NULL, size_bytes = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now(), download_id],
+            )?;
+        }
+        return Ok(());
+    }
+
+    match state.streaming.inspect_offline(item_id, None, quality, profile).await {
+        Ok(info) => {
+            if info.prepared_key.is_none() || info.size_bytes.is_some() {
+                state.db.write().execute(
+                    "UPDATE offline_download
+                        SET state = 'ready', media_file_id = ?1, prepared_key = ?2, method = ?3,
+                            container = ?4, size_bytes = ?5, error = NULL, updated_at = ?6
+                      WHERE id = ?7",
+                    params![
+                        info.media_file_id,
+                        info.prepared_key,
+                        info.method,
+                        info.container,
+                        info.size_bytes,
+                        now(),
+                        download_id
+                    ],
+                )?;
+            } else {
+                state.db.write().execute(
+                    "UPDATE offline_download
+                        SET state = 'preparing', media_file_id = ?1, prepared_key = ?2, method = ?3,
+                            container = ?4, size_bytes = NULL, error = NULL, updated_at = ?5
+                      WHERE id = ?6",
+                    params![info.media_file_id, info.prepared_key, info.method, info.container, now(), download_id],
+                )?;
+                let _ = state.jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
+            }
+        }
+        Err(e) => {
+            state.db.write().execute(
+                "UPDATE offline_download SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                params![e.to_string(), now(), download_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile any `waiting_for_server` offline downloads for items that just received files on disk.
+pub async fn notify_items_imported(
+    db: &ar_db::Db,
+    jobs: &ar_jobs::Jobs,
+    streaming: &ar_stream::Streaming,
+    items: &[i64],
+) {
+    if items.is_empty() {
+        return;
+    }
+    for &item_id in items {
+        let rows: Vec<(i64, String, String)> = match db.read() {
+            Ok(conn) => match conn.prepare(
+                "SELECT id, quality, profile_json FROM offline_download
+                  WHERE item_id = ?1 AND state = 'waiting_for_server'",
+            ) {
+                Ok(mut stmt) => stmt
+                    .query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect(),
+                Err(_) => continue,
+            },
+            Err(_) => return,
+        };
+        for (download_id, quality, profile_json) in rows {
+            let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
+            match streaming.inspect_offline(item_id, None, &quality, &profile).await {
+                Ok(info) if info.prepared_key.is_none() || info.size_bytes.is_some() => {
+                    let _ = db.write().execute(
+                        "UPDATE offline_download
+                            SET state = 'ready', media_file_id = ?1, prepared_key = ?2, method = ?3,
+                                container = ?4, size_bytes = ?5, error = NULL, updated_at = ?6
+                          WHERE id = ?7",
+                        params![
+                            info.media_file_id,
+                            info.prepared_key,
+                            info.method,
+                            info.container,
+                            info.size_bytes,
+                            now(),
+                            download_id
+                        ],
+                    );
+                }
+                Ok(info) => {
+                    let _ = db.write().execute(
+                        "UPDATE offline_download
+                            SET state = 'preparing', media_file_id = ?1, prepared_key = ?2, method = ?3,
+                                container = ?4, size_bytes = NULL, error = NULL, updated_at = ?5
+                          WHERE id = ?6",
+                        params![info.media_file_id, info.prepared_key, info.method, info.container, now(), download_id],
+                    );
+                    let _ = jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
+                }
+                Err(e) => {
+                    let _ = db.write().execute(
+                        "UPDATE offline_download SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![e.to_string(), now(), download_id],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Reconcile rules and downloads for `(user, device_key)` and build the full response payload.
+async fn reconcile_and_build(
+    state: &AppState,
+    user: &User,
+    device_id: Option<i64>,
+    device_key: &str,
+) -> ApiResult<Value> {
+    type RawRule = (i64, i64, String, Option<i64>, Option<i64>, String, String, i64);
+    let raw_rules: Vec<RawRule> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title_id, scope, season_number, keep_count, quality, profile_json, created_at
+               FROM offline_rule WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
+        )?;
+        stmt.query_map(params![user.id, device_key], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+
+    let mut rules_out = Vec::new();
+    let mut obsolete_items: HashSet<i64> = HashSet::new();
+
+    for (rule_id, title_id, scope, season_number, keep_count, quality, profile_json, created_at) in raw_rules {
+        if !crate::access::may_see_title(&state.db, user, title_id)? {
+            continue;
+        }
+        let Ok(title) = state.catalog.title(title_id) else { continue };
+        let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
+        let wanted = items_for_rule(state, user.id, &title, &scope, season_number, keep_count)?;
+        if user.child.is_none() && !wanted.is_empty() {
+            let _ = state.lifecycle.ensure_items_for_offline(user.id, user.is_admin(), title_id, &wanted);
+        }
+        for &item_id in &wanted {
+            if user.child.is_some() {
+                let on_disk = title
+                    .items
+                    .iter()
+                    .find(|i| i.id == item_id)
+                    .is_some_and(|i| matches!(i.state.as_str(), "on_disk" | "watched"));
+                if !on_disk {
+                    continue;
+                }
+            }
+            let _ = upsert_download_row(
+                state,
+                UpsertDownload {
+                    user_id: user.id,
+                    device_id,
+                    device_key,
+                    rule_id: Some(rule_id),
+                    title_id,
+                    item_id,
+                    quality: &quality,
+                    profile_json: &profile_json,
+                    profile: &profile,
+                },
+            )
+            .await;
+        }
+
+        if scope == "unwatched" {
+            let wanted_set: HashSet<i64> = wanted.iter().copied().collect();
+            let rule_items: Vec<(i64, i64, String)> = {
+                let conn = state.db.read()?;
+                let mut stmt = conn.prepare("SELECT id, item_id, state FROM offline_download WHERE rule_id = ?1")?;
+                stmt.query_map([rule_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+            };
+            for (dl_id, item_id, dl_state) in rule_items {
+                if !wanted_set.contains(&item_id) {
+                    if dl_state == "downloaded" {
+                        obsolete_items.insert(item_id);
+                    } else {
+                        let _ = state.db.write().execute("DELETE FROM offline_download WHERE id = ?1", [dl_id]);
+                    }
+                }
+            }
+        }
+
+        rules_out.push(RuleOut {
+            id: rule_id,
+            title_id,
+            title_name: title.name,
+            poster_path: title.poster_path,
+            scope,
+            season_number,
+            keep_count,
+            quality,
+            created_at,
+        });
+    }
+
+    type RawDl = (
+        i64,
+        String,
+        Option<i64>,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        i64,
+        i64,
+    );
+    let rows: Vec<RawDl> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
+                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at
+               FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
+        )?;
+        stmt.query_map(params![user.id, device_key], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get(14)?,
+                r.get(15)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+
+    for row in &rows {
+        let profile: Profile = serde_json::from_str(&row.6).unwrap_or_default();
+        let _ = advance_download_row(state, row.0, row.4, &row.5, &profile).await;
+    }
+
+    // Re-read after advancing any newly arrived items.
+    let rows: Vec<RawDl> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
+                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at
+               FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
+        )?;
+        stmt.query_map(params![user.id, device_key], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get(14)?,
+                r.get(15)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+
+    let mut downloads_out = Vec::with_capacity(rows.len());
+    for (
+        id,
+        token,
+        rule_id,
+        title_id,
+        item_id,
+        quality,
+        profile_json,
+        dl_state,
+        media_file_id,
+        _prepared_key,
+        method,
+        container,
+        size_bytes,
+        error,
+        created_at,
+        updated_at,
+    ) in rows
+    {
+        if !crate::access::may_see_title(&state.db, user, title_id)? {
+            continue;
+        }
+        let meta = {
+            let conn = state.db.read()?;
+            conn.query_row(
+                "SELECT t.name, t.kind, t.year, t.overview, t.poster_path, t.backdrop_path, t.runtime_minutes,
+                        i.name, coalesce(i.alt_season, i.season_number), coalesce(i.alt_episode, i.episode_number),
+                        i.air_date, i.state
+                   FROM item i JOIN title t ON t.id = i.title_id WHERE i.id = ?1",
+                [item_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, String>(11)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        let Some((
+            title_name,
+            title_kind,
+            year,
+            overview,
+            poster_path,
+            backdrop_path,
+            runtime_minutes,
+            item_name,
+            season_number,
+            episode_number,
+            air_date,
+            item_state,
+        )) = meta
+        else {
+            continue;
+        };
+
+        let (server_state, server_progress) = if dl_state == "waiting_for_server" {
+            let (pending, dl_prog): (bool, Option<f64>) = {
+                let conn = state.db.read()?;
+                let pending: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM request WHERE user_id = ?1 AND title_id = ?2 AND state = 'pending')",
+                    params![user.id, title_id],
+                    |r| r.get(0),
+                )?;
+                let prog: Option<(i64, i64)> = conn
+                    .query_row(
+                        "SELECT d.done_bytes, d.total_bytes FROM download d
+                          WHERE (d.item_id = ?1 OR d.id = (SELECT pack_download_id FROM item WHERE id = ?1))
+                            AND d.state NOT IN ('imported', 'failed', 'cancelled')
+                          ORDER BY d.id DESC LIMIT 1",
+                        [item_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let ratio =
+                    prog.and_then(|(done, total)| (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0)));
+                (pending, ratio)
+            };
+            let st = if pending { "pending".to_string() } else { item_state.clone() };
+            (Some(st), dl_prog)
+        } else {
+            (None, None)
+        };
+
+        let mut duration = None;
+        let mut video = None;
+        let mut audio = None;
+        let mut tracks = None;
+        let mut chapters = Vec::new();
+        let mut marks = Vec::new();
+        let mut subtitles_urls = Vec::new();
+        let mut fonts_urls = Vec::new();
+
+        if matches!(dl_state.as_str(), "ready" | "downloaded" | "preparing") {
+            let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
+            if let Ok(info) = state.streaming.inspect_offline(item_id, media_file_id, &quality, &profile).await {
+                duration = Some(info.duration);
+                video = info.decision.video;
+                audio = info.decision.audio;
+                for sub in &info.tracks.subtitles {
+                    let format = match sub.codec.as_str() {
+                        "ass" | "ssa" => Some("ass"),
+                        "hdmv_pgs_subtitle" => Some("sup"),
+                        "subrip" | "webvtt" | "mov_text" | "text" => Some("vtt"),
+                        _ => None,
+                    };
+                    if let Some(ext) = format {
+                        subtitles_urls.push(SubtitleUrlOut {
+                            index: sub.index,
+                            format: ext,
+                            url: format!("/stream/offline/{token}/s/{}.{ext}", sub.index),
+                        });
+                    }
+                }
+                fonts_urls = info.fonts.into_iter().map(|f| format!("/stream/offline/{token}/fonts/{f}")).collect();
+                tracks = Some(info.tracks);
+                chapters = info.chapters;
+                marks = info.marks;
+            }
+        }
+
+        let file_url = (dl_state == "ready").then(|| format!("/stream/offline/{token}/file"));
+        let position = state.streaming.position(user.id, item_id)?.map(|p| p.position);
+        let watched: bool = state.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2)",
+            params![user.id, item_id],
+            |r| r.get(0),
+        )?;
+
+        downloads_out.push(DownloadOut {
+            id,
+            rule_id,
+            title_id,
+            title_name,
+            title_kind,
+            year,
+            overview,
+            poster_path,
+            backdrop_path,
+            runtime_minutes,
+            item_id,
+            item_name,
+            season_number,
+            episode_number,
+            air_date,
+            quality,
+            state: dl_state,
+            server_state,
+            server_progress,
+            method,
+            container,
+            size_bytes,
+            duration,
+            video,
+            audio,
+            tracks,
+            chapters,
+            marks,
+            urls: UrlsOut { file: file_url, subtitles: subtitles_urls, fonts: fonts_urls },
+            remove_from_device: obsolete_items.contains(&item_id),
+            error,
+            position,
+            watched,
+            created_at,
+            updated_at,
+        });
+    }
+
+    Ok(json!({
+        "contract": ar_stream::CONTRACT,
+        "rules": rules_out,
+        "downloads": downloads_out,
+    }))
+}
+
+async fn list_downloads(State(state): State<AppState>, user: User, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    ensure_streaming_on(&state)?;
+    let (device_id, device_key, _) = device_identity(&state, &user, &headers)?;
+    Ok(Json(reconcile_and_build(&state, &user, device_id, &device_key).await?))
+}
+
+async fn create_download(
+    State(state): State<AppState>,
+    user: User,
+    headers: HeaderMap,
+    Json(body): Json<CreateDownloadBody>,
+) -> ApiResult<Json<Value>> {
+    ensure_streaming_on(&state)?;
+    let quality = normalize_quality(body.quality.as_deref())?;
+    if body.item_id.is_none() && body.title_id.is_none() && body.item_ids.is_empty() {
+        return Err(ApiError::bad_request("Say which movie, episode or series to download."));
+    }
+    let (device_id, device_key, _) = device_identity(&state, &user, &headers)?;
+    let profile_json = serde_json::to_string(&body.profile).unwrap_or_else(|_| "{}".into());
+
+    let title_id = if let Some(tid) = body.title_id {
+        tid
+    } else {
+        let first_item = body.item_id.or_else(|| body.item_ids.first().copied()).unwrap_or(0);
+        crate::access::ensure_item(&state.db, &user, first_item)?;
+        state
+            .db
+            .read()?
+            .query_row("SELECT title_id FROM item WHERE id = ?1", [first_item], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| ApiError::not_found("There is no such item."))?
+    };
+    if !crate::access::may_see_title(&state.db, &user, title_id)? {
+        return Err(ApiError::not_found("There is no such title."));
+    }
+    let title = state.catalog.title(title_id)?;
+    if title.kind == "artist" {
+        return Err(ApiError::bad_request("Music offline downloads are not supported yet."));
+    }
+
+    let scope = body.scope.as_deref().unwrap_or_else(|| {
+        if body.item_id.is_some() || !body.item_ids.is_empty() {
+            if title.kind == "movie" { "movie" } else { "episode" }
+        } else if title.kind == "movie" {
+            "movie"
+        } else if body.season_number.is_some() {
+            "season"
+        } else {
+            "all"
+        }
+    });
+
+    let mut rule_id: Option<i64> = None;
+    let target_items: Vec<i64> = match scope {
+        "movie" => title.items.iter().filter(|i| i.kind == "movie").map(|i| i.id).collect(),
+        "episode" => {
+            let mut asked = body.item_ids.clone();
+            if let Some(one) = body.item_id
+                && !asked.contains(&one)
+            {
+                asked.push(one);
+            }
+            title.items.iter().filter(|i| asked.contains(&i.id)).map(|i| i.id).collect()
+        }
+        "season" | "all" | "unwatched" => {
+            if title.kind != "series" {
+                return Err(ApiError::bad_request("Only a series has seasons or episodes."));
+            }
+            let season_num = (scope == "season").then(|| body.season_number.unwrap_or(1));
+            let keep_num = (scope == "unwatched").then(|| body.keep_count.unwrap_or(3).clamp(1, 50));
+            let items = items_for_rule(&state, user.id, &title, scope, season_num, keep_num)?;
+            if user.child.is_some() {
+                let any_missing = items.iter().any(|id| {
+                    !title
+                        .items
+                        .iter()
+                        .find(|i| i.id == *id)
+                        .is_some_and(|i| matches!(i.state.as_str(), "on_disk" | "watched"))
+                });
+                if any_missing {
+                    return Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "child_profile",
+                        "This is not possible in a child's profile.",
+                    ));
+                }
+            }
+            let ts = now();
+            let existing_rule: Option<i64> = state
+                .db
+                .read()?
+                .query_row(
+                    "SELECT id FROM offline_rule
+                      WHERE user_id = ?1 AND device_key = ?2 AND title_id = ?3 AND scope = ?4
+                        AND coalesce(season_number, -1) = coalesce(?5, -1)",
+                    params![user.id, device_key, title_id, scope, season_num],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            rule_id = Some(match existing_rule {
+                Some(id) => {
+                    state.db.write().execute(
+                        "UPDATE offline_rule SET keep_count = ?1, quality = ?2, profile_json = ?3, updated_at = ?4
+                          WHERE id = ?5",
+                        params![keep_num, quality, profile_json, ts, id],
+                    )?;
+                    id
+                }
+                None => {
+                    let conn = state.db.write();
+                    conn.execute(
+                        "INSERT INTO offline_rule (
+                            user_id, device_id, device_key, title_id, scope, season_number,
+                            keep_count, quality, profile_json, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                        params![
+                            user.id,
+                            device_id,
+                            device_key,
+                            title_id,
+                            scope,
+                            season_num,
+                            keep_num,
+                            quality,
+                            profile_json,
+                            ts
+                        ],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            });
+            items
+        }
+        _ => return Err(ApiError::bad_request("Download scope must be movie, episode, season, all or unwatched.")),
+    };
+
+    if target_items.is_empty() && rule_id.is_none() {
+        return Err(ApiError::bad_request("There are no aired items matching that choice."));
+    }
+
+    if user.child.is_some() {
+        let any_missing = target_items.iter().any(|id| {
+            !title.items.iter().find(|i| i.id == *id).is_some_and(|i| matches!(i.state.as_str(), "on_disk" | "watched"))
+        });
+        if any_missing {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "child_profile",
+                "This is not possible in a child's profile.",
+            ));
+        }
+    } else if !target_items.is_empty() {
+        state.lifecycle.ensure_items_for_offline(user.id, user.is_admin(), title_id, &target_items).map_err(
+            |e| match e {
+                ar_lifecycle::LifecycleError::LimitReached(msg) => {
+                    ApiError::new(StatusCode::CONFLICT, "limit_reached", msg)
+                }
+                ar_lifecycle::LifecycleError::Invalid(msg) => ApiError::bad_request(msg),
+                other => ApiError::from(other),
+            },
+        )?;
+    }
+
+    for &item_id in &target_items {
+        upsert_download_row(
+            &state,
+            UpsertDownload {
+                user_id: user.id,
+                device_id,
+                device_key: &device_key,
+                rule_id,
+                title_id,
+                item_id,
+                quality,
+                profile_json: &profile_json,
+                profile: &body.profile,
+            },
+        )
+        .await?;
+    }
+
+    state.publish("offline_downloads", json!({"titleId": title_id}));
+    state.publish("titles", json!({"id": title_id}));
+    Ok(Json(reconcile_and_build(&state, &user, device_id, &device_key).await?))
+}
+
+async fn complete_download(
+    State(state): State<AppState>,
+    user: User,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let (_, device_key, _) = device_identity(&state, &user, &headers)?;
+    let changed = state.db.write().execute(
+        "UPDATE offline_download SET state = 'downloaded', updated_at = ?1
+          WHERE id = ?2 AND user_id = ?3 AND device_key = ?4",
+        params![now(), id, user.id, device_key],
+    )?;
+    if changed == 0 {
+        return Err(ApiError::not_found("There is no such download for this device."));
+    }
+    state.publish("offline_downloads", json!({"id": id, "state": "downloaded"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn remove_download(
+    State(state): State<AppState>,
+    user: User,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let (_, device_key, _) = device_identity(&state, &user, &headers)?;
+    let removed = state.db.write().execute(
+        "DELETE FROM offline_download WHERE id = ?1 AND user_id = ?2 AND device_key = ?3",
+        params![id, user.id, device_key],
+    )?;
+    if removed == 0 {
+        return Err(ApiError::not_found("There is no such download for this device."));
+    }
+    state.publish("offline_downloads", json!({"id": id, "removed": true}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_rule(
+    State(state): State<AppState>,
+    user: User,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let (_, device_key, _) = device_identity(&state, &user, &headers)?;
+    let mut conn = state.db.write();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM offline_download WHERE rule_id = ?1 AND user_id = ?2 AND device_key = ?3",
+        params![id, user.id, device_key],
+    )?;
+    let removed = tx.execute(
+        "DELETE FROM offline_rule WHERE id = ?1 AND user_id = ?2 AND device_key = ?3",
+        params![id, user.id, device_key],
+    )?;
+    tx.commit()?;
+    if removed == 0 {
+        return Err(ApiError::not_found("There is no such download rule for this device."));
+    }
+    state.publish("offline_downloads", json!({"ruleId": id, "removed": true}));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ----- offline sync -------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct OfflineSyncBody {
+    plays: Vec<SyncPlay>,
+    positions: Vec<SyncPosition>,
+    watched: Vec<SyncWatched>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPlay {
+    event_id: String,
+    item_id: i64,
+    started_at: i64,
+    ended_at: i64,
+    #[serde(default)]
+    seconds: i64,
+    #[serde(default)]
+    from_position: f64,
+    #[serde(default)]
+    to_position: f64,
+    duration: Option<f64>,
+    #[serde(default)]
+    finished: bool,
+    #[serde(default)]
+    method: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPosition {
+    item_id: i64,
+    position: f64,
+    duration: Option<f64>,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncWatched {
+    #[serde(default)]
+    event_id: String,
+    item_id: i64,
+    watched: bool,
+    at: i64,
+}
+
+async fn sync_offline(
+    State(state): State<AppState>,
+    user: User,
+    PeerIp(peer): PeerIp,
+    headers: HeaderMap,
+    Json(body): Json<OfflineSyncBody>,
+) -> ApiResult<Json<Value>> {
+    let (device_id, device_key, device_name) = device_identity(&state, &user, &headers)?;
+    let remote = crate::access::is_remote_for(peer, &headers, &state.settings);
+    let watched_share = state.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;
+    let now_ts = now();
+
+    let mut synced_plays = 0usize;
+    let mut updated_watched = 0usize;
+    let mut updated_positions = 0usize;
+
+    for play in &body.plays {
+        if !play.from_position.is_finite() || !play.to_position.is_finite() {
+            continue;
+        }
+        if !crate::access::may_see_item(&state.db, &user, play.item_id)? {
+            continue;
+        }
+        let finished = play.finished || play.duration.is_some_and(|d| d > 0.0 && play.to_position >= d * watched_share);
+        let record = OfflinePlayRecord {
+            event_id: play.event_id.clone(),
+            user_id: user.id,
+            item_id: play.item_id,
+            started_at: play.started_at,
+            ended_at: play.ended_at,
+            seconds: play.seconds,
+            from_position: play.from_position,
+            to_position: play.to_position,
+            duration: play.duration,
+            finished,
+            device_id,
+            device: device_name.clone(),
+            remote,
+            method: if play.method.is_empty() { "direct".into() } else { play.method.clone() },
+        };
+        if state.streaming.record_offline_play(&record)? {
+            synced_plays += 1;
+            if finished {
+                let at = play.ended_at.clamp(0, now_ts);
+                let _ = state.lifecycle.record_watched(user.id, play.item_id, at, None);
+                updated_watched += 1;
+            }
+        }
+    }
+
+    let mut marks = body.watched;
+    marks.sort_by_key(|m| m.at);
+    for mark in &marks {
+        if !crate::access::may_see_item(&state.db, &user, mark.item_id)? {
+            continue;
+        }
+        if !mark.event_id.trim().is_empty() && mark.event_id.len() <= 128 {
+            let inserted = state.db.write().execute(
+                "INSERT OR IGNORE INTO offline_sync_event (user_id, event_id, synced_at) VALUES (?1, ?2, ?3)",
+                params![user.id, mark.event_id.trim(), now_ts],
+            )?;
+            if inserted == 0 {
+                continue;
+            }
+        }
+        let at = mark.at.clamp(0, now_ts);
+        if mark.watched {
+            state.lifecycle.record_watched(user.id, mark.item_id, at, None)?;
+            updated_watched += 1;
+        } else {
+            let newer: bool = state.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2 AND played_at > ?3)",
+                params![user.id, mark.item_id, at],
+                |r| r.get(0),
+            )?;
+            if !newer {
+                state.lifecycle.record_unwatched(user.id, mark.item_id)?;
+                updated_watched += 1;
+            }
+        }
+    }
+
+    for pos in &body.positions {
+        if !pos.position.is_finite() || pos.position < 0.0 {
+            continue;
+        }
+        if !crate::access::may_see_item(&state.db, &user, pos.item_id)? {
+            continue;
+        }
+        let at = pos.updated_at.clamp(0, now_ts);
+        if pos.duration.is_some_and(|d| d > 0.0 && pos.position >= d * watched_share) {
+            state.lifecycle.record_watched(user.id, pos.item_id, at, None)?;
+            updated_watched += 1;
+        } else if pos.position < 1.0 {
+            let changed = state.db.write().execute(
+                "DELETE FROM play_position WHERE user_id = ?1 AND item_id = ?2 AND updated_at <= ?3",
+                params![user.id, pos.item_id, at],
+            )?;
+            if changed > 0 {
+                updated_positions += 1;
+            }
+        } else if state.streaming.save_position_if_newer(user.id, pos.item_id, pos.position, pos.duration, at)? {
+            updated_positions += 1;
+        }
+    }
+
+    if synced_plays > 0 || updated_watched > 0 || updated_positions > 0 {
+        state.publish("titles", json!({}));
+    }
+
+    let mut out = reconcile_and_build(&state, &user, device_id, &device_key).await?;
+    if let Value::Object(map) = &mut out {
+        map.insert("syncedPlays".into(), json!(synced_plays));
+        map.insert("updatedWatched".into(), json!(updated_watched));
+        map.insert("updatedPositions".into(), json!(updated_positions));
+    }
+    Ok(Json(out))
+}
+
+// ----- uncompressed media transfer ----------------------------------------------------------
+
+struct ResolvedOffline {
+    item_id: i64,
+    media_file_id: Option<i64>,
+    prepared_key: Option<String>,
+    container: String,
+    state: String,
+}
+
+fn lookup_token(state: &AppState, token: &str, headers: &HeaderMap) -> Result<ResolvedOffline, StatusCode> {
+    if !state.settings.get_bool("streaming.enabled") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    type TokenRow = (i64, i64, Option<i64>, Option<String>, String, String, bool);
+    let conn = state.db.read().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let row: Option<TokenRow> = conn
+        .query_row(
+            "SELECT d.user_id, d.item_id, d.media_file_id, d.prepared_key, d.container, d.state, u.disabled = 0
+               FROM offline_download d JOIN user u ON u.id = d.user_id
+              WHERE d.token = ?1",
+            [token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((user_id, item_id, media_file_id, prepared_key, container, dl_state, enabled)) = row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if !enabled {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    // If a Bearer device token was provided, verify it belongs to the same active user/profile.
+    if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_val.strip_prefix("Bearer ")
+    {
+        let caller = crate::devices::user_for_device(&state.db, bearer.trim()).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if caller.is_none_or(|u| u.id != user_id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(ResolvedOffline { item_id, media_file_id, prepared_key, container, state: dl_state })
+}
+
+async fn download_file(State(state): State<AppState>, Path(token): Path<String>, request: Request) -> Response {
+    let resolved = match lookup_token(&state, &token, request.headers()) {
+        Ok(r) => r,
+        Err(code) => return code.into_response(),
+    };
+    if !matches!(resolved.state.as_str(), "ready" | "downloaded") {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let _guard = state.streaming.hold_offline_item(resolved.item_id);
+    let path = match &resolved.prepared_key {
+        Some(key) => state.streaming.offline_file_path(key),
+        None => {
+            let Some(fid) = resolved.media_file_id else { return StatusCode::NOT_FOUND.into_response() };
+            let Some((p, _)) = state.streaming.resolve_file(fid) else { return StatusCode::NOT_FOUND.into_response() };
+            p
+        }
+    };
+    if !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = match resolved.container.as_str() {
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "video/mp4",
+    };
+    match tower_http::services::ServeFile::new(&path).oneshot(request).await {
+        Ok(res) => {
+            let mut res = res.map(Body::new);
+            if res.status().is_success() {
+                res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-transform"));
+            }
+            res
+        }
+        Err(e) => match e {},
+    }
+}
+
+async fn send_static_file(path: std::path::PathBuf, mime: &'static str, headers: &HeaderMap) -> Response {
+    let mut req = Request::new(Body::empty());
+    if let Some(range) = headers.get(header::RANGE).filter(|_| !headers.contains_key(header::IF_RANGE)) {
+        req.headers_mut().insert(header::RANGE, range.clone());
+    }
+    match tower_http::services::ServeFile::new(&path).oneshot(req).await {
+        Ok(res) if res.status().is_success() => {
+            let mut res = res.map(Body::new);
+            res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            res
+        }
+        Ok(res) if res.status() == StatusCode::RANGE_NOT_SATISFIABLE => res.map(Body::new),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => match e {},
+    }
+}
+
+async fn download_subtitle(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let resolved = match lookup_token(&state, &token, &headers) {
+        Ok(r) => r,
+        Err(code) => return code.into_response(),
+    };
+    let Some(media_file_id) = resolved.media_file_id else { return StatusCode::NOT_FOUND.into_response() };
+    let (stem, format, mime) = if let Some(stem) = file.strip_suffix(".vtt") {
+        (stem, SubtitleFormat::WebVtt, "text/vtt")
+    } else if let Some(stem) = file.strip_suffix(".ass") {
+        (stem, SubtitleFormat::Ass, "text/x-ssa")
+    } else if let Some(stem) = file.strip_suffix(".sup") {
+        (stem, SubtitleFormat::Sup, "application/octet-stream")
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(index) = stem.parse::<u32>() else { return StatusCode::NOT_FOUND.into_response() };
+    match state.streaming.subtitle_for_file(media_file_id, index, format).await {
+        Ok(path) => send_static_file(path, mime, &headers).await,
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+async fn download_font(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let resolved = match lookup_token(&state, &token, &headers) {
+        Ok(r) => r,
+        Err(code) => return code.into_response(),
+    };
+    let Some(media_file_id) = resolved.media_file_id else { return StatusCode::NOT_FOUND.into_response() };
+    let mime = if file.to_ascii_lowercase().ends_with(".otf") {
+        "font/otf"
+    } else if file.to_ascii_lowercase().ends_with(".woff2") {
+        "font/woff2"
+    } else if file.to_ascii_lowercase().ends_with(".woff") {
+        "font/woff"
+    } else {
+        "font/ttf"
+    };
+    match state.streaming.font_for_file(media_file_id, &file).await {
+        Ok(path) => send_static_file(path, mime, &headers).await,
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}

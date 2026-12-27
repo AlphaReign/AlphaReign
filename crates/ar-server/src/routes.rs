@@ -52,6 +52,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::notify::routes())
         .merge(crate::notice_routes::routes())
         .merge(crate::stream_routes::routes())
+        .merge(crate::offline_routes::routes())
         .merge(crate::library_list::routes())
         .merge(crate::play_history::routes())
         .merge(crate::avatars::routes())
@@ -151,7 +152,7 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "user": person,
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items", "avatars", "profiles"],
+        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads"],
     })))
 }
 

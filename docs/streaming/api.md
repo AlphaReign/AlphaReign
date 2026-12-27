@@ -249,7 +249,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |
@@ -318,11 +318,25 @@ its picture are its own. `GET /api/v1/auth/me` has `profile`: null in the accoun
 
 In a child's profile the server refuses every call with 403 `child_profile` except: `auth/me`,
 `auth/preferences`, `events`, `images`, `avatars`, `libraries`, `notices`, `titles` and one title, marking as
-watched, everything a player needs under `play/` (home, library, positions, sessions, history), `profiles`
+watched, everything a player needs under `play/` (home, library, positions, sessions, history, offline sync, and downloading titles already in the library), `profiles`
 and entering one. So no searching beyond the library, no adding, no requests, no settings. Titles of
 other libraries, titles rated above `maxAge`, and titles without a rating (unless `showUnrated`) are a 404
 and are left out of every list. Ratings are fetched over some hours after an update; until then a
 title counts as unrated.
+
+### Offline device downloads and reconnect sync: **built**
+
+With `offline_downloads` in `capabilities`. Scoped to the signed-in person and device (`Authorization: Bearer <token>`).
+
+- `POST /api/v1/play/downloads`: queue a movie, episode, season, whole series, or smart "Next N unwatched" rule for local device storage:
+  `{"itemId": 123, "titleId": 45, "scope": "movie" | "episode" | "season" | "all" | "unwatched", "seasonNumber": 2, "keepCount": 5, "quality": "original" | "1080p" | "720p" | "480p", "profile": {...}}`.
+  - When any requested movie or episode is not on the server yet, the server automatically requests and downloads all missing aired items (bypassing the 3-episode just-in-time `keep_ahead` cap) and holds the files from just-in-time deletion until the device finishes transferring them (`POST .../complete`). In a child's profile, only items already on disk in allowed libraries may be downloaded (missing items return 403 `child_profile`).
+  - When `quality` is `"original"` and the device's `profile` plays the source container, video and audio directly, the item becomes `ready` immediately. Otherwise the server prepares an `.mp4` (`-movflags +faststart`) in the background (`state`: `preparing` -> `ready`), keeping subtitle and font URLs alongside it.
+- `GET /api/v1/play/downloads`: `{"contract": 1, "rules": [...], "downloads": [...]}` for this device. Each download reports `state` (`waiting_for_server`, `preparing`, `ready`, `downloaded`, `failed`), `serverState` and `serverProgress` (0..1 while the server fetches from Usenet/torrents), `sizeBytes`, `method`, `container`, `duration`, `tracks`, `chapters`, `marks`, `urls` (`file`, `subtitles`, `fonts`), and `removeFromDevice` (`true` when an `unwatched` smart rule has moved past a watched episode).
+- `GET /stream/offline/{token}/file`, `/stream/offline/{token}/s/{index}.{vtt|ass|sup}`, `/stream/offline/{token}/fonts/{file}`: uncompressed media transfers supporting `Range` / `206 Partial Content` and `ETag` for resumable downloads.
+- `POST /api/v1/play/downloads/{id}/complete`: marks the transfer finished (`downloaded`) on the server so just-in-time cleanup and cache pruning may proceed once watched rules are met.
+- `DELETE /api/v1/play/downloads/{id}` and `DELETE /api/v1/play/downloads/rules/{id}`: remove a device download or a series rule.
+- `POST /api/v1/play/offline/sync`: report offline viewing sittings (`plays` with client `eventId`, `itemId`, `startedAt`, `endedAt`, `seconds`, `fromPosition`, `toPosition`, `duration`, `finished`), latest `positions` (`itemId`, `position`, `duration`, `updatedAt`), and manual `watched` toggles (`eventId`, `itemId`, `watched`, `at`). Deduplicated idempotently by `(userId, eventId)`, merged by timestamp so newer server state is never overwritten by stale offline state, recorded in watch history (`offline: true`), advancing just-in-time lifecycle and smart `unwatched` rules, and returning the updated `rules` and `downloads`.
 
 ### Admin: **built**
 

@@ -70,6 +70,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (58, include_str!("../migrations/0058_picked_episodes.sql")),
     (59, include_str!("../migrations/0059_avatars.sql")),
     (60, include_str!("../migrations/0060_child_profiles.sql")),
+    (61, include_str!("../migrations/0061_offline_downloads.sql")),
 ];
 
 pub fn latest_version() -> i64 {

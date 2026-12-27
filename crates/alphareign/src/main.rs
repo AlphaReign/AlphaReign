@@ -37,8 +37,12 @@ impl JobHandler for Housekeeping {
         let sessions = ar_server::auth::prune_sessions(&self.db).map_err(|e| e.message)?;
         let _ = self.db.write().execute("DELETE FROM device_code WHERE expires_at < ?1", [ar_db::now()]);
         let jobs = self.jobs.prune(self.settings.get_int("jobs.history_days").max(1)).map_err(|e| e.to_string())?;
-        // The notes on how indexers were asked are kept for a month.
+        // The notes on how indexers were asked are kept for a month; synced offline event ids for 90 days.
         let _ = self.db.write().execute("DELETE FROM indexer_query WHERE at < ?1", [ar_db::now() - 30 * 86_400]);
+        let _ = self
+            .db
+            .write()
+            .execute("DELETE FROM offline_sync_event WHERE synced_at < ?1", [ar_db::now() - 90 * 86_400]);
         // A copy of the database once a week. A failure is said and does not stop the rest.
         let keep = self.settings.get_int("backup.keep").clamp(0, 52) as usize;
         let backup = match self.db.backup(&self.data_dir.join("backups"), keep, 7 * 86_400 - 3600) {
@@ -942,6 +946,8 @@ struct ImportDownload {
     usenet: ar_usenet::Usenet,
     torrents: ar_torrent::Torrents,
     indexers: ar_indexers::Indexers,
+    streaming: ar_stream::Streaming,
+    events: tokio::sync::broadcast::Sender<Value>,
     db: ar_db::Db,
 }
 
@@ -970,11 +976,19 @@ impl JobHandler for ImportDownload {
                 }
                 let subtitle_items =
                     if imported.item_ids.is_empty() { vec![imported.item_id] } else { imported.item_ids.clone() };
-                for sub_item_id in subtitle_items {
+                for sub_item_id in &subtitle_items {
                     self.jobs
-                        .enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": sub_item_id}), 0)
+                        .enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": *sub_item_id}), 0)
                         .map_err(|e| e.to_string())?;
                 }
+                ar_server::offline_routes::notify_items_imported(
+                    &self.db,
+                    &self.jobs,
+                    &self.streaming,
+                    &subtitle_items,
+                )
+                .await;
+                let _ = self.events.send(json!({"type": "offline_downloads", "data": {}}));
                 // A library that converts its videos does so once the file is in place.
                 self.jobs.enqueue(ar_import::convert::JOB_CONVERT, json!({}), 0).map_err(|e| e.to_string())?;
                 serde_json::to_value(imported).map_err(|e| e.to_string())
@@ -1144,6 +1158,82 @@ impl JobHandler for UpgradeSearch {
 /// Converts videos in the libraries that ask for it, one file at a time.
 /// Reads what is in media files and where their keyframes are, for streaming. With a file id, that
 /// file; otherwise the files not read yet, a few at a time.
+/// Prepares offline `.mp4` files requested by mobile or desktop clients, one at a time.
+struct PrepareOffline {
+    db: ar_db::Db,
+    streaming: ar_stream::Streaming,
+    events: tokio::sync::broadcast::Sender<Value>,
+}
+
+#[async_trait]
+impl JobHandler for PrepareOffline {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        use ar_db::rusqlite::OptionalExtension;
+        let ids: Vec<i64> = match payload["offlineDownloadId"].as_i64() {
+            Some(id) => vec![id],
+            None => {
+                let conn = self.db.read().map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare("SELECT id FROM offline_download WHERE state = 'preparing' ORDER BY id LIMIT 25")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            }
+        };
+        let mut prepared = 0usize;
+        let mut failed = Vec::new();
+        for id in ids {
+            let row: Option<(i64, Option<i64>, String, String, String)> = self
+                .db
+                .read()
+                .map_err(|e| e.to_string())?
+                .query_row(
+                    "SELECT item_id, media_file_id, quality, profile_json, state FROM offline_download WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((item_id, media_file_id, quality, profile_json, state)) = row else { continue };
+            if state == "downloaded" || state == "ready" {
+                continue;
+            }
+            let profile: ar_stream::plan::Profile = serde_json::from_str(&profile_json).unwrap_or_default();
+            match self.streaming.prepare_offline(item_id, media_file_id, &quality, &profile).await {
+                Ok((fid, key, _path, size, method)) => {
+                    let container = if key.is_some() { "mp4" } else { "mkv" };
+                    let _ = self.db.write().execute(
+                        "UPDATE offline_download
+                            SET state = 'ready', media_file_id = ?1, prepared_key = ?2, size_bytes = ?3,
+                                method = ?4, container = CASE WHEN ?2 IS NOT NULL THEN 'mp4' ELSE coalesce(container, ?5) END,
+                                error = NULL, updated_at = ?6
+                          WHERE id = ?7 OR (prepared_key IS NOT NULL AND prepared_key = ?2 AND state = 'preparing')",
+                        ar_db::rusqlite::params![fid, key, size, method, container, ar_db::now(), id],
+                    );
+                    prepared += 1;
+                    let _ =
+                        self.events.send(json!({"type": "offline_downloads", "data": {"id": id, "state": "ready"}}));
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let _ = self.db.write().execute(
+                        "UPDATE offline_download SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
+                        ar_db::rusqlite::params![msg, ar_db::now(), id],
+                    );
+                    failed.push(json!({"id": id, "error": msg}));
+                    let _ =
+                        self.events.send(json!({"type": "offline_downloads", "data": {"id": id, "state": "failed"}}));
+                }
+            }
+        }
+        Ok(json!({"prepared": prepared, "failed": failed}))
+    }
+
+    fn concurrency(&self) -> usize {
+        1
+    }
+}
+
 struct ReadFacts(ar_stream::Streaming);
 
 #[async_trait]
@@ -1833,6 +1923,8 @@ async fn run(
             usenet: state.usenet.clone(),
             torrents: state.torrents.clone(),
             indexers: state.indexers.clone(),
+            streaming: state.streaming.clone(),
+            events: state.events.clone(),
             db: state.db.clone(),
         },
     );
@@ -1840,6 +1932,11 @@ async fn run(
     // pieces of an earlier run removed, and sessions nobody uses ended.
     jobs.register(ar_stream::JOB_READ_FACTS, ReadFacts(state.streaming.clone()));
     jobs.schedule(ar_stream::JOB_READ_FACTS, 600)?;
+    jobs.register(
+        ar_stream::offline::JOB_PREPARE_OFFLINE,
+        PrepareOffline { db: state.db.clone(), streaming: state.streaming.clone(), events: state.events.clone() },
+    );
+    jobs.schedule_with_delay(ar_stream::offline::JOB_PREPARE_OFFLINE, 300, 30)?;
     // Start the job queue only after every handler is registered and interrupted downloads have
     // been restored to `queued`.
     let queue = tokio::spawn({

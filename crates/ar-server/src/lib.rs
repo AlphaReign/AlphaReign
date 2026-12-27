@@ -18,6 +18,7 @@ pub mod login_guard;
 mod media_server_routes;
 mod notice_routes;
 pub mod notify;
+pub mod offline_routes;
 mod play_history;
 mod profiles;
 mod request_routes;
@@ -351,6 +352,7 @@ pub fn router(state: AppState) -> Router {
         )
         // Video does not compress, and a segment may wait for ffmpeg on purpose: outside both layers.
         .merge(stream_routes::media())
+        .merge(offline_routes::media())
         .with_state(state)
 }
 

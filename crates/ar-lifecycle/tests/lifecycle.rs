@@ -1445,3 +1445,43 @@ fn an_allowed_episode_does_not_open_the_rest_of_the_series() {
     w.lifecycle.decline_request(no.id, boss).unwrap();
     assert_eq!(w.states(&l), [far, far]);
 }
+
+#[test]
+fn offline_downloads_fetch_all_missing_episodes_past_keep_ahead_and_hold_files_until_transferred() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.series_library("Shows", "jit");
+    let (title, e) = w.series("Dark", library, 5, "Ended");
+    w.settings.set("jit.keep_ahead", json!(2)).unwrap();
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+
+    // Asking to download all 5 episodes for offline watching fetches every aired episode even
+    // though keep_ahead is 2.
+    let req = w.lifecycle.ensure_items_for_offline(ana, false, title, &e).unwrap().unwrap();
+    assert_eq!(req.state, "active");
+    assert_eq!(w.states(&e), ["wanted"; 5]);
+
+    // Import episode 1, register a pending/ready offline transfer, and mark episode 1 watched.
+    w.import(e[0], "Shows", library, "Dark/Season 01/S01E01.mkv");
+    w.db.write()
+        .execute(
+            "INSERT INTO offline_download (token, user_id, device_key, title_id, item_id, quality, profile_json, state, created_at, updated_at)
+             VALUES ('tok-1', ?1, 'd:1', ?2, ?3, 'original', '{}', 'ready', ?4, ?4)",
+            ar_db::rusqlite::params![ana, title, e[0], now()],
+        )
+        .unwrap();
+    w.lifecycle.record_watched(ana, e[0], now(), None).unwrap();
+    assert_eq!(w.lifecycle.item_state(e[0]).unwrap(), ItemState::Watched);
+
+    // While the device has not finished transferring the file, neither sweep() nor make_room()
+    // may delete it.
+    let report = w.lifecycle.sweep().unwrap();
+    assert_eq!(report.deleted_files, 0);
+    assert_eq!(w.lifecycle.item_state(e[0]).unwrap(), ItemState::Watched);
+
+    // Once the device marks the transfer downloaded, sweep() cleans up the watched server copy.
+    w.db.write().execute("UPDATE offline_download SET state = 'downloaded' WHERE item_id = ?1", [e[0]]).unwrap();
+    let report = w.lifecycle.sweep().unwrap();
+    assert_eq!(report.deleted_files, 1);
+    assert_eq!(w.lifecycle.item_state(e[0]).unwrap(), ItemState::Deleted);
+}
