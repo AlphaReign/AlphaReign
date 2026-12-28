@@ -515,10 +515,14 @@ of the same five pictures, 0 to 255, December 2026:
 | The chip, before | 52 | 35 | 29 | 83 | 137 |
 
 That is 17 to 47 % too dark. The start-up test now sends 16 grey steps through the chip, compares them with the reference
-below and, when they are too dark, chooses the brightness and contrast (`procamp_vaapi` before the tone mapping) that come nearest. It
-goes from step to step towards the reference, first in wide steps and then in fine ones, with at most 19 tries (16 for the numbers below; 19
-before the fine steps were added). Black that becomes grey counts double. The start log
-says what was chosen (`lift`) and how far it still is (`brightness_off`).
+below and, when they are too dark, chooses the brightness and contrast (`procamp_vaapi` before the tone mapping) that come nearest.
+Black that becomes grey counts double. The start log says what was chosen (`lift`) and how far it still is (`brightness_off`).
+
+- The first search went from step to step and stopped where no neighbour was better. On the NAS itself that was `b=16 c=1`, 5.0 off
+  (21.3 before), not the 3.0 of `b=22 c=0.95`. Now the first picture says how the chip bends every grey step. From that every lift is
+  reckoned, the most promising ones are measured, and what the reckoning missed corrects it for the lifts nearby. At most 14 tries, it was 19.
+- Films without light data (`hdr10-plain`) got the same lift before too, only the log did not say so. They are now measured by
+  themselves, with a clip of their own: one try more when the same lift does for them.
 
 - Right values, in 8-bit video levels: 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235.
 - The development Mac's chip (`scale_vt`) is 2.9 of 255 off on average and needs no lift.
@@ -534,7 +538,8 @@ Measured on the reference NAS on 2026-12-28 with nobody watching; the same for f
 | **The lift the server chooses, `b=22 c=0.95`** | 16 20 27 37 48 61 76 94 115 140 168 202 213 221 232 234 | 3.0 |
 
 - Black stays black. One bright step is still too bright (202, not 188).
-- The choice was tested with these numbers, not yet on the NAS itself: its start log must say `b=22` and `c=0.95`.
+- The new search was tested with these numbers and with invented uneven chips, not yet on the NAS itself: its start log should say
+  about 3 in `brightness_off`, for `hdr10` and `hdr10-plain`.
 - The lift costs little: a 4K HDR10 film becomes 1080p H.264 at 2.42 times the speed of watching (`b=18 c=1`), 2.53 without it.
 - Live H.264 gains nothing from `-compression_level 7`: 720p at 4 Mb/s has an SSIM of 0.95716 without it and 0.95727
   with it, at 9.3 and 9.7 times the speed of watching. It stays as it was.

@@ -576,11 +576,16 @@ impl Streaming {
         tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
     }
 
-    /// What an HDR10 picture gets first where the chip makes SDR too dark.
-    fn lift(&self, source: &facts::Stream, hardware: Hardware, tone_map: Option<ToneMap>) -> Option<Lift> {
+    /// What an HDR10 picture gets first where the chip makes SDR too dark. `metadata`: as in `tone_path`.
+    fn lift(
+        &self,
+        source: &facts::Stream,
+        hardware: Hardware,
+        tone_map: Option<ToneMap>,
+        metadata: bool,
+    ) -> Option<Lift> {
         let measured = tone_map == Some(ToneMap::Hardware) && source.hdr_base() == Some("hdr10");
-        let caps = self.capabilities().filter(|_| measured)?;
-        caps.tone_maps.iter().find(|t| t.hardware == hardware.name() && t.lift.is_some())?.lift
+        self.capabilities().filter(|_| measured)?.lift(hardware, metadata)
     }
 
     /// Whether the startup HDR test found that software tone-mapping could not keep up at 1080p.
@@ -599,7 +604,10 @@ impl Streaming {
                 let on_the_gpu = |source: &str| {
                     c.tone_maps.iter().any(|t| t.works && t.method == ToneMap::Hardware && t.source == source)
                 };
-                on_the_gpu("hdr10") && !on_the_gpu("hdr10-plain")
+                let lifts = |hw: &str| [true, false].map(|light| c.lift(Hardware::from_name(hw), light));
+                on_the_gpu("hdr10")
+                    && (!on_the_gpu("hdr10-plain")
+                        || c.tone_maps.iter().any(|t| lifts(&t.hardware)[0] != lifts(&t.hardware)[1]))
             });
         if !matters {
             return true;
@@ -995,7 +1003,7 @@ impl Streaming {
                         bitrate: plan.bitrate,
                         quality: None,
                         tone_map,
-                        lift: self.lift(source, hardware, tone_map),
+                        lift: self.lift(source, hardware, tone_map, metadata),
                         ten_bit: codec == VideoCodec::Hevc && !plan.tone_map && source.hdr.is_some(),
                         keyframes_at: grid.starts.clone(),
                         burn,

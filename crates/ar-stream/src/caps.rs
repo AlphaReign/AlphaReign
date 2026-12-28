@@ -83,6 +83,13 @@ impl Capabilities {
         }
     }
 
+    /// What an HDR10 picture gets first on a chip that makes it too dark; `light`: it has light data.
+    pub(crate) fn lift(&self, hardware: Hardware, light: bool) -> Option<Lift> {
+        let source = if light { "hdr10" } else { "hdr10-plain" };
+        let of = |t: &&ToneMapTest| t.hardware == hardware.name() && t.method == ToneMap::Hardware && t.works;
+        self.tone_maps.iter().filter(of).find(|t| t.source == source)?.lift
+    }
+
     pub fn encoder_works(&self, name: &str) -> bool {
         self.encoders.iter().any(|e| e.encoder == name && e.works)
     }
@@ -242,14 +249,18 @@ const PLAIN_CLIP: &[u8] = include_bytes!("../assets/hdr10-plain.mp4");
 const HLG_CLIP: &[u8] = include_bytes!("../assets/hlg.mp4");
 /// Sixteen grey steps, evenly spread over HDR10 from black to 950 nits.
 const STEPS_CLIP: &[u8] = include_bytes!("../assets/hdr10-steps.mp4");
+/// The same film without light data.
+const STEPS_PLAIN_CLIP: &[u8] = include_bytes!("../assets/hdr10-steps-plain.mp4");
+/// How bright each step is, in 8-bit video values.
+type Steps = [f64; 16];
 /// The same steps in SDR as BT.2390 makes them for a screen of 100 nits (what `tonemapx` gives for the
 /// clip), in 8-bit video values.
-const STEPS_RIGHT: [f64; 16] =
+const STEPS_RIGHT: Steps =
     [16.0, 23.0, 31.0, 40.0, 51.0, 63.0, 78.0, 96.0, 118.0, 142.0, 166.0, 188.0, 207.0, 222.0, 232.0, 235.0];
 /// Closer than this on average, a picture needs no lift.
 const CLOSE_ENOUGH: f64 = 4.0;
-/// So many lifts are tried at most.
-const LIFTS: usize = 19;
+/// So many lifts are tried.
+const LIFTS: usize = 14;
 const SPEED_CLIP: &[u8] = include_bytes!("../assets/hdr10-4k.mp4");
 /// How long the 4K film plays.
 const SPEED_SECONDS: f64 = 3.0;
@@ -316,29 +327,37 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
             });
         }
     }
-    // How bright each chip's way is. Intel's is dark: there, what makes it right is chosen.
-    let steps = dir.join("steps.mp4");
-    let written = tokio::fs::write(&steps, STEPS_CLIP).await.is_ok();
-    for i in 0..if written { out.len() } else { 0 } {
-        let test = &out[i];
-        if !test.works || test.source != "hdr10" || test.method != ToneMap::Hardware {
-            continue;
+    // How bright each chip's way is. Intel's is dark: there, what makes it right is chosen. A film without
+    // light data is measured by itself, as the chip has to guess then how bright it is.
+    let mut chosen: Vec<(Hardware, Option<Lift>, f64)> = Vec::new();
+    for (source, clip) in [("hdr10", STEPS_CLIP), ("hdr10-plain", STEPS_PLAIN_CLIP)] {
+        let steps = dir.join(format!("steps-{source}.mp4"));
+        if tokio::fs::write(&steps, clip).await.is_err() {
+            break;
         }
-        let hardware = Hardware::from_name(&test.hardware);
-        let steps = &steps;
-        let measure = |lift| async move { brightness_off(ffmpeg, steps, hardware, lift).await };
-        let Some((mut lift, mut off)) = right_brightness(measure, hardware == Hardware::Vaapi).await else { continue };
-        let mut speed = test.speed;
-        if lift.is_some() {
-            // It is one more pass for the chip.
-            let lifted = tone_map_speed_with(ffmpeg, &dir, hardware, ToneMap::Hardware, lift).await;
-            if lifted.is_some_and(|s| s >= FAST_ENOUGH) {
-                speed = lifted;
-            } else {
-                (lift, off) = (None, (off.0, off.0));
+        for test in out.iter_mut().filter(|t| t.works && t.source == source && t.method == ToneMap::Hardware) {
+            let hardware = Hardware::from_name(&test.hardware);
+            let steps = &steps;
+            let measure = |lift| async move { grey_steps(ffmpeg, steps, hardware, lift).await };
+            let known = chosen.iter().find(|c| c.0 == hardware).copied();
+            let Some((mut lift, mut off)) =
+                right_brightness(measure, hardware == Hardware::Vaapi, known.map(|k| (k.1, k.2))).await
+            else {
+                continue;
+            };
+            let mut speed = test.speed;
+            if lift.is_some() && !known.is_some_and(|k| k.1.is_some()) {
+                // It is one more pass for the chip.
+                let lifted = tone_map_speed_with(ffmpeg, &dir, hardware, ToneMap::Hardware, lift).await;
+                if lifted.is_some_and(|s| s >= FAST_ENOUGH) {
+                    speed = lifted;
+                } else {
+                    (lift, off) = (None, (off.0, off.0));
+                }
             }
+            chosen.push((hardware, lift, off.1));
+            (test.lift, test.brightness_off, test.speed) = (lift, Some(off), speed);
         }
-        (out[i].lift, out[i].brightness_off, out[i].speed) = (lift, Some(off), speed);
     }
     let _ = tokio::fs::remove_dir_all(&dir).await;
     out
@@ -346,70 +365,111 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
 
 /// The lift that brings the grey steps closest to the right curve, and how far they are off without
 /// and with it. None when the first measurement fails. `can_lift`: whether the hardware has a way.
-async fn right_brightness<F, R>(measure: F, can_lift: bool) -> Option<(Option<Lift>, (f64, f64))>
+/// `known`: the lift found for other films on that hardware and how far off it was, which is taken when it
+/// does as well here.
+async fn right_brightness<F, R>(
+    measure: F,
+    can_lift: bool,
+    known: Option<(Option<Lift>, f64)>,
+) -> Option<(Option<Lift>, (f64, f64))>
 where
     F: Fn(Option<Lift>) -> R,
-    R: Future<Output = Option<f64>>,
+    R: Future<Output = Option<Steps>>,
 {
-    let before = measure(None).await?;
-    let mut best = (None, before);
+    let own = measure(None).await?;
+    let before = off_the_curve(&own);
     if !can_lift || before <= CLOSE_ENOUGH {
         return Some((None, (before, before)));
     }
-    // From the middle in ever smaller steps, going on in a direction for as long as it gets better. Every
-    // try is a conversion of its own, so their number is limited.
-    let mut tried = std::collections::HashSet::from([(0, 100)]);
-    let mut at = (12, 110);
-    for (brighter, steeper) in [(0, 0), (8, 10), (4, 5), (2, 5)] {
-        let mut moved = true;
-        while moved {
-            moved = false;
-            for (b, c) in [(1, -1), (0, 1), (-1, 0), (1, 0), (0, -1), (-1, 1)] {
-                loop {
-                    let next = (at.0 + b * brighter, at.1 + c * steeper);
-                    let sensible = (0..=30).contains(&next.0) && (80..=130).contains(&next.1);
-                    if !sensible || tried.len() > LIFTS || !tried.insert(next) {
-                        break;
-                    }
-                    let lift = Lift { brightness: next.0, contrast: next.1 as u32 };
-                    let Some(off) = measure(Some(lift)).await.filter(|off| *off < best.1) else { break };
-                    best = (Some(lift), off);
-                    at = next;
-                    moved = true;
-                }
-            }
+    let mut best = (None, before);
+    if let Some((Some(lift), there)) = known
+        && let Some(made) = measure(Some(lift)).await
+    {
+        let off = off_the_curve(&made);
+        if off <= there.max(CLOSE_ENOUGH) + 1.0 {
+            return Some((Some(lift), (before, off)));
         }
+        if off < before {
+            best = (Some(lift), off);
+        }
+    }
+    // What every lift would make is reckoned from the chip's own curve, along which a lift moves the
+    // picture. That is right to a few values only, and a chip is not smooth: a search that goes on only
+    // where it gets better stops at the first bump. So the most promising lift is tried, what the
+    // reckoning missed there corrects it for the lifts around, and so on. Every try is a conversion of
+    // its own, so their number is limited.
+    let mut left: Vec<Lift> = (0..=30)
+        .step_by(2)
+        .flat_map(|brightness| (80..=130).step_by(5).map(move |contrast| Lift { brightness, contrast }))
+        .filter(|l| (l.brightness, l.contrast) != (0, 100))
+        .collect();
+    let mut missed: Vec<(Lift, Steps)> = Vec::new();
+    for _ in 0..LIFTS {
+        let promise = |lift: &Lift| {
+            let (mut steps, mut weights, mut nearest) = (moved_along(&own, *lift), 0.3, 0.0_f64);
+            let mut correction = [0.0; 16];
+            for (at, by) in &missed {
+                let brighter = f64::from(at.brightness - lift.brightness) / 4.0;
+                let steeper = (f64::from(at.contrast) - f64::from(lift.contrast)) / 6.0;
+                let near = (-(brighter * brighter + steeper * steeper)).exp();
+                weights += near;
+                nearest = nearest.max(near);
+                correction.iter_mut().zip(by).for_each(|(c, by)| *c += near * by);
+            }
+            steps.iter_mut().zip(correction).for_each(|(s, c)| *s += c / weights);
+            // Far from every try it may be better than reckoned.
+            off_the_curve(&steps) - (1.0 - nearest)
+        };
+        let Some(next) = (0..left.len()).min_by(|a, b| promise(&left[*a]).total_cmp(&promise(&left[*b]))) else {
+            break;
+        };
+        let lift = left.swap_remove(next);
+        let Some(made) = measure(Some(lift)).await else { continue };
+        let off = off_the_curve(&made);
+        if off < best.1 {
+            best = (Some(lift), off);
+        }
+        let reckoned = moved_along(&own, lift);
+        missed.push((lift, std::array::from_fn(|n| made[n] - reckoned[n])));
     }
     Some((best.0, (before, best.1)))
 }
 
-async fn brightness_off(ffmpeg: &Path, steps: &Path, hardware: Hardware, lift: Option<Lift>) -> Option<f64> {
-    let limit = Duration::from_secs(15);
-    let made = convert(ffmpeg, steps, CLIP_SIZE, "hdr10", hardware, ToneMap::Hardware, lift, limit).await.ok()?;
-    off_the_curve(&first_picture(ffmpeg, &made).await.ok()?)
+/// What a lift makes of the steps, reckoned from what the chip makes of them without one: contrast and
+/// brightness change a step into one further up, 9.5 of brightness being one step.
+fn moved_along(own: &Steps, lift: Lift) -> Steps {
+    std::array::from_fn(|n| {
+        let at = (n as f64 * f64::from(lift.contrast) / 100.0 + f64::from(lift.brightness) / 9.5).min(15.0);
+        let (low, part) = (at as usize, at.fract());
+        own[low] * (1.0 - part) + own[(low + 1).min(15)] * part
+    })
 }
 
-/// How far the grey steps of a picture are from the right ones, on average. A black that is not black
-/// counts more: it shows as grey bars above and below every wide film.
-fn off_the_curve(picture: &[u8]) -> Option<f64> {
+async fn grey_steps(ffmpeg: &Path, steps: &Path, hardware: Hardware, lift: Option<Lift>) -> Option<Steps> {
+    let limit = Duration::from_secs(15);
+    let made = convert(ffmpeg, steps, CLIP_SIZE, "hdr10", hardware, ToneMap::Hardware, lift, limit).await.ok()?;
+    steps_of(&first_picture(ffmpeg, &made).await.ok()?)
+}
+
+/// How bright each of the grey steps of a picture is.
+fn steps_of(picture: &[u8]) -> Option<Steps> {
     let (w, h) = MADE_SIZE;
     if picture.len() < w * h {
         return None;
     }
     let wide = w / STEPS_RIGHT.len();
-    let mut sum = 0.0;
-    for (n, right) in STEPS_RIGHT.iter().enumerate() {
-        let mut got = 0usize;
-        for y in h / 2 - 8..h / 2 + 8 {
-            got += picture[y * w + n * wide + wide / 4..][..wide / 2].iter().map(|v| *v as usize).sum::<usize>();
-        }
-        let off = got as f64 / (16 * (wide / 2)) as f64 - right;
-        sum += off.abs();
-        if n == 0 {
-            sum += off.max(0.0) * 2.0 * STEPS_RIGHT.len() as f64;
-        }
-    }
-    Some(sum / STEPS_RIGHT.len() as f64)
+    Some(std::array::from_fn(|n| {
+        let row = |y: usize| &picture[y * w + n * wide + wide / 4..][..wide / 2];
+        let sum: usize = (h / 2 - 8..h / 2 + 8).flat_map(row).map(|v| *v as usize).sum();
+        sum as f64 / (16 * (wide / 2)) as f64
+    }))
+}
+
+/// How far grey steps are from the right ones, on average. A black that is not black counts more: it
+/// shows as grey bars above and below every wide film.
+fn off_the_curve(steps: &Steps) -> f64 {
+    let off: f64 = steps.iter().zip(STEPS_RIGHT).map(|(got, right)| (got - right).abs()).sum();
+    off / STEPS_RIGHT.len() as f64 + (steps[0] - STEPS_RIGHT[0]).max(0.0) * 2.0
 }
 
 /// How fast a way makes 1080p from 4K, its start left out. None when it takes longer than would be
@@ -623,15 +683,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_dark_chip_gets_the_lift_that_makes_it_right_and_black_stays_black() {
-        let measured = |lift| async move { off_the_curve(&dark_chip(lift)) };
-        let (lift, (before, after)) = right_brightness(measured, true).await.unwrap();
+        let measured = |lift| async move { steps_of(&dark_chip(lift)) };
+        let (lift, (before, after)) = right_brightness(measured, true, None).await.unwrap();
         assert!(before > 12.0 && after < before / 2.0, "{before:.1} became {after:.1} with {lift:?}");
         assert!(dark_chip(lift)[0] <= 18, "black became {}", dark_chip(lift)[0]);
         // One that is right already gets none.
         let right: Vec<u8> = (0..320 * 180).map(|i| STEPS_RIGHT[i % 320 / 20] as u8).collect();
-        let measured = |_| std::future::ready(off_the_curve(&right));
-        assert_eq!(right_brightness(measured, true).await, Some((None, (0.0, 0.0))));
-        assert_eq!(off_the_curve(&[]), None);
+        let measured = |_| std::future::ready(steps_of(&right));
+        assert_eq!(right_brightness(measured, true, None).await, Some((None, (0.0, 0.0))));
+        assert_eq!(steps_of(&[]), None);
     }
 
     /// What the reference NAS's chip (a Celeron J4125) made of the steps with these lifts, measured on
@@ -675,31 +735,84 @@ mod tests {
         (24, 130, [16, 24, 36, 52, 71, 94, 123, 160, 205, 215, 231, 234, 235, 235, 235, 235]),
     ];
 
+    /// What that chip makes with a lift: as measured, or, where nobody measured, reckoned from its own curve
+    /// and corrected by the measured ones around.
+    fn nas_chip(lift: Option<Lift>) -> Steps {
+        let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
+        if let Some((.., steps)) = MEASURED.iter().find(|m| (m.0, m.1) == (lift.brightness, lift.contrast)) {
+            return steps.map(f64::from);
+        }
+        let own = MEASURED[15].2.map(f64::from);
+        let mut steps = moved_along(&own, lift);
+        let (mut by, mut weights) = ([0.0; 16], 0.0);
+        for (brightness, contrast, made) in MEASURED {
+            let far = (f64::from(brightness - lift.brightness) / 4.0).powi(2)
+                + ((f64::from(contrast) - f64::from(lift.contrast)) / 5.0).powi(2);
+            let reckoned = moved_along(&own, Lift { brightness, contrast });
+            weights += (-far).exp();
+            (0..16).for_each(|n| by[n] += (-far).exp() * (f64::from(made[n]) - reckoned[n]));
+        }
+        (0..16).for_each(|n| steps[n] = (steps[n] + by[n] / weights).round().clamp(16.0, 235.0));
+        steps
+    }
+
     #[tokio::test]
     async fn the_chip_of_the_reference_nas_gets_the_lift_that_was_nearest_there() {
-        let tries = std::cell::Cell::new(0);
-        let measured = |lift: Option<Lift>| {
-            let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
-            let steps = match MEASURED.iter().find(|m| (m.0, m.1) == (lift.brightness, lift.contrast)) {
-                Some((.., steps)) => *steps,
-                // Not measured: reckoned from the chip's own curve, which a lift moves along.
-                None => std::array::from_fn(|n| {
-                    let at = n as f64 * f64::from(lift.contrast) / 100.0 + f64::from(lift.brightness) / 9.5;
-                    let (low, part) = ((at as usize).min(15), at.min(15.0).fract());
-                    let own = |n: usize| f64::from(MEASURED[15].2[n.min(15)]);
-                    (own(low) * (1.0 - part) + own(low + 1) * part).round() as u8
-                }),
-            };
-            tries.set(tries.get() + 1);
-            let picture: Vec<u8> = (0..320 * 180).map(|i| steps[i % 320 / 20]).collect();
-            std::future::ready(off_the_curve(&picture))
-        };
-        let (lift, (before, after)) = right_brightness(measured, true).await.unwrap();
-        // Nearer than any other one measured, and black stays 16; with 26 and 0.9 it would be 18.
-        assert_eq!(lift, Some(Lift { brightness: 22, contrast: 95 }));
-        assert!((22.0..25.0).contains(&before) && (2.9..3.1).contains(&after), "{before:.1} became {after:.1}");
+        let nearest = Some(Lift { brightness: 22, contrast: 95 });
         assert_eq!(MEASURED[15].0, 0, "the chip as it is");
-        assert!(tries.get() <= 20, "the start would take longer: {} tries", tries.get());
+        let tries = std::cell::Cell::new(0);
+        let measured = |lift| {
+            tries.set(tries.get() + 1);
+            std::future::ready(Some(nas_chip(lift)))
+        };
+        let (lift, (before, after)) = right_brightness(measured, true, None).await.unwrap();
+        // Nearer than any other one measured, and black stays 16; with 26 and 0.9 it would be 18.
+        assert_eq!(lift, nearest);
+        assert!((22.0..25.0).contains(&before) && (2.9..3.1).contains(&after), "{before:.1} became {after:.1}");
+        assert!(tries.get() <= 15, "the start would take longer: {} tries", tries.get());
+
+        // What happened on the NAS itself: every lift around 16 and 1.0 was worse than that one, which was
+        // 5.0 off, so the search before this one stopped there.
+        let bumpy = |lift: Option<Lift>| {
+            let mut steps = nas_chip(lift);
+            let wide = |l: Lift| ((l.brightness - 16).abs(), (l.contrast as i32 - 100).abs());
+            if lift.is_some_and(|l| wide(l) != (0, 0) && wide(l).0 <= 4 && wide(l).1 <= 5) {
+                (4..12).for_each(|n| steps[n] += 6.0_f64.copysign(steps[n] - STEPS_RIGHT[n]));
+            }
+            std::future::ready(Some(steps))
+        };
+        let off = async |b, c| off_the_curve(&bumpy(Some(Lift { brightness: b, contrast: c })).await.unwrap());
+        let middle = off(16, 100).await;
+        for (b, c) in [(18, 95), (16, 105), (14, 100), (18, 100), (16, 95), (14, 105)] {
+            assert!(off(b, c).await > middle, "{b}/{c} is no trap");
+        }
+        let (lift, (_, after)) = right_brightness(bumpy, true, None).await.unwrap();
+        assert!(after <= 3.2, "it stopped at {lift:?}, {after:.1} off");
+    }
+
+    #[tokio::test]
+    async fn films_without_light_data_get_the_same_lift_or_one_of_their_own() {
+        let known = Some((Some(Lift { brightness: 22, contrast: 95 }), 3.0));
+        // The chip treats them alike: one look at it is enough.
+        let tries = std::cell::Cell::new(0);
+        let alike = |lift| {
+            tries.set(tries.get() + 1);
+            std::future::ready(Some(nas_chip(lift)))
+        };
+        let found = right_brightness(alike, true, known).await.unwrap();
+        assert_eq!((found.0, tries.get()), (known.unwrap().0, 2));
+        // It takes them for brighter films, and makes them darker still.
+        let darker = |lift: Option<Lift>| {
+            let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
+            let steps = nas_chip(Some(Lift { brightness: lift.brightness - 8, contrast: lift.contrast }));
+            std::future::ready(Some(steps))
+        };
+        let there = off_the_curve(&darker(known.unwrap().0).await.unwrap());
+        let (lift, (before, after)) = right_brightness(darker, true, known).await.unwrap();
+        assert!(after < there - 1.0 && lift != known.unwrap().0, "{before:.1}, {there:.1}, {after:.1} {lift:?}");
+        // Bright enough as it is: none.
+        let right = |_| std::future::ready(Some(STEPS_RIGHT));
+        assert_eq!(right_brightness(right, true, known).await.unwrap().0, None);
     }
 
     #[test]
