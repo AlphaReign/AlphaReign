@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     # A branch such as pre10 gathers what the next trial release will have.
-    branches: [main, "pre*", versions]
+    branches: [main, "pre*", versions, file-rules]
   pull_request:
   # The release runs the same checks on its own commit (release.yml).
   workflow_call:

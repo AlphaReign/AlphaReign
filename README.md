@@ -173,6 +173,7 @@ The code is a Rust workspace (tokio, axum, SQLite), with the front end in `web/`
 | `crates/ar-cardigann` | Torrent sites described by Jackett definitions |
 | `crates/ar-usenet` | NZB, NNTP, yEnc, repair and unpack |
 | `crates/ar-torrent` | Torrent downloads and seeding |
+| `crates/ar-rules` | Rules for files that are not wanted: mark, convert, or look for another release |
 | `crates/ar-import` | Naming and moving finished downloads; finding files in a library folder |
 | `crates/ar-stream` | Built-in streaming: capability detection, container keyframe readers, fMP4 HLS remuxing, hardware transcoding, shared segment cache |
 | `crates/ar-mediaservers` | Plex and Jellyfin: rescans, watch state, play links |

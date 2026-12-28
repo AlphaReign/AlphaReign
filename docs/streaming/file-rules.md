@@ -1,7 +1,7 @@
 # Conversion profiles, kept versions and file rules
 
-Plan for the releases after 0.2.0-pre.10. **Built: steps 0 and 1** of the order below (what differs from the plan is
-under "Built"); deleting originals, rules and the rest are not. The owner converts for two reasons: files that play
+Plan for the releases after 0.2.0-pre.10. **Built: steps 0, 1 and 4** of the order below, and own rules (what differs from the plan
+is under "Built" and "Built: the rules"); deleting originals and the rest are not. The owner converts for two reasons: files that play
 **natively** on every device, above all those downloaded to an iPhone, iPad or Mac; and **smaller libraries**.
 
 - A **profile** says what a converted file looks like. Several can be made; a library uses one or more; a title can choose
@@ -121,7 +121,7 @@ The film **remembers the quality of its original**; otherwise the search for bet
 ## Rules, and Dolby Vision 5
 
 A rule reads the facts of a file before it is placed: *only mark*, *make a version*, or *find another version*.
-On at first, for new downloads: broken or much too short, and Dolby Vision 5.
+**Every rule is off at first.** Two are ready to switch on: Dolby Vision 5, and much too short.
 
 **Dolby Vision 5:** this release is blocked for this film, and another is searched for. The old file goes only when the new
 one is here, has **at least the same resolution and place in the quality profile**, fits no such rule, and passed check 1.
@@ -151,7 +151,7 @@ search goes on with new releases, at most three downloads. The nine files there 
 | 2. **Deleting the original**, 30 days, putting back | Kids Movies at a third of its size, when he trusts it |
 | 3. Apps: version shown and chosen, mobile data | Control on the device |
 | 4. Rules: mark, version after 7 days, the Dolby Vision 5 search and replacement | Wrong downloads replace themselves |
-| 5. *Most support*, own rules, burning in | The rest |
+| 5. *Most support*, burning in | The rest |
 
 ## Built
 
@@ -178,6 +178,32 @@ search goes on with new releases, at most three downloads. The nine files there 
   existing ones after "Convert existing files".
 - Changing a profile leaves its versions as they are. "Make them again" shows count, hours and space first.
 - Not as planned: AC-3 is converted; only AAC and E-AC-3 are copied.
+
+## Built: the rules
+
+`crates/ar-rules`: `condition.rs` (what a file or a release name must be), `lib.rs` (rules, cases, what follows). Routes in
+`ar-server/src/rule_routes.rs`. In the web pages: Settings, Quality, "Unwanted files", and the settings of a title.
+
+- **A rule** has one condition with plain choices: Dolby Vision 5, HDR, how the picture or the sound is stored, larger or smaller than
+  a picture size, the kind of file, more than so many GB an hour, shorter than a part of its length. It holds for all libraries or some.
+- **Which files:** those that an automatic download brought after the rule was switched on. A release chosen by hand, a file with
+  *Keep it anyway* and a title taken out of the rules are left alone. **Files that are there already are counted and listed**, also for a
+  rule that is off; nothing is done with them before "Start with these files" is pressed.
+- **Look for another release:** the first file of a film is always placed, so there is something to watch. Its release goes on the
+  blocklist for this film only, known by its name at every indexer. The search takes the same quality or a better one: every 6 hours at first, then
+  daily, after 30 days weekly. Two are downloaded at a time, and at most three for a file; "Try three more" goes on.
+- **The new file takes the place only when** its picture is at least as large, its place in the quality profile at least as high, it is not
+  more than 5 % shorter than the old one, fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
+  blocked too and the old file is not touched. Then the old file goes to `.alphareign-replaced` for 30 days. If a move fails, it is put back.
+- A release whose name already says it (Dolby Vision without HDR10 from the web, AV1) is not downloaded. An ordinary better version that fits a
+  "look for another" rule is refused in the same way; after three of them no better quality is searched for that film.
+- **After 7 days** without another one, or at once with *convert*, a version is made, also in a library without a profile. From Dolby Vision 5 it is
+  always SDR in 1080p. The search goes on. Converting is not offered where it would not help (too short, too small).
+- **Taking it back:** a person can take a release off the blocklist, or keep the file. Changing a rule or switching it off lets go of what it has
+  not finished and takes its releases off the blocklist. Files that were replaced stay replaced.
+- Not as planned: a pack is not used to replace a single episode. The version of a file that is there already is made after 7 days, not at once,
+  unless the rule says *convert*. There is no rule for "broken": a file that ends early is found only when it is a replacement.
+- Torrents whose file was refused go on seeding. A child's profile cannot see or change any of this.
 
 ## Tests and risks
 

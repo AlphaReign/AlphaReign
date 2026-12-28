@@ -434,6 +434,19 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `DELETE /versions/{id}`, `POST /versions/{id}/retry` | Remove one version (never the original), or try or use it again |
 
   The event stream sends `versions` when something of it changed.
+- Rules for unwanted files (file-rules.md), under `/api/v1`:
+
+| Call | What |
+|---|---|
+| `GET`, `POST /file-rules`; `PUT`, `DELETE /file-rules/{id}` | The rules: `{"name", "condition", "value", "action": "mark" \| "convert" \| "replace", "profileId", "libraryIds", "enabled"}`. A ready-made one cannot be deleted |
+| `GET /file-rules/found` | For each rule, also one that is off, the files that are there and fit. Changes nothing |
+| `POST /file-rules/{id}/existing` | Start with those files. Only for a rule that is on |
+| `GET /file-rules/cases` | The files the rules met, and what became of them |
+| `POST`, `DELETE /media-files/{id}/keep` | Keep this file whatever the rules say, or apply them again |
+| `POST /media-files/{id}/search-another` | Search now; after three downloads, allow three more |
+| `GET`, `PUT /titles/{id}/file-rules` | `{"on"}`: whether the rules hold for the title. `GET` also lists its cases |
+
+  The event stream sends `file_rules` when something of it changed. Apps need nothing of this.
 
   An estimate has `seconds` and `bytes` with a lower and an upper end (`secondsLow`, `secondsHigh`, `bytesLow`, `bytesHigh`),
   `tested` and `made` (from how many files the numbers come; both 0: a rough guess, not to be shown while a test runs),
