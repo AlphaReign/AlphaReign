@@ -60,12 +60,12 @@ pub enum ImportError {
     NotWanted,
     /// The file rules do not want it in the place of the file that is there, which stays. The release is
     /// not broken: no other is tried at once, and a torrent goes on seeding. Each item it was for, and why.
-    #[error("{}", .0.first().map_or("", |(_, why)| why))]
-    Unwanted(Vec<(i64, String)>),
+    #[error("{}", .0.first().map_or("", |refusal| &refusal.why))]
+    Unwanted(Vec<Refusal>),
     /// These files are to take the place of others, and have to be read to their end first; each with the
     /// items it is for.
     #[error("the new file has to be read to its end first")]
-    NotProven(Vec<(PathBuf, Vec<i64>)>),
+    NotProven(FilesForItems),
     /// What a person asked for cannot be done, with the reason.
     #[error("{0}")]
     Refused(String),
@@ -74,6 +74,9 @@ pub enum ImportError {
 }
 
 pub type ImportResult<T> = Result<T, ImportError>;
+
+/// Videos, each with the items it is for.
+pub type FilesForItems = Vec<(PathBuf, Vec<i64>)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,7 +92,17 @@ pub struct Imported {
     pub quality: Option<String>,
     /// A season pack for the file rules: the episodes it was also for and did not serve, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub refused: Vec<(i64, String)>,
+    pub refused: Vec<Refusal>,
+}
+
+/// Why a new file does not take the place of the one an item has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refusal {
+    pub item_id: i64,
+    pub why: String,
+    /// Nothing but some minutes are missing: a person may take it all the same.
+    pub short: bool,
 }
 
 /// A video of a download that is about to go into a library.
@@ -109,6 +122,9 @@ pub enum Verdict {
     Take { keep_replaced: bool },
     /// The file that is there stays, and why.
     Refuse(String),
+    /// Shorter than the file that is there, and why. `offer`: by so little that a person may want it all the
+    /// same, and nothing else is wrong with it.
+    Shorter { why: String, offer: bool },
     /// First it has to be read to its end.
     NotProven,
     /// Nobody waits for it any more.
@@ -416,7 +432,7 @@ impl Importer {
                     qualities: &qualities,
                     only: None,
                 };
-                let mut plan = self.plan_pack(folder, title_id, &pack)?;
+                let mut plan = self.plan_pack(video_files(folder, MIN_EPISODE_BYTES), title_id, &pack)?;
                 // Taken as a pack but holding one video that names no other episode: it is the
                 // episode it was taken for.
                 let videos = video_files(folder, MIN_EPISODE_BYTES);
@@ -454,7 +470,7 @@ impl Importer {
                     only: None,
                 };
                 let own = self
-                    .plan_pack(folder, title_id, &pack)?
+                    .plan_pack(video_files(folder, MIN_EPISODE_BYTES), title_id, &pack)?
                     .into_iter()
                     .filter(|(_, items)| items.contains(&item_id))
                     .max_by_key(|(video, _)| std::fs::metadata(video).map(|m| m.len()).unwrap_or(0));
@@ -510,7 +526,12 @@ impl Importer {
             let is_own = item_ids.contains(&item_id);
             match verdict {
                 Verdict::Take { keep_replaced } => plan.push((source, item_ids, keep_replaced)),
-                Verdict::Refuse(why) if is_own => return Err(ImportError::Unwanted(vec![(item_id, why)])),
+                Verdict::Refuse(why) if is_own => {
+                    return Err(ImportError::Unwanted(vec![Refusal { item_id, why, short: false }]));
+                }
+                Verdict::Shorter { why, offer: short } if is_own => {
+                    return Err(ImportError::Unwanted(vec![Refusal { item_id, why, short }]));
+                }
                 Verdict::NotProven if is_own => return Err(ImportError::NotProven(vec![(source, vec![item_id])])),
                 Verdict::NotWanted if is_own => return Err(ImportError::NotWanted),
                 left_out => {
@@ -788,78 +809,57 @@ impl Importer {
         release_name: &str,
         torrent: bool,
     ) -> ImportResult<Imported> {
-        // One that is there no more, or that a person decided about meanwhile, is not among them.
-        let meant: Vec<i64> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT c.item_id FROM file_case c JOIN item i ON i.id = c.item_id
-                   JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
-                  WHERE c.download_id = ?1 AND c.state = 'downloading' AND i.state = 'on_disk'
-                    AND i.title_id = ?2 ORDER BY i.season_number, i.episode_number, i.id",
-            )?;
-            stmt.query_map(params![download_id, title.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
+        let meant = self.meant_for(download_id, title.id)?;
         if meant.is_empty() {
             return Err(ImportError::NotWanted);
         }
         let parsed = ar_parser::parse_episode(release_name);
         let (quality, release_group) = quality_and_group(parsed.as_ref().map(|p| &p.release), true, release_name);
-        let names = names_of(title);
-        let seasons = ar_parser::pack_seasons(release_name).map(|(seasons, _)| seasons);
-        let pack = PackPlan {
-            own_item,
-            download_id,
-            seasons: seasons_by_name(seasons, parsed.as_ref(), &names),
-            names,
-            anime: library.kind == "anime",
-            quality: quality.as_deref(),
-            qualities: &[],
-            only: Some(&meant),
-        };
         let size = |video: &Path| std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
-        let mut plan = self.plan_pack(folder, title.id, &pack)?;
-        // Of two files with the same episode: the one of that episode alone, then the larger one.
-        plan.sort_by_key(|(video, items)| (items.len(), std::cmp::Reverse(size(video))));
-        let mut files: Vec<(PathBuf, Vec<i64>)> = Vec::new();
-        for (video, items) in &plan {
-            let free = |item: &i64| meant.contains(item) && !files.iter().any(|(_, taken)| taken.contains(item));
-            if items.iter().all(free) {
-                files.push((video.clone(), items.clone()));
-            }
-        }
-        let mut refused: Vec<(i64, String)> = Vec::new();
+        let videos: Vec<(PathBuf, u64)> =
+            video_files(folder, MIN_EPISODE_BYTES).into_iter().map(|video| (video.clone(), size(&video))).collect();
+        let (plan, files) =
+            self.files_for_rules(download_id, own_item, title, library, release_name, &meant, &videos)?;
+        let mut refused: Vec<Refusal> = Vec::new();
         for item in meant.iter().filter(|item| !files.iter().any(|(_, items)| items.contains(item))) {
             let why = if plan.iter().any(|(_, items)| items.contains(item)) {
                 "In the season pack it is in one file with an episode that stays as it is."
             } else {
                 "The season pack holds no file for it."
             };
-            refused.push((*item, why.into()));
+            refused.push(Refusal { item_id: *item, why: why.into(), short: false });
         }
 
-        let mut ready = Vec::new();
+        let (mut ready, mut offered) = (Vec::new(), Vec::new());
         let mut not_proven = Vec::new();
         for (source, items) in files {
-            let mut refuse = |why: String| refused.extend(items.iter().map(|item| (*item, why.clone())));
-            if let facts::VideoCheck::Unreadable(why) = (self.check_video)(source.clone()).await {
-                refuse(format!("{VIDEO_UNREADABLE}: {why}."));
-                continue;
-            }
-            let Some(judge) = &self.judge else {
-                refuse("It could not be checked.".into());
-                continue;
+            let mut refuse = |why: String, short: bool| {
+                refused.extend(items.iter().map(|item| Refusal { item_id: *item, why: why.clone(), short }));
             };
             let candidate =
                 Candidate { download_id, item_ids: items.clone(), source: source.clone(), quality: quality.clone() };
-            match judge(candidate).await {
+            match self.readable_and_wanted(candidate).await {
                 Verdict::Take { .. } => ready.push((source, items)),
-                Verdict::Refuse(why) => refuse(why),
+                Verdict::Refuse(why) => refuse(why, false),
+                Verdict::Shorter { why, offer } => {
+                    refuse(why, offer);
+                    if offer {
+                        offered.push(source);
+                    }
+                }
                 Verdict::NotProven => not_proven.push((source, items)),
                 Verdict::NotWanted => {}
             }
         }
         if !not_proven.is_empty() {
             return Err(ImportError::NotProven(not_proven));
+        }
+        // Of a pack that stays for what a person may take from it, the rest is not kept.
+        if !torrent && !offered.is_empty() {
+            let kept = |video: &PathBuf| offered.contains(video) || ready.iter().any(|(source, _)| source == video);
+            for (video, _) in videos.iter().filter(|(video, _)| !kept(video)) {
+                let _ = std::fs::remove_file(video);
+            }
         }
         if ready.is_empty() {
             return Err(if refused.is_empty() { ImportError::NotWanted } else { ImportError::Unwanted(refused) });
@@ -911,10 +911,105 @@ impl Importer {
             .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title.id}), 15)
             .map_err(ImportError::Db)?;
         // The episodes nobody took from it go with the folder; a torrent's when it has seeded.
-        if !torrent {
+        if !torrent && offered.is_empty() {
             let _ = std::fs::remove_dir_all(folder);
         }
         Ok(imported)
+    }
+
+    /// The episodes a pack of the file rules is for, first to last. One that is there no more, or that a person
+    /// decided about meanwhile, is not among them.
+    fn meant_for(&self, download_id: i64, title_id: i64) -> ImportResult<Vec<i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT c.item_id FROM file_case c JOIN item i ON i.id = c.item_id
+               JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
+              WHERE c.download_id = ?1 AND c.state = 'downloading' AND i.state = 'on_disk'
+                AND i.title_id = ?2 ORDER BY i.season_number, i.episode_number, i.id",
+        )?;
+        Ok(stmt.query_map(params![download_id, title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The videos of a pack that hold one of the `meant` episodes, and those that serve them: one for each.
+    #[allow(clippy::too_many_arguments)]
+    fn files_for_rules(
+        &self,
+        download_id: i64,
+        own_item: i64,
+        title: &ar_catalog::TitleDetail,
+        library: &ar_catalog::Library,
+        release_name: &str,
+        meant: &[i64],
+        videos: &[(PathBuf, u64)],
+    ) -> ImportResult<(FilesForItems, FilesForItems)> {
+        let parsed = ar_parser::parse_episode(release_name);
+        let names = names_of(title);
+        let seasons = ar_parser::pack_seasons(release_name).map(|(seasons, _)| seasons);
+        let pack = PackPlan {
+            own_item,
+            download_id,
+            seasons: seasons_by_name(seasons, parsed.as_ref(), &names),
+            names,
+            anime: library.kind == "anime",
+            quality: None,
+            qualities: &[],
+            only: Some(meant),
+        };
+        let size = |video: &Path| videos.iter().find(|(path, _)| path == video).map_or(0, |(_, size)| *size);
+        let mut plan = self.plan_pack(videos.iter().map(|(video, _)| video.clone()).collect(), title.id, &pack)?;
+        // Of two files with the same episode: the one of that episode alone, then the larger one.
+        plan.sort_by_key(|(video, items)| (items.len(), std::cmp::Reverse(size(video))));
+        let mut files: FilesForItems = Vec::new();
+        for (video, items) in &plan {
+            let free = |item: &i64| meant.contains(item) && !files.iter().any(|(_, taken)| taken.contains(item));
+            if items.iter().all(free) {
+                files.push((video.clone(), items.clone()));
+            }
+        }
+        Ok((plan, files))
+    }
+
+    /// For a pack of the file rules whose list of files is known and whose data is not there yet: which of its
+    /// videos (name and size) serve an episode it was taken for, in the order of the episodes, each with its items.
+    /// None for another download, and for one a person took though it is shorter.
+    pub fn wanted_of_pack(&self, download_id: i64, videos: &[(PathBuf, u64)]) -> ImportResult<Option<FilesForItems>> {
+        let row: Option<(i64, String, i64)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT d.item_id, d.name, i.title_id FROM download d JOIN item i ON i.id = d.item_id
+                  WHERE d.id = ?1 AND d.for_rule = 2
+                    AND NOT EXISTS (SELECT 1 FROM file_offer WHERE download_id = d.id AND taken = 1)",
+                [download_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((own_item, name, title_id)) = row else { return Ok(None) };
+        let title = self.catalog.title(title_id)?;
+        let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
+        let meant = self.meant_for(download_id, title_id)?;
+        let (_, mut files) = self.files_for_rules(download_id, own_item, &title, &library, &name, &meant, videos)?;
+        files.sort_by_key(|(_, items)| meant.iter().position(|item| items.contains(item)));
+        Ok(Some(files))
+    }
+
+    /// Judge the first files of a pack that is still being fetched. It is not read to its end here.
+    pub async fn judge_early(&self, download_id: i64, source: PathBuf, item_ids: Vec<i64>) -> ImportResult<Verdict> {
+        let name: String =
+            self.db.read()?.query_row("SELECT name FROM download WHERE id = ?1", [download_id], |r| r.get(0))?;
+        let parsed = ar_parser::parse_episode(&name);
+        let (quality, _) = quality_and_group(parsed.as_ref().map(|p| &p.release), true, &name);
+        Ok(self.readable_and_wanted(Candidate { download_id, item_ids, source, quality }).await)
+    }
+
+    async fn readable_and_wanted(&self, new: Candidate) -> Verdict {
+        if let facts::VideoCheck::Unreadable(why) = (self.check_video)(new.source.clone()).await {
+            return Verdict::Refuse(format!("{VIDEO_UNREADABLE}: {why}."));
+        }
+        match &self.judge {
+            Some(judge) => judge(new).await,
+            None => Verdict::Refuse("It could not be checked.".into()),
+        }
     }
 
     /// The episode files of a pack, each with the items it is for.
@@ -925,7 +1020,7 @@ impl Importer {
     /// better quality than its own. With `only`, a file is taken for those episodes and no other, and is
     /// listed with every episode it holds. One deleted after it was watched stays deleted. Files are matched in the numbering
     /// releases use: the other ordering of the series when it has one.
-    fn plan_pack(&self, folder: &Path, title_id: i64, pack: &PackPlan) -> ImportResult<Vec<(PathBuf, Vec<i64>)>> {
+    fn plan_pack(&self, videos: Vec<PathBuf>, title_id: i64, pack: &PackPlan) -> ImportResult<FilesForItems> {
         // (id, season, episode, state, pack download, number from the first, season and episode
         // as releases number them, quality of its file)
         type Row = (i64, i64, i64, String, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<String>);
@@ -954,7 +1049,7 @@ impl Importer {
             _ => false,
         };
         let mut plan = Vec::new();
-        for video in video_files(folder, MIN_EPISODE_BYTES) {
+        for video in videos {
             let Some(name) = video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
             // A file in a pack names its episode: by season and number, or the anime way.
             let Some(named) = episodes_named(&name, pack.anime) else { continue };

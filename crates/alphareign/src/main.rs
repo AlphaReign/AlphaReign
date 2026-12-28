@@ -262,6 +262,11 @@ impl JobHandler for TorrentDownload {
                 self.indexers.download_failed(id, &reason, ar_indexers::Blame::Moment).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
+            // Its first episodes were not right: that is a try for each episode it was meant for.
+            ar_torrent::Outcome::Stopped { reason, offer } => {
+                self.rules.pack_stopped(id, &reason, offer).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "stopped after its first episodes", "reason": reason}))
+            }
             ar_torrent::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
             // The downloader could not start, which is no fault of this torrent: it stays queued,
             // with the cause as its note, and is tried again in a minute.
@@ -978,6 +983,9 @@ impl JobHandler for ImportDownload {
                 self.indexers.release_waiting(id, None).map_err(|e| e.to_string())?;
                 // The episodes a pack of the file rules did not serve.
                 self.rules.refused(id, &imported.refused).map_err(|e| e.to_string())?;
+                if !torrent && !self.rules.is_held(id).map_err(|e| e.to_string())? {
+                    self.usenet.remove_folder(id);
+                }
                 if torrent {
                     // The library has its link or copy; the download folder goes on seeding.
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
@@ -1037,15 +1045,18 @@ impl JobHandler for ImportDownload {
             }
             // The file that is there stays. The release is a whole one, so a torrent goes on seeding.
             Err(ar_import::ImportError::Unwanted(items)) => {
-                let reason = items.first().map(|(_, why)| why.clone()).unwrap_or_default();
+                let reason = items.first().map(|refusal| refusal.why.clone()).unwrap_or_default();
                 if torrent {
                     self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
                 } else {
-                    self.usenet.remove_folder(id);
                     self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 }
                 self.rules.refused(id, &items).map_err(|e| e.to_string())?;
+                // What is only a little shorter stays for a person to take.
+                if !torrent && !self.rules.is_held(id).map_err(|e| e.to_string())? {
+                    self.usenet.remove_folder(id);
+                }
                 let _ = self.events.send(json!({"type": "file_rules", "data": {}}));
                 Ok(json!({"outcome": "not wanted by a file rule", "reason": reason}))
             }
@@ -1083,24 +1094,22 @@ impl JobHandler for ImportDownload {
 }
 
 /// Looks at new files with the file rules, and goes on with those that are to be replaced.
-struct FileRules(ar_rules::FileRules, tokio::sync::broadcast::Sender<Value>);
+struct FileRules(ar_server::AppState);
 
 #[async_trait]
 impl JobHandler for FileRules {
     async fn run(&self, _payload: Value) -> Result<Value, String> {
-        let done = self.0.work().await.map_err(|e| e.to_string())?;
-        if done["met"] != 0 || done["grabbed"] != 0 {
-            let _ = self.1.send(json!({"type": "file_rules", "data": {}}));
+        let done = self.0.file_rules.work().await.map_err(|e| e.to_string())?;
+        let gone = self.0.let_offers_go().await.map_err(|e| e.to_string())?;
+        if done["met"] != 0 || done["grabbed"] != 0 || gone > 0 {
+            self.0.publish("file_rules", json!({}));
         }
         Ok(done)
     }
 }
 
-/// Files, each with the items it is for.
-type FilesForItems = Vec<(std::path::PathBuf, Vec<i64>)>;
-
 /// The download and its files, as [`ar_rules::JOB_PROVE`] names them.
-fn files_to_prove(payload: &Value) -> Option<(i64, FilesForItems)> {
+fn files_to_prove(payload: &Value) -> Option<(i64, ar_import::FilesForItems)> {
     Some((payload["downloadId"].as_i64()?, serde_json::from_value(payload["files"].clone()).ok()?))
 }
 
@@ -1887,6 +1896,7 @@ async fn run(
             .with_tools(move || s1.ffmpeg(), move || s2.ffprobe())
             .with_judge(state.file_rules.judge())
     };
+    state.judge_packs_early(make_importer());
     jobs.register(
         ar_import::JOB_LIBRARY_SCAN,
         LibraryScan {
@@ -1955,7 +1965,7 @@ async fn run(
             db: state.db.clone(),
         },
     );
-    jobs.register(ar_rules::JOB_RULES, FileRules(state.file_rules.clone(), state.events.clone()));
+    jobs.register(ar_rules::JOB_RULES, FileRules(state.clone()));
     jobs.schedule_with_delay(ar_rules::JOB_RULES, 600, 60)?;
     jobs.register(ar_rules::JOB_PROVE, ProveReplacement(state.file_rules.clone()));
     // Streaming: facts and keyframes of new files in the background, ffmpeg tested at start,

@@ -42,3 +42,7 @@ tower-http = { version = "0.7.1", features = ["trace", "compression-gzip", "fs"]
 tracing = "0.1.44"
 hmac = "0.13"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util"] }

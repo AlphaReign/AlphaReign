@@ -444,9 +444,10 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `GET`, `POST /file-rules`; `PUT`, `DELETE /file-rules/{id}` | The rules: `{"name", "condition", "value", "action": "mark" \| "convert" \| "replace", "profileId", "libraryIds", "enabled"}`. A ready-made one cannot be deleted |
 | `GET /file-rules/found` | For each rule, also one that is off, the files that are there and fit. Changes nothing |
 | `POST /file-rules/{id}/existing` | Start with those files. Only for a rule that is on |
-| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken |
+| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken. `offer`: another release that is right but some minutes shorter, or null: `{"release", "why", "pack", "whole", "episodes", "until"}`. `whole` false: the rest of the pack is fetched when it is taken; `episodes`: for how many files it would be taken |
 | `POST`, `DELETE /media-files/{id}/keep` | Keep this file whatever the rules say, or apply them again |
 | `POST /media-files/{id}/search-another` | Search now; after three downloads, allow three more |
+| `POST /media-files/{id}/take-shorter` | Take the `offer`: `{"files"}` says for how many. 400 while another release is on its way, 404 when there is none |
 | `GET`, `PUT /titles/{id}/file-rules` | `{"on"}`: whether the rules hold for the title. `GET` also lists its cases |
 
   The event stream sends `file_rules` when something of it changed. Apps need nothing of this.

@@ -338,6 +338,7 @@ dependencies = [
  "hex",
  "hmac",
  "image",
+ "librqbit",
  "mime_guess",
  "rand 0.10.4",
  "reqwest",

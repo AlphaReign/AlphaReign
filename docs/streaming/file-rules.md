@@ -193,13 +193,21 @@ search goes on with new releases, at most three downloads. The nine files there 
   blocklist for this film only, known by its name at every indexer. The search takes the same quality or a better one: every 6 hours at first, then
   daily, after 30 days weekly. Two are downloaded at a time, and at most three for a file; "Try three more" goes on.
 - **The new file takes the place only when** its picture is at least as large, its place in the quality profile at least as high, it is not
-  more than 5 % shorter than the old one, fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
+  more than 5 % shorter than the old one (or a person took it, see below), fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
   blocked too and the old file is not touched. A 1080p file may so be replaced by another in 1080p, a 4K file only by 4K.
+- **A little shorter:** a disc often lacks the recap, the preview or the credits of the stream: of 25 minutes, 5 % are 75 seconds. When
+  everything else is right and it is 5 to 12 % shorter, nothing is replaced by itself. Its files stay for 7 days, and "Unwanted files" shows both lengths
+  with the button *Take the shorter one*; for a season pack it takes every episode it is offered for. The search goes on meanwhile, and it counts as one
+  of the three. A file has one such offer; later ones that are too short are not kept. When it is taken it is read to its end like any other, and the
+  old file is kept for 30 days. More than 12 % shorter is refused.
+- **What was refused goes:** the files of a Usenet download at once, those of an offer when it is over (after 7 days, or when the file was replaced or is kept). A
+  torrent first seeds as set under Torrents, by default to a ratio of 1 or for 72 hours; one that was stopped early goes at once.
 - **Languages:** the new file must have sound in the language the old one begins with, and in every other one the old file has that is
   the title's own or named in "Languages of releases". A track without a language is not held against it. When the new file begins in
   another language, such as German before English and Japanese, AlphaReign still starts with the language that was heard first
   before, in the browser, the apps and downloads. The file itself is not changed, so Plex and Jellyfin go by its own mark. A
-  release chosen by hand begins as it says itself. Subtitles are not compared.
+  release chosen by hand begins as it says itself. A release, or a pack, whose name gives its languages and lacks one of these is not downloaded; a name
+  that says nothing, or only DUAL or MULTi, is no reason against it. Subtitles are not compared.
 - The old file then goes to `.alphareign-replaced` for 30 days. If a move fails, it is put back.
 - **A season pack may serve an episode** when no release of the episode alone fits. Packs of its season alone are taken, once the season has wholly aired; how
   many episodes are wanted does not matter here (for ordinary searches that threshold stays). It is downloaded once for all episodes of the season whose
@@ -207,6 +215,11 @@ search goes on with new releases, at most three downloads. The nine files there 
   pack has it in a better quality, and a missing one stays missing. Each file is proven by itself; one that is not right is refused for
   its episode only. A file that holds two episodes is used only when both are waiting. What is not used goes with the download's folder; a torrent seeds first and is then
   cleaned up as usual. A pack whose list of files names none of the episodes is stopped before it is fetched, if it is a torrent.
+- **A pack is judged by its first episode** (torrents): the first wanted episode is fetched alone and checked for its rules, languages, picture and length
+  before the rest. When a rule, a language or the picture is wrong, the rest is not fetched and the search goes on. A length or a file that
+  cannot be read can be the fault of that one episode, so a second one is fetched before the pack is given up. Two that are a little shorter: the pack waits
+  as an offer with what is there, and the rest is fetched when it is taken. Usenet packs are fetched whole: they mostly come as one set of archives with
+  hidden names, in which no episode can be found or opened before all of it was fetched and unpacked.
 - The download is tied to the cases (`file_case.download_id`, `download.for_rule = 2`), not to the episodes as an ordinary pack is, so that the
   episodes that are searched for in the ordinary way do not wait for it. After an ordinary pack did not hold an episode, no pack is taken for it.
 - A release whose name already says it (Dolby Vision without HDR10 from the web, AV1) is not downloaded. An ordinary better version that fits a
