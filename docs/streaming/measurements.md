@@ -515,7 +515,9 @@ of the same five pictures, 0 to 255, December 2026:
 | The chip, before | 52 | 35 | 29 | 83 | 137 |
 
 That is 17 to 47 % too dark. The start-up test now sends 16 grey steps through the chip, compares them with the reference
-below and, when they are too dark, chooses the brightness and contrast (`procamp_vaapi` before the tone mapping) that come nearest. The start log
+below and, when they are too dark, chooses the brightness and contrast (`procamp_vaapi` before the tone mapping) that come nearest. It
+goes from step to step towards the reference, first in wide steps and then in fine ones, with at most 19 tries (16 for the numbers below; 19
+before the fine steps were added). Black that becomes grey counts double. The start log
 says what was chosen (`lift`) and how far it still is (`brightness_off`).
 
 - Right values, in 8-bit video levels: 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235.
@@ -527,10 +529,13 @@ Measured on the reference NAS on 2026-12-28 with nobody watching; the same for f
 | --- | --- | --- |
 | Reference | 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235 | |
 | The chip, before | 16 16 16 20 28 39 50 64 81 101 124 152 184 209 217 229 | 23 |
-| With the lift the server chooses, `b=18 c=1` | 16 19 26 35 46 59 75 93 115 141 172 207 214 225 234 234 | 4 |
+| The lift chosen at first, `b=18 c=1` | 16 19 26 35 46 59 75 93 115 141 172 207 214 225 234 234 | 4.4 |
+| Nearest of all, but black is 18: `b=26 c=0.9` | 18 22 30 40 50 63 77 94 113 136 163 194 210 217 228 234 | 2.6 |
+| **The lift the server chooses, `b=22 c=0.95`** | 16 20 27 37 48 61 76 94 115 140 168 202 213 221 232 234 | 3.0 |
 
-- Black stays black. One bright step is still too bright (207, not 188).
-- The lift costs little: a 4K HDR10 film becomes 1080p H.264 at 2.42 times the speed of watching, 2.53 without it.
+- Black stays black. One bright step is still too bright (202, not 188).
+- The choice was tested with these numbers, not yet on the NAS itself: its start log must say `b=22` and `c=0.95`.
+- The lift costs little: a 4K HDR10 film becomes 1080p H.264 at 2.42 times the speed of watching (`b=18 c=1`), 2.53 without it.
 - Live H.264 gains nothing from `-compression_level 7`: 720p at 4 Mb/s has an SSIM of 0.95716 without it and 0.95727
   with it, at 9.3 and 9.7 times the speed of watching. It stays as it was.
 
@@ -560,8 +565,7 @@ for N in 1000 4000; do
 done
 ```
 
-A finer choice was reckoned, not measured: a contrast of 0.9 with a brightness of 22 to 24 may come within 2 of 255. To find
-out, after the lines above:
+The finer values, measured on the NAS the same day (its 15 rows are in the test of `caps.rs`), after the lines above:
 
 ```sh
 for C in 0.85 0.9 0.95; do for B in 18 20 22 24 26; do

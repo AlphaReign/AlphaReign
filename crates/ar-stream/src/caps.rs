@@ -248,6 +248,8 @@ const STEPS_RIGHT: [f64; 16] =
     [16.0, 23.0, 31.0, 40.0, 51.0, 63.0, 78.0, 96.0, 118.0, 142.0, 166.0, 188.0, 207.0, 222.0, 232.0, 235.0];
 /// Closer than this on average, a picture needs no lift.
 const CLOSE_ENOUGH: f64 = 4.0;
+/// So many lifts are tried at most.
+const LIFTS: usize = 19;
 const SPEED_CLIP: &[u8] = include_bytes!("../assets/hdr10-4k.mp4");
 /// How long the 4K film plays.
 const SPEED_SECONDS: f64 = 3.0;
@@ -351,15 +353,29 @@ where
 {
     let before = measure(None).await?;
     let mut best = (None, before);
-    if can_lift && before > CLOSE_ENOUGH {
-        for contrast in [100, 110, 120, 130] {
-            for brightness in [0, 6, 12, 18, 24] {
-                let lift = Lift { brightness, contrast };
-                if (brightness, contrast) != (0, 100)
-                    && let Some(off) = measure(Some(lift)).await
-                    && off < best.1
-                {
+    if !can_lift || before <= CLOSE_ENOUGH {
+        return Some((None, (before, before)));
+    }
+    // From the middle in ever smaller steps, going on in a direction for as long as it gets better. Every
+    // try is a conversion of its own, so their number is limited.
+    let mut tried = std::collections::HashSet::from([(0, 100)]);
+    let mut at = (12, 110);
+    for (brighter, steeper) in [(0, 0), (8, 10), (4, 5), (2, 5)] {
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for (b, c) in [(1, -1), (0, 1), (-1, 0), (1, 0), (0, -1), (-1, 1)] {
+                loop {
+                    let next = (at.0 + b * brighter, at.1 + c * steeper);
+                    let sensible = (0..=30).contains(&next.0) && (80..=130).contains(&next.1);
+                    if !sensible || tried.len() > LIFTS || !tried.insert(next) {
+                        break;
+                    }
+                    let lift = Lift { brightness: next.0, contrast: next.1 as u32 };
+                    let Some(off) = measure(Some(lift)).await.filter(|off| *off < best.1) else { break };
                     best = (Some(lift), off);
+                    at = next;
+                    moved = true;
                 }
             }
         }
@@ -390,7 +406,7 @@ fn off_the_curve(picture: &[u8]) -> Option<f64> {
         let off = got as f64 / (16 * (wide / 2)) as f64 - right;
         sum += off.abs();
         if n == 0 {
-            sum += off.max(0.0) * STEPS_RIGHT.len() as f64;
+            sum += off.max(0.0) * 2.0 * STEPS_RIGHT.len() as f64;
         }
     }
     Some(sum / STEPS_RIGHT.len() as f64)
@@ -618,10 +634,25 @@ mod tests {
         assert_eq!(off_the_curve(&[]), None);
     }
 
-    /// What the reference NAS's chip (a Celeron J4125) made of the steps with every lift that is tried,
-    /// measured on 2026-12-28; the same for films of 1000 and 4000 nits.
+    /// What the reference NAS's chip (a Celeron J4125) made of the steps with these lifts, measured on
+    /// 2026-12-28; the same for films of 1000 and 4000 nits.
     #[rustfmt::skip]
-    const MEASURED: [(i32, u32, [u8; 16]); 20] = [
+    const MEASURED: [(i32, u32, [u8; 16]); 35] = [
+        (18, 85, [16, 18, 22, 30, 39, 49, 61, 74, 90, 108, 128, 152, 179, 208, 214, 221]),
+        (20, 85, [16, 19, 25, 32, 41, 52, 63, 77, 93, 112, 133, 157, 185, 208, 214, 225]),
+        (22, 85, [16, 19, 26, 34, 43, 54, 66, 80, 97, 116, 138, 163, 192, 209, 216, 226]),
+        (24, 85, [16, 20, 27, 36, 46, 57, 69, 84, 101, 121, 143, 168, 200, 210, 219, 229]),
+        (26, 85, [18, 21, 29, 38, 48, 59, 72, 87, 105, 125, 149, 174, 207, 213, 220, 231]),
+        (18, 90, [16, 18, 24, 32, 41, 52, 65, 80, 97, 117, 141, 168, 201, 211, 220, 231]),
+        (20, 90, [16, 19, 26, 34, 44, 55, 68, 83, 101, 122, 146, 173, 207, 213, 221, 232]),
+        (22, 90, [16, 19, 26, 36, 46, 57, 71, 87, 105, 126, 152, 180, 208, 215, 225, 233]),
+        (24, 90, [16, 20, 28, 38, 48, 60, 74, 90, 109, 131, 157, 186, 208, 216, 226, 234]),
+        (26, 90, [18, 22, 30, 40, 50, 63, 77, 94, 113, 136, 163, 194, 210, 217, 228, 234]),
+        (18, 95, [16, 19, 25, 34, 44, 56, 70, 87, 107, 130, 157, 189, 209, 217, 229, 234]),
+        (20, 95, [16, 19, 27, 35, 46, 59, 73, 90, 111, 135, 163, 196, 210, 220, 231, 234]),
+        (22, 95, [16, 20, 27, 37, 48, 61, 76, 94, 115, 140, 168, 202, 213, 221, 232, 234]),
+        (24, 95, [16, 21, 29, 39, 51, 64, 79, 98, 119, 145, 174, 207, 214, 223, 233, 234]),
+        (26, 95, [18, 22, 31, 41, 53, 67, 83, 102, 124, 150, 182, 208, 215, 226, 234, 234]),
         (0, 100, [16, 16, 16, 20, 28, 39, 50, 64, 81, 101, 124, 152, 184, 209, 217, 229]),
         (6, 100, [16, 16, 18, 25, 34, 45, 58, 73, 91, 113, 139, 169, 204, 214, 223, 233]),
         (12, 100, [16, 16, 20, 29, 40, 52, 66, 83, 103, 126, 155, 188, 209, 219, 231, 234]),
@@ -646,15 +677,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_chip_of_the_reference_nas_gets_the_lift_that_was_nearest_there() {
+        let tries = std::cell::Cell::new(0);
         let measured = |lift: Option<Lift>| {
             let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
-            let (.., steps) = MEASURED.iter().find(|m| (m.0, m.1) == (lift.brightness, lift.contrast)).unwrap();
+            let steps = match MEASURED.iter().find(|m| (m.0, m.1) == (lift.brightness, lift.contrast)) {
+                Some((.., steps)) => *steps,
+                // Not measured: reckoned from the chip's own curve, which a lift moves along.
+                None => std::array::from_fn(|n| {
+                    let at = n as f64 * f64::from(lift.contrast) / 100.0 + f64::from(lift.brightness) / 9.5;
+                    let (low, part) = ((at as usize).min(15), at.min(15.0).fract());
+                    let own = |n: usize| f64::from(MEASURED[15].2[n.min(15)]);
+                    (own(low) * (1.0 - part) + own(low + 1) * part).round() as u8
+                }),
+            };
+            tries.set(tries.get() + 1);
             let picture: Vec<u8> = (0..320 * 180).map(|i| steps[i % 320 / 20]).collect();
             std::future::ready(off_the_curve(&picture))
         };
         let (lift, (before, after)) = right_brightness(measured, true).await.unwrap();
-        assert_eq!(lift, Some(Lift { brightness: 18, contrast: 100 }));
-        assert!((22.0..25.0).contains(&before) && (4.0..5.0).contains(&after), "{before:.1} became {after:.1}");
+        // Nearer than any other one measured, and black stays 16; with 26 and 0.9 it would be 18.
+        assert_eq!(lift, Some(Lift { brightness: 22, contrast: 95 }));
+        assert!((22.0..25.0).contains(&before) && (2.9..3.1).contains(&after), "{before:.1} became {after:.1}");
+        assert_eq!(MEASURED[15].0, 0, "the chip as it is");
+        assert!(tries.get() <= 20, "the start would take longer: {} tries", tries.get());
     }
 
     #[test]
