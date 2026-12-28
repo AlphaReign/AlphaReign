@@ -105,6 +105,13 @@ const KEEPS_UP: f64 = 0.95;
 const LAST_SECONDS: f64 = 12.0;
 /// How long the server remembers that converting a file was too slow or failed. Then it tries anew.
 const TROUBLE: Duration = Duration::from_secs(10 * 60);
+/// The same for what a try with a large Dolby Vision film taught about all films of that size.
+const LEARNED: Duration = Duration::from_secs(60 * 60);
+/// The longest a start waits for such a try. Undecided by then, the stream starts and is judged as any other.
+const TRY: Duration = Duration::from_secs(25);
+/// The size a large Dolby Vision film is tried at. Reading it is most of the work: what is too slow
+/// here is too slow at every size.
+const TRY_HEIGHT: u32 = 480;
 const TOO_SLOW: &str = "This server is too slow to convert this film for your device, even as a small picture. It plays on a device that shows the original picture, or as another version of the film that needs no conversion.";
 const TOO_SLOW_DOVI: &str = "This server is too slow to convert this Dolby Vision film for your device, even as a small picture. It plays on a device that shows Dolby Vision, or as another version of the film in HDR10 or SDR.";
 const CANNOT_CONVERT: &str = "This server cannot convert this film for your device: it failed twice. It plays on a device that shows the original picture, or as another version of the film.";
@@ -116,6 +123,22 @@ struct Trouble {
     too_slow: Option<(u32, Instant)>,
     /// When sessions of it failed in the server.
     failed: Vec<Instant>,
+}
+
+/// What the last try with a Dolby Vision film larger than 1080p showed (see `Streaming::try_large`).
+#[derive(Debug, Clone, Copy)]
+struct Learned {
+    /// The pixels of the film's picture.
+    pixels: u64,
+    keeps_up: bool,
+    at: Instant,
+}
+
+/// The pixels of a Dolby Vision picture without a base layer that is larger than 1080p.
+fn large_dovi(video: Option<&facts::Stream>) -> Option<u64> {
+    let video = video.filter(|v| v.hdr_base() == Some("dovi"))?;
+    let pixels = u64::from(video.width?) * u64::from(video.height?);
+    (pixels > 1920 * 1200).then_some(pixels)
 }
 
 /// Finds where a media file is on disk: (path, item id). Given by the server, which knows the
@@ -152,6 +175,8 @@ struct Inner {
     testing: tokio::sync::Mutex<()>,
     /// Files that were too slow to convert, or could not be, a short while ago, by media file id.
     trouble: Mutex<HashMap<i64, Trouble>>,
+    /// Whether this machine keeps up with Dolby Vision films larger than 1080p.
+    learned: Mutex<Option<Learned>>,
     /// How the last sessions were played (see `Tried`), by session id.
     tried: Mutex<HashMap<String, Tried>>,
     /// Files whose pictures were asked for HDR10's light data (see `hdr_metadata`).
@@ -396,6 +421,7 @@ impl Streaming {
                 no_room: Mutex::default(),
                 testing: tokio::sync::Mutex::new(()),
                 trouble: Mutex::default(),
+                learned: Mutex::default(),
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),
                 reserved: Arc::new(Mutex::new(0.0)),
@@ -747,6 +773,26 @@ impl Streaming {
             decision = plan::decide(&facts, &request.profile, &choice);
             decision.reasons.retain(|r| *r != "quality_chosen");
         }
+        // One larger than 1080p is mostly the work of reading it, so a smaller picture hardly helps. It
+        // begins at the smallest size, and a short try decides (below). What a try taught holds a while
+        // for films as large; the viewer's own choice of size counts once a try went well.
+        let large = large_dovi(facts.video())
+            .filter(|_| decision.video.as_ref().is_some_and(|v| v.tone_map) && self.software_tone_map_is_slow());
+        let mut to_try = false;
+        if let Some(pixels) = large {
+            let learned = self.learned(pixels);
+            if learned == Some(false) {
+                return Err(Error::NotPlayable(TOO_SLOW_DOVI));
+            }
+            to_try = learned.is_none();
+            let chosen = quality_height(request.quality.as_deref()).is_some();
+            if (to_try || !chosen) && choice.max_height.is_none_or(|h| h > TRY_HEIGHT) {
+                choice.max_height = Some(TRY_HEIGHT);
+                decision = plan::decide(&facts, &request.profile, &choice);
+                decision.reasons.retain(|r| *r != "quality_chosen");
+                decision.reasons.push("server_slow");
+            }
+        }
         // It was too slow a moment ago: smaller now, whoever asks, and the truth when nothing is smaller.
         if let Some(limit) = trouble.0.filter(|_| decision.method == Method::Transcode)
             && let Some(plan) = decision.video.as_ref().filter(|v| v.action != "copy")
@@ -1040,6 +1086,7 @@ impl Streaming {
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
             cost: self.cost(&facts, &decision, metadata),
+            large_dovi: large,
             viewer: request.viewer.clone(),
             record: Mutex::default(),
             failure_logged: Default::default(),
@@ -1049,11 +1096,14 @@ impl Streaming {
             // Listed and given back in one step (same lock order as admission), so the work is
             // never counted twice.
             let mut reserved = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
-            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session);
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).insert(token, session.clone());
             if let Some(r) = _reservation.as_mut() {
                 *reserved -= r.units;
                 r.units = 0.0;
             }
+        }
+        if to_try {
+            self.try_large(&session).await?;
         }
         let next = self.next_item(item_id)?;
         let at = |t: f64| (t - facts.start_time).clamp(0.0, facts.duration.max(0.0));
@@ -1076,6 +1126,73 @@ impl Streaming {
             tracks,
             next,
         })
+    }
+
+    /// A real try with a film that may be too much for this machine at any size: the first pieces are
+    /// made, and when they are clearly too slow the viewer is told now, not after a few pieces of film.
+    /// What is made in a try that goes well is what the viewer sees first.
+    async fn try_large(&self, session: &Arc<Session>) -> Result<()> {
+        /// Ends the session when the viewer leaves before the answer.
+        struct Leaves<'a>(&'a Streaming, Option<&'a str>);
+        impl Drop for Leaves<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.1 {
+                    self.0.end_because(id, plays::Stop::Ended);
+                }
+            }
+        }
+        let Some(video) = &session.video else { return Ok(()) };
+        let mut leaves = Leaves(self, Some(&session.id));
+        let judged = async {
+            // One that fails is not slow: the client asks for the same piece and is told why.
+            video.segment_for(&session.id, session.grid.segment_at(session.start)).await.ok()?;
+            while video.is_made_now() {
+                if let Some(speed) = video.early_speed(KEEPS_UP) {
+                    return Some(speed);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            None
+        };
+        let speed = tokio::time::timeout(TRY, judged).await.ok().flatten();
+        leaves.1 = None;
+        match speed {
+            Some(speed) if speed < KEEPS_UP => {
+                self.was_too_slow(session, speed);
+                self.end_because(&session.id, plays::Stop::Failed);
+                Err(Error::NotPlayable(TOO_SLOW_DOVI))
+            }
+            Some(_) => {
+                self.learn(session, true);
+                Ok(())
+            }
+            // Somebody else watching the same was told already.
+            None if video.gave_up() => {
+                self.end_because(&session.id, plays::Stop::Failed);
+                Err(Error::NotPlayable(TOO_SLOW_DOVI))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a film with this many pixels keeps up here, from a try not long ago: a smaller one that
+    /// was too slow, or a larger one that was not, says it.
+    fn learned(&self, pixels: u64) -> Option<bool> {
+        let learned = (*self.inner.learned.lock().unwrap_or_else(|p| p.into_inner()))?;
+        let says = if learned.keeps_up { pixels <= learned.pixels } else { pixels >= learned.pixels };
+        (says && learned.at.elapsed() < LEARNED).then_some(learned.keeps_up)
+    }
+
+    fn learn(&self, session: &Session, keeps_up: bool) {
+        // Slow beside other conversions says nothing about the machine alone.
+        let preparing =
+            self.inner.preparing.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|p| !p.paused);
+        let working = self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst);
+        let own = session.video.as_ref().map_or(0, |v| v.spec().cost);
+        if let Some(pixels) = session.large_dovi.filter(|_| keeps_up || (working <= own && !preparing)) {
+            *self.inner.learned.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(Learned { pixels, keeps_up, at: Instant::now() });
+        }
     }
 
     fn master(
@@ -1367,23 +1484,34 @@ impl Streaming {
             self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
         for s in sessions.iter().filter(|s| !s.is_paused()) {
             let Some(video) = &s.video else { continue };
-            let Map::Video { op: VideoOp::Encode(plan), source, .. } = video.spec().map else { continue };
+            if !matches!(video.spec().map, Map::Video { op: VideoOp::Encode(_), .. }) {
+                continue;
+            }
             let at = *s.position.lock().unwrap_or_else(|p| p.into_inner());
             let Some(speed) = video.speed_now().filter(|speed| *speed < KEEPS_UP) else { continue };
             if video.ready_from(at) >= LAST_SECONDS {
                 continue;
             }
-            let height = plan.max_height.or(source.height).unwrap_or(1080);
-            self.trouble_was(s.media_file_id, |t| {
-                let smallest =
-                    t.too_slow.filter(|(_, at)| at.elapsed() < TROUBLE).map_or(height, |(h, _)| h.min(height));
-                t.too_slow = Some((smallest, Instant::now()));
-            });
-            video.give_up();
-            s.failure_logged.store(true, std::sync::atomic::Ordering::Relaxed);
-            let error = format!("too slow to convert at {height}p: {speed:.2} times the speed of watching");
-            self.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
+            self.was_too_slow(s, speed);
         }
+    }
+
+    /// Stop a conversion that does not keep up, and remember it for the next start.
+    fn was_too_slow(&self, s: &Session, speed: f64) {
+        let Some(video) = &s.video else { return };
+        let Map::Video { op: VideoOp::Encode(plan), source, .. } = video.spec().map else { return };
+        let height = plan.max_height.or(source.height).unwrap_or(1080);
+        self.trouble_was(s.media_file_id, |t| {
+            let smallest = t.too_slow.filter(|(_, at)| at.elapsed() < TROUBLE).map_or(height, |(h, _)| h.min(height));
+            t.too_slow = Some((smallest, Instant::now()));
+        });
+        if height <= TRY_HEIGHT {
+            self.learn(s, false);
+        }
+        video.give_up();
+        s.failure_logged.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = format!("too slow to convert at {height}p: {speed:.2} times the speed of watching");
+        self.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
     }
 
     fn trouble_was(&self, media_file_id: i64, change: impl FnOnce(&mut Trouble)) {
@@ -1789,6 +1917,10 @@ mod trouble_tests {
 
     /// A server with one film the client can only have converted: 1080p in a codec it does not know.
     fn server(hdr: Option<&str>) -> Streaming {
+        server_with(hdr, (1920, 1080))
+    }
+
+    fn server_with(hdr: Option<&str>, size: (u32, u32)) -> Streaming {
         let db = Db::open_temp().unwrap();
         let settings = Settings::load(db.clone()).unwrap();
         settings.set("streaming.enabled", serde_json::json!(true)).unwrap();
@@ -1802,8 +1934,8 @@ mod trouble_tests {
         let video = facts::Stream {
             kind: "video".into(),
             codec: "vc1".into(),
-            width: Some(1920),
-            height: Some(1080),
+            width: Some(size.0),
+            height: Some(size.1),
             hdr: hdr.map(str::to_string),
             dovi_profile: hdr.map(|_| 5),
             ..Default::default()
@@ -1837,13 +1969,138 @@ mod trouble_tests {
     }
 
     async fn start(streaming: &Streaming) -> Result<Started> {
+        start_at(streaming, None).await
+    }
+
+    async fn start_at(streaming: &Streaming, quality: Option<&str>) -> Result<Started> {
         let profile = serde_json::json!({
             "containers": ["mp4"], "video": [{"codec": "h264", "bitDepth": [8]}],
             "audio": [{"codec": "aac", "maxChannels": 2}]
         });
-        let request =
-            StartRequest { item_id: 1, profile: serde_json::from_value(profile).unwrap(), ..Default::default() };
+        let request = StartRequest {
+            item_id: 1,
+            quality: quality.map(str::to_string),
+            profile: serde_json::from_value(profile).unwrap(),
+            ..Default::default()
+        };
         streaming.start(1, request, 0).await
+    }
+
+    /// What the start-up test finds on a small NAS: tone mapping on the processor is too slow.
+    fn is_a_small_nas(streaming: &Streaming) {
+        let slow = caps::ToneMapTest {
+            source: "hdr10".into(),
+            hardware: "vaapi".into(),
+            method: ToneMap::Tonemapx,
+            speed: Some(0.4),
+            works: false,
+            error: Some("too slow".into()),
+        };
+        *streaming.inner.caps.write().unwrap() = Some(Capabilities { tone_maps: vec![slow], ..Default::default() });
+    }
+
+    /// An ffmpeg that makes a small picture of any film at this many times the speed of watching.
+    #[cfg(unix)]
+    fn makes_at(streaming: &Streaming, speed: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let ffmpeg = streaming.inner.data_dir.join(format!("ffmpeg-{speed}"));
+        let film = "testsrc=size=320x180:rate=10:duration=600";
+        let text = format!(
+            "#!/bin/sh
+for a do shift
+  case \"$before\" in
+    -i) set -- \"$@\" \"{film}\";;
+    -vf) set -- \"$@\" format=yuv420p;;
+    *) if [ \"$a\" = -i ]; then set -- \"$@\" -readrate {speed} -readrate_initial_burst 0 -f lavfi; fi
+       set -- \"$@\" \"$a\";;
+  esac
+  before=$a
+done
+exec ffmpeg \"$@\"
+"
+        );
+        std::fs::write(&ffmpeg, text).unwrap();
+        std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        streaming.inner.settings.set("streaming.ffmpeg_path", serde_json::json!(ffmpeg.to_string_lossy())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_a_small_nas_dolby_vision_begins_at_the_size_its_source_allows() {
+        for (size, height) in [((1920, 1080), 720), ((3840, 2160), 480), ((3840, 1600), 480)] {
+            let streaming = server_with(Some("dovi"), size);
+            is_a_small_nas(&streaming);
+            for _ in 0..2 {
+                let made = start(&streaming).await.unwrap();
+                assert_eq!(made.decision.video.as_ref().unwrap().height, Some(height), "{size:?}");
+                assert!(!made.decision.reasons.contains(&"quality_chosen"));
+                assert_eq!(made.decision.reasons.contains(&"server_slow"), height == 480);
+                streaming.end(&made.session_id);
+            }
+        }
+        // A machine that is fast enough, and a film that is not Dolby Vision 5, keep their size.
+        let fast = server_with(Some("dovi"), (3840, 2160));
+        assert_ne!(start(&fast).await.unwrap().decision.video.unwrap().height, Some(480));
+        let plain = server_with(None, (3840, 2160));
+        is_a_small_nas(&plain);
+        assert_ne!(start(&plain).await.unwrap().decision.video.unwrap().height, Some(480));
+    }
+
+    #[tokio::test]
+    async fn what_a_try_taught_holds_for_films_as_large_and_not_for_good() {
+        let streaming = server_with(Some("dovi"), (3840, 2160));
+        is_a_small_nas(&streaming);
+        let learned = |pixels: u64, keeps_up, at| {
+            *streaming.inner.learned.lock().unwrap() = Some(Learned { pixels, keeps_up, at });
+        };
+        let now = Instant::now();
+        learned(3840 * 1600, false, now);
+        assert!(matches!(start(&streaming).await, Err(Error::NotPlayable(why)) if why == TOO_SLOW_DOVI));
+        assert!(streaming.inner.sessions.lock().unwrap().is_empty());
+        // A larger film that was too slow says nothing about this one, nor does one from a while ago.
+        learned(7680 * 4320, false, now);
+        assert!(start(&streaming).await.is_ok());
+        learned(3840 * 2160, false, now - LEARNED);
+        assert!(start(&streaming).await.is_ok());
+        // The viewer's own size waits for a try that went well.
+        *streaming.inner.learned.lock().unwrap() = None;
+        let height = |s: Started| s.decision.video.unwrap().height;
+        assert_eq!(height(start_at(&streaming, Some("1080p")).await.unwrap()), Some(480));
+        learned(3840 * 2160, true, now);
+        assert_eq!(height(start_at(&streaming, Some("1080p")).await.unwrap()), Some(1080));
+        assert_eq!(height(start(&streaming).await.unwrap()), Some(480));
+    }
+
+    /// The speeds are those measured on the reference NAS, and one that is enough.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_film_too_large_for_the_machine_is_said_so_within_seconds() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("ffmpeg is not installed; skipped");
+            return;
+        }
+        let (slow, fast) = (server_with(Some("dovi"), (3840, 2160)), server_with(Some("dovi"), (3840, 2160)));
+        for (streaming, speed) in [(&slow, "0.747"), (&fast, "1.5")] {
+            is_a_small_nas(streaming);
+            makes_at(streaming, speed);
+        }
+        // A viewer who leaves before the answer leaves nothing behind.
+        assert!(tokio::time::timeout(Duration::from_secs(2), start(&slow)).await.is_err());
+        assert!(slow.inner.sessions.lock().unwrap().is_empty());
+        let begun = Instant::now();
+        let (told, plays) = tokio::join!(start(&slow), start(&fast));
+        let waited = begun.elapsed();
+        assert!(matches!(told, Err(Error::NotPlayable(why)) if why == TOO_SLOW_DOVI), "{:?}", told.err());
+        eprintln!("the sentence came after {:.1} s", waited.as_secs_f64());
+        assert!(waited < TRY, "{waited:?}");
+        assert!(slow.inner.sessions.lock().unwrap().is_empty(), "nothing goes on");
+        assert_eq!(slow.learned(3840 * 2160), Some(false));
+        let again = Instant::now();
+        assert!(start(&slow).await.is_err());
+        assert!(again.elapsed() < Duration::from_secs(1), "known now");
+        let session = fast.by_id(&plays.unwrap().session_id).unwrap();
+        assert!(session.video.as_ref().unwrap().ready_from(0.0) >= 3.0, "what the try made is there to watch");
+        assert_eq!(fast.learned(3840 * 2160), Some(true));
+        fast.end(&session.id);
     }
 
     #[tokio::test]

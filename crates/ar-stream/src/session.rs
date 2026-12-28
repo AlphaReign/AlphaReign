@@ -48,6 +48,10 @@ const REST_AFTER: Duration = Duration::from_secs(120);
 const BUSY_AHEAD: f64 = 30.0;
 /// Seconds of work a run's speed is taken from.
 const PACE_WINDOW: f64 = 20.0;
+/// A short try: seconds of work a no takes, and seconds of film a yes takes (the first pieces of a
+/// film are only a second long).
+const EARLY_WINDOW: f64 = 5.0;
+const EARLY_MEDIA: f64 = 3.0;
 /// A run that has not made one segment in this time makes none.
 const NOTHING_MADE: Duration = Duration::from_secs(60);
 
@@ -85,6 +89,13 @@ impl Pace {
         }
         let (media, work) = self.pieces.iter().fold((0.0, 0.0), |sum, p| (sum.0 + p.0, sum.1 + p.1));
         (work >= PACE_WINDOW).then_some(media / work)
+    }
+
+    /// The same for a short try, from little work: `keeps_up` is the speed that is enough.
+    fn early(&self, keeps_up: f64) -> Option<f64> {
+        let (media, work) = self.pieces.iter().fold((0.0, 0.0), |sum, p| (sum.0 + p.0, sum.1 + p.1));
+        let enough = media >= EARLY_MEDIA && media >= keeps_up * work;
+        (enough || work >= EARLY_WINDOW).then(|| media / work.max(0.001))
     }
 }
 
@@ -670,6 +681,17 @@ impl Rendition {
         state.running.iter().map(|r| state.paces.get(&r.id)?.speed()).sum()
     }
 
+    /// The same for a short try, which has one run: `keeps_up` is the speed that is enough.
+    pub fn early_speed(&self, keeps_up: f64) -> Option<f64> {
+        let state = self.lock();
+        state.paces.get(&state.running.last()?.id)?.early(keeps_up)
+    }
+
+    /// Whether anything makes it at this moment.
+    pub fn is_made_now(&self) -> bool {
+        !self.lock().running.is_empty()
+    }
+
     /// Seconds made without a gap from this place on.
     pub fn ready_from(&self, position: f64) -> f64 {
         let grid = self.spec().grid;
@@ -801,6 +823,9 @@ pub struct Session {
     pub watched_marked: Mutex<bool>,
     /// What it costs the machine, in 1080p conversions (see `cost`).
     pub cost: f64,
+    /// The pixels of the source when it is Dolby Vision larger than 1080p on a machine that may not
+    /// keep up with it.
+    pub large_dovi: Option<u64>,
     pub viewer: crate::plays::Viewer,
     pub record: Mutex<crate::plays::Record>,
     /// A stream that fails is asked for again and again: the log says it once.
@@ -997,6 +1022,20 @@ mod pace_tests {
             pace.add(3.0, 1.0);
         }
         assert!(pace.speed().unwrap() > 2.5);
+        // A short try: a yes after one piece, a no after a few seconds of work.
+        let mut slow = Pace::new();
+        slow.add(3.0, 9.0);
+        assert_eq!(slow.early(0.95), None, "the first piece says nothing");
+        slow.add(3.0, 4.0);
+        assert_eq!(slow.early(0.95), None);
+        slow.add(3.0, 4.0);
+        assert_eq!(slow.early(0.95), Some(0.75));
+        let mut fast = Pace::new();
+        fast.add(3.0, 9.0);
+        fast.add(1.0, 0.5);
+        assert_eq!(fast.early(0.95), None, "one second of film is too little");
+        fast.add(2.0, 1.5);
+        assert_eq!(fast.early(0.95), Some(1.5));
         let stuck = Pace { started: Instant::now() - NOTHING_MADE, ..Pace::new() };
         assert_eq!(stuck.speed(), Some(0.0));
     }

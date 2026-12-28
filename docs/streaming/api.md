@@ -139,7 +139,9 @@ Answer:
 - `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
   A client shows Up next near the end and starts it when the episode ends.
 - `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
-- `reasons` may also hold `server_slow`: converting this file larger was too slow a moment ago.
+- `reasons` may also hold `server_slow`: converting this file larger was too slow a moment ago,
+  or the server expects it to be (a Dolby Vision 5 film larger than 1080p begins at 480p on a machine
+  that is slow with it).
 - A conversion that cannot keep up ends instead of stuttering without end: when it is slower than
   watching and the viewer has less than 12 s left, further pieces (`.m4s`) are answered 409
   `too_slow`. Start again from there: with `previous` and `failed`: `stalled`, or simply anew, the
@@ -148,6 +150,12 @@ Answer:
   so; show it. The same when converting the file failed in the server twice within 10 minutes and the
   client did not send `previous`. After those 10 minutes the server tries again: it never refuses a
   file for what it is.
+- The start itself can take longer for a Dolby Vision 5 film larger than 1080p on such a machine: the
+  server makes the first pieces before it answers, usually for 5 to 15 s and never more than about 25.
+  Then it answers as always, with a stream whose beginning is made, or with 409 `not_playable` and the
+  sentence. Show that it is loading, and give the request at least 40 s. A client that closes the
+  request ends the try. For an hour after a try that was too slow, films as large or larger are
+  answered `not_playable` at once; after a try that went well, the viewer's own `quality` counts.
 - Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
   `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
   converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`),
