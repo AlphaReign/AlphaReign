@@ -115,6 +115,33 @@ made from the original and keeps beside it (file-rules.md). **Built.**
   a client counts those itself.
 - Send `start` with the position to go on from.
 
+**Going on by itself when playing fails: agreed for 0.2.0-pre.14, not built yet.** With `play_retry` in `capabilities` the server
+knows every way, and the client has no ladder of its own. Without it, a client keeps what it does today.
+
+- When playing fails, the client asks at once for the next way: the same start with the same `profile` and the same choices, `start`
+  where the viewer is, and `previous`. It keeps the last picture and shows that it is loading; it asks the person nothing. It need not end the
+  old session. Every failure is told so, also the first, and never by sending a smaller `profile`.
+- What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start; `decode` when the player gave up
+  later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
+  within a minute while the server answers; `network` when the server cannot be reached.
+- The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
+  converted on the processor, and after `stalled` each smaller size once. Then it answers 409 `no_way_left`.
+- **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
+  person, such as "This film does not play on this device. The server tried 4 ways." It offers "Try again", which is a new start without
+  `previous`. After `network` the client tries after 1, 3 and 10 seconds; when it did not play for 30 s in between, it shows its own
+  sentence. As a guard, no client starts more than 12 times for one play without 60 s of playing in between.
+- `retry` in the answer: `{"attempt": 2, "message": "The file did not play as it is, so the server converts it."}`, or null for a first
+  start. A player may show the message for some seconds; it does not have to.
+- `appVersion`, optional in every start: the client's own version and build, such as `"0.2.0 (14)"`, at most 40 characters. The web app and
+  other pages leave it out: the server knows the browser's version.
+- **What a device could not play is remembered** for this device and this file: when a way failed with `open` or `decode` and a later one of the
+  same play then played for a minute. The next start begins with the way that played, and has the reason `failed_before`. It is forgotten when
+  the file, `appVersion` or the server's version changes. A person who chooses `"quality": "original"` or a `versionId` gets what they
+  chose, and it is forgotten when that plays for a minute; so send those two only when the person chose them.
+- After `stalled` and `network` nothing is remembered: that was the line or the moment.
+- The admin's log has one line for each failure, `play failed`: who, what, which device and `appVersion`, what failed in which way with the
+  `detail`, and what was taken instead. So a client that sends `previous` need not send the report `"state": "failed"` as well.
+
 Answer:
 
 ```json
@@ -164,7 +191,7 @@ Answer:
 - `chapters`: seconds on the player's timeline, `title` may be null; empty when the file has none.
 - `marks`: parts to offer to skip, `kind` one of `intro`, `recap`, `credits`, `preview`. For now only
   from chapters whose names say so; more kinds and sources may come. When there is a `credits` mark,
-  Up next begins there, else 30 s before the end.
+  Up next begins there, else 30 s before the end. How they are skipped: see "Skipping" below.
 - `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
   A client shows Up next near the end and starts it when the episode ends.
 - `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
@@ -189,6 +216,47 @@ Answer:
   `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
   converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`),
   `too_slow` (409, only for pieces of a stream).
+
+### Skipping intro, recap and credits (agreed for 0.2.0-pre.14, not built yet)
+
+With `skip_marks` in `capabilities`. `marks` stays as it is and gets two more fields, here and in the device downloads; `skip` is new in
+the answer to a start:
+
+```json
+"marks": [
+  { "kind": "recap", "start": 0.0, "end": 61.2, "to": 61.2, "source": "chapters" },
+  { "kind": "intro", "start": 61.2, "end": 151.0, "to": 151.0, "source": "sound" },
+  { "kind": "credits", "start": 1310.4, "end": 1400.0, "to": null, "source": "sound" }
+],
+"skip": { "recap": "ask", "intro": "always", "credits": "ask", "preview": "ask" }
+```
+
+- `to`: where skipping goes, in seconds on the player's timeline. Null: nothing follows, so it goes to the `next` episode (offline: the next
+  one on the device). When a scene comes after the credits, `to` is where it begins. Null and no next episode, as for a film: nothing is
+  offered, and the credits play to their end.
+- `source`: `chapters` (the names in the file), `sound` (the same sound in several episodes of the season, found at night) or `service`
+  (from outside; only when an admin switched it on). For an info view; a client shows an unknown one as it is. Marks are in order and do not overlap.
+  An episode may have none, and may have them the next day.
+- `skip`: what the person wants for each kind. A kind that is missing or a value that is not known: `ask`.
+  - `never`: no button. For `credits`, Up next comes 30 s before the end, as without a mark.
+  - `ask`: a button while the mark plays: "Skip intro", "Skip recap", "Skip preview". For `credits` with `to` null it is Up next, with "Play now";
+    by itself the next episode starts when this one has ended. For `credits` with a `to`: "Skip credits".
+  - `always`: the player goes to `to` by itself when playing runs into the mark, or begins at the start of the item and a mark is there. It says so
+    for about 5 s ("Intro skipped") with a way back. For `credits` with `to` null it starts the next episode at once, also with the way back.
+- Each mark is skipped by itself at most once for one play. Never when the person moved into it by hand or went back, nor when playing goes on
+  inside it.
+- Two marks may touch: after a jump the next one counts at once, so recap and intro can go in one.
+- A client that goes to the next episode from the credits sends a last report with `"state": "ended"` and the position. In or after a `credits` mark
+  this counts as watched, also before the "Watched after" setting. Without that report, leaving in the credits counts by the setting only.
+
+**The person's choice** is in their preferences, the same on every device; a child's profile has its own:
+
+- `GET /api/v1/auth/preferences`: `{"preferences": {"skip": {"intro": "always"}, ...}}`. Only what was chosen is there; the rest is `ask`.
+- `PUT /api/v1/auth/preferences` with `{"skip": {"intro": "always"}}`: changes the kinds named and nothing else, and answers with all of them. 400
+  for a value other than `never`, `ask` and `always`, or a kind other than these four.
+- `skip` in the answer to a start holds all four, so a player needs no second call. Offline a client uses the last it knows.
+
+Settings, page My settings: one line for each of intro, recap, credits and preview, with Never, Ask and Always.
 
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
@@ -296,7 +364,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync. From 0.2.0-pre.14 on also `play_retry` and `skip_marks` |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |
