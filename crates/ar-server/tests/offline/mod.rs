@@ -414,7 +414,7 @@ async fn a_childs_link_ends_with_what_its_profile_allows() {
         .write()
         .execute_batch(&format!(
             "INSERT INTO offline_download (token, user_id, device_key, title_id, item_id, profile_json, state, created_at, updated_at)
-             SELECT 'link', person_id, 'u:1', 1, 1, '{{}}', 'preparing', 1, 1 FROM profile WHERE id = {profile}"
+             SELECT 'link', person_id, 'u:' || person_id, 1, 1, '{{}}', 'preparing', 1, 1 FROM profile WHERE id = {profile}"
         ))
         .unwrap();
     assert_eq!(status().await, 409);
@@ -424,6 +424,9 @@ async fn a_childs_link_ends_with_what_its_profile_allows() {
     server.db.write().execute("UPDATE profile SET max_age = 0 WHERE id = ?1", [profile]).unwrap();
     assert_eq!(retry(1).await.0, 404);
     assert_eq!(status().await, 404, "too old for it now");
+    let (_, list) = server.call(&child, "GET", "/play/downloads", json!({})).await;
+    let withdrawn = &list["withdrawn"][0];
+    assert_eq!((&withdrawn["reason"], &withdrawn["removeFromDevice"]), (&json!("age_limit"), &json!(true)), "{list}");
     server.db.write().execute("UPDATE profile SET max_age = 12 WHERE id = ?1", [profile]).unwrap();
     assert_eq!(status().await, 409);
     server.db.write().execute("UPDATE user SET disabled = 1 WHERE username = 'sam'", []).unwrap();
@@ -653,4 +656,217 @@ async fn a_device_is_told_what_it_may_choose_from() {
     // Not while somebody watches it.
     let (status, why) = home.server.call(&home.admin, "DELETE", &format!("/versions/{version}"), json!({})).await;
     assert_eq!(status, 400, "{why}");
+}
+
+impl Home {
+    fn number(&self, sql: &str) -> i64 {
+        self.server.db.read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// The whole answer of the phone's list.
+    async fn all(&self) -> Value {
+        self.ask("GET", "/play/downloads", json!({})).await.1
+    }
+
+    /// What the phone is told it lost, as (item, reason, delete the file).
+    async fn withdrawn(&self) -> Vec<(i64, String, bool)> {
+        let all = self.all().await;
+        let of = |w: &Value| {
+            let reason = w["reason"].as_str().unwrap().to_string();
+            (w["itemId"].as_i64().unwrap(), reason, w["removeFromDevice"].as_bool().unwrap())
+        };
+        all["withdrawn"].as_array().unwrap().iter().map(of).collect()
+    }
+
+    async fn libraries(&self, body: Value) {
+        let sam = self.number("SELECT id FROM user WHERE username = 'sam'");
+        self.server.put(&self.admin, &format!("/users/{sam}"), body).await;
+    }
+}
+
+#[tokio::test]
+async fn only_who_chooses_the_original_gets_it() {
+    // An app before this one sends the quality it shows first, for every scope.
+    for body in [
+        json!({"scope": "season", "seasonNumber": 1, "quality": "original"}),
+        json!({"scope": "unwatched", "keepCount": 2, "quality": "original"}),
+        json!({"scope": "season", "seasonNumber": 1}),
+    ] {
+        let mut home = Home::new(1).await;
+        home.ffmpeg(MAKES);
+        let first = home.episodes[0];
+        let version = home.add_version(first);
+        let answer = home.want(body.clone()).await;
+        let one = &answer["downloads"][0];
+        assert_eq!(
+            (&one["versionId"], &one["versionName"], &one["versionChosen"], &one["state"]),
+            (&json!(version), &json!("For iPhone, iPad and Mac"), &json!(false), &json!("ready")),
+            "{body}"
+        );
+        assert_eq!(answer["rules"][0]["versionId"], Value::Null);
+        let (_, devices) = home.ask("GET", "/play/downloads/devices", json!({})).await;
+        assert!(devices.to_string().contains("\"versionName\":\"For iPhone, iPad and Mac\""), "{devices}");
+
+        // The original for all of it: the one that is there, and an episode that comes later.
+        let mut chosen = body.clone();
+        chosen["versionId"] = json!(0);
+        let answer = home.want(chosen).await;
+        let one = &answer["downloads"][0];
+        assert_eq!(
+            (&one["versionId"], &one["versionName"], &one["versionChosen"]),
+            (&json!(0), &Value::Null, &json!(true)),
+            "{body}"
+        );
+        assert_eq!(answer["rules"][0]["versionId"], 0);
+        home.add_episode(2);
+        home.add_version(home.episodes[1]);
+        let list = home.list().await;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|d| d["versionId"] == 0 && d["versionChosen"] == true), "{list:?}");
+
+        // And back to what the server chooses.
+        let answer = home.want(body.clone()).await;
+        let list = answer["downloads"].as_array().unwrap();
+        assert!(list.iter().all(|d| d["versionId"].as_i64() > Some(0) && d["versionChosen"] == false), "{list:?}");
+    }
+
+    // One episode by itself.
+    let home = Home::new(1).await;
+    let item = home.episodes[0];
+    let version = home.add_version(item);
+    let one = home.want(json!({"scope": "episode", "itemId": item, "quality": "original"})).await;
+    assert_eq!(one["downloads"][0]["versionId"], version);
+    let one = home.want(json!({"scope": "episode", "itemId": item, "quality": "original", "versionId": 0})).await;
+    assert_eq!(one["downloads"][0]["versionId"], 0);
+}
+
+#[tokio::test]
+async fn a_device_is_told_what_was_taken_away_and_why() {
+    let home = Home::new(2).await;
+    let (a, b) = (home.episodes[0], home.episodes[1]);
+    home.add_version(a);
+    home.add_version(b);
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+    assert_eq!(home.all().await["withdrawn"], json!([]));
+
+    // The folder is out of reach for a moment, and a file is gone: nothing was taken away.
+    let away = home.root.with_extension("away");
+    std::fs::rename(&home.root, &away).unwrap();
+    assert_eq!((home.withdrawn().await, home.items().await.len()), (vec![], 2));
+    std::fs::rename(&away, &home.root).unwrap();
+    home.sql(&format!("UPDATE media_file SET deleted_at = 5 WHERE item_id = {b}"));
+    assert_eq!((home.withdrawn().await, home.items().await.len()), (vec![], 2));
+    home.sql("UPDATE media_file SET deleted_at = NULL");
+
+    // The library is taken away: the files go, without a name, and nothing else is listed.
+    home.libraries(json!({"allLibraries": false, "libraries": []})).await;
+    let taken = |item| (item, "library_taken_away".to_string(), true);
+    assert_eq!((home.withdrawn().await, home.items().await), (vec![taken(a), taken(b)], vec![]));
+    let all = home.all().await;
+    assert_eq!((&all["withdrawn"][0]["titleName"], &all["rules"]), (&Value::Null, &json!([])));
+    let (_, synced) = home.ask("POST", "/play/offline/sync", json!({})).await;
+    assert_eq!(synced["withdrawn"], all["withdrawn"]);
+
+    // The phone has deleted one of them. When the library comes back the rule brings both again.
+    let id = all["withdrawn"][0]["downloadId"].as_i64().unwrap();
+    assert_eq!(home.ask("DELETE", &format!("/play/downloads/{id}"), json!({})).await.0, 204);
+    assert_eq!(home.withdrawn().await, [taken(b)]);
+    home.libraries(json!({"allLibraries": true})).await;
+    let mut items = home.items().await;
+    items.sort();
+    assert_eq!((home.withdrawn().await, items), (vec![], vec![a, b]));
+
+    // Taken away, and the title removed after that: it is still one the person may not have.
+    let title = home.title;
+    home.libraries(json!({"allLibraries": false, "libraries": []})).await;
+    assert_eq!(home.server.call(&home.admin, "DELETE", &format!("/titles/{title}"), json!({})).await.0, 200);
+    let mut gone = home.withdrawn().await;
+    gone.sort();
+    assert_eq!(gone, [taken(a), taken(b)]);
+    assert_eq!(home.all().await["withdrawn"][0]["titleName"], Value::Null);
+    // Seen by somebody who may have it, it was only removed: the file may stay on the device.
+    home.libraries(json!({"allLibraries": true})).await;
+    let mut gone = home.withdrawn().await;
+    gone.sort();
+    let removed = |item| (item, "title_removed".to_string(), false);
+    assert_eq!(gone, [removed(a), removed(b)]);
+    let all = home.all().await;
+    assert_eq!(all["withdrawn"][0]["titleName"], "Horizon");
+    for one in all["withdrawn"].as_array().unwrap() {
+        let path = format!("/play/downloads/{}", one["downloadId"]);
+        assert_eq!(home.ask("DELETE", &path, json!({})).await.0, 204);
+        assert_eq!(home.ask("DELETE", &path, json!({})).await.0, 404);
+    }
+    assert_eq!(home.withdrawn().await, []);
+}
+
+#[tokio::test]
+async fn a_deleted_library_never_looks_like_one_that_was_taken_away() {
+    // For somebody who sees all libraries, and for somebody who sees chosen ones.
+    for all_libraries in [true, false] {
+        let home = Home::new(1).await;
+        let item = home.episodes[0];
+        home.add_version(item);
+        home.libraries(json!({"allLibraries": all_libraries, "libraries": [home.library]})).await;
+        home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+        let last = home.number("SELECT max(id) FROM offline_download");
+        let path = format!("/libraries/{}?withTitles=true", home.library);
+        let (status, why) = home.server.call(&home.admin, "DELETE", &path, json!({})).await;
+        assert_eq!(status, 200, "{why}");
+        assert_eq!(home.withdrawn().await, [(item, "library_deleted".to_string(), false)]);
+        assert!(home.root.join("Horizon/E1.mkv").is_file());
+
+        // Another download never gets the number of that one.
+        let mut other = Home { library: 0, episodes: vec![], ..home };
+        let lib = other.server.catalog.create_library("Shows", "series", "keep", 2).unwrap();
+        other.library = lib.id;
+        other.root = other.server.catalog.library_path(&lib);
+        other.libraries(json!({"allLibraries": true})).await;
+        other.sql(&format!(
+            "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (900, 'series', {}, 'Tide', 'Tide', 1)",
+            lib.id
+        ));
+        other.title = 900;
+        other.add_episode(1);
+        let one = other.want(json!({"scope": "season", "seasonNumber": 1})).await;
+        assert!(one["downloads"][0]["id"].as_i64().unwrap() > last, "{one}");
+        assert_eq!(one["withdrawn"][0]["downloadId"], last);
+    }
+}
+
+#[tokio::test]
+async fn what_was_watched_offline_is_kept_when_the_library_was_taken_away_meanwhile() {
+    let home = Home::new(3).await;
+    let (a, b, never) = (home.episodes[0], home.episodes[1], home.episodes[2]);
+    for item in [a, b] {
+        home.want(json!({"scope": "episode", "itemId": item})).await;
+    }
+    home.libraries(json!({"allLibraries": false, "libraries": []})).await;
+    let at = ar_db::now() - 60;
+    let play = |event: &str, item: i64| {
+        json!({"eventId": event, "itemId": item, "startedAt": at - 900, "endedAt": at, "seconds": 900,
+               "fromPosition": 0, "toPosition": 1190, "duration": 1200, "finished": true})
+    };
+    let body = json!({
+        "plays": [play("p1", a), play("p2", never)],
+        "watched": [{"eventId": "w1", "itemId": never, "watched": true, "at": at}],
+        "positions": [{"itemId": b, "position": 300, "duration": 1200, "updatedAt": at}]
+    });
+    let (status, answer) = home.ask("POST", "/play/offline/sync", body.clone()).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["withdrawn"].as_array().unwrap().len(), 2);
+    let plays = home.number("SELECT count(*) FROM play");
+    assert_eq!(plays, 1, "not of an episode they never had on a device");
+    // Not to be seen as long as the library is away.
+    assert_eq!(home.ask("GET", &format!("/play/positions/{b}"), json!({})).await.0, 404);
+
+    home.libraries(json!({"allLibraries": true})).await;
+    let (_, place) = home.ask("GET", &format!("/play/positions/{b}"), json!({})).await;
+    assert_eq!(place["position"]["position"], 300.0);
+    let (_, watched) = home.ask("GET", &format!("/titles/{}/watched", home.title), json!({})).await;
+    let text = watched.to_string();
+    assert!(text.contains(&a.to_string()) && !text.contains(&format!("{never}")), "{text}");
+    // The same once more changes nothing for what was stored.
+    home.ask("POST", "/play/offline/sync", json!({"plays": [play("p1", a)]})).await;
+    assert_eq!(home.number("SELECT count(*) FROM play"), 1);
 }

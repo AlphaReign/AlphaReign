@@ -39,7 +39,9 @@ export function DeviceDownloadsCard() {
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium">{nameOf(d)}</p>
                   <p className="text-xs text-muted-foreground">
-                    {[d.deviceName, status.text, d.sizeBytes ? formatBytes(d.sizeBytes) : null].filter(Boolean).join(' · ')}
+                    {[d.deviceName, d.versionName, status.text, d.sizeBytes ? formatBytes(d.sizeBytes) : null]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </p>
                   {status.problem && <p className="text-xs text-destructive">{status.problem}</p>}
                 </div>

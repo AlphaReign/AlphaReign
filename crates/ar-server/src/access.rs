@@ -94,6 +94,23 @@ pub fn may_see_title(db: &Db, user: &User, title_id: i64) -> ApiResult<bool> {
     Ok(library.is_some_and(|l| allowed.contains(&l)))
 }
 
+/// Why a user may not have a title that is in the catalogue: `library_taken_away` (they do not see its
+/// library any more, or it moved to one they do not see), `age_limit` (a child's profile), or
+/// `library_deleted` (it is in no library now). None when they may.
+pub fn why_not(db: &Db, user: &User, title_id: i64) -> ApiResult<Option<&'static str>> {
+    if may_see_title(db, user, title_id)? {
+        return Ok(None);
+    }
+    let library: Option<i64> = db
+        .read()?
+        .query_row("SELECT library_id FROM title WHERE id = ?1", [title_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(library) = library else { return Ok(Some("library_deleted")) };
+    let seen = libraries_of(db, user)?.is_none_or(|allowed| allowed.contains(&library));
+    Ok(Some(if seen { "age_limit" } else { "library_taken_away" }))
+}
+
 /// Whether a user may watch an item (by its title's library).
 pub fn may_see_item(db: &Db, user: &User, item_id: i64) -> ApiResult<bool> {
     let title: Option<i64> =

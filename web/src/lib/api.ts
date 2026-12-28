@@ -1037,6 +1037,8 @@ export interface DeviceDownload {
   seasonNumber: number | null
   episodeNumber: number | null
   quality: string
+  /** The kept version it is; null for the original. */
+  versionName: string | null
   state: 'waiting_for_server' | 'preparing' | 'ready' | 'downloaded' | 'failed'
   sizeBytes: number | null
   /** While it is to be prepared: no room for it, people who watch come first, or another download does. */

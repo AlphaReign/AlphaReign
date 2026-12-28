@@ -84,6 +84,7 @@ impl Streaming {
                 "UPDATE offline_download
                     SET state = ?1, media_file_id = ?2, prepared_key = ?3, method = ?4, container = ?5,
                         size_bytes = ?6, version_id = ?9, error = NULL, retry_at = NULL,
+                        version_name = (SELECT name FROM media_version WHERE id = ?9),
                         ready_at = CASE WHEN ?1 = 'ready' THEN ?7 END,
                         attempts = CASE WHEN ?1 = 'ready' THEN 0 ELSE attempts END, updated_at = ?7
                   WHERE id = ?8",
@@ -142,7 +143,8 @@ impl Streaming {
             .write()
             .execute(
                 "UPDATE offline_download
-                    SET state = 'waiting_for_server', prepared_key = NULL, version_id = NULL, size_bytes = NULL, error = NULL,
+                    SET state = 'waiting_for_server', prepared_key = NULL, version_id = NULL, version_name = NULL,
+                        size_bytes = NULL, error = NULL,
                         attempts = 0, retry_at = NULL, updated_at = ?1
                   WHERE id = ?2",
                 params![facts::now(), id],
@@ -201,7 +203,8 @@ impl Streaming {
                         .write()
                         .execute(
                             "UPDATE offline_download
-                                SET state = 'ready', media_file_id = ?1, version_id = ?9, prepared_key = ?2, size_bytes = ?3, method = ?4,
+                                SET state = 'ready', media_file_id = ?1, version_id = ?9,
+                                    version_name = (SELECT name FROM media_version WHERE id = ?9), prepared_key = ?2, size_bytes = ?3, method = ?4,
                                     container = ?5, error = NULL, attempts = 0, retry_at = NULL, ready_at = ?6, updated_at = ?6
                               WHERE state = 'preparing' AND ((id = ?7 AND quality = ?8) OR prepared_key = ?2)",
                             params![

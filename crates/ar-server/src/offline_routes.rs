@@ -89,8 +89,9 @@ struct CreateDownloadBody {
     season_number: Option<i64>,
     keep_count: Option<i64>,
     quality: Option<String>,
-    /// A kept version by its id, or 0 for the original, when one film or episode is asked for. Absent:
-    /// the server chooses.
+    /// 0 when the person chose the original, also for a season or a rule. A kept version by its id, when one
+    /// film or episode is asked for. Absent: the server chooses, a kept version first; `quality: "original"`
+    /// alone is no choice, as apps send it by default.
     version_id: Option<i64>,
     profile: Profile,
 }
@@ -106,6 +107,8 @@ struct RuleOut {
     season_number: Option<i64>,
     keep_count: Option<i64>,
     quality: String,
+    /// 0 when the person chose the original for it.
+    version_id: Option<i64>,
     created_at: i64,
 }
 
@@ -154,6 +157,10 @@ struct DownloadOut {
     container: String,
     /// The kept version it is, or 0 for the original (or what is made from it).
     version_id: i64,
+    /// The name of that version; null for the original.
+    version_name: Option<String>,
+    /// The person chose this file (the original or a version); else the server did.
+    version_chosen: bool,
     size_bytes: Option<i64>,
     duration: Option<f64>,
     video: Option<ar_stream::plan::StreamPlan>,
@@ -327,11 +334,14 @@ async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResu
         None => {
             let token = hex::encode(rand::random::<[u8; 16]>());
             let conn = state.db.write();
+            // Never the number of one that was withdrawn: its device would take this one for that.
             conn.execute(
                 "INSERT INTO offline_download (
-                    token, user_id, device_id, device_key, rule_id, title_id, item_id,
+                    id, token, user_id, device_id, device_key, rule_id, title_id, item_id,
                     quality, profile_json, state, created_at, updated_at, wanted_version
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10, ?11)",
+                 ) VALUES ((SELECT 1 + max(coalesce((SELECT max(id) FROM offline_download), 0),
+                                           coalesce((SELECT max(download_id) FROM offline_withdrawn), 0))),
+                           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10, ?11)",
                 params![
                     token,
                     d.user_id,
@@ -431,7 +441,7 @@ pub async fn advance_download_row(
         if cur_state != "waiting_for_server" {
             state.db.write().execute(
                 "UPDATE offline_download SET state = 'waiting_for_server', media_file_id = NULL, version_id = NULL,
-                        prepared_key = NULL, size_bytes = NULL, error = NULL, attempts = 0, retry_at = NULL,
+                        version_name = NULL, prepared_key = NULL, size_bytes = NULL, error = NULL, attempts = 0, retry_at = NULL,
                         updated_at = ?1 WHERE id = ?2",
                 params![now(), download_id],
             )?;
@@ -481,6 +491,99 @@ pub async fn notify_items_imported(
     }
 }
 
+type RawDl = (
+    i64,
+    String,
+    Option<i64>,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    i64,
+    i64,
+    (i64, Option<i64>, Option<String>, bool),
+);
+
+/// The downloads of a device as they are stored.
+fn raw_downloads(state: &AppState, user_id: i64, device_key: &str) -> ApiResult<Vec<RawDl>> {
+    let conn = state.db.read()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
+                coalesce(-version_id, media_file_id), prepared_key, method, container, size_bytes, error,
+                created_at, updated_at, attempts, retry_at, version_name, wanted_version IS NOT NULL
+           FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![user_id, device_key], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+            r.get(12)?,
+            r.get(13)?,
+            r.get(14)?,
+            r.get(15)?,
+            (r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?),
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// What the person may no longer have, or what is gone from the server, and why.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WithdrawnOut {
+    download_id: i64,
+    item_id: i64,
+    title_id: i64,
+    /// Not of a title the person may not see.
+    title_name: Option<String>,
+    reason: String,
+    /// The person may not have it any more: the device deletes its file. Else the file may stay.
+    remove_from_device: bool,
+}
+
+/// Downloads whose title or library is gone from the server.
+fn gone_downloads(state: &AppState, user: &User, device_key: &str) -> ApiResult<Vec<WithdrawnOut>> {
+    let allowed = crate::access::libraries_of(&state.db, user)?;
+    let conn = state.db.read()?;
+    let mut stmt = conn.prepare(
+        "SELECT download_id, item_id, title_id, title_name, reason, library_id FROM offline_withdrawn
+          WHERE user_id = ?1 AND device_key = ?2 ORDER BY download_id",
+    )?;
+    let rows = stmt.query_map(params![user.id, device_key], |r| {
+        let reason: String = r.get(4)?;
+        let library: Option<i64> = r.get(5)?;
+        // Its library was taken away first, and is still there.
+        let taken = reason == "title_removed"
+            && library.is_some_and(|l| allowed.as_ref().is_some_and(|allowed| !allowed.contains(&l)));
+        Ok(WithdrawnOut {
+            download_id: r.get(0)?,
+            item_id: r.get(1)?,
+            title_id: r.get(2)?,
+            title_name: if taken { None } else { r.get(3)? },
+            reason: if taken { "library_taken_away".into() } else { reason },
+            remove_from_device: taken,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Reconcile rules and downloads for `(user, device_key)` and build the full response payload.
 async fn reconcile_and_build(
     state: &AppState,
@@ -488,15 +591,16 @@ async fn reconcile_and_build(
     device_id: Option<i64>,
     device_key: &str,
 ) -> ApiResult<Value> {
-    type RawRule = (i64, i64, String, Option<i64>, Option<i64>, String, String, i64);
+    type RawRule = (i64, i64, String, Option<i64>, Option<i64>, String, String, i64, Option<i64>);
     let raw_rules: Vec<RawRule> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title_id, scope, season_number, keep_count, quality, profile_json, created_at
+            "SELECT id, title_id, scope, season_number, keep_count, quality, profile_json, created_at,
+                    wanted_version
                FROM offline_rule WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
         )?;
         stmt.query_map(params![user.id, device_key], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?
         .collect::<Result<_, _>>()?
     };
@@ -504,7 +608,9 @@ async fn reconcile_and_build(
     let mut rules_out = Vec::new();
     let mut obsolete_items: HashSet<i64> = HashSet::new();
 
-    for (rule_id, title_id, scope, season_number, keep_count, quality, profile_json, created_at) in raw_rules {
+    for (rule_id, title_id, scope, season_number, keep_count, quality, profile_json, created_at, version_id) in
+        raw_rules
+    {
         if !crate::access::may_see_title(&state.db, user, title_id)? {
             continue;
         }
@@ -539,7 +645,7 @@ async fn reconcile_and_build(
                     profile_json: &profile_json,
                     profile: &profile,
                     asked: false,
-                    version_id: None,
+                    version_id,
                 },
             )
             .await;
@@ -572,62 +678,12 @@ async fn reconcile_and_build(
             season_number,
             keep_count,
             quality,
+            version_id,
             created_at,
         });
     }
 
-    type RawDl = (
-        i64,
-        String,
-        Option<i64>,
-        i64,
-        i64,
-        String,
-        String,
-        String,
-        Option<i64>,
-        Option<String>,
-        String,
-        String,
-        Option<i64>,
-        Option<String>,
-        i64,
-        i64,
-        (i64, Option<i64>),
-    );
-    let rows: Vec<RawDl> = {
-        let conn = state.db.read()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    coalesce(-version_id, media_file_id), prepared_key, method, container, size_bytes, error,
-                    created_at, updated_at,
-                    attempts, retry_at
-               FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
-        )?;
-        stmt.query_map(params![user.id, device_key], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-                r.get(12)?,
-                r.get(13)?,
-                r.get(14)?,
-                r.get(15)?,
-                (r.get(16)?, r.get(17)?),
-            ))
-        })?
-        .collect::<Result<_, _>>()?
-    };
-
+    let rows = raw_downloads(state, user.id, device_key)?;
     for row in &rows {
         if !crate::access::may_see_title(&state.db, user, row.3)? {
             continue;
@@ -636,40 +692,9 @@ async fn reconcile_and_build(
         let _ = advance_download_row(state, row.0, row.4, &row.5, &profile).await;
     }
 
-    // Re-read after advancing any newly arrived items.
-    let rows: Vec<RawDl> = {
-        let conn = state.db.read()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    coalesce(-version_id, media_file_id), prepared_key, method, container, size_bytes, error,
-                    created_at, updated_at,
-                    attempts, retry_at
-               FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
-        )?;
-        stmt.query_map(params![user.id, device_key], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
-                r.get(11)?,
-                r.get(12)?,
-                r.get(13)?,
-                r.get(14)?,
-                r.get(15)?,
-                (r.get(16)?, r.get(17)?),
-            ))
-        })?
-        .collect::<Result<_, _>>()?
-    };
-
+    // Read again after advancing any newly arrived items.
+    let rows = raw_downloads(state, user.id, device_key)?;
+    let mut withdrawn = gone_downloads(state, user, device_key)?;
     let mut downloads_out = Vec::with_capacity(rows.len());
     for (
         id,
@@ -688,10 +713,18 @@ async fn reconcile_and_build(
         error,
         created_at,
         updated_at,
-        (attempts, retry_at),
+        (attempts, retry_at, version_name, version_chosen),
     ) in rows
     {
-        if !crate::access::may_see_title(&state.db, user, title_id)? {
+        if let Some(reason) = crate::access::why_not(&state.db, user, title_id)? {
+            withdrawn.push(WithdrawnOut {
+                download_id: id,
+                item_id,
+                title_id,
+                title_name: None,
+                reason: reason.into(),
+                remove_from_device: reason != "library_deleted",
+            });
             continue;
         }
         let meta = {
@@ -836,6 +869,8 @@ async fn reconcile_and_build(
             method,
             container,
             version_id: media_file_id.map_or(0, |file| (-file).max(0)),
+            version_name,
+            version_chosen,
             size_bytes,
             duration,
             video,
@@ -860,6 +895,7 @@ async fn reconcile_and_build(
         "contract": ar_stream::CONTRACT,
         "rules": rules_out,
         "downloads": downloads_out,
+        "withdrawn": withdrawn,
     }))
 }
 
@@ -952,6 +988,7 @@ async fn create_download(
                 }
             }
             let ts = now();
+            let original = body.version_id.filter(|v| *v == 0);
             let existing_rule: Option<i64> = state
                 .db
                 .read()?
@@ -966,9 +1003,9 @@ async fn create_download(
             rule_id = Some(match existing_rule {
                 Some(id) => {
                     state.db.write().execute(
-                        "UPDATE offline_rule SET keep_count = ?1, quality = ?2, profile_json = ?3, updated_at = ?4
-                          WHERE id = ?5",
-                        params![keep_num, quality, profile_json, ts, id],
+                        "UPDATE offline_rule SET keep_count = ?1, quality = ?2, profile_json = ?3, updated_at = ?4,
+                                wanted_version = ?6 WHERE id = ?5",
+                        params![keep_num, quality, profile_json, ts, id, original],
                     )?;
                     state.db.write().execute("DELETE FROM offline_skip WHERE rule_id = ?1", [id])?;
                     id
@@ -978,8 +1015,8 @@ async fn create_download(
                     conn.execute(
                         "INSERT INTO offline_rule (
                             user_id, device_id, device_key, title_id, scope, season_number,
-                            keep_count, quality, profile_json, created_at, updated_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                            keep_count, quality, profile_json, created_at, updated_at, wanted_version
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                         params![
                             user.id,
                             device_id,
@@ -990,7 +1027,8 @@ async fn create_download(
                             keep_num,
                             quality,
                             profile_json,
-                            ts
+                            ts,
+                            original
                         ],
                     )?;
                     conn.last_insert_rowid()
@@ -1047,7 +1085,7 @@ async fn create_download(
                 profile_json: &profile_json,
                 profile: &body.profile,
                 asked: true,
-                version_id: body.version_id.filter(|_| target_items.len() == 1),
+                version_id: body.version_id.filter(|v| *v == 0 || target_items.len() == 1),
             },
         )
         .await?;
@@ -1089,6 +1127,8 @@ struct DeviceDownloadOut {
     season_number: Option<i64>,
     episode_number: Option<i64>,
     quality: String,
+    /// The name of the kept version it is; null for the original.
+    version_name: Option<String>,
     state: String,
     size_bytes: Option<i64>,
     error: Option<String>,
@@ -1105,7 +1145,7 @@ async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> 
         let mut stmt = conn.prepare(
             "SELECT o.id, d.name, o.title_id, t.name, i.name, coalesce(i.alt_season, i.season_number),
                     coalesce(i.alt_episode, i.episode_number), o.quality, o.state, o.size_bytes, o.error,
-                    o.attempts, o.retry_at, o.updated_at, o.prepared_key
+                    o.attempts, o.retry_at, o.updated_at, o.prepared_key, o.version_name
                FROM offline_download o
                JOIN title t ON t.id = o.title_id
                JOIN item i ON i.id = o.item_id
@@ -1126,6 +1166,7 @@ async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> 
                 season_number: r.get(5)?,
                 episode_number: r.get(6)?,
                 quality: r.get(7)?,
+                version_name: r.get(15)?,
                 state: state_now,
                 size_bytes: r.get(9)?,
                 error: r.get(10)?,
@@ -1189,9 +1230,20 @@ async fn remove_download(
         )
         .optional()?;
     let Some(item_id) = item else {
+        // The device has seen that its title is gone.
+        let told = state.db.write().execute(
+            "DELETE FROM offline_withdrawn WHERE download_id = ?1 AND user_id = ?2 AND device_key = ?3",
+            params![id, user.id, device_key],
+        )?;
+        if told > 0 {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         return Err(ApiError::not_found("There is no such download for this device."));
     };
-    skip_from_now_on(&state, user.id, &device_key, item_id)?;
+    // What was taken away was not the person's wish: a rule brings it again when the library comes back.
+    if crate::access::may_see_item(&state.db, &user, item_id)? {
+        skip_from_now_on(&state, user.id, &device_key, item_id)?;
+    }
     state.db.write().execute("DELETE FROM offline_download WHERE id = ?1", [id])?;
     state.publish("offline_downloads", json!({"id": id, "removed": true}));
     Ok(StatusCode::NO_CONTENT)
@@ -1271,6 +1323,19 @@ struct SyncWatched {
     at: i64,
 }
 
+/// Whether what a device says was watched is kept: of an item the person may see, or had on a device. It
+/// may have been watched before a library was taken away, and shows again when that comes back.
+fn may_report(state: &AppState, user: &User, item_id: i64) -> ApiResult<bool> {
+    if crate::access::may_see_item(&state.db, user, item_id)? {
+        return Ok(true);
+    }
+    Ok(state.db.read()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM offline_download WHERE user_id = ?1 AND item_id = ?2)",
+        params![user.id, item_id],
+        |r| r.get(0),
+    )?)
+}
+
 async fn sync_offline(
     State(state): State<AppState>,
     user: User,
@@ -1291,7 +1356,7 @@ async fn sync_offline(
         if !play.from_position.is_finite() || !play.to_position.is_finite() {
             continue;
         }
-        if !crate::access::may_see_item(&state.db, &user, play.item_id)? {
+        if !may_report(&state, &user, play.item_id)? {
             continue;
         }
         let finished = play.finished || play.duration.is_some_and(|d| d > 0.0 && play.to_position >= d * watched_share);
@@ -1324,7 +1389,7 @@ async fn sync_offline(
     let mut marks = body.watched;
     marks.sort_by_key(|m| m.at);
     for mark in &marks {
-        if !crate::access::may_see_item(&state.db, &user, mark.item_id)? {
+        if !may_report(&state, &user, mark.item_id)? {
             continue;
         }
         if !mark.event_id.trim().is_empty() && mark.event_id.len() <= 128 {
@@ -1352,7 +1417,7 @@ async fn sync_offline(
         if !pos.position.is_finite() || pos.position < 0.0 {
             continue;
         }
-        if !crate::access::may_see_item(&state.db, &user, pos.item_id)? {
+        if !may_report(&state, &user, pos.item_id)? {
             continue;
         }
         let at = pos.updated_at.clamp(0, now_ts);
