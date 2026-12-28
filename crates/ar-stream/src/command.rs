@@ -638,7 +638,7 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
             "1".into(),
         ]),
         // The chip's fastest way. Measured for HEVC on a Celeron J4125: twice as fast, the same size and
-        // the same picture. Not measured for H.264, which keeps the driver's own choice.
+        // the same picture. H.264 gained nothing from it there and keeps the driver's own choice.
         (VideoCodec::Hevc, Hardware::Vaapi) => a.extend(["-compression_level".into(), "7".into()]),
         (_, Hardware::Vaapi) => {}
     }

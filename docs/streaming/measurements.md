@@ -520,7 +520,19 @@ says what was chosen (`lift`) and how far it still is (`brightness_off`).
 
 - Right values, in 8-bit video levels: 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235.
 - The development Mac's chip (`scale_vt`) is 2.9 of 255 off on average and needs no lift.
-- **Not measured yet:** the reference NAS with the lift. A made-up dark chip in a test comes out less than half as far off.
+
+Measured on the reference NAS on 2026-12-28 with nobody watching; the same for films of 1000 and 4000 nits:
+
+| | 16 grey steps, black to white | Off on average |
+| --- | --- | --- |
+| Reference | 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235 | |
+| The chip, before | 16 16 16 20 28 39 50 64 81 101 124 152 184 209 217 229 | 23 |
+| With the lift the server chooses, `b=18 c=1` | 16 19 26 35 46 59 75 93 115 141 172 207 214 225 234 234 | 4 |
+
+- Black stays black. The step before the brightest four is still a little too bright (207, not 188).
+- The lift costs little: a 4K HDR10 film becomes 1080p H.264 at 2.42 times the speed of watching, 2.53 without it.
+- Live H.264 gains nothing from `-compression_level 7`: 720p at 4 Mb/s has an SSIM of 0.95716 without it and 0.95727
+  with it, at 9.3 and 9.7 times the speed of watching. It stays as it was.
 
 The commands for the NAS, in the container, while nobody watches. The first line of numbers is the
 reference, the second the chip as it was, then every lift the server tries: the nearest one to the reference with black
