@@ -1273,13 +1273,8 @@ async fn sync_offline(
             state.lifecycle.record_watched(user.id, mark.item_id, at, None)?;
             updated_watched += 1;
         } else {
-            let newer: bool = state.db.read()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2 AND played_at > ?3)",
-                params![user.id, mark.item_id, at],
-                |r| r.get(0),
-            )?;
-            if !newer {
-                state.lifecycle.record_unwatched(user.id, mark.item_id)?;
+            // Counted unless a newer mark on the server won.
+            if state.lifecycle.record_unwatched_at(user.id, mark.item_id, at)? {
                 updated_watched += 1;
             }
         }

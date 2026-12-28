@@ -421,3 +421,31 @@ async fn a_childs_link_ends_with_what_its_profile_allows() {
     server.db.write().execute("UPDATE user SET disabled = 1 WHERE username = 'sam'", []).unwrap();
     assert_eq!(status().await, 401, "the account it is under");
 }
+
+#[tokio::test]
+async fn an_old_mark_from_a_device_does_not_delete_what_was_done_after_it() {
+    let home = Home::new(1).await;
+    let (item, now) = (home.episodes[0], ar_db::now());
+    let resume = |at: i64| {
+        home.sql(&format!(
+            "DELETE FROM play_position; INSERT INTO play_position (user_id, item_id, position, duration, updated_at)
+             SELECT id, {item}, 300, 1200, {at} FROM user WHERE username = 'sam'"
+        ))
+    };
+    let sync = |event: &str, watched: bool, at: i64| {
+        let mark = json!({"eventId": event, "itemId": item, "watched": watched, "at": at});
+        home.ask("POST", "/play/offline/sync", json!({"watched": [mark]}))
+    };
+    let place = || async {
+        home.ask("GET", &format!("/play/positions/{item}"), json!({})).await.1["position"]["position"].as_f64()
+    };
+    // Marked on the plane an hour ago; watched some of it on the TV ten minutes ago; synced now.
+    resume(now - 600);
+    assert_eq!(sync("a", false, now - 3600).await.0, 200);
+    assert_eq!(place().await, Some(300.0));
+    assert_eq!(sync("b", true, now - 3600).await.0, 200);
+    assert_eq!(place().await, Some(300.0));
+    // The mark is the newer one: from the start again.
+    assert_eq!(sync("c", false, now - 60).await.0, 200);
+    assert_eq!(place().await, None);
+}

@@ -1883,6 +1883,29 @@ impl Lifecycle {
         Ok(())
     }
 
+    /// Somebody marked the item as not watched at `at`, which may be long ago (a device that was away
+    /// tells it now). What they did with it after that stays: a newer mark, a newer resume point.
+    pub fn record_unwatched_at(&self, user_id: i64, item_id: i64, at: i64) -> LifecycleResult<bool> {
+        let (removed, newer): (usize, bool) = {
+            let conn = self.db.write();
+            let removed = conn.execute(
+                "DELETE FROM watch_state WHERE user_id = ?1 AND item_id = ?2 AND played_at <= ?3",
+                params![user_id, item_id, at],
+            )?;
+            let newer = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM watch_state WHERE user_id = ?1 AND item_id = ?2)",
+                params![user_id, item_id],
+                |r| r.get(0),
+            )?;
+            (removed, newer)
+        };
+        self.clear_resume(user_id, item_id, Some(at))?;
+        if removed > 0 {
+            self.sync_jit_watch_state(item_id, None)?;
+        }
+        Ok(!newer)
+    }
+
     // ----- deletion ---------------------------------------------------------
 
     /// Delete the files of watched items whose delay has passed. Run on a schedule.
