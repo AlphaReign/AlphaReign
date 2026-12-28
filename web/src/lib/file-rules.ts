@@ -89,7 +89,7 @@ export const ACTIONS: Record<FileRule['action'], { label: string; help: string }
   convert: { label: 'Convert it', help: 'A version that plays everywhere is made beside it, while nobody watches. The file stays as it is.' },
   replace: {
     label: 'Look for another release',
-    help: 'This release goes on the blocklist of the film. The file stays until another one is here that has at least its quality, fits no such rule and was read to its end without an error. Then the old file is kept for 30 days more. At most three are downloaded.',
+    help: 'This release goes on the blocklist of the film or episode. The file stays until another one is here that has at least its quality, fits no such rule and was read to its end without an error. Then the old file is kept for 30 days more. At most three are downloaded for each file. For an episode, a season pack is taken when there is no release of the episode alone; the other episodes stay as they are.',
   },
 }
 
@@ -139,7 +139,7 @@ export function caseWords(row: FileCase): string {
   if (row.state === 'kept') return 'You keep this file, whatever the rules say.'
   if (row.found) out.push(`${row.found}.`)
   if (row.state === 'given_up') out.push('Three others were downloaded and none was right, so no more are.')
-  if (row.state === 'downloading' && row.release) out.push(`On its way: ${row.release}.`)
+  if (row.state === 'downloading' && row.release) out.push(row.pack ? `On its way, a season pack: ${row.release}. Only episodes a rule met are taken from it.` : `On its way: ${row.release}.`)
   if (row.note) out.push(row.note)
   if (row.state !== 'solved') {
     if (row.versionState === 'ready' && row.state !== 'converting') out.push('A version that plays everywhere is ready meanwhile.')

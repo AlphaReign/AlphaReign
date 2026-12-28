@@ -30,10 +30,11 @@ async fn indexer(State(shelf): State<Shelf>, Query(q): Query<std::collections::H
         .unwrap()
         .iter()
         .map(|(title, guid)| {
+            let size: i64 = if title.contains(".S01.") { 45_000_000_000 } else { 9_000_000_000 };
             format!(
                 "<item><title>{title}</title><guid>{guid}</guid><link>http://indexer.test/get/{guid}</link>\
                  <pubDate>Wed, 21 Jan 2026 10:00:00 +0000</pubDate>\
-                 <newznab:attr name=\"size\" value=\"9000000000\"/></item>"
+                 <newznab:attr name=\"size\" value=\"{size}\"/></item>"
             )
         })
         .collect();
@@ -156,16 +157,18 @@ impl World {
         for _ in 0..3 {
             match self.importer.import_download(download, &folder).await {
                 Ok(imported) => {
+                    self.state.file_rules.refused(download, &imported.refused).unwrap();
                     self.state.file_rules.work().await.unwrap();
                     return Ok(imported.path);
                 }
-                Err(ImportError::NotProven(path)) => {
-                    self.state.file_rules.prove(download, &path.to_string_lossy(), None).await.unwrap();
+                Err(ImportError::NotProven(files)) => {
+                    self.state.file_rules.prove(download, &files, None).await.unwrap();
                 }
-                Err(ImportError::Unwanted(why)) => {
+                Err(ImportError::Unwanted(items)) => {
+                    let why = items[0].1.clone();
                     self.state.usenet.remove_folder(download);
                     self.state.usenet.mark(download, "failed", Some(&why)).unwrap();
-                    self.state.file_rules.refused(download, &why).unwrap();
+                    self.state.file_rules.refused(download, &items).unwrap();
                     return Err(why);
                 }
                 Err(ImportError::NotWanted) => return Err("not wanted".into()),
@@ -189,7 +192,10 @@ impl World {
         // Two failures within an hour hold an item back, and the next search is hours away.
         let sql = "UPDATE download SET finished_at = finished_at - 7200 WHERE state = 'failed'";
         self.db().write().execute(sql, []).unwrap();
-        self.db().write().execute("UPDATE file_case SET next_at = 0 WHERE state = 'searching'", []).unwrap();
+        self.db()
+            .write()
+            .execute("UPDATE file_case SET next_at = 0, packs_at = NULL WHERE state = 'searching'", [])
+            .unwrap();
         self.state.file_rules.work().await.unwrap();
         let case = self.case()?;
         let id = self.number("SELECT max(id) FROM download");
@@ -214,8 +220,71 @@ impl World {
         self.state.file_rules.save(Some(id), &input).await.unwrap()
     }
 
+    /// A series of six episodes that have all aired. Its first ones are there, with these files.
+    async fn series(&self, there: &[&Path]) {
+        self.state.catalog.create_library("Series", "series", "keep", 2).unwrap();
+        self.db()
+            .write()
+            .execute_batch(
+                "INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+                   VALUES (2, 'series', 2, 'Made Up Show', 'made up show', 2020, 1);
+                 INSERT INTO external_id (title_id, source, value) VALUES (2, 'tvdb', '2');
+                 INSERT INTO item (id, title_id, kind, season_number, episode_number, air_date, runtime_minutes, state_changed_at)
+                   SELECT 10 + value, 2, 'episode', 1, value, '2020-01-0' || value, 45, 1 FROM json_each('[1,2,3,4,5,6]');",
+            )
+            .unwrap();
+        for (n, file) in (1..).zip(there) {
+            self.state.lifecycle.transition(10 + n, ItemState::Wanted, None).unwrap();
+            self.state.lifecycle.transition(10 + n, ItemState::Downloading, None).unwrap();
+            let name = format!("Made.Up.Show.S01E0{n}.1080p.WEB-DL.H.265-ONE");
+            let download = self.download(&name, "");
+            let own = "UPDATE download SET item_id = ?1 WHERE id = ?2";
+            self.db().write().execute(own, params![10 + n, download]).unwrap();
+            self.arrived(download, file);
+            self.import(download).await.unwrap();
+        }
+    }
+
+    /// A season pack that is whole and waits for its import, with these files by their episodes.
+    fn pack_arrived(&self, download: i64, files: &[(&str, &Path)]) -> PathBuf {
+        let folder = format!("{download}-pack");
+        let dir = self.data.join("media/downloads/usenet").join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (episode, file) in files {
+            std::fs::copy(file, dir.join(format!("Made.Up.Show.{episode}.2160p.BluRay.H.265-PACK.mp4"))).unwrap();
+        }
+        let sql = "UPDATE download SET state = 'importing', folder = ?1 WHERE id = ?2";
+        self.db().write().execute(sql, params![folder, download]).unwrap();
+        dir
+    }
+
+    /// The case of an episode: its state, tries and note.
+    fn of(&self, episode: i64) -> (String, i64, String) {
+        let cases = self.state.file_rules.cases(Some(2), 20).unwrap();
+        let case = cases.into_iter().find(|c| c.item_id == 10 + episode).unwrap();
+        (case.state, case.tries, case.note.unwrap_or_default())
+    }
+
+    /// The file an episode has now.
+    fn file_of(&self, episode: i64) -> Vec<u8> {
+        let path: String = self
+            .db()
+            .read()
+            .unwrap()
+            .query_row("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL", [10 + episode], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let root = self.state.catalog.library_path(&self.state.catalog.library(2).unwrap());
+        std::fs::read(root.join(path)).unwrap()
+    }
+
     /// Where the films of the library are, and those that were replaced.
     fn films(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        self.files_in(1)
+    }
+
+    fn files_in(&self, library: i64) -> (Vec<PathBuf>, Vec<PathBuf>) {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 if entry.path().is_dir() {
@@ -225,7 +294,7 @@ impl World {
                 }
             }
         }
-        let root = self.state.catalog.library_path(&self.state.catalog.library(1).unwrap());
+        let root = self.state.catalog.library_path(&self.state.catalog.library(library).unwrap());
         let mut all = Vec::new();
         walk(&root, &mut all);
         all.into_iter()
@@ -554,4 +623,162 @@ async fn own_rules_mark_or_convert_and_only_admins_see_them() {
     assert_eq!(call(0, "POST", &format!("/media-files/{file}/keep"), json!({})).await.0, 200);
     assert_eq!(call(0, "GET", "/file-rules/cases", json!({})).await.1["cases"][0]["state"], "kept");
     assert_eq!(call(0, "DELETE", &format!("/file-rules/{id}"), json!({})).await.0, 200);
+}
+
+const PACK: &str = "Made.Up.Show.S01.2160p.BluRay.H.265-PACK";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_season_pack_replaces_the_one_episode_a_rule_met_and_no_other() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let (vision, plain) = (film(&w, "vision", "1920x1080", VISION_5), film(&w, "plain", "1920x1080", "x"));
+    let new = film(&w, "new", "3840x2160", "x");
+    w.series(&[&plain, &vision, &plain, &plain]).await;
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert_eq!(w.of(2).0, "searching");
+
+    // A release of the episode alone goes first, though the pack has the better quality.
+    w.has(&[PACK, "Made.Up.Show.S01E02.1080p.WEB-DL.H.265-TWO"]);
+    w.search().await;
+    let name = "SELECT count(*) FROM download WHERE for_rule = 1 AND name LIKE '%S01E02%TWO'";
+    assert_eq!((w.of(2).0.as_str(), w.number(name)), ("downloading", 1));
+    let single = w.number("SELECT max(id) FROM download");
+    w.arrived(single, &vision);
+    w.import(single).await.unwrap_err();
+    w.search().await;
+    assert_eq!((w.of(2).0.as_str(), w.of(2).1), ("downloading", 1), "the pack is next");
+
+    // An ordinary search for something better does not take it: most of the season is there.
+    assert!(w.state.indexers.search_upgrade(11).await.unwrap().is_none());
+    let pack = w.number("SELECT id FROM download WHERE for_rule = 2");
+    let folder = w.pack_arrived(
+        pack,
+        &[("S01E01", &new), ("S01E02", &new), ("S01E03", &new), ("S01E04", &new), ("S01E05", &new)],
+    );
+    w.import(pack).await.unwrap();
+    assert!(w.file_of(2) == bytes(&new));
+    for good in [1, 3, 4] {
+        assert!(w.file_of(good) == bytes(&plain), "episode {good} stays as it is");
+    }
+    assert_eq!(w.number("SELECT count(*) FROM media_file WHERE item_id = 15"), 0, "nobody met it");
+    let (state, tries, note) = w.of(2);
+    assert_eq!((state.as_str(), tries), ("solved", 1));
+    assert!(note.contains("kept for 30 days"), "{note}");
+    let (files, kept) = w.files_in(2);
+    assert_eq!((files.len(), kept.len()), (4, 1));
+    assert!(bytes(&kept[0]) == bytes(&vision) && !folder.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_pack_serves_several_episodes_and_is_refused_for_those_it_does_not_fit() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let (vision, plain) = (film(&w, "vision", "1920x1080", VISION_5), film(&w, "plain", "1920x1080", "x"));
+    let new = film(&w, "new", "1920x1080", "new");
+    w.series(&[&vision, &vision, &vision, &vision, &vision, &plain]).await;
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    let packs = "SELECT count(*) FROM download WHERE for_rule = 2";
+
+    // It is downloaded once. When the download fails, that is no try, and each may take it again.
+    w.has(&[PACK]);
+    w.search().await;
+    let waiting = |n: i64| format!("SELECT count(*) = {n} FROM file_case WHERE state = 'downloading'");
+    assert_eq!((w.number(packs), w.number(&waiting(5))), (1, 1));
+    let first = w.number("SELECT id FROM download WHERE for_rule = 2");
+    w.state.usenet.mark(first, "failed", Some("no peer")).unwrap();
+    w.state.indexers.download_failed(first, "no peer", ar_indexers::Blame::Moment).unwrap();
+    w.state.file_rules.work().await.unwrap();
+    assert_eq!((w.of(1).0.as_str(), w.of(4).0.as_str(), w.of(4).1), ("searching", "searching", 0));
+    w.db().write().execute("DELETE FROM blocklist WHERE rule_key IS NULL", []).unwrap();
+    w.search().await;
+    assert_eq!((w.number(packs), w.number(&waiting(5))), (2, 1));
+
+    // A person keeps the first one: the pack goes on for the others.
+    let file = w.number("SELECT id FROM media_file WHERE item_id = 11 AND deleted_at IS NULL");
+    w.state.file_rules.keep(file).unwrap();
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'cancel_download'"), 0);
+
+    // The second is right, the third is Dolby Vision 5 again, the fourth is broken, the fifth is in one
+    // file with the sixth, which no rule met.
+    let pack = w.number("SELECT max(id) FROM download");
+    let broken = broken(&new);
+    let folder = w.pack_arrived(
+        pack,
+        &[("S01E01", &new), ("S01E02", &new), ("S01E03", &vision), ("S01E04", &broken), ("S01E05E06", &new)],
+    );
+    w.has(&[]);
+    w.import(pack).await.unwrap();
+    assert!(w.file_of(2) == bytes(&new) && w.file_of(6) == bytes(&plain));
+    for old in [1, 3, 4, 5] {
+        assert!(w.file_of(old) == bytes(&vision), "episode {old} stays");
+    }
+    assert_eq!((w.of(1).0.as_str(), w.of(2).0.as_str(), w.of(2).1), ("kept", "solved", 0));
+    for (episode, why) in [(3, "Dolby Vision 5: "), (4, "reading it to its end gave an error"), (5, "in one file with")]
+    {
+        let (state, tries, note) = w.of(episode);
+        assert_eq!((state.as_str(), tries), ("searching", 1), "episode {episode}");
+        assert!(note.contains(why), "{note}");
+    }
+    assert!(!folder.exists() && w.files_in(2).1.len() == 1);
+    let blocked =
+        "SELECT count(*) FROM blocklist WHERE rule_key IS NOT NULL AND release_title LIKE '%PACK' AND item_id = ";
+    let blocked: Vec<i64> = (11..=16).map(|item| w.number(&format!("{blocked}{item}"))).collect();
+    assert_eq!(blocked, [0, 0, 1, 1, 1, 0]);
+
+    // The same pack is not taken again for them, another one is; with nobody left who waits it is stopped.
+    w.has(&[PACK]);
+    w.search().await;
+    assert_eq!(w.number(packs), 2);
+    w.has(&[PACK, "Made.Up.Show.S01.2160p.BluRay.H.265-OTHER"]);
+    w.search().await;
+    assert_eq!((w.number(packs), w.number(&waiting(3))), (3, 1));
+    w.switch(RULE, false, "replace").await;
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'cancel_download'"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_lacks_the_episode_is_a_try_and_changes_nothing() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let (vision, plain) = (film(&w, "vision", "1920x1080", VISION_5), film(&w, "plain", "1920x1080", "x"));
+    w.series(&[&plain, &vision, &vision, &plain]).await;
+    w.has(&[PACK]);
+    w.search().await;
+    let pack = w.number("SELECT max(id) FROM download");
+
+    // A torrent's list of files says so before anything is fetched, when it has none of them.
+    let list = |episodes: &[i64]| -> Vec<String> {
+        episodes.iter().map(|n| format!("Pack/Made.Up.Show.S01E0{n}.2160p.BluRay.H.265-PACK.mkv")).collect()
+    };
+    let lacks = |episodes: &[i64]| w.state.indexers.pack_lacks_episode(pack, &list(episodes)).unwrap();
+    assert!(lacks(&[1, 4, 5]).is_some_and(|why| why.starts_with(ar_indexers::NO_FILE_FOR_EPISODE)));
+    assert!(lacks(&[1, 3, 4]).is_none(), "one of the two is there");
+
+    w.has(&[]);
+    let folder = w.pack_arrived(pack, &[("S01E01", &plain), ("S01E04", &plain), ("S01E05", &plain)]);
+    let why = w.import(pack).await.unwrap_err();
+    assert_eq!(why, "The season pack holds no file for it.");
+    for episode in [2, 3] {
+        assert_eq!((w.of(episode).0.as_str(), w.of(episode).1), ("searching", 1));
+        assert!(w.file_of(episode) == std::fs::read(&vision).unwrap());
+    }
+    assert!(!folder.exists() && w.files_in(2).1.is_empty() && w.files_in(2).0.len() == 4);
+
+    // The same said by the list of files of another one.
+    w.has(&["Made.Up.Show.S01.2160p.BluRay.H.265-OTHER"]);
+    w.search().await;
+    let other = w.number("SELECT max(id) FROM download");
+    assert!(other > pack);
+    w.state.usenet.mark(other, "failed", Some("lacks it")).unwrap();
+    assert!(w.state.file_rules.pack_held_none(other).unwrap());
+    assert_eq!((w.of(2).1, w.of(3).1), (2, 2));
 }

@@ -1717,6 +1717,8 @@ export interface FileCase {
   nextSearchAt: number | null
   tries: number
   release: string | null
+  /** The release is a season pack: only the episodes a rule met are taken from it. */
+  pack: boolean
   versionState: VersionRow['state'] | null
   versionReason: string | null
 }

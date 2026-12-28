@@ -38,6 +38,7 @@ CREATE TABLE file_case (
     updated_at     INTEGER NOT NULL,
     next_at        INTEGER,                 -- the next search
     searches       INTEGER NOT NULL DEFAULT 0,
+    packs_at       INTEGER,                 -- when season packs were last searched for
     tries          INTEGER NOT NULL DEFAULT 0, -- releases that came and were no better
     download_id    INTEGER REFERENCES download(id) ON DELETE SET NULL,
     versioned_at   INTEGER,                 -- when a version of it was asked for
@@ -52,7 +53,8 @@ CREATE INDEX file_case_download ON file_case(download_id);
 -- An entry a rule made: it holds for this item only, and for the release at every indexer, by its name
 -- in small letters and digits.
 ALTER TABLE blocklist ADD COLUMN rule_key TEXT;
--- A download that is to take the place of a file a rule met.
+-- A download that is to take the place of a file a rule met: 1 for one item, 2 for a season pack that is
+-- for the episodes whose cases name it (file_case.download_id), and for no other.
 ALTER TABLE download ADD COLUMN for_rule INTEGER NOT NULL DEFAULT 0;
 -- A file that came by a download and was not looked at by the rules yet.
 ALTER TABLE media_file ADD COLUMN unjudged INTEGER NOT NULL DEFAULT 0;

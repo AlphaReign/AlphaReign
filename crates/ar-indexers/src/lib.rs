@@ -185,6 +185,9 @@ fn is_secret_setting(definition: &ar_cardigann::Definition, name: &str) -> bool 
 
 /// How a release a rule keeps off is rejected; the reason follows.
 const BLOCKED_BY_RULE: &str = "It is on the blocklist: ";
+/// A pack of the whole season would do, but the season is on disk but for an episode or two. Only the
+/// file rules take such a pack, for the episodes they met.
+const PACK_BRINGS_LITTLE: &str = "Most of its season is on disk: a season pack would bring little but this episode";
 /// So many releases refused by the rules, and no better quality is searched for any more.
 const REFUSED_BY_RULES: i64 = 3;
 
@@ -312,6 +315,8 @@ struct JudgedRelease {
     formats: String,
     protocol: &'static str,
     preferred: String,
+    /// It is a pack of the item's whole season, and right for it.
+    whole_season: bool,
 }
 
 /// How many judged releases are stored in one write. Small, so a slow disk holds the writer,
@@ -1287,7 +1292,7 @@ impl Indexers {
         // same quality the pack. No pack, or a worse one: the single episode is taken at once.
         let claimed = match self.claim_season_search(item_id)? {
             SeasonTurn::Search(info) => {
-                if let Err(error) = self.find_and_store(item_id, None, Some(info.season)).await {
+                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &[]).await {
                     self.season_search_done(&info)?;
                     return Err(error);
                 }
@@ -1305,7 +1310,7 @@ impl Indexers {
             }
             SeasonTurn::Skip => None,
         };
-        let searched = match self.find_and_store(item_id, None, None).await {
+        let searched = match self.find_and_store(item_id, None, None, &[]).await {
             Ok(counts) => self.grab_best(item_id).map(|grabbed| (counts, grabbed)),
             Err(error) => Err(error),
         };
@@ -1452,7 +1457,7 @@ impl Indexers {
             if !matches!(self.lifecycle.item_state(item_id), Ok(ItemState::Wanted | ItemState::Unavailable)) {
                 continue;
             }
-            self.find_and_store(item_id, Some(&feeds), None).await?;
+            self.find_and_store(item_id, Some(&feeds), None, &[]).await?;
             if matches!(self.grab_best(item_id)?, Some(SearchOutcome::Grabbed { .. })) {
                 report.grabbed += 1;
             }
@@ -1465,12 +1470,14 @@ impl Indexers {
     ///
     /// With `feeds` no indexer is asked: the releases each one's feed gave are judged instead.
     /// Search the indexers for the item and store what they have. With `pack_season`, the
-    /// season is searched for as one pack instead of the single episode.
+    /// season is searched for as one pack instead of the single episode; the packs found are then
+    /// stored for the episodes of `also` too.
     async fn find_and_store(
         &self,
         item_id: i64,
         feeds: Option<&Feeds>,
         pack_season: Option<i64>,
+        also: &[i64],
     ) -> IndexerResult<(usize, usize)> {
         type Row = (
             i64,
@@ -1564,7 +1571,9 @@ impl Indexers {
             indexers: &library.indexers,
             packs_refused,
             season: match (&wanted, self.season_info(item_id)?) {
-                (Target::Episode(e), Some(info)) if info.fully_aired && packs_refused.is_none() => {
+                (Target::Episode(e), Some(info))
+                    if info.fully_aired && packs_refused.is_none_or(|why| why == PACK_BRINGS_LITTLE) =>
+                {
                     Some(decision::WantedSeason {
                         names: &names,
                         year: title.year,
@@ -1686,6 +1695,14 @@ impl Indexers {
                         .map(|release| self.judge(item_id, &indexer, release, &wanted, &scoring))
                         .collect::<IndexerResult<Vec<_>>>()?;
                     self.save_judged(&judged)?;
+                    // A pack of the season is the same for each of its episodes.
+                    for other in also {
+                        let mut packs = Vec::new();
+                        for (release, _) in releases.iter().zip(&judged).filter(|(_, j)| j.whole_season) {
+                            packs.push(self.judge(*other, &indexer, release, &wanted, &scoring)?);
+                        }
+                        self.save_judged(&packs)?;
+                    }
                 }
                 Err(error) => self.mark_failure(&indexer, &error)?,
             }
@@ -2068,6 +2085,9 @@ impl Indexers {
             .optional()?;
         let mut whole_season = false;
         let refused_pack = scoring.packs_refused.filter(|_| is_pack(&release.title));
+        // Said last, when nothing else speaks against it.
+        let brings_little = refused_pack == Some(PACK_BRINGS_LITTLE);
+        let refused_pack = refused_pack.filter(|_| !brings_little);
         let mut verdict = match wanted {
             Target::Movie(movie) => decision::evaluate(&release.title, release.size_bytes, movie),
             // A pack of a season that has aired is judged as the season, per episode.
@@ -2182,6 +2202,9 @@ impl Indexers {
                 scoring.min_score
             ));
         }
+        if verdict.rejected.is_none() && brings_little {
+            verdict.rejected = Some(PACK_BRINGS_LITTLE.into());
+        }
         let parsed = verdict.parsed.as_ref();
         let group = preferences::group_of(&release.title, parsed.and_then(|p| p.release_group.as_deref()));
         let (preference, mut preferred) =
@@ -2214,6 +2237,7 @@ impl Indexers {
             formats: serde_json::to_string(&format_names).unwrap_or_else(|_| "[]".into()),
             protocol,
             preferred: serde_json::to_string(&preferred).unwrap_or_else(|_| "[]".into()),
+            whole_season,
         })
     }
 
@@ -2460,7 +2484,7 @@ impl Indexers {
         };
         let episodes = info.episodes.len() as i64;
         let pays = on_disk == 0 || wanted >= 3 || wanted * 2 >= episodes;
-        Ok((!pays).then_some("Most of its season is on disk: a season pack would bring little but this episode"))
+        Ok((!pays).then_some(PACK_BRINGS_LITTLE))
     }
 
     /// A season pack was taken for this item and held no file for it: from now on it is searched
@@ -2809,7 +2833,7 @@ impl Indexers {
     /// Search the indexers for an item and store what is found, without grabbing anything.
     /// For a person who wants to choose. Returns how many releases the indexers gave.
     pub async fn search_only(&self, item_id: i64) -> IndexerResult<usize> {
-        self.find_and_store(item_id, None, None).await.map(|(found, _)| found)
+        self.find_and_store(item_id, None, None, &[]).await.map(|(found, _)| found)
     }
 
     // ----- upgrades ---------------------------------------------------------
@@ -2949,7 +2973,7 @@ impl Indexers {
         let wanted_group = if same_group { self.season_group(item_id)? } else { None }
             .filter(|wanted| !file_group.as_deref().is_some_and(|have| preferences::same_group(have, wanted)));
 
-        self.find_and_store(item_id, None, None).await?;
+        self.find_and_store(item_id, None, None, &[]).await?;
         // What is preferred goes before quality: a file is not replaced by a better quality that
         // matches less of what the title and its library prefer.
         let entries: Vec<String> = {
@@ -3017,22 +3041,82 @@ impl Indexers {
         Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
     }
 
-    /// Look for another release for an item whose file a rule does not want, and grab it. It has at least
-    /// the same place in the quality profile and the same size of picture; its name must not be refused
-    /// by `skip`. The file stays until the new one is in its place. `why` goes into the history.
-    pub async fn search_another(
+    /// Whether another release may be taken now for an item whose file a rule does not want.
+    pub fn may_take_another(&self, item_id: i64) -> IndexerResult<bool> {
+        Ok(self.lifecycle.item_state(item_id)? == ItemState::OnDisk
+            && !self.has_open_download(item_id)?
+            && self.grabs_paused_until(item_id)?.is_none())
+    }
+
+    /// Look for another release for an item whose file a rule does not want: of this item alone, no pack.
+    /// It has at least the same place in the quality profile and the same size of picture; its name must
+    /// not be refused by `skip`. Nothing is taken yet: see [`Self::take_another`].
+    pub async fn look_for_another(
         &self,
         item_id: i64,
         height: u32,
-        why: &str,
         skip: &(dyn Fn(&str) -> bool + Send + Sync),
-    ) -> IndexerResult<Option<SearchOutcome>> {
-        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk
-            || self.has_open_download(item_id)?
-            || self.grabs_paused_until(item_id)?.is_some()
-        {
+    ) -> IndexerResult<Option<Release>> {
+        if !self.may_take_another(item_id)? {
             return Ok(None);
         }
+        self.find_and_store(item_id, None, None, &[]).await?;
+        let as_good = self.as_good(item_id, height, skip)?;
+        Ok(self
+            .releases(item_id)?
+            .into_iter()
+            .find(|r| r.rejected_reason.is_none() && !r.pack && !r.other_episode && as_good(r)))
+    }
+
+    /// Search for packs of the season of an episode whose file a rule does not want, and keep what is
+    /// found for it and for the episodes of `also`. False when its season has not wholly aired.
+    pub async fn look_for_packs(&self, item_id: i64, also: &[i64]) -> IndexerResult<bool> {
+        let Some(info) = self.season_info(item_id)?.filter(|info| info.fully_aired) else { return Ok(false) };
+        let mut others = Vec::new();
+        for id in also {
+            // After a pack did not hold an episode, an ordinary search takes none for it; nor does a rule.
+            if self.packs_refused(*id)?.is_none_or(|why| why == PACK_BRINGS_LITTLE) {
+                others.push(*id);
+            }
+        }
+        self.find_and_store(item_id, None, Some(info.season), &others).await?;
+        Ok(true)
+    }
+
+    /// The best pack of an episode's season that was found and may take the place of its file, as in
+    /// [`Self::look_for_another`]. With `name`, only that release. How many episodes are wanted does not
+    /// matter here. A pack of several seasons is never taken for this.
+    pub fn another_pack(
+        &self,
+        item_id: i64,
+        height: u32,
+        skip: &(dyn Fn(&str) -> bool + Send + Sync),
+        name: Option<&str>,
+    ) -> IndexerResult<Option<Release>> {
+        let as_good = self.as_good(item_id, height, skip)?;
+        let mut packs: Vec<Release> = self
+            .releases(item_id)?
+            .into_iter()
+            .filter(|r| {
+                r.pack
+                    && r.rejected_reason.as_deref().is_none_or(|why| why == PACK_BRINGS_LITTLE)
+                    && r.preferred.iter().any(|p| p == preferences::WHOLE_SEASON)
+                    && matches!(decision::pack_seasons(&r.title), Some((decision::PackSeasons::One(_), _)))
+                    && name.is_none_or(|name| name == r.title)
+                    && as_good(r)
+            })
+            .collect();
+        packs.sort_by_key(|r| std::cmp::Reverse(r.score));
+        Ok(packs.into_iter().next())
+    }
+
+    /// Whether a release was not tried yet and is by its name as good as the file of the item.
+    fn as_good<'a>(
+        &self,
+        item_id: i64,
+        height: u32,
+        skip: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> IndexerResult<impl Fn(&Release) -> bool + 'a> {
         let (title_id, current, file_name): (i64, Option<String>, Option<String>) = self.db.read()?.query_row(
             "SELECT i.title_id, f.quality, f.release_name FROM item i
                JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 ORDER BY f.id DESC LIMIT 1",
@@ -3040,43 +3124,69 @@ impl Indexers {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
-        let rank = |name: &str| qualities.iter().position(|q| q == name);
-        let current_rank = current.as_deref().and_then(rank).unwrap_or(usize::MAX);
+        let place = move |name: &str| qualities.iter().position(|q| q == name);
+        let current_rank = current.as_deref().and_then(&place).unwrap_or(usize::MAX);
         let own = file_name.as_deref().map(name_key);
-        self.find_and_store(item_id, None, None).await?;
-        let release = self.releases(item_id)?.into_iter().find(|r| {
+        Ok(move |r: &Release| {
             let Some(quality) = r.quality.as_deref() else { return false };
-            r.rejected_reason.is_none()
-                && r.grabbed_at.is_none()
-                && !r.pack
-                && !r.other_episode
-                && rank(quality).is_some_and(|rank| rank <= current_rank)
+            r.grabbed_at.is_none()
+                && place(quality).is_some_and(|rank| rank <= current_rank)
                 && lines_of(quality) >= height
                 && Some(name_key(&r.title)) != own
                 && !skip(&r.title)
-        });
-        let Some(release) = release else { return Ok(None) };
-        // The search took time: something else may have begun meanwhile.
-        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk || self.has_open_download(item_id)? {
-            return Ok(None);
-        }
+        })
+    }
+
+    /// Take a release that is to replace the file of an item, or a season pack for it and the episodes of
+    /// `also`. The files stay until the new ones are in their place. `why` goes into the history. The
+    /// download waits for [`Self::start_download`], so that its cases can be tied to it first.
+    pub fn take_another(&self, item_id: i64, release: &Release, also: &[i64], why: &str) -> IndexerResult<i64> {
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         let download_id = {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
-            tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release.id])?;
+            for id in std::iter::once(&item_id).chain(also) {
+                tx.execute(
+                    "UPDATE release SET grabbed_at = ?1
+                      WHERE item_id = ?2 AND guid = (SELECT guid FROM release WHERE id = ?3)",
+                    params![now(), id, release.id],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade, for_rule)
-                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1, 1)",
-                params![item_id, release.id, release.title, release.size_bytes, now()],
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1, ?6)",
+                params![item_id, release.id, release.title, release.size_bytes, now(), if release.pack { 2 } else { 1 }],
             )?;
             let id = tx.last_insert_rowid();
             tx.commit()?;
             id
         };
-        let message = format!("Grabbed {} in place of the file there: {why}", release.title);
+        let message = match also.len() {
+            0 => format!("Grabbed {} in place of the file there: {why}", release.title),
+            more => format!("Grabbed {} in place of the files of {} episodes: {why}", release.title, more + 1),
+        };
         self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, &message)?;
-        self.queue_download(download_id, 0)?;
-        Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
+        Ok(download_id)
+    }
+
+    /// Begin a download of [`Self::take_another`].
+    pub fn start_download(&self, download_id: i64) -> IndexerResult<()> {
+        self.queue_download(download_id, 0)
+    }
+
+    /// A season pack for a rule came to nothing. What that says of the release holds for each episode it was
+    /// for; one that is not at fault may be taken again.
+    pub fn pack_for_rules_failed(&self, download_id: i64, item_id: i64) -> IndexerResult<()> {
+        self.db.write().execute(
+            "UPDATE release SET grabbed_at = NULL,
+                    rejected_reason = coalesce((SELECT own.rejected_reason FROM download d JOIN release own ON own.id = d.release_id
+                                                 WHERE d.id = ?1 AND own.rejected_reason LIKE 'It failed to download:%'), rejected_reason)
+              WHERE item_id = ?2 AND guid = (SELECT own.guid FROM download d JOIN release own ON own.id = d.release_id WHERE d.id = ?1)
+                AND EXISTS (SELECT 1 FROM download WHERE id = ?1 AND for_rule = 2)",
+            params![download_id, item_id],
+        )?;
+        Ok(())
     }
 
     fn has_open_download(&self, item_id: i64) -> IndexerResult<bool> {
@@ -3088,12 +3198,12 @@ impl Indexers {
     }
 
     /// A download brought a file a rule does not want in the place of the one that is there: it is put
-    /// on the blocklist for its item, and the file that is there stays.
-    pub fn refused_by_rule(&self, download_id: i64, reason: &str) -> IndexerResult<()> {
-        let (item_id, name, title_id): (i64, String, i64) = self.db.read()?.query_row(
-            "SELECT d.item_id, d.name, i.title_id FROM download d JOIN item i ON i.id = d.item_id WHERE d.id = ?1",
-            [download_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    /// on the blocklist for the item, and the file that is there stays.
+    pub fn refused_by_rule(&self, download_id: i64, item_id: i64, reason: &str) -> IndexerResult<()> {
+        let (name, title_id): (String, i64) = self.db.read()?.query_row(
+            "SELECT d.name, i.title_id FROM download d JOIN item i ON i.id = ?2 WHERE d.id = ?1",
+            params![download_id, item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         self.block_by_rule(item_id, &name, reason)?;
         self.release_waiting(download_id, Some(reason))?;
@@ -3180,6 +3290,25 @@ impl Indexers {
         if videos.len() < 2 {
             return Ok(None);
         }
+        // A pack for a rule is stopped when it holds none of the episodes it was taken for.
+        let wanted: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT item_id FROM download WHERE id = ?1 AND for_rule != 2
+                 UNION SELECT c.item_id FROM file_case c JOIN download d ON d.id = c.download_id
+                        WHERE d.id = ?1 AND d.for_rule = 2 AND c.state = 'downloading'",
+            )?;
+            stmt.query_map([download_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut lacks = None;
+        for item_id in wanted {
+            let Some(reason) = self.videos_lack_episode(item_id, &videos)? else { return Ok(None) };
+            lacks = lacks.or(Some(reason));
+        }
+        Ok(lacks)
+    }
+
+    fn videos_lack_episode(&self, item_id: i64, videos: &[&str]) -> IndexerResult<Option<String>> {
         type Wanted = (i64, i64, i64, Option<i64>, Option<i64>, Option<i64>, String, Option<String>, String);
         let wanted: Option<Wanted> = self
             .db
@@ -3187,10 +3316,9 @@ impl Indexers {
             .query_row(
                 "SELECT t.id, i.season_number, i.episode_number, i.absolute_number, i.alt_season, i.alt_episode,
                         t.name, t.original_name, coalesce(l.kind, '')
-                   FROM download d JOIN item i ON i.id = d.item_id JOIN title t ON t.id = i.title_id
-                   LEFT JOIN library l ON l.id = t.library_id
-                  WHERE d.id = ?1 AND i.kind = 'episode'",
-                [download_id],
+                   FROM item i JOIN title t ON t.id = i.title_id LEFT JOIN library l ON l.id = t.library_id
+                  WHERE i.id = ?1 AND i.kind = 'episode'",
+                [item_id],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -3226,7 +3354,7 @@ impl Indexers {
                 None => has(absolute) || has(Some(episode)) || has(alt_episode),
             }
         };
-        for video in &videos {
+        for video in videos {
             // (season named, numbers); no season for numbers counted from the first episode.
             let named: Option<(Option<i64>, Vec<i64>)> =
                 match ar_parser::parse_episode(video).filter(|p| !p.full_season && !p.episodes.is_empty()) {

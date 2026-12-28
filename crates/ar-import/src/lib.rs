@@ -59,12 +59,13 @@ pub enum ImportError {
     #[error("the item is no longer wanted")]
     NotWanted,
     /// The file rules do not want it in the place of the file that is there, which stays. The release is
-    /// not broken: no other is tried at once, and a torrent goes on seeding.
-    #[error("{0}")]
-    Unwanted(String),
-    /// It is to take the place of a file, and has to be read to its end first.
+    /// not broken: no other is tried at once, and a torrent goes on seeding. Each item it was for, and why.
+    #[error("{}", .0.first().map_or("", |(_, why)| why))]
+    Unwanted(Vec<(i64, String)>),
+    /// These files are to take the place of others, and have to be read to their end first; each with the
+    /// items it is for.
     #[error("the new file has to be read to its end first")]
-    NotProven(PathBuf),
+    NotProven(Vec<(PathBuf, Vec<i64>)>),
     /// What a person asked for cannot be done, with the reason.
     #[error("{0}")]
     Refused(String),
@@ -86,6 +87,9 @@ pub struct Imported {
     pub path: String,
     pub size_bytes: u64,
     pub quality: Option<String>,
+    /// A season pack for the file rules: the episodes it was also for and did not serve, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<(i64, String)>,
 }
 
 /// A video of a download that is about to go into a library.
@@ -287,20 +291,27 @@ impl Importer {
     /// On success the item is on disk, the download is marked imported and its folder is gone.
     /// A season pack or a release of several episodes puts every episode it holds on disk.
     pub async fn import_download(&self, download_id: i64, folder: &Path) -> ImportResult<Imported> {
-        let (item_id, release_name, is_upgrade, protocol, by_hand): (i64, String, bool, String, bool) = self
-            .db
-            .read()?
-            .query_row(
-                "SELECT item_id, name, is_upgrade, protocol, by_hand FROM download WHERE id = ?1",
-                [download_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?
-            .ok_or(ImportError::NotFound("The download"))?;
+        let (item_id, release_name, is_upgrade, protocol, by_hand, for_rule): (i64, String, bool, String, bool, i64) =
+            self.db
+                .read()?
+                .query_row(
+                    "SELECT item_id, name, is_upgrade, protocol, by_hand, for_rule FROM download WHERE id = ?1",
+                    [download_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()?
+                .ok_or(ImportError::NotFound("The download"))?;
         let title_id: i64 =
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         let title = self.catalog.title(title_id)?;
         let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
+
+        if for_rule == 2 {
+            let torrent = protocol == "torrent";
+            return self
+                .import_pack_for_rules(download_id, folder, item_id, &title, &library, &release_name, torrent)
+                .await;
+        }
 
         // A first download finds the item downloading; an upgrade finds it on disk.
         let expected = if is_upgrade { ItemState::OnDisk } else { ItemState::Downloading };
@@ -354,15 +365,7 @@ impl Importer {
             (Some(_), parsed) => parsed.as_ref().map(|e| e.release.clone()),
             (None, _) => ar_parser::parse_movie(&release_name),
         };
-        let anime_posted =
-            if parsed.is_none() && episode.is_some() { ar_parser::parse_anime_posted(&release_name) } else { None };
-        let quality = parsed
-            .as_ref()
-            .map(|p| p.quality.to_string())
-            .or_else(|| anime_posted.as_ref().map(|a| a.quality.to_string()))
-            .filter(|q| q != "Unknown");
-        let release_group =
-            parsed.as_ref().and_then(|p| p.release_group.clone()).or_else(|| anime_posted.and_then(|a| a.group));
+        let (quality, release_group) = quality_and_group(parsed.as_ref(), episode.is_some(), &release_name);
         let mut place = Place {
             unjudged: !by_hand,
             title_name: self.title_folder(title_id, &title.name, title.year)?,
@@ -401,25 +404,17 @@ impl Importer {
                 self.fill_unknown_qualities(Some(title_id), 1000).await?;
                 let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
                 // A name of the series that stands for a later season ("Made Up Show II S01") is that season.
-                let mut names = vec![title.name.clone()];
-                names.extend(title.original_name.clone());
-                names.extend(title.aliases.iter().cloned());
-                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                let series = parsed_episode.as_ref().map(|p| p.release.title.clone()).unwrap_or_default();
-                let pack_seasons = match (pack_seasons, ar_parser::season_named(&series, &name_refs)) {
-                    (Some(ar_parser::PackSeasons::One(own)), Some(named)) if own <= 1 => {
-                        Some(ar_parser::PackSeasons::One(i64::from(named)))
-                    }
-                    (seasons, _) => seasons,
-                };
+                let names = names_of(&title);
+                let pack_seasons = seasons_by_name(pack_seasons, parsed_episode.as_ref(), &names);
                 let pack = PackPlan {
                     own_item: item_id,
                     download_id,
                     seasons: pack_seasons,
-                    names: names.clone(),
+                    names,
                     anime,
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
+                    only: None,
                 };
                 let mut plan = self.plan_pack(folder, title_id, &pack)?;
                 // Taken as a pack but holding one video that names no other episode: it is the
@@ -447,9 +442,7 @@ impl Importer {
             // episode, or another season's, in its place.
             (Some((season, number)), false) if video_files(folder, MIN_EPISODE_BYTES).len() > 1 => {
                 let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
-                let mut names = vec![title.name.clone()];
-                names.extend(title.original_name.clone());
-                names.extend(title.aliases.iter().cloned());
+                let names = names_of(&title);
                 let pack = PackPlan {
                     own_item: item_id,
                     download_id,
@@ -458,6 +451,7 @@ impl Importer {
                     anime,
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
+                    only: None,
                 };
                 let own = self
                     .plan_pack(folder, title_id, &pack)?
@@ -516,8 +510,8 @@ impl Importer {
             let is_own = item_ids.contains(&item_id);
             match verdict {
                 Verdict::Take { keep_replaced } => plan.push((source, item_ids, keep_replaced)),
-                Verdict::Refuse(why) if is_own => return Err(ImportError::Unwanted(why)),
-                Verdict::NotProven if is_own => return Err(ImportError::NotProven(source)),
+                Verdict::Refuse(why) if is_own => return Err(ImportError::Unwanted(vec![(item_id, why)])),
+                Verdict::NotProven if is_own => return Err(ImportError::NotProven(vec![(source, vec![item_id])])),
                 Verdict::NotWanted if is_own => return Err(ImportError::NotWanted),
                 left_out => {
                     let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -555,6 +549,7 @@ impl Importer {
                     path: relative,
                     size_bytes,
                     quality: place.quality.clone(),
+                    refused: Vec::new(),
                 });
             }
             names.push(file_name);
@@ -773,7 +768,153 @@ impl Importer {
             path: base,
             size_bytes: total,
             quality,
+            refused: Vec::new(),
         })
+    }
+
+    /// Import a season pack the file rules took: only the episodes whose cases wait for it get a file. Every
+    /// other episode stays as it is, whatever the pack has of it, and one without a file stays without.
+    ///
+    /// Nothing is placed before each file that may be was read to its end. An episode whose file is not
+    /// right is refused by itself; the others go in.
+    #[allow(clippy::too_many_arguments)]
+    async fn import_pack_for_rules(
+        &self,
+        download_id: i64,
+        folder: &Path,
+        own_item: i64,
+        title: &ar_catalog::TitleDetail,
+        library: &ar_catalog::Library,
+        release_name: &str,
+        torrent: bool,
+    ) -> ImportResult<Imported> {
+        // One that is there no more, or that a person decided about meanwhile, is not among them.
+        let meant: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT c.item_id FROM file_case c JOIN item i ON i.id = c.item_id
+                   JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
+                  WHERE c.download_id = ?1 AND c.state = 'downloading' AND i.state = 'on_disk'
+                    AND i.title_id = ?2 ORDER BY i.season_number, i.episode_number, i.id",
+            )?;
+            stmt.query_map(params![download_id, title.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        if meant.is_empty() {
+            return Err(ImportError::NotWanted);
+        }
+        let parsed = ar_parser::parse_episode(release_name);
+        let (quality, release_group) = quality_and_group(parsed.as_ref().map(|p| &p.release), true, release_name);
+        let names = names_of(title);
+        let seasons = ar_parser::pack_seasons(release_name).map(|(seasons, _)| seasons);
+        let pack = PackPlan {
+            own_item,
+            download_id,
+            seasons: seasons_by_name(seasons, parsed.as_ref(), &names),
+            names,
+            anime: library.kind == "anime",
+            quality: quality.as_deref(),
+            qualities: &[],
+            only: Some(&meant),
+        };
+        let size = |video: &Path| std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
+        let mut plan = self.plan_pack(folder, title.id, &pack)?;
+        // Of two files with the same episode: the one of that episode alone, then the larger one.
+        plan.sort_by_key(|(video, items)| (items.len(), std::cmp::Reverse(size(video))));
+        let mut files: Vec<(PathBuf, Vec<i64>)> = Vec::new();
+        for (video, items) in &plan {
+            let free = |item: &i64| meant.contains(item) && !files.iter().any(|(_, taken)| taken.contains(item));
+            if items.iter().all(free) {
+                files.push((video.clone(), items.clone()));
+            }
+        }
+        let mut refused: Vec<(i64, String)> = Vec::new();
+        for item in meant.iter().filter(|item| !files.iter().any(|(_, items)| items.contains(item))) {
+            let why = if plan.iter().any(|(_, items)| items.contains(item)) {
+                "In the season pack it is in one file with an episode that stays as it is."
+            } else {
+                "The season pack holds no file for it."
+            };
+            refused.push((*item, why.into()));
+        }
+
+        let mut ready = Vec::new();
+        let mut not_proven = Vec::new();
+        for (source, items) in files {
+            let mut refuse = |why: String| refused.extend(items.iter().map(|item| (*item, why.clone())));
+            if let facts::VideoCheck::Unreadable(why) = (self.check_video)(source.clone()).await {
+                refuse(format!("{VIDEO_UNREADABLE}: {why}."));
+                continue;
+            }
+            let Some(judge) = &self.judge else {
+                refuse("It could not be checked.".into());
+                continue;
+            };
+            let candidate =
+                Candidate { download_id, item_ids: items.clone(), source: source.clone(), quality: quality.clone() };
+            match judge(candidate).await {
+                Verdict::Take { .. } => ready.push((source, items)),
+                Verdict::Refuse(why) => refuse(why),
+                Verdict::NotProven => not_proven.push((source, items)),
+                Verdict::NotWanted => {}
+            }
+        }
+        if !not_proven.is_empty() {
+            return Err(ImportError::NotProven(not_proven));
+        }
+        if ready.is_empty() {
+            return Err(if refused.is_empty() { ImportError::NotWanted } else { ImportError::Unwanted(refused) });
+        }
+
+        let library_root = self.catalog.library_path(library);
+        let place = Place {
+            unjudged: true,
+            title_name: self.title_folder(title.id, &title.name, title.year)?,
+            library_id: library.id,
+            keep_replaced: Some(library_root.join(REPLACED_FOLDER).join(manual::day_name(now()))),
+            library_root,
+            release_name: release_name.to_string(),
+            quality: quality.clone(),
+            release_group,
+            keep_source: torrent,
+            only_video: false,
+            season_folders: library.season_folders,
+        };
+        let mut first: Option<Imported> = None;
+        for (source, items) in &ready {
+            let (path, size_bytes, file_name) = self.place_file(&place, source, items).await?;
+            for item in items {
+                self.lifecycle.transition(*item, ItemState::OnDisk, None)?;
+                let message = format!("Upgraded to {file_name} from {release_name}");
+                self.lifecycle.record("imported", Some(title.id), Some(*item), None, &message)?;
+            }
+            first
+                .get_or_insert_with(|| Imported {
+                    item_id: items[0],
+                    item_ids: Vec::new(),
+                    title_id: title.id,
+                    library_id: library.id,
+                    path,
+                    size_bytes,
+                    quality: quality.clone(),
+                    refused: Vec::new(),
+                })
+                .item_ids
+                .extend(items);
+        }
+        let mut imported = first.ok_or(ImportError::NotWanted)?;
+        imported.refused = refused;
+        self.db.write().execute(
+            "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
+            params![now(), download_id],
+        )?;
+        self.jobs
+            .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title.id}), 15)
+            .map_err(ImportError::Db)?;
+        // The episodes nobody took from it go with the folder; a torrent's when it has seeded.
+        if !torrent {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        Ok(imported)
     }
 
     /// The episode files of a pack, each with the items it is for.
@@ -781,7 +922,8 @@ impl Importer {
     /// A file is taken for the download's own item, for an episode that waits for this pack, and
     /// for an episode that has no file and no download of its own: the whole pack is kept, also
     /// episodes nobody asked for. An episode on disk gets the pack's file when that is of a
-    /// better quality than its own. One deleted after it was watched stays deleted. Files are matched in the numbering
+    /// better quality than its own. With `only`, a file is taken for those episodes and no other, and is
+    /// listed with every episode it holds. One deleted after it was watched stays deleted. Files are matched in the numbering
     /// releases use: the other ordering of the series when it has one.
     fn plan_pack(&self, folder: &Path, title_id: i64, pack: &PackPlan) -> ImportResult<Vec<(PathBuf, Vec<i64>)>> {
         // (id, season, episode, state, pack download, number from the first, season and episode
@@ -833,9 +975,8 @@ impl Importer {
             {
                 continue;
             }
-            let wanted: Vec<i64> = items
-                .iter()
-                .filter(|(_, season, episode, _, _, absolute, alt_season, alt_episode, _)| match &named {
+            let held =
+                items.iter().filter(|(_, season, episode, _, _, absolute, alt_season, alt_episode, _)| match &named {
                     Named::InSeason(s, numbers) => {
                         let (own_season, own_episode) = if release_numbering {
                             ((*alt_season).unwrap_or(-1), (*alt_episode).unwrap_or(-1))
@@ -845,7 +986,15 @@ impl Importer {
                         *s == own_season && numbers.contains(&own_episode)
                     }
                     Named::FromFirst(numbers) => absolute.is_some_and(|n| numbers.contains(&n)),
-                })
+                });
+            if let Some(only) = pack.only {
+                let held: Vec<i64> = held.map(|row| row.0).collect();
+                if held.iter().any(|id| only.contains(id)) {
+                    plan.push((video, held));
+                }
+                continue;
+            }
+            let wanted: Vec<i64> = held
                 .filter(|(id, _, _, state, waits, _, _, _, quality)| {
                     *id == pack.own_item
                         || matches!(state.as_str(), "not_on_disk" | "wanted" | "unavailable")
@@ -1975,6 +2124,46 @@ struct PackPlan<'a> {
     /// Its quality, and the profile's qualities best first.
     quality: Option<&'a str>,
     qualities: &'a [String],
+    /// Only these episodes, whatever the others have: a pack the file rules took.
+    only: Option<&'a [i64]>,
+}
+
+/// The quality and the group a release names. "Unknown" is no quality.
+fn quality_and_group(
+    parsed: Option<&ar_parser::ParsedRelease>,
+    episode: bool,
+    release_name: &str,
+) -> (Option<String>, Option<String>) {
+    let anime = if parsed.is_none() && episode { ar_parser::parse_anime_posted(release_name) } else { None };
+    let quality = parsed
+        .map(|p| p.quality.to_string())
+        .or_else(|| anime.as_ref().map(|a| a.quality.to_string()))
+        .filter(|q| q != "Unknown");
+    (quality, parsed.and_then(|p| p.release_group.clone()).or_else(|| anime.and_then(|a| a.group)))
+}
+
+/// Every name a title goes by.
+fn names_of(title: &ar_catalog::TitleDetail) -> Vec<String> {
+    let mut names = vec![title.name.clone()];
+    names.extend(title.original_name.clone());
+    names.extend(title.aliases.iter().cloned());
+    names
+}
+
+/// The seasons a pack holds, when a name of the series stands for a later one ("Made Up Show II S01").
+fn seasons_by_name(
+    seasons: Option<ar_parser::PackSeasons>,
+    parsed: Option<&ar_parser::ParsedEpisode>,
+    names: &[String],
+) -> Option<ar_parser::PackSeasons> {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let series = parsed.map(|p| p.release.title.as_str()).unwrap_or_default();
+    match (seasons, ar_parser::season_named(series, &names)) {
+        (Some(ar_parser::PackSeasons::One(own)), Some(named)) if own <= 1 => {
+            Some(ar_parser::PackSeasons::One(i64::from(named)))
+        }
+        (seasons, _) => seasons,
+    }
 }
 
 /// Why a file was not taken: a reason to list it, or an error that ends the scan.

@@ -216,6 +216,7 @@ fn protocol_of(db: &ar_db::Db, download_id: i64) -> Result<String, String> {
 struct TorrentDownload {
     torrents: ar_torrent::Torrents,
     indexers: ar_indexers::Indexers,
+    rules: ar_rules::FileRules,
     jobs: Jobs,
     db: ar_db::Db,
     settings: ar_db::Settings,
@@ -245,6 +246,10 @@ impl JobHandler for TorrentDownload {
                 // Its file list names only other episodes: the release is good for those, so it is
                 // not blocked, and the episode takes no pack again.
                 if reason.starts_with(ar_indexers::NO_FILE_FOR_EPISODE) {
+                    // One the file rules took was a try for each episode it was meant for.
+                    if self.rules.pack_held_none(id).map_err(|e| e.to_string())? {
+                        return Ok(json!({"outcome": "failed", "reason": reason}));
+                    }
                     self.indexers.refuse_packs_for_download(id).map_err(|e| e.to_string())?;
                     self.indexers
                         .download_failed(id, &reason, ar_indexers::Blame::NotTheRelease)
@@ -971,6 +976,8 @@ impl JobHandler for ImportDownload {
                 // Episodes that waited for this download and got no file from it (a pack that
                 // turned out to hold less) are searched for on their own now.
                 self.indexers.release_waiting(id, None).map_err(|e| e.to_string())?;
+                // The episodes a pack of the file rules did not serve.
+                self.rules.refused(id, &imported.refused).map_err(|e| e.to_string())?;
                 if torrent {
                     // The library has its link or copy; the download folder goes on seeding.
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
@@ -1024,12 +1031,13 @@ impl JobHandler for ImportDownload {
                 Ok(json!({"outcome": "unusable", "reason": reason}))
             }
             // It is to take the place of a file a rule does not want: first it is read to its end.
-            Err(ar_import::ImportError::NotProven(path)) => {
-                self.rules.prove_first(id, &path).map_err(|e| e.to_string())?;
+            Err(ar_import::ImportError::NotProven(files)) => {
+                self.rules.prove_first(id, &files).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "it is read to its end first"}))
             }
             // The file that is there stays. The release is a whole one, so a torrent goes on seeding.
-            Err(ar_import::ImportError::Unwanted(reason)) => {
+            Err(ar_import::ImportError::Unwanted(items)) => {
+                let reason = items.first().map(|(_, why)| why.clone()).unwrap_or_default();
                 if torrent {
                     self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                     self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
@@ -1037,7 +1045,7 @@ impl JobHandler for ImportDownload {
                     self.usenet.remove_folder(id);
                     self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
                 }
-                self.rules.refused(id, &reason).map_err(|e| e.to_string())?;
+                self.rules.refused(id, &items).map_err(|e| e.to_string())?;
                 let _ = self.events.send(json!({"type": "file_rules", "data": {}}));
                 Ok(json!({"outcome": "not wanted by a file rule", "reason": reason}))
             }
@@ -1088,22 +1096,25 @@ impl JobHandler for FileRules {
     }
 }
 
-/// Reads a file that is to take the place of another to its end, then lets the import go on.
+/// The download and its files, as [`ar_rules::JOB_PROVE`] names them.
+fn files_to_prove(payload: &Value) -> Option<(i64, Vec<(std::path::PathBuf, Vec<i64>)>)> {
+    Some((payload["downloadId"].as_i64()?, serde_json::from_value(payload["files"].clone()).ok()?))
+}
+
+/// Reads files that are to take the place of others to their end, then lets the import go on.
 struct ProveReplacement(ar_rules::FileRules);
 
 #[async_trait]
 impl JobHandler for ProveReplacement {
     async fn run(&self, payload: Value) -> Result<Value, String> {
-        let (Some(id), Some(path)) = (payload["downloadId"].as_i64(), payload["path"].as_str()) else {
-            return Err("the job has no download".into());
-        };
-        let wrong = self.0.prove(id, path, None).await.map_err(|e| e.to_string())?;
+        let (id, files) = files_to_prove(&payload).ok_or("the job has no download")?;
+        let wrong = self.0.prove(id, &files, None).await.map_err(|e| e.to_string())?;
         Ok(json!({"wrong": wrong}))
     }
 
     async fn failed_for_good(&self, payload: Value, error: &str) {
-        let (Some(id), Some(path)) = (payload["downloadId"].as_i64(), payload["path"].as_str()) else { return };
-        if let Err(problem) = self.0.prove(id, path, Some(error)).await {
+        let Some((id, files)) = files_to_prove(&payload) else { return };
+        if let Err(problem) = self.0.prove(id, &files, Some(error)).await {
             tracing::error!(download = id, %problem, "a download that could not be checked stays where it is");
         }
     }
@@ -1833,6 +1844,7 @@ async fn run(
         TorrentDownload {
             torrents: state.torrents.clone(),
             indexers: state.indexers.clone(),
+            rules: state.file_rules.clone(),
             jobs: jobs.clone(),
             db: state.db.clone(),
             settings: state.settings.clone(),

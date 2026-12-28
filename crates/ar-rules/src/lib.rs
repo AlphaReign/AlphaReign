@@ -8,6 +8,8 @@
 //! - The file that is there stays until another one is here that no rule speaks against, has at least
 //!   its size of picture and its place in the quality profile, and was read to its end without an error.
 //!   Then it is set aside for 30 days, not deleted.
+//! - A release of the one film or episode goes first. When there is none, a pack of the season may come: it
+//!   serves every episode of it whose case waits, and no other. One that a rule did not meet stays as it is.
 //! - A release a person chose by hand, a file they want to keep, and a title they took out of the rules
 //!   are left alone.
 
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, now};
 use ar_import::{Candidate, Verdict};
-use ar_indexers::{BlocklistChoice, IndexerError, Indexers, SearchOutcome};
+use ar_indexers::{BlocklistChoice, IndexerError, Indexers, Release};
 use ar_jobs::Jobs;
 use ar_lifecycle::{Lifecycle, LifecycleError};
 use ar_stream::Streaming;
@@ -30,7 +32,7 @@ use serde_json::json;
 
 /// Looks at new files, goes on with the open cases. On a schedule, and after each import.
 pub const JOB_RULES: &str = "file_rules";
-/// Reads the new file of a download to its end, then imports it: `{"downloadId", "path"}`.
+/// Reads new files of a download to their end, then imports it: `{"downloadId", "files": [[path, [item]]]}`.
 pub const JOB_PROVE: &str = "prove_replacement";
 
 /// So many releases may come for one file. When none was right, no more are downloaded.
@@ -40,6 +42,8 @@ pub const VERSION_AFTER_SECS: i64 = 7 * 86_400;
 /// How many cases one run of the job searches for, and how many of their downloads there are at once.
 const SEARCHES_A_RUN: i64 = 3;
 const DOWNLOADS_AT_ONCE: i64 = 2;
+/// Packs of one season are searched for at most this often; what was found counts for all its cases.
+const PACKS_EVERY_SECS: i64 = 5 * 3600;
 /// Files listed for one rule; the count says how many there are.
 const SHOWN: usize = 200;
 /// The state of a case that is not over.
@@ -147,9 +151,25 @@ pub struct Case {
     pub tries: i64,
     /// The release on its way.
     pub release: Option<String>,
+    /// It is a season pack, of which only the episodes with a case are taken.
+    pub pack: bool,
     /// The version a rule asked for: waiting, making, ready, left or failed, and why.
     pub version_state: Option<String>,
     pub version_reason: Option<String>,
+}
+
+/// A case another release is looked for.
+struct Searched {
+    id: i64,
+    media: Media,
+    /// The lines of its picture.
+    lines: u32,
+    /// For the history.
+    why: String,
+    searches: i64,
+    since: i64,
+    next_at: i64,
+    packs_at: Option<i64>,
 }
 
 /// A media file with what the rules need to know of it.
@@ -203,6 +223,14 @@ fn media(r: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
         facts: r.get::<_, Option<String>>(14)?.and_then(|f| serde_json::from_str(&f).ok()),
         title_off: r.get(15)?,
     })
+}
+
+/// Whether a release says by its name that a rule would not want it.
+fn name_is_refused(rules: &[Rule], library_id: i64, name: &str) -> bool {
+    rules
+        .iter()
+        .filter(|r| r.is_for(library_id) && r.action != "mark")
+        .any(|r| condition::name_says(&r.condition, &r.value, name))
 }
 
 impl Rule {
@@ -409,25 +437,37 @@ impl FileRules {
     }
 
     fn end_cases(&self, which: &str) -> RuleResult<()> {
-        let open: Vec<(i64, i64, i64, String)> = {
+        let open: Vec<(i64, i64, Option<i64>)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(&format!(
-                "SELECT id, media_file_id, item_id, state FROM file_case WHERE state IN {OPEN} AND {which}"
+                "SELECT id, media_file_id, iif(state = 'downloading', download_id, NULL) FROM file_case
+                  WHERE state IN {OPEN} AND {which}"
             ))?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        for (id, file, item_id, state) in open {
+        for (id, file, download) in open {
             self.db.write().execute("DELETE FROM file_case WHERE id = ?1", [id])?;
-            self.stop(file, item_id, &state)?;
+            self.stop(file, download)?;
         }
         Ok(())
     }
 
-    /// What was under way for a case is not wanted any more.
-    fn stop(&self, media_file_id: i64, item_id: i64, state: &str) -> RuleResult<()> {
+    /// What was under way for a case is not wanted any more. Call it when the case itself is over: a
+    /// download goes on while another episode's case waits for it.
+    fn stop(&self, media_file_id: i64, download: Option<i64>) -> RuleResult<()> {
         self.streaming.drop_for_rule(media_file_id)?;
-        if state == "downloading" {
+        let Some(download) = download else { return Ok(()) };
+        let not_needed: Option<i64> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT item_id FROM download WHERE id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled')
+                    AND NOT EXISTS (SELECT 1 FROM file_case WHERE download_id = ?1 AND state = 'downloading')",
+                [download],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(item_id) = not_needed {
             self.jobs.enqueue(ar_lifecycle::JOB_CANCEL_DOWNLOAD, json!({"itemId": item_id}), 20)?;
         }
         Ok(())
@@ -636,7 +676,7 @@ impl FileRules {
 
     async fn judge_now(&self, new: &Candidate) -> RuleResult<Verdict> {
         let rules = self.rules_in_use()?;
-        let (for_rule, own_item): (bool, i64) = self.db.read()?.query_row(
+        let (for_rule, own_item): (i64, i64) = self.db.read()?.query_row(
             "SELECT for_rule, item_id FROM download WHERE id = ?1",
             [new.download_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -650,74 +690,93 @@ impl FileRules {
             }
         }
         let searched = |m: &&Media| matches!(m.case.as_deref(), Some("searching" | "downloading" | "given_up"));
-        let case = there.iter().find(searched);
-        if for_rule && new.item_ids.contains(&own_item) && case.is_none() {
+        let cases: Vec<&Media> = there.iter().filter(searched).collect();
+        let meant = for_rule == 2 || (for_rule == 1 && new.item_ids.contains(&own_item));
+        if meant && !new.item_ids.iter().all(|item| cases.iter().any(|m| m.item_id == *item)) {
             // The person keeps the file, or switched the rule off, while it was on its way.
             return Ok(Verdict::NotWanted);
         }
         // The first file of a film always goes in: it is better than none, and is looked at then.
-        let Some(old) = case.or_else(|| there.first()) else { return Ok(Verdict::Take { keep_replaced: false }) };
-        if rules.is_empty() && case.is_none() {
+        let Some(old) = cases.first().copied().or_else(|| there.first()) else {
+            return Ok(Verdict::Take { keep_replaced: false });
+        };
+        if rules.is_empty() && cases.is_empty() {
             return Ok(Verdict::Take { keep_replaced: false });
         }
         let facts = match self.streaming.probe_file(&new.source).await {
             Ok(facts) => facts,
-            Err(_) if case.is_none() => return Ok(Verdict::Take { keep_replaced: false }),
+            Err(_) if cases.is_empty() => return Ok(Verdict::Take { keep_replaced: false }),
             Err(e @ ar_stream::Error::Tool(_)) => return Err(e.into()),
             Err(e) => return Ok(Verdict::Refuse(format!("The new file cannot be read ({e})."))),
         };
         let bytes = std::fs::metadata(&new.source).map(|m| m.len() as i64).unwrap_or(0);
         let hit = strictest(&rules, old.library_id, &facts, bytes, old.minutes).filter(|_| !old.title_off);
-        let Some(old) = case else {
+        if cases.is_empty() {
             return Ok(match hit {
                 Some((rule, found)) if rule.action == "replace" => Verdict::Refuse(format!("{}: {found}", rule.name)),
                 _ => Verdict::Take { keep_replaced: false },
             });
-        };
+        }
         if let Some((rule, found)) = hit.filter(|(rule, _)| rule.action != "mark") {
             return Ok(Verdict::Refuse(format!("{}: {found}", rule.name)));
         }
         let Some(video) = facts.video() else { return Ok(Verdict::Refuse("The new file has no picture.".into())) };
-        if let Some(before) = &old.facts {
-            let (is, was) = (condition::size_of(video), before.video().map_or(0, condition::size_of));
-            if is < was {
-                return Ok(Verdict::Refuse(format!("Its picture has {is} lines, the file there has {was}.")));
-            }
-            // A cut film may be a little shorter; a part of it is not the film.
-            let short = facts.duration < before.duration * 0.95;
-            if short {
-                return Ok(Verdict::Refuse(format!(
-                    "It has {:.0} minutes, the file there has {:.0}.",
-                    facts.duration / 60.0,
-                    before.duration / 60.0
-                )));
-            }
-        }
         let qualities = self.qualities_of(old.title_id)?;
         let rank = |q: Option<&str>| q.and_then(|q| qualities.iter().position(|known| known == q));
-        match (rank(new.quality.as_deref()), rank(old.quality.as_deref())) {
-            (Some(is), Some(was)) if is > was => {
-                return Ok(Verdict::Refuse(format!(
-                    "Its quality {} comes after {} in the quality profile.",
-                    new.quality.as_deref().unwrap_or(""),
-                    old.quality.as_deref().unwrap_or("")
-                )));
+        // One file may hold two episodes, and so take the place of two files.
+        for old in &cases {
+            if let Some(before) = &old.facts {
+                let (is, was) = (condition::size_of(video), before.video().map_or(0, condition::size_of));
+                if is < was {
+                    return Ok(Verdict::Refuse(format!("Its picture has {is} lines, the file there has {was}.")));
+                }
+                // A cut film may be a little shorter; a part of it is not the film.
+                let short = facts.duration < before.duration * 0.95;
+                if short {
+                    return Ok(Verdict::Refuse(format!(
+                        "It has {:.0} minutes, the file there has {:.0}.",
+                        facts.duration / 60.0,
+                        before.duration / 60.0
+                    )));
+                }
             }
-            (None, _) => return Ok(Verdict::Refuse("Its quality is not in the quality profile.".into())),
-            _ => {}
+            match (rank(new.quality.as_deref()), rank(old.quality.as_deref())) {
+                (Some(is), Some(was)) if is > was => {
+                    return Ok(Verdict::Refuse(format!(
+                        "Its quality {} comes after {} in the quality profile.",
+                        new.quality.as_deref().unwrap_or(""),
+                        old.quality.as_deref().unwrap_or("")
+                    )));
+                }
+                (None, _) => return Ok(Verdict::Refuse("Its quality is not in the quality profile.".into())),
+                _ => {}
+            }
         }
-        let (path, wrong): (Option<String>, Option<String>) = self.db.read()?.query_row(
-            "SELECT proven_path, proven_error FROM file_case WHERE media_file_id = ?1",
-            [old.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if path.as_deref() != Some(&*new.source.to_string_lossy()) {
-            return Ok(Verdict::NotProven);
+        for old in &cases {
+            match self.proof_of(old.id, &new.source.to_string_lossy())? {
+                None => return Ok(Verdict::NotProven),
+                Some(wrong) if !wrong.is_empty() => {
+                    return Ok(Verdict::Refuse(format!("The new file is not right: {wrong}.")));
+                }
+                Some(_) => {}
+            }
         }
-        Ok(match wrong.filter(|w| !w.is_empty()) {
-            Some(wrong) => Verdict::Refuse(format!("The new file is not right: {wrong}.")),
-            None => Verdict::Take { keep_replaced: true },
-        })
+        Ok(Verdict::Take { keep_replaced: true })
+    }
+
+    /// What reading the new file at `path` to its end said, for the case of a file: empty when nothing was
+    /// wrong, none when it was not read yet.
+    fn proof_of(&self, media_file_id: i64, path: &str) -> RuleResult<Option<String>> {
+        let proof: Option<Option<String>> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT proven_error FROM file_case WHERE media_file_id = ?1 AND proven_path = ?2",
+                params![media_file_id, path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(proof.map(Option::unwrap_or_default))
     }
 
     fn qualities_of(&self, title_id: i64) -> RuleResult<Vec<String>> {
@@ -734,68 +793,107 @@ impl FileRules {
         Ok(list.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default())
     }
 
-    /// The import waits: the new file is read to its end first.
-    pub fn prove_first(&self, download_id: i64, path: &std::path::Path) -> RuleResult<()> {
-        self.jobs.enqueue(JOB_PROVE, json!({"downloadId": download_id, "path": path.to_string_lossy()}), 5)?;
+    /// The import waits: these new files, each with the items it is for, are read to their end first.
+    pub fn prove_first(&self, download_id: i64, files: &[(PathBuf, Vec<i64>)]) -> RuleResult<()> {
+        self.jobs.enqueue(JOB_PROVE, json!({"downloadId": download_id, "files": files}), 5)?;
         Ok(())
     }
 
-    /// Read it to its end and note what came of it; the import goes on then. `given_up`: reading it was
-    /// tried and did not work, with the reason.
-    pub async fn prove(&self, download_id: i64, path: &str, given_up: Option<&str>) -> RuleResult<Option<String>> {
+    /// Read them to their end and note what came of it; the import goes on then. `given_up`: reading was
+    /// tried and did not work, with the reason. What was read already is not read again.
+    pub async fn prove(
+        &self,
+        download_id: i64,
+        files: &[(PathBuf, Vec<i64>)],
+        given_up: Option<&str>,
+    ) -> RuleResult<usize> {
+        let mut wrong = 0;
+        for (path, items) in files {
+            let path_text = path.to_string_lossy();
+            let items = serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
+            let waits: bool = self.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM download d JOIN file_case c ON c.item_id IN (SELECT value FROM json_each(?2))
+                                WHERE d.id = ?1 AND d.state = 'importing' AND c.state IN ('searching', 'downloading', 'given_up')
+                                  AND c.proven_path IS NOT ?3)",
+                params![download_id, items, path_text],
+                |r| r.get(0),
+            )?;
+            if !waits {
+                continue;
+            }
+            let error = match given_up {
+                Some(why) => Some(why.to_string()),
+                None => self.streaming.read_to_end(path).await?,
+            };
+            wrong += usize::from(error.is_some());
+            self.db.write().execute(
+                "UPDATE file_case SET proven_path = ?1, proven_error = ?2
+                  WHERE item_id IN (SELECT value FROM json_each(?3)) AND state IN ('searching', 'downloading', 'given_up')",
+                params![path_text, error.as_deref().unwrap_or(""), items],
+            )?;
+        }
         let waits: bool = self.db.read()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM download WHERE id = ?1 AND state = 'importing')",
             [download_id],
             |r| r.get(0),
         )?;
-        if !waits {
-            return Ok(None);
+        if waits {
+            self.jobs.enqueue(ar_import::JOB_IMPORT, json!({"downloadId": download_id}), 15)?;
         }
-        let wrong = match given_up {
-            Some(why) => Some(why.to_string()),
-            None => self.streaming.read_to_end(&PathBuf::from(path)).await?,
-        };
-        self.db.write().execute(
-            "UPDATE file_case SET proven_path = ?1, proven_error = ?2
-              WHERE item_id = (SELECT item_id FROM download WHERE id = ?3) AND state IN ('searching', 'downloading', 'given_up')",
-            params![path, wrong.as_deref().unwrap_or(""), download_id],
-        )?;
-        self.jobs.enqueue(ar_import::JOB_IMPORT, json!({"downloadId": download_id}), 15)?;
         Ok(wrong)
     }
 
-    /// The importer did not take a download because of the rules: its release goes on the blocklist of
-    /// this item, and the case goes on.
-    pub fn refused(&self, download_id: i64, why: &str) -> RuleResult<()> {
-        let case: Option<(i64, String)> = self
-            .db
-            .read()?
-            .query_row(
-                &format!(
-                    "SELECT c.id, c.rule_name FROM file_case c JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
-                      WHERE c.item_id = (SELECT item_id FROM download WHERE id = ?1) AND c.state IN {OPEN}"
-                ),
-                [download_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let reason = match &case {
-            Some((_, rule)) if !why.starts_with(&format!("{rule}: ")) => format!("{rule}: {why}"),
-            _ => why.to_string(),
-        };
-        self.indexers.refused_by_rule(download_id, &reason)?;
-        if let Some((id, _)) = case {
-            self.db.write().execute(
-                "UPDATE file_case SET tries = tries + 1, download_id = NULL, proven_path = NULL, proven_error = NULL,
-                        state = iif(tries + 1 >= ?1, 'given_up', 'searching'),
-                        next_at = iif(tries + 1 >= ?1, NULL, ?2),
-                        note = (SELECT name FROM download WHERE id = ?3) || ': ' || ?4, updated_at = ?2
-                  WHERE id = ?5 AND state IN ('searching', 'downloading')",
-                params![MOST_TRIES, now(), download_id, why, id],
-            )?;
-            self.jobs.enqueue_unique(JOB_RULES, json!({}), 5)?;
+    /// The importer did not take a download for these items because of the rules, each with the reason: its
+    /// release goes on the blocklist of the item, and the case goes on.
+    pub fn refused(&self, download_id: i64, items: &[(i64, String)]) -> RuleResult<()> {
+        for (item_id, why) in items {
+            let case: Option<(i64, String)> = self
+                .db
+                .read()?
+                .query_row(
+                    &format!(
+                        "SELECT c.id, c.rule_name FROM file_case c
+                           JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
+                          WHERE c.item_id = ?1 AND c.state IN {OPEN}"
+                    ),
+                    [item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let reason = match &case {
+                Some((_, rule)) if !why.starts_with(&format!("{rule}: ")) => format!("{rule}: {why}"),
+                _ => why.to_string(),
+            };
+            self.indexers.refused_by_rule(download_id, *item_id, &reason)?;
+            if let Some((id, _)) = case {
+                self.db.write().execute(
+                    "UPDATE file_case SET tries = tries + 1, download_id = NULL, proven_path = NULL, proven_error = NULL,
+                            state = iif(tries + 1 >= ?1, 'given_up', 'searching'),
+                            next_at = iif(tries + 1 >= ?1, NULL, ?2),
+                            note = (SELECT name FROM download WHERE id = ?3) || ': ' || ?4, updated_at = ?2
+                      WHERE id = ?5 AND state IN ('searching', 'downloading')",
+                    params![MOST_TRIES, now(), download_id, why, id],
+                )?;
+                self.jobs.enqueue_unique(JOB_RULES, json!({}), 5)?;
+            }
         }
         Ok(())
+    }
+
+    /// A season pack was stopped because its list of files names none of the episodes it was taken for.
+    /// Returns false when the download is no pack of the rules.
+    pub fn pack_held_none(&self, download_id: i64) -> RuleResult<bool> {
+        let waiting: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT c.item_id FROM file_case c JOIN download d ON d.id = c.download_id
+                  WHERE d.id = ?1 AND d.for_rule = 2 AND c.state = 'downloading'",
+            )?;
+            stmt.query_map([download_id], |r| Ok((r.get(0)?, "The season pack holds no file for it.".to_string())))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        self.refused(download_id, &waiting)?;
+        Ok(!waiting.is_empty())
     }
 
     // ----- going on with the cases -------------------------------------------------------------
@@ -811,23 +909,26 @@ impl FileRules {
 
     /// Cases whose file is gone, and those whose download came to nothing.
     fn close_what_is_over(&self) -> RuleResult<()> {
-        type Row = (i64, i64, i64, String, String, Option<String>, Option<String>);
+        type Row = (i64, i64, i64, String, String, Option<String>, Option<String>, Option<i64>);
         let gone: Vec<Row> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(&format!(
                 "SELECT c.id, c.media_file_id, c.item_id, c.state, c.rule_name,
-                        (SELECT n.release_name FROM media_file n JOIN download d ON d.item_id = n.item_id
+                        (SELECT n.release_name FROM media_file n JOIN download d ON (d.item_id = n.item_id OR d.id = c.download_id)
                             AND d.name = n.release_name AND d.state = 'imported' AND d.by_hand = 0
                           WHERE n.item_id = c.item_id AND n.deleted_at IS NULL LIMIT 1),
                         (SELECT coalesce(n.release_name, n.path) FROM media_file n
-                          WHERE n.item_id = c.item_id AND n.deleted_at IS NULL LIMIT 1)
+                          WHERE n.item_id = c.item_id AND n.deleted_at IS NULL LIMIT 1),
+                        iif(c.state = 'downloading', c.download_id, NULL)
                    FROM file_case c JOIN media_file f ON f.id = c.media_file_id
                   WHERE f.deleted_at IS NOT NULL AND c.state IN {OPEN}"
             ))?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        for (id, file, item_id, state, rule, came, is_there) in gone {
+        for (id, file, item_id, state, rule, came, is_there, download) in gone {
             let searched = matches!(state.as_str(), "searching" | "downloading" | "given_up");
             if searched && let Some(name) = &is_there {
                 // What a person chose by hand replaces a file for good, as always.
@@ -848,18 +949,30 @@ impl FileRules {
             } else {
                 // Deleted, watched and gone, or replaced another way: there is nothing to do any more.
                 self.db.write().execute("DELETE FROM file_case WHERE id = ?1", [id])?;
-                let state = if is_there.is_some() { "" } else { state.as_str() };
-                self.stop(file, item_id, state)?;
+                self.stop(file, download)?;
             }
         }
         // It failed on the way, which says nothing about the picture: the next release, in an hour.
-        self.db.write().execute(
-            "UPDATE file_case SET state = 'searching', next_at = ?1 + 3600, updated_at = ?1,
-                    note = 'The download of the other release failed. The next one is tried.', download_id = NULL
-              WHERE state = 'downloading' AND NOT EXISTS (SELECT 1 FROM download d WHERE d.id = file_case.download_id
-                                                             AND d.state NOT IN ('failed', 'cancelled'))",
-            [now()],
-        )?;
+        let failed: Vec<(i64, i64, Option<i64>)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, item_id, download_id FROM file_case
+                  WHERE state = 'downloading' AND NOT EXISTS (SELECT 1 FROM download d WHERE d.id = file_case.download_id
+                                                                 AND d.state NOT IN ('failed', 'cancelled', 'imported'))",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, item_id, download) in failed {
+            if let Some(download) = download {
+                self.indexers.pack_for_rules_failed(download, item_id)?;
+            }
+            self.db.write().execute(
+                "UPDATE file_case SET state = 'searching', next_at = ?1 + 3600, updated_at = ?1, packs_at = NULL,
+                        note = 'The download of the other release failed. The next one is tried.', download_id = NULL
+                  WHERE id = ?2 AND state = 'downloading'",
+                params![now(), id],
+            )?;
+        }
         Ok(())
     }
 
@@ -885,60 +998,173 @@ impl FileRules {
 
     async fn search(&self) -> RuleResult<usize> {
         let rules = self.rules_in_use()?;
-        // (case, file, item, rule, searches, since)
-        let due: Vec<(i64, i64, i64, String, i64, i64)> = {
+        let due: Vec<i64> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT id, media_file_id, item_id, rule_name, searches, since FROM file_case
-                  WHERE state = 'searching' AND next_at <= ?1 ORDER BY next_at, id LIMIT ?2",
+                "SELECT id FROM file_case WHERE state = 'searching' AND next_at <= ?1 ORDER BY next_at, id LIMIT ?2",
             )?;
-            stmt.query_map(params![now(), SEARCHES_A_RUN], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![now(), SEARCHES_A_RUN], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         let mut grabbed = 0;
-        for (case, file, item_id, rule_name, searches, since) in due {
-            let under_way: i64 =
-                self.db
-                    .read()?
-                    .query_row("SELECT count(*) FROM file_case WHERE state = 'downloading'", [], |r| r.get(0))?;
-            if under_way >= DOWNLOADS_AT_ONCE {
+        for id in due {
+            if self.free_downloads()? < 1 {
                 break;
             }
-            let Some(m) = self.media_of(file)? else { continue };
-            let Some(size) = m.facts.as_ref().and_then(|f| f.video()).map(condition::size_of) else { continue };
-            let skip = |name: &str| {
-                rules
-                    .iter()
-                    .filter(|r| r.is_for(m.library_id) && r.action != "mark")
-                    .any(|r| condition::name_says(&r.condition, &r.value, name))
-            };
-            // Before the search, so that an indexer that does not answer is not asked again at once.
-            let wait = match searches {
-                0..4 => 6 * 3600,
-                _ if since > now() - 30 * 86_400 => 86_400,
-                _ => 7 * 86_400,
-            };
-            self.db.write().execute(
-                "UPDATE file_case SET searches = searches + 1, next_at = ?1 WHERE id = ?2",
-                params![now() + wait, case],
-            )?;
-            match self.indexers.search_another(item_id, size, &format!("rule \u{201c}{rule_name}\u{201d}"), &skip).await
-            {
-                Ok(Some(SearchOutcome::Grabbed { download_id, .. })) => {
-                    grabbed += 1;
-                    self.db.write().execute(
-                        "UPDATE file_case SET state = 'downloading', download_id = ?1, updated_at = ?2, note = NULL
-                          WHERE id = ?3 AND state = 'searching'",
-                        params![download_id, now(), case],
-                    )?;
+            // Another case of its season may have searched for it, or taken it along, meanwhile.
+            let Some(case) = self.searched_case(id)?.filter(|c| c.next_at <= now()) else { continue };
+            match self.search_for(&case, &rules).await {
+                Ok(taken) => grabbed += taken,
+                Err(error) => {
+                    tracing::warn!(item = case.media.item_id, %error, "the search for another release failed");
                 }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(item = item_id, %error, "the search for another release failed"),
             }
         }
         Ok(grabbed)
+    }
+
+    /// How many more downloads there may be. A pack is one, however many episodes wait for it.
+    fn free_downloads(&self) -> RuleResult<i64> {
+        let under_way: i64 = self.db.read()?.query_row(
+            "SELECT count(DISTINCT coalesce(download_id, -id)) FROM file_case WHERE state = 'downloading'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(DOWNLOADS_AT_ONCE - under_way)
+    }
+
+    fn searched_case(&self, id: i64) -> RuleResult<Option<Searched>> {
+        type Row = (i64, String, i64, i64, i64, Option<i64>);
+        let row: Option<Row> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT media_file_id, rule_name, searches, since, next_at, packs_at FROM file_case
+                  WHERE id = ?1 AND state = 'searching'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((file, rule, searches, since, next_at, packs_at)) = row else { return Ok(None) };
+        let Some(media) = self.media_of(file)? else { return Ok(None) };
+        let Some(lines) = media.facts.as_ref().and_then(|f| f.video()).map(condition::size_of) else {
+            return Ok(None);
+        };
+        let why = format!("rule \u{201c}{rule}\u{201d}");
+        Ok(Some(Searched { id, media, lines, why, searches, since, next_at, packs_at }))
+    }
+
+    /// Search once for a case, and take what is found. Returns how many downloads began.
+    async fn search_for(&self, case: &Searched, rules: &[Rule]) -> RuleResult<usize> {
+        let skip = |name: &str| name_is_refused(rules, case.media.library_id, name);
+        let item = case.media.item_id;
+        if let Some(release) = self.look_for_single(case, rules).await? {
+            return self.take(case, &release, &[]);
+        }
+        if case.media.episode.is_none() || !self.indexers.may_take_another(item)? {
+            return Ok(0);
+        }
+        // Nothing of this episode alone: a pack of its season, for it and the others whose cases wait.
+        let mut others = self.others_of_the_season(case)?;
+        if case.packs_at.is_none_or(|at| at <= now() - PACKS_EVERY_SECS) {
+            let ids: Vec<i64> = others.iter().map(|c| c.media.item_id).collect();
+            if !self.indexers.look_for_packs(item, &ids).await? {
+                return Ok(0);
+            }
+            for id in others.iter().map(|c| c.id).chain([case.id]) {
+                self.db.write().execute("UPDATE file_case SET packs_at = ?1 WHERE id = ?2", params![now(), id])?;
+            }
+        }
+        let Some(pack) = self.indexers.another_pack(item, case.lines, &skip, None)? else { return Ok(0) };
+        let mut grabbed = 0;
+        let mut along = Vec::new();
+        for other in others.drain(..) {
+            let id = other.media.item_id;
+            let fits = self.indexers.another_pack(id, other.lines, &skip, Some(&pack.title))?.is_some();
+            if !fits || !self.indexers.may_take_another(id)? {
+                continue;
+            }
+            // A release of its own goes first for this one too, when it is its turn to be searched for.
+            let own = if other.next_at <= now() {
+                match self.look_for_single(&other, rules).await {
+                    Ok(own) => own,
+                    Err(error) => {
+                        tracing::warn!(item = id, %error, "the search for another release failed");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(own) = own {
+                // One download is left for the pack; what does not fit is found again at the next run.
+                if self.free_downloads()? > 1 {
+                    grabbed += self.take(&other, &own, &[])?;
+                } else {
+                    let again = "UPDATE file_case SET next_at = ?1 WHERE id = ?2";
+                    self.db.write().execute(again, params![now(), other.id])?;
+                }
+                continue;
+            }
+            along.push(other);
+        }
+        // The searches took time.
+        if !self.indexers.may_take_another(item)? {
+            return Ok(grabbed);
+        }
+        Ok(grabbed + self.take(case, &pack, &along)?)
+    }
+
+    /// Search for a release of this film or episode alone. The next search is set before, so that an indexer
+    /// that does not answer is not asked again at once.
+    async fn look_for_single(&self, case: &Searched, rules: &[Rule]) -> RuleResult<Option<Release>> {
+        let wait = match case.searches {
+            0..4 => 6 * 3600,
+            _ if case.since > now() - 30 * 86_400 => 86_400,
+            _ => 7 * 86_400,
+        };
+        self.db.write().execute(
+            "UPDATE file_case SET searches = searches + 1, next_at = ?1 WHERE id = ?2",
+            params![now() + wait, case.id],
+        )?;
+        let skip = |name: &str| name_is_refused(rules, case.media.library_id, name);
+        let found = self.indexers.look_for_another(case.media.item_id, case.lines, &skip).await?;
+        // The search took time: something else may have begun meanwhile.
+        Ok(if self.indexers.may_take_another(case.media.item_id)? { found } else { None })
+    }
+
+    /// The other open cases of the episode's season another release is looked for.
+    fn others_of_the_season(&self, case: &Searched) -> RuleResult<Vec<Searched>> {
+        let Some(season) = self.indexers.season_info(case.media.item_id)? else { return Ok(Vec::new()) };
+        let episodes = serde_json::to_string(&season.episodes).unwrap_or_else(|_| "[]".into());
+        let ids: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM file_case WHERE state = 'searching' AND id != ?1
+                    AND item_id IN (SELECT value FROM json_each(?2)) ORDER BY id",
+            )?;
+            stmt.query_map(params![case.id, episodes], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.searched_case(id)?);
+        }
+        Ok(out)
+    }
+
+    /// Take a release for a case and, when it is a pack, for others of its season. It begins when they are
+    /// tied to it. Returns how many downloads began.
+    fn take(&self, case: &Searched, release: &Release, along: &[Searched]) -> RuleResult<usize> {
+        let others: Vec<i64> = along.iter().map(|c| c.media.item_id).collect();
+        let download = self.indexers.take_another(case.media.item_id, release, &others, &case.why)?;
+        for id in along.iter().map(|c| c.id).chain([case.id]) {
+            self.db.write().execute(
+                "UPDATE file_case SET state = 'downloading', download_id = ?1, updated_at = ?2, note = NULL
+                  WHERE id = ?3 AND state = 'searching'",
+                params![download, now(), id],
+            )?;
+        }
+        self.indexers.start_download(download)?;
+        Ok(1)
     }
 
     // ----- what a person decides ---------------------------------------------------------------
@@ -947,6 +1173,16 @@ impl FileRules {
     /// the blocklist. A version that was made stays.
     pub fn keep(&self, media_file_id: i64) -> RuleResult<()> {
         let m = self.media_of(media_file_id)?.ok_or(RuleError::NotFound("The file"))?;
+        let download: Option<i64> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT download_id FROM file_case WHERE media_file_id = ?1 AND state = 'downloading'",
+                [m.id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         self.db.write().execute(
             "INSERT INTO file_case (media_file_id, item_id, rule_name, state, found, since, updated_at)
              VALUES (?1, ?2, '', 'kept', '', ?3, ?3)
@@ -954,7 +1190,7 @@ impl FileRules {
                     updated_at = excluded.updated_at",
             params![m.id, m.item_id, now()],
         )?;
-        self.stop(m.id, m.item_id, m.case.as_deref().unwrap_or(""))?;
+        self.stop(m.id, download)?;
         self.indexers.unblock_by_rule(m.item_id, None)?;
         self.lifecycle.record(
             "file_rule",
@@ -982,7 +1218,8 @@ impl FileRules {
     /// Look for another release now, also after three that were not right: another three may come.
     pub fn search_again(&self, media_file_id: i64) -> RuleResult<()> {
         let changed = self.db.write().execute(
-            "UPDATE file_case SET state = 'searching', next_at = ?1, tries = iif(state = 'given_up', 0, tries), updated_at = ?1
+            "UPDATE file_case SET state = 'searching', next_at = ?1, packs_at = NULL,
+                    tries = iif(state = 'given_up', 0, tries), updated_at = ?1
               WHERE media_file_id = ?2 AND state IN ('searching', 'given_up')",
             params![now(), media_file_id],
         )?;
@@ -1021,6 +1258,7 @@ impl FileRules {
             "SELECT c.media_file_id, c.item_id, t.id, t.name, coalesce(i.alt_season, i.season_number),
                     coalesce(i.alt_episode, i.episode_number), c.rule_id, c.rule_name, c.state, c.found, c.note, c.since,
                     c.updated_at, c.next_at, c.tries, (SELECT d.name FROM download d WHERE d.id = c.download_id),
+                    coalesce((SELECT d.for_rule = 2 FROM download d WHERE d.id = c.download_id), 0),
                     v.state, v.reason
                FROM file_case c JOIN item i ON i.id = c.item_id JOIN title t ON t.id = i.title_id
                LEFT JOIN media_version v ON v.media_file_id = c.media_file_id AND v.for_rule = 1
@@ -1045,8 +1283,9 @@ impl FileRules {
                 next_search_at: r.get(13)?,
                 tries: r.get(14)?,
                 release: r.get(15)?,
-                version_state: r.get(16)?,
-                version_reason: r.get(17)?,
+                pack: r.get(16)?,
+                version_state: r.get(17)?,
+                version_reason: r.get(18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

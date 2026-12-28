@@ -33,6 +33,7 @@ const row: FileCase = {
   nextSearchAt: null,
   tries: 0,
   release: null,
+  pack: false,
   versionState: null,
   versionReason: null,
 }
@@ -57,6 +58,7 @@ test('before the button is pressed it says what will happen', () => {
 test('a case says what it is, what happened and what comes', () => {
   assert.equal(caseWords(row), 'It is Dolby Vision 5.')
   assert.equal(caseWords({ ...row, note: 'A.Release: It has 720 lines.', versionState: 'waiting' }), 'It is Dolby Vision 5. A.Release: It has 720 lines. A version waits to be made.')
+  assert.equal(caseWords({ ...row, state: 'downloading', release: 'A.Show.S01-PACK', pack: true }), 'It is Dolby Vision 5. On its way, a season pack: A.Show.S01-PACK. Only episodes a rule met are taken from it.')
   assert.equal(stateWords({ ...row, state: 'converting', versionState: 'ready' }), 'Version ready')
   assert.equal(stateWords({ ...row, state: 'converting', versionState: 'failed' }), 'Not converted')
   assert.equal(caseWords({ ...row, state: 'kept' }), 'You keep this file, whatever the rules say.')

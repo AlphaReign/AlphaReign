@@ -130,7 +130,7 @@ search goes on with new releases, at most three downloads. The nine files there 
 
 - Needed: a search that takes the same quality, not only a better one; a block for one film that also knows the release at
   other indexers; a check before the import overwrites a file of the same name; a record of where files came from.
-- Packs are judged by episode; torrents go on seeding; *Keep it anyway* and a release chosen by hand win over a rule.
+- A season pack may serve a single episode (the owner, 2026-12-28); packs are judged by episode; torrents go on seeding; *Keep it anyway* and a release chosen by hand win over a rule.
   Files already there are only listed. A child's profile sees no change.
 
 ## What must be built
@@ -195,13 +195,21 @@ search goes on with new releases, at most three downloads. The nine files there 
 - **The new file takes the place only when** its picture is at least as large, its place in the quality profile at least as high, it is not
   more than 5 % shorter than the old one, fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
   blocked too and the old file is not touched. Then the old file goes to `.alphareign-replaced` for 30 days. If a move fails, it is put back.
+- **A season pack may serve an episode** when no release of the episode alone fits. Packs of its season alone are taken, once the season has wholly aired; how
+  many episodes are wanted does not matter here (for ordinary searches that threshold stays). It is downloaded once for all episodes of the season whose
+  cases wait and have no release of their own, and is one try for each. Only those episodes are taken from it. Every other one stays as it is, also when the
+  pack has it in a better quality, and a missing one stays missing. Each file is proven by itself; one that is not right is refused for
+  its episode only. A file that holds two episodes is used only when both are waiting. What is not used goes with the download's folder; a torrent seeds first and is then
+  cleaned up as usual. A pack whose list of files names none of the episodes is stopped before it is fetched, if it is a torrent.
+- The download is tied to the cases (`file_case.download_id`, `download.for_rule = 2`), not to the episodes as an ordinary pack is, so that the
+  episodes that are searched for in the ordinary way do not wait for it. After an ordinary pack did not hold an episode, no pack is taken for it.
 - A release whose name already says it (Dolby Vision without HDR10 from the web, AV1) is not downloaded. An ordinary better version that fits a
   "look for another" rule is refused in the same way; after three of them no better quality is searched for that film.
 - **After 7 days** without another one, or at once with *convert*, a version is made, also in a library without a profile. From Dolby Vision 5 it is
   always SDR in 1080p. The search goes on. Converting is not offered where it would not help (too short, too small).
 - **Taking it back:** a person can take a release off the blocklist, or keep the file. Changing a rule or switching it off lets go of what it has
   not finished and takes its releases off the blocklist. Files that were replaced stay replaced.
-- Not as planned: a pack is not used to replace a single episode. The version of a file that is there already is made after 7 days, not at once,
+- Not as planned: the version of a file that is there already is made after 7 days, not at once,
   unless the rule says *convert*. There is no rule for "broken": a file that ends early is found only when it is a replacement.
 - Torrents whose file was refused go on seeding. A child's profile cannot see or change any of this.
 
