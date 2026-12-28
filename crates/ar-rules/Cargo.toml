@@ -1,0 +1,22 @@
+[package]
+name = "ar-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ar-db = { path = "../ar-db" }
+ar-import = { path = "../ar-import" }
+ar-indexers = { path = "../ar-indexers" }
+ar-jobs = { path = "../ar-jobs" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-stream = { path = "../ar-stream" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[dev-dependencies]
+ar-catalog = { path = "../ar-catalog" }
+axum = "0.8.9"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "process"] }

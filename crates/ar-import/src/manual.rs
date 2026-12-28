@@ -354,6 +354,7 @@ impl Importer {
             keep_source: false,
             only_video: false,
             season_folders: library.season_folders,
+            unjudged: false,
             keep_replaced: Some(root.join(REPLACED_FOLDER).join(day_name(ar_db::now()))),
         };
         let (placed_as, _, new_name) = self.place_file(&place, &source, &choice.item_ids).await.map_err(fail)?;

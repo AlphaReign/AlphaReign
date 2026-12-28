@@ -32,6 +32,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("watched", "A title was watched"),
     ("deleted", "A watched file was deleted"),
     ("removed", "A title was removed from the library"),
+    ("file_rule", "A file rule met a file, or found another release for it"),
     ("problem", "Somebody reported a problem with a file"),
 ];
 

@@ -23,6 +23,7 @@ mod play_history;
 mod profiles;
 mod request_routes;
 mod routes;
+pub mod rule_routes;
 pub mod stream_routes;
 mod user_routes;
 pub mod version_routes;
@@ -70,6 +71,8 @@ pub struct AppState {
     pub import_sources: ar_sources::Connections,
     /// Watching in AlphaReign: sessions, file facts, ffmpeg.
     pub streaming: ar_stream::Streaming,
+    /// Rules for files that are not wanted.
+    pub file_rules: ar_rules::FileRules,
     pub data_dir: Arc<PathBuf>,
     pub started: Instant,
     /// Wrong sign-ins, counted to slow down guessing.
@@ -151,6 +154,8 @@ impl AppState {
         }
         let media_servers = MediaServers::new(db.clone(), lifecycle.clone());
         let import_sources = ar_sources::Connections::new(db.clone());
+        let file_rules =
+            ar_rules::FileRules::new(db.clone(), jobs.clone(), lifecycle.clone(), indexers.clone(), streaming.clone());
         Self {
             db,
             settings,
@@ -166,6 +171,7 @@ impl AppState {
             media_servers,
             import_sources,
             streaming,
+            file_rules,
             data_dir: Arc::new(data_dir),
             started: Instant::now(),
             login_guard: Default::default(),

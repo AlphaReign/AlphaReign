@@ -947,6 +947,7 @@ struct ImportDownload {
     torrents: ar_torrent::Torrents,
     indexers: ar_indexers::Indexers,
     streaming: ar_stream::Streaming,
+    rules: ar_rules::FileRules,
     events: tokio::sync::broadcast::Sender<Value>,
     db: ar_db::Db,
 }
@@ -991,6 +992,7 @@ impl JobHandler for ImportDownload {
                 let _ = self.events.send(json!({"type": "offline_downloads", "data": {}}));
                 // A library that converts its videos does so once the file is in place.
                 self.jobs.enqueue(ar_import::convert::JOB_CONVERT, json!({}), 0).map_err(|e| e.to_string())?;
+                self.jobs.enqueue_unique(ar_rules::JOB_RULES, json!({}), 5).map_err(|e| e.to_string())?;
                 serde_json::to_value(imported).map_err(|e| e.to_string())
             }
             Err(ar_import::ImportError::Unusable(reason)) => {
@@ -1021,6 +1023,24 @@ impl JobHandler for ImportDownload {
                 self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "unusable", "reason": reason}))
             }
+            // It is to take the place of a file a rule does not want: first it is read to its end.
+            Err(ar_import::ImportError::NotProven(path)) => {
+                self.rules.prove_first(id, &path).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "it is read to its end first"}))
+            }
+            // The file that is there stays. The release is a whole one, so a torrent goes on seeding.
+            Err(ar_import::ImportError::Unwanted(reason)) => {
+                if torrent {
+                    self.torrents.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
+                    self.torrents.start_seeding(id).map_err(|e| e.to_string())?;
+                } else {
+                    self.usenet.remove_folder(id);
+                    self.usenet.mark(id, "failed", Some(&reason)).map_err(|e| e.to_string())?;
+                }
+                self.rules.refused(id, &reason).map_err(|e| e.to_string())?;
+                let _ = self.events.send(json!({"type": "file_rules", "data": {}}));
+                Ok(json!({"outcome": "not wanted by a file rule", "reason": reason}))
+            }
             // Another release filled the item, or its request went: the download is let go, and
             // its release stays allowed.
             Err(ar_import::ImportError::NotWanted) => {
@@ -1050,6 +1070,41 @@ impl JobHandler for ImportDownload {
             Ok(true) => tracing::warn!(download = id, %error, "the import was given up; the download is marked failed"),
             Ok(false) => {}
             Err(problem) => tracing::error!(download = id, %problem, "a given-up import could not be marked failed"),
+        }
+    }
+}
+
+/// Looks at new files with the file rules, and goes on with those that are to be replaced.
+struct FileRules(ar_rules::FileRules, tokio::sync::broadcast::Sender<Value>);
+
+#[async_trait]
+impl JobHandler for FileRules {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let done = self.0.work().await.map_err(|e| e.to_string())?;
+        if done["met"] != 0 || done["grabbed"] != 0 {
+            let _ = self.1.send(json!({"type": "file_rules", "data": {}}));
+        }
+        Ok(done)
+    }
+}
+
+/// Reads a file that is to take the place of another to its end, then lets the import go on.
+struct ProveReplacement(ar_rules::FileRules);
+
+#[async_trait]
+impl JobHandler for ProveReplacement {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let (Some(id), Some(path)) = (payload["downloadId"].as_i64(), payload["path"].as_str()) else {
+            return Err("the job has no download".into());
+        };
+        let wrong = self.0.prove(id, path, None).await.map_err(|e| e.to_string())?;
+        Ok(json!({"wrong": wrong}))
+    }
+
+    async fn failed_for_good(&self, payload: Value, error: &str) {
+        let (Some(id), Some(path)) = (payload["downloadId"].as_i64(), payload["path"].as_str()) else { return };
+        if let Err(problem) = self.0.prove(id, path, Some(error)).await {
+            tracing::error!(download = id, %problem, "a download that could not be checked stays where it is");
         }
     }
 }
@@ -1815,6 +1870,7 @@ async fn run(
         let s2 = state.streaming.clone();
         ar_import::Importer::new(state.db.clone(), jobs.clone(), state.catalog.clone(), state.lifecycle.clone())
             .with_tools(move || s1.ffmpeg(), move || s2.ffprobe())
+            .with_judge(state.file_rules.judge())
     };
     jobs.register(
         ar_import::JOB_LIBRARY_SCAN,
@@ -1879,10 +1935,14 @@ async fn run(
             torrents: state.torrents.clone(),
             indexers: state.indexers.clone(),
             streaming: state.streaming.clone(),
+            rules: state.file_rules.clone(),
             events: state.events.clone(),
             db: state.db.clone(),
         },
     );
+    jobs.register(ar_rules::JOB_RULES, FileRules(state.file_rules.clone(), state.events.clone()));
+    jobs.schedule_with_delay(ar_rules::JOB_RULES, 600, 60)?;
+    jobs.register(ar_rules::JOB_PROVE, ProveReplacement(state.file_rules.clone()));
     // Streaming: facts and keyframes of new files in the background, ffmpeg tested at start,
     // pieces of an earlier run removed, and sessions nobody uses ended.
     jobs.register(ar_stream::JOB_READ_FACTS, ReadFacts(state.streaming.clone()));

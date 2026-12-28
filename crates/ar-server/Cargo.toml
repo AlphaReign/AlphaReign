@@ -15,6 +15,7 @@ ar-import = { path = "../ar-import" }
 ar-jobs = { path = "../ar-jobs" }
 ar-lifecycle = { path = "../ar-lifecycle" }
 ar-mediaservers = { path = "../ar-mediaservers" }
+ar-rules = { path = "../ar-rules" }
 ar-sources = { path = "../ar-sources" }
 ar-stream = { path = "../ar-stream" }
 ar-subtitles = { path = "../ar-subtitles" }

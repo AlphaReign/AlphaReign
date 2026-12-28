@@ -47,6 +47,7 @@ dependencies = [
  "ar-jobs",
  "ar-lifecycle",
  "ar-mediaservers",
+ "ar-rules",
  "ar-server",
  "ar-sources",
  "ar-stream",
@@ -291,6 +292,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ar-rules"
+version = "0.2.0-pre.11"
+dependencies = [
+ "ar-catalog",
+ "ar-db",
+ "ar-import",
+ "ar-indexers",
+ "ar-jobs",
+ "ar-lifecycle",
+ "ar-stream",
+ "axum",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ar-server"
 version = "0.2.0-pre.11"
 dependencies = [
@@ -303,6 +323,7 @@ dependencies = [
  "ar-jobs",
  "ar-lifecycle",
  "ar-mediaservers",
+ "ar-rules",
  "ar-sources",
  "ar-stream",
  "ar-subtitles",

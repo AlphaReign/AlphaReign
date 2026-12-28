@@ -183,6 +183,21 @@ fn is_secret_setting(definition: &ar_cardigann::Definition, name: &str) -> bool 
     kind == "password" || ["cookie", "key", "pass", "token", "secret", "pin"].iter().any(|part| lower.contains(part))
 }
 
+/// How a release a rule keeps off is rejected; the reason follows.
+const BLOCKED_BY_RULE: &str = "It is on the blocklist: ";
+/// So many releases refused by the rules, and no better quality is searched for any more.
+const REFUSED_BY_RULES: i64 = 3;
+
+/// A release's name without what differs between indexers: dots or blanks, capital letters.
+fn name_key(title: &str) -> String {
+    title.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// The lines of picture a quality stands for: 1080 of "WEBDL-1080p", 480 of "DVD".
+pub fn lines_of(quality: &str) -> u32 {
+    quality.rsplit('-').next().and_then(|q| q.strip_suffix('p')).and_then(|q| q.parse().ok()).unwrap_or(480)
+}
+
 /// True when a release name is of more than one episode: a season pack, a batch or a double episode.
 fn is_pack(release_title: &str) -> bool {
     if decision::pack_seasons(release_title).is_some() {
@@ -950,6 +965,49 @@ impl Indexers {
         Ok(())
     }
 
+    /// A file rule does not want the release a file of this item came from, or was to come from. It is
+    /// kept off for this item only, and at every indexer: the entry knows it by its name.
+    pub fn block_by_rule(&self, item_id: i64, release_title: &str, reason: &str) -> IndexerResult<()> {
+        let key = name_key(release_title);
+        if key.is_empty() {
+            return Ok(());
+        }
+        let conn = self.db.write();
+        conn.execute(
+            "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol, rule_key)
+             SELECT ?1, coalesce((SELECT guid FROM release WHERE item_id = ?1 AND title = ?2 LIMIT 1), ''), ?2, ?3, ?4,
+                    (SELECT protocol FROM release WHERE item_id = ?1 AND title = ?2 LIMIT 1), ?5
+              WHERE NOT EXISTS (SELECT 1 FROM blocklist WHERE item_id = ?1 AND rule_key = ?5)",
+            params![item_id, release_title, reason, now(), key],
+        )?;
+        conn.execute(
+            "UPDATE release SET rejected_reason = ?1 WHERE item_id = ?2 AND title = ?3",
+            params![format!("{BLOCKED_BY_RULE}{reason}"), item_id, release_title],
+        )?;
+        Ok(())
+    }
+
+    /// Take what the rules put on the blocklist for an item off it: all of it, or one release.
+    pub fn unblock_by_rule(&self, item_id: i64, release_title: Option<&str>) -> IndexerResult<()> {
+        let key = release_title.map(name_key);
+        let conn = self.db.write();
+        conn.execute(
+            "DELETE FROM blocklist WHERE item_id = ?1 AND rule_key IS NOT NULL AND (?2 IS NULL OR rule_key = ?2)",
+            params![item_id, key],
+        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, title FROM release WHERE item_id = ?1 AND rejected_reason LIKE ?2 || '%'")?;
+        let rejected: Vec<(i64, String)> = stmt
+            .query_map(params![item_id, BLOCKED_BY_RULE], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, title) in rejected {
+            if key.as_ref().is_none_or(|key| *key == name_key(&title)) {
+                conn.execute("UPDATE release SET rejected_reason = NULL, grabbed_at = NULL WHERE id = ?1", [id])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Releases that failed and will not be taken again, newest first.
     pub fn blocklist(&self, limit: i64) -> IndexerResult<Vec<Blocked>> {
         let conn = self.db.read()?;
@@ -984,6 +1042,7 @@ impl Indexers {
             return Err(IndexerError::Invalid("Choose what to take off the blocklist.".into()));
         }
         let ids = choice.ids.as_ref().map(|ids| serde_json::to_string(ids).unwrap_or_else(|_| "[]".into()));
+        self.unblock_rules_of(choice, ids.as_deref())?;
         let mut conn = self.db.write();
         let tx = conn.transaction()?;
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS unblocked (guid TEXT); DELETE FROM unblocked;")?;
@@ -1008,13 +1067,53 @@ impl Indexers {
         Ok(removed)
     }
 
+    /// The releases kept off by a rule that go with this choice may be taken again too.
+    fn unblock_rules_of(&self, choice: &BlocklistChoice, ids: Option<&str>) -> IndexerResult<()> {
+        let rows: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT item_id, release_title FROM blocklist
+                  WHERE rule_key IS NOT NULL AND item_id IS NOT NULL AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))
+                    AND (?2 IS NULL OR protocol = ?2)
+                    AND (?3 IS NULL OR reason = ?3 OR reason LIKE ?3 || ': %' OR reason LIKE ?3 || ' (%')",
+            )?;
+            stmt.query_map(params![ids, choice.protocol, choice.reason], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let conn = self.db.write();
+        for (item_id, title) in rows {
+            conn.execute(
+                "UPDATE release SET rejected_reason = NULL, grabbed_at = NULL
+                  WHERE item_id = ?1 AND title = ?2 AND rejected_reason LIKE ?3 || '%'",
+                params![item_id, title, BLOCKED_BY_RULE],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Take a release off the blocklist so it may be tried again.
     pub fn unblock(&self, id: i64) -> IndexerResult<()> {
+        let by_rule: Option<(Option<i64>, String)> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT item_id, release_title FROM blocklist WHERE id = ?1 AND rule_key IS NOT NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((item_id, title)) = by_rule {
+            if let Some(item_id) = item_id {
+                self.unblock_by_rule(item_id, Some(&title))?;
+            }
+            self.db.write().execute("DELETE FROM blocklist WHERE id = ?1", [id])?;
+            return Ok(());
+        }
         let guid: Option<String> =
             self.db.read()?.query_row("SELECT guid FROM blocklist WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let guid = guid.ok_or(IndexerError::NotFound("The blocklist entry"))?;
         let conn = self.db.write();
-        conn.execute("DELETE FROM blocklist WHERE guid = ?1", [&guid])?;
+        conn.execute("DELETE FROM blocklist WHERE guid = ?1 AND rule_key IS NULL", [&guid])?;
         // The stored release is allowed again until the next search judges it afresh.
         conn.execute(
             "UPDATE release SET rejected_reason = NULL, grabbed_at = NULL
@@ -1954,10 +2053,19 @@ impl Indexers {
         // (blocked for good, blocked until): only blocks that are in force count.
         let (for_good, until): (i64, Option<i64>) = self.db.read()?.query_row(
             "SELECT count(*) FILTER (WHERE until IS NULL), max(until) FILTER (WHERE until > ?2)
-               FROM blocklist WHERE guid = ?1",
+               FROM blocklist WHERE guid = ?1 AND rule_key IS NULL",
             params![&release.guid, now()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let by_rule: Option<String> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT reason FROM blocklist WHERE item_id = ?1 AND rule_key = ?2",
+                params![item_id, name_key(&release.title)],
+                |r| r.get(0),
+            )
+            .optional()?;
         let mut whole_season = false;
         let refused_pack = scoring.packs_refused.filter(|_| is_pack(&release.title));
         let mut verdict = match wanted {
@@ -1987,6 +2095,8 @@ impl Indexers {
             verdict.rejected = Some(why.into());
         } else if for_good > 0 {
             verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
+        } else if let Some(reason) = by_rule {
+            verdict.rejected = Some(format!("{BLOCKED_BY_RULE}{reason}"));
         } else if let Some(until) = until {
             let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
             verdict.rejected = Some(format!(
@@ -2538,7 +2648,8 @@ impl Indexers {
             .query_row(
                 "SELECT id, title, size_bytes FROM release r
                  WHERE item_id = ?1 AND rejected_reason IS NULL AND grabbed_at IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid AND (b.until IS NULL OR b.until > ?2))
+                   AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid AND b.rule_key IS NULL
+                                     AND (b.until IS NULL OR b.until > ?2))
                  ORDER BY score DESC, published_at DESC, id LIMIT 1",
                 params![item_id, now()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2628,7 +2739,8 @@ impl Indexers {
             .ok_or(IndexerError::NotFound("The release"))?;
         // The person chose this release: that goes before every reason AlphaReign had not to take it,
         // also an earlier failure. It comes off the blocklist and is tried again.
-        self.db.write().execute("DELETE FROM blocklist WHERE guid = ?1", [&guid])?;
+        self.db.write().execute("DELETE FROM blocklist WHERE guid = ?1 AND rule_key IS NULL", [&guid])?;
+        self.unblock_by_rule(item_id, Some(&title))?;
         // With a file on disk the release replaces it: the file stays until the new one is imported.
         let replaces = match self.lifecycle.item_state(item_id)? {
             ItemState::Wanted => false,
@@ -2806,6 +2918,15 @@ impl Indexers {
         if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
             return Ok(None);
         }
+        // Three better ones were not wanted by a file rule: the next would most likely not be either.
+        let refused: i64 = self.db.read()?.query_row(
+            "SELECT count(*) FROM blocklist WHERE item_id = ?1 AND rule_key IS NOT NULL",
+            [item_id],
+            |r| r.get(0),
+        )?;
+        if refused >= REFUSED_BY_RULES {
+            return Ok(None);
+        }
         let (current, qualities, file_name, file_group, same_group): (
             Option<String>,
             String,
@@ -2894,6 +3015,91 @@ impl Indexers {
         )?;
         self.queue_download(download_id, 0)?;
         Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
+    }
+
+    /// Look for another release for an item whose file a rule does not want, and grab it. It has at least
+    /// the same place in the quality profile and the same size of picture; its name must not be refused
+    /// by `skip`. The file stays until the new one is in its place. `why` goes into the history.
+    pub async fn search_another(
+        &self,
+        item_id: i64,
+        height: u32,
+        why: &str,
+        skip: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> IndexerResult<Option<SearchOutcome>> {
+        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk
+            || self.has_open_download(item_id)?
+            || self.grabs_paused_until(item_id)?.is_some()
+        {
+            return Ok(None);
+        }
+        let (title_id, current, file_name): (i64, Option<String>, Option<String>) = self.db.read()?.query_row(
+            "SELECT i.title_id, f.quality, f.release_name FROM item i
+               JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 ORDER BY f.id DESC LIMIT 1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
+        let rank = |name: &str| qualities.iter().position(|q| q == name);
+        let current_rank = current.as_deref().and_then(rank).unwrap_or(usize::MAX);
+        let own = file_name.as_deref().map(name_key);
+        self.find_and_store(item_id, None, None).await?;
+        let release = self.releases(item_id)?.into_iter().find(|r| {
+            let Some(quality) = r.quality.as_deref() else { return false };
+            r.rejected_reason.is_none()
+                && r.grabbed_at.is_none()
+                && !r.pack
+                && !r.other_episode
+                && rank(quality).is_some_and(|rank| rank <= current_rank)
+                && lines_of(quality) >= height
+                && Some(name_key(&r.title)) != own
+                && !skip(&r.title)
+        });
+        let Some(release) = release else { return Ok(None) };
+        // The search took time: something else may have begun meanwhile.
+        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk || self.has_open_download(item_id)? {
+            return Ok(None);
+        }
+        let download_id = {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release.id])?;
+            tx.execute(
+                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade, for_rule)
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1, 1)",
+                params![item_id, release.id, release.title, release.size_bytes, now()],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.commit()?;
+            id
+        };
+        let message = format!("Grabbed {} in place of the file there: {why}", release.title);
+        self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, &message)?;
+        self.queue_download(download_id, 0)?;
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
+    }
+
+    fn has_open_download(&self, item_id: i64) -> IndexerResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))",
+            [item_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A download brought a file a rule does not want in the place of the one that is there: it is put
+    /// on the blocklist for its item, and the file that is there stays.
+    pub fn refused_by_rule(&self, download_id: i64, reason: &str) -> IndexerResult<()> {
+        let (item_id, name, title_id): (i64, String, i64) = self.db.read()?.query_row(
+            "SELECT d.item_id, d.name, i.title_id FROM download d JOIN item i ON i.id = d.item_id WHERE d.id = ?1",
+            [download_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        self.block_by_rule(item_id, &name, reason)?;
+        self.release_waiting(download_id, Some(reason))?;
+        let message = format!("{name} was not put in the place of the file there: {reason}");
+        self.lifecycle.record("file_rule", Some(title_id), Some(item_id), None, &message)?;
+        Ok(())
     }
 
     /// Episodes that waited for download `download_id` look for a release of their own again.

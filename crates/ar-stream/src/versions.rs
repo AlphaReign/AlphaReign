@@ -126,6 +126,8 @@ struct Row {
     profile_id: Option<i64>,
     /// One is there and stays in use until this one is made.
     again: bool,
+    /// A file rule asked for it: the original is not wanted as it is.
+    for_rule: bool,
 }
 
 /// A device, for what it could not play.
@@ -720,11 +722,91 @@ impl Streaming {
         self.db()
             .write()
             .execute_batch(&format!(
-                "DELETE FROM media_version WHERE state = 'waiting' AND folder IS NULL AND {unwanted};
-                 UPDATE media_version SET again = 0 WHERE again = 1 AND {unwanted};"
+                "DELETE FROM media_version WHERE state = 'waiting' AND folder IS NULL AND for_rule = 0 AND {unwanted};
+                 UPDATE media_version SET again = 0 WHERE again = 1 AND for_rule = 0 AND {unwanted};"
             ))
             .map_err(DbError::from)?;
         Ok(())
+    }
+
+    /// A file rule wants a version of this file, whatever its title's profiles are. It goes before those
+    /// of files that were there already. One that was made with a copied picture is made anew when that
+    /// picture is Dolby Vision without a base layer: few devices show it.
+    pub fn make_for_rule(&self, media_file_id: i64, profile_id: i64) -> Result<()> {
+        self.conversion_profile(profile_id)?;
+        let made = self
+            .db()
+            .write()
+            .execute(
+                "INSERT INTO media_version
+                        (media_file_id, item_id, library_id, profile_id, name, state, for_rule, created_at, updated_at)
+                 SELECT f.id, f.item_id, f.library_id, p.id, p.name, 'waiting', 1, ?3, ?3
+                   FROM media_file f JOIN item i ON i.id = f.item_id JOIN conversion_profile p ON p.id = ?2
+                  WHERE f.id = ?1 AND f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
+                 ON CONFLICT (media_file_id, profile_id) DO UPDATE SET for_rule = 1, existing = 0,
+                        state = iif(state IN ('left', 'failed') AND for_rule = 0, 'waiting', state),
+                        again = iif(state = 'ready' AND for_rule = 0 AND copied = 1 AND again = 0, 1, again)",
+                params![media_file_id, profile_id, facts::now()],
+            )
+            .map_err(DbError::from)?;
+        if made == 0 { Err(Error::NotFound) } else { Ok(()) }
+    }
+
+    /// The rule does not ask for it any more: what still waits is not made, what was made stays.
+    pub fn drop_for_rule(&self, media_file_id: i64) -> Result<()> {
+        let sql = "UPDATE media_version SET for_rule = 0 WHERE media_file_id = ?1";
+        self.db().write().execute(sql, [media_file_id]).map_err(DbError::from)?;
+        self.drop_unwanted()
+    }
+
+    /// Read the picture and the sound of a file to its end: None when that gave no error and it is as
+    /// long as it says, else what is wrong. It stands still while somebody watches, and can take as long
+    /// as half the film on a small server.
+    pub async fn read_to_end(&self, path: &Path) -> Result<Option<String>> {
+        let facts = match facts::probe(&self.ffprobe(), path).await {
+            Ok(facts) => facts,
+            Err(e @ Error::Tool(_)) => return Err(e),
+            Err(e) => return Ok(Some(e.to_string())),
+        };
+        if facts.video().is_none() {
+            return Ok(Some("it has no picture".into()));
+        }
+        self.ensure_capabilities().await;
+        let mut ways = vec![self.hevc_hardware()];
+        if ways[0] != Hardware::None {
+            // A complaint of the chip may be about the chip: the processor has the last word.
+            ways.push(Hardware::None);
+        }
+        let mut why = String::new();
+        for hardware in ways {
+            let mut left = Duration::from_secs_f64((facts.duration * 30.0).clamp(3600.0, 36.0 * 3600.0));
+            let done = Arc::new(AtomicU64::new(0));
+            let args = command::read_through_args(path, hardware);
+            let still = || self.stands_still(false);
+            match offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &still, &done).await {
+                Ok(errors) => {
+                    // About the times nothing is written with here, not about the film.
+                    let first =
+                        errors.lines().find(|l| !l.trim().is_empty() && !l.contains("monotonically increasing dts"));
+                    let read = done.load(Ordering::Relaxed) as f64 / 1e6;
+                    if let Some(first) = first {
+                        why = format!("reading it to its end gave an error ({})", first.trim());
+                    } else if read < facts.duration - (facts.duration * 0.002).max(2.0) {
+                        why = format!("it ends after {read:.0} of {:.0} seconds", facts.duration);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Err(e @ Error::Tool(_)) => return Err(e),
+                Err(e) => why = format!("it could not be read to its end ({})", offline_queue::reason(&e)),
+            }
+        }
+        Ok(Some(why))
+    }
+
+    /// What is in a file that is in no library yet.
+    pub async fn probe_file(&self, path: &Path) -> Result<MediaFacts> {
+        facts::probe(&self.ffprobe(), path).await
     }
 
     /// Somebody looked at the first versions of a profile: the rest may be made.
@@ -882,7 +964,7 @@ impl Streaming {
             let conn = self.db().read()?;
             conn.query_row(
                 &format!(
-                    "SELECT v.id, v.media_file_id, v.library_id, v.profile_id, v.again
+                    "SELECT v.id, v.media_file_id, v.library_id, v.profile_id, v.again, v.for_rule
                    FROM media_version v JOIN conversion_profile p ON p.id = v.profile_id
                    JOIN media_file f ON f.id = v.media_file_id AND f.deleted_at IS NULL
                   WHERE (v.state = 'waiting' OR v.again = 1)
@@ -897,6 +979,7 @@ impl Streaming {
                         library_id: r.get(2)?,
                         profile_id: r.get(3)?,
                         again: r.get(4)?,
+                        for_rule: r.get(5)?,
                     })
                 },
             )
@@ -1004,11 +1087,18 @@ impl Streaming {
     }
 
     async fn make_version(&self, row: &Row, root: &Path, working: &Path) -> Result<Outcome> {
-        let profile = self.conversion_profile(row.profile_id.unwrap_or(0))?;
+        let mut profile = self.conversion_profile(row.profile_id.unwrap_or(0))?;
         let made_with = serde_json::to_string(&profile.settings).unwrap_or_default();
         let (path, item_id) = self.locate(row.media_file_id).ok_or(Error::NotFound)?;
         let _held = self.hold_offline_item(item_id);
         let (facts, keys, stamp) = self.facts_for(row.media_file_id, &path).await?;
+        if row.for_rule {
+            // It is not made to save room, and a copy of colours few devices show would help nobody.
+            profile.settings.only_smaller = false;
+            if facts.video().and_then(|v| v.hdr_base()) == Some("dovi") {
+                profile.settings.copy_picture = false;
+            }
+        }
         let (mut picture, audio) = match conversion::work_on(&facts, &profile.settings, stamp.0) {
             Work::Nothing(why) => return Ok(Outcome::Left(why.into())),
             Work::Make { picture, audio } => (picture, audio),

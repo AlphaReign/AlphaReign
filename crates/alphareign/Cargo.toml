@@ -15,6 +15,7 @@ ar-indexers = { path = "../ar-indexers" }
 ar-jobs = { path = "../ar-jobs" }
 ar-lifecycle = { path = "../ar-lifecycle" }
 ar-mediaservers = { path = "../ar-mediaservers" }
+ar-rules = { path = "../ar-rules" }
 ar-server = { path = "../ar-server" }
 ar-sources = { path = "../ar-sources" }
 ar-stream = { path = "../ar-stream" }

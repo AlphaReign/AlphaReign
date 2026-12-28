@@ -1,0 +1,555 @@
+//! Rules for files that are not wanted, with invented films, an invented indexer and the real ffmpeg.
+#![cfg(unix)]
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use ar_db::rusqlite::params;
+use ar_db::{Db, Settings, now};
+use ar_import::{ImportError, Importer};
+use ar_jobs::Jobs;
+use ar_lifecycle::ItemState;
+use ar_rules::{Case, Rule, RuleInput};
+use ar_server::AppState;
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::routing::get;
+use serde_json::{Value, json};
+
+/// The releases the invented indexer has: name and guid.
+type Shelf = Arc<Mutex<Vec<(String, String)>>>;
+
+async fn indexer(State(shelf): State<Shelf>, Query(q): Query<std::collections::HashMap<String, String>>) -> String {
+    if q.get("t").map(String::as_str) == Some("caps") {
+        return "<caps><server title=\"fake\"/></caps>".into();
+    }
+    let items: String = shelf
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(title, guid)| {
+            format!(
+                "<item><title>{title}</title><guid>{guid}</guid><link>http://indexer.test/get/{guid}</link>\
+                 <pubDate>Wed, 21 Jan 2026 10:00:00 +0000</pubDate>\
+                 <newznab:attr name=\"size\" value=\"9000000000\"/></item>"
+            )
+        })
+        .collect();
+    format!("<rss xmlns:newznab=\"x\"><channel>{items}</channel></rss>")
+}
+
+/// Written into a film that ffprobe is to call Dolby Vision 5.
+const VISION_5: &str = "invented-vision-5";
+const RULE: i64 = 1;
+const FIRST: &str = "Made.Up.Film.2020.2160p.WEB-DL.H.265-ONE";
+
+struct World {
+    state: AppState,
+    importer: Importer,
+    shelf: Shelf,
+    data: PathBuf,
+}
+
+fn executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl World {
+    async fn new() -> World {
+        let db = Db::open_temp().unwrap();
+        let data = db.path().parent().unwrap().to_path_buf();
+        let settings = Settings::load(db.clone()).unwrap();
+        settings.set("streaming.enabled", json!(true)).unwrap();
+        settings.set("streaming.hardware", json!("none")).unwrap();
+        settings.set("storage.min_free_gb", json!(0)).unwrap();
+        // No film made here is Dolby Vision 5: this ffprobe says it of those that carry the word.
+        let tools = data.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        executable(&tools.join("ffmpeg"), "#!/bin/sh\nexec ffmpeg \"$@\"\n");
+        executable(
+            &tools.join("ffprobe"),
+            &format!(
+                "#!/bin/sh\nfor f do :; done\ncase \"$f\" in *.alphareign-versions*) exec ffprobe \"$@\";; esac\nif head -c 400000 \"$f\" 2>/dev/null | grep -q {VISION_5}; then\n\
+                 ffprobe \"$@\" | sed 's/\"codec_type\": \"video\",/&\"side_data_list\":[{{\"side_data_type\":\"DOVI configuration record\",\"dv_profile\":5,\"dv_bl_signal_compatibility_id\":0}}],/'\n\
+                 else exec ffprobe \"$@\"; fi\n"
+            ),
+        );
+        settings.set("streaming.ffmpeg_path", json!(tools.join("ffmpeg").to_string_lossy())).unwrap();
+
+        let shelf = Shelf::default();
+        let app = Router::new().route("/api", get(indexer)).with_state(shelf.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let jobs = Jobs::new(db.clone(), 1);
+        let state = AppState::new(db.clone(), settings, jobs.clone(), data.clone(), None, data.join("media"));
+        state.indexers.create("newznab", "Invented", &url, "key").unwrap();
+        db.write()
+            .execute(
+                "UPDATE quality_profile SET cutoff = NULL, upgrades_allowed = 1,
+                        qualities = '[\"Bluray-2160p\",\"WEB-2160p\",\"Bluray-1080p\",\"WEB-1080p\"]' WHERE id = 2",
+                [],
+            )
+            .unwrap();
+        state.catalog.create_library("Films", "movie", "keep", 2).unwrap();
+        let (one, two) = (state.streaming.clone(), state.streaming.clone());
+        let importer = Importer::new(db.clone(), jobs, state.catalog.clone(), state.lifecycle.clone())
+            .with_tools(move || one.ffmpeg(), move || two.ffprobe())
+            .with_judge(state.file_rules.judge());
+        db.write()
+            .execute_batch(
+                "INSERT INTO user (id, username, role, created_at) VALUES (1, 'sam', 'admin', 1);
+                 INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+                   VALUES (1, 'movie', 1, 'Made Up Film', 'made up film', 2020, 1);
+                 INSERT INTO external_id (title_id, source, value) VALUES (1, 'imdb', 'tt0000001');
+                 INSERT INTO item (id, title_id, kind, state_changed_at) VALUES (1, 1, 'movie', 1);",
+            )
+            .unwrap();
+        state.lifecycle.request_title(1, false, 1).unwrap();
+        World { state, importer, shelf, data }
+    }
+
+    fn db(&self) -> &Db {
+        &self.state.db
+    }
+
+    fn number(&self, sql: &str) -> i64 {
+        self.db().read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn has(&self, releases: &[&str]) {
+        *self.shelf.lock().unwrap() =
+            releases.iter().enumerate().map(|(n, r)| (r.to_string(), format!("guid-{n}-{r}"))).collect();
+    }
+
+    /// A download of the film that is whole and waits for its import, with this file.
+    fn arrived(&self, download: i64, film: &Path) {
+        let folder = format!("{download}-x");
+        let dir = self.data.join("media/downloads/usenet").join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(film, dir.join("film.mp4")).unwrap();
+        self.db()
+            .write()
+            .execute("UPDATE download SET state = 'importing', folder = ?1 WHERE id = ?2", params![folder, download])
+            .unwrap();
+    }
+
+    fn download(&self, name: &str, more: &str) -> i64 {
+        let conn = self.db().write();
+        conn.execute(
+            &format!("INSERT INTO download (item_id, protocol, name, state, created_at{more}) VALUES (1, 'usenet', ?1, 'queued', ?2{})",
+                if more.is_empty() { "" } else { ", 1, 1" }),
+            params![name, now()],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// What the server does with a download that is whole, up to its end.
+    async fn import(&self, download: i64) -> Result<String, String> {
+        let folder = self.state.usenet.folder_of(download).unwrap().unwrap();
+        for _ in 0..3 {
+            match self.importer.import_download(download, &folder).await {
+                Ok(imported) => {
+                    self.state.file_rules.work().await.unwrap();
+                    return Ok(imported.path);
+                }
+                Err(ImportError::NotProven(path)) => {
+                    self.state.file_rules.prove(download, &path.to_string_lossy(), None).await.unwrap();
+                }
+                Err(ImportError::Unwanted(why)) => {
+                    self.state.usenet.remove_folder(download);
+                    self.state.usenet.mark(download, "failed", Some(&why)).unwrap();
+                    self.state.file_rules.refused(download, &why).unwrap();
+                    return Err(why);
+                }
+                Err(ImportError::NotWanted) => return Err("not wanted".into()),
+                Err(other) => panic!("{other}"),
+            }
+        }
+        panic!("it is proven again and again");
+    }
+
+    /// The film comes for the first time.
+    async fn first(&self, film: &Path) -> i64 {
+        self.state.lifecycle.transition(1, ItemState::Downloading, None).unwrap();
+        let download = self.download(FIRST, "");
+        self.arrived(download, film);
+        self.import(download).await.unwrap();
+        self.number("SELECT max(id) FROM media_file")
+    }
+
+    /// The rule goes on, and the release it takes: its download and name.
+    async fn search(&self) -> Option<(i64, String)> {
+        // Two failures within an hour hold an item back, and the next search is hours away.
+        let sql = "UPDATE download SET finished_at = finished_at - 7200 WHERE state = 'failed'";
+        self.db().write().execute(sql, []).unwrap();
+        self.db().write().execute("UPDATE file_case SET next_at = 0 WHERE state = 'searching'", []).unwrap();
+        self.state.file_rules.work().await.unwrap();
+        let case = self.case()?;
+        let id = self.number("SELECT max(id) FROM download");
+        (case.state == "downloading").then(|| (id, case.release.unwrap()))
+    }
+
+    fn case(&self) -> Option<Case> {
+        self.state.file_rules.cases(None, 10).unwrap().into_iter().next()
+    }
+
+    async fn switch(&self, id: i64, on: bool, action: &str) -> Rule {
+        let rule = self.state.file_rules.rule(id).unwrap();
+        let input = RuleInput {
+            name: rule.name,
+            condition: rule.condition,
+            value: rule.value,
+            action: action.into(),
+            profile_id: rule.profile_id,
+            library_ids: vec![],
+            enabled: on,
+        };
+        self.state.file_rules.save(Some(id), &input).await.unwrap()
+    }
+
+    /// Where the films of the library are, and those that were replaced.
+    fn films(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.path().is_dir() {
+                    walk(&entry.path(), out);
+                } else if entry.path().extension().is_some_and(|e| e == "mp4") {
+                    out.push(entry.path());
+                }
+            }
+        }
+        let root = self.state.catalog.library_path(&self.state.catalog.library(1).unwrap());
+        let mut all = Vec::new();
+        walk(&root, &mut all);
+        all.into_iter()
+            .filter(|p| !p.to_string_lossy().contains(".alphareign-versions"))
+            .partition(|p| !p.to_string_lossy().contains(ar_import::REPLACED_FOLDER))
+    }
+}
+
+/// An invented film of six seconds, large enough to be taken for one: the rest of it is empty.
+fn film(w: &World, name: &str, size: &str, word: &str) -> PathBuf {
+    use std::io::{Seek, SeekFrom, Write};
+    let out = w.data.join(format!("{name}.mp4"));
+    if !out.exists() {
+        let run = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=10")])
+            .args(["-f", "lavfi", "-i", "sine=frequency=300", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"])
+            .args(["-metadata", &format!("comment={word}")])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let mut file = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+        let end = file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&[&60_000_000u32.to_be_bytes()[..], b"free"].concat()).unwrap();
+        file.set_len(end + 60_000_000).unwrap();
+    }
+    out
+}
+
+/// The same film with a piece of its picture overwritten: it opens like any other.
+fn broken(whole: &Path) -> PathBuf {
+    use std::io::{Seek, SeekFrom, Write};
+    let out = whole.with_extension("broken.mp4");
+    std::fs::copy(whole, &out).unwrap();
+    let mut file = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+    let real = file.metadata().unwrap().len() - 60_000_000;
+    file.seek(SeekFrom::Start(real / 2)).unwrap();
+    file.write_all(&vec![0x5a; (real / 6) as usize]).unwrap();
+    out
+}
+
+fn have_tools() -> bool {
+    let there = Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
+    assert!(there || std::env::var_os("CI").is_none(), "ffmpeg is needed");
+    there
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_update_every_rule_is_off_and_files_that_are_there_wait_for_the_button() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let rules = &w.state.file_rules;
+    assert!(rules.rules().unwrap().iter().all(|r| !r.enabled && r.ready_made));
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-TWO"]);
+    let file = w.first(&film(&w, "vision", "3840x2160", VISION_5)).await;
+    w.state.streaming.read_facts(file, false).await.unwrap();
+    rules.work().await.unwrap();
+    assert!(w.case().is_none(), "no rule is on");
+    let count = || rules.count().unwrap().into_iter().find(|f| f.rule_id == RULE).unwrap();
+    assert_eq!((count().files, count().unread, count().list[0].title_name.as_str()), (1, 0, "Made Up Film"));
+    assert!(rules.start_existing(RULE).is_err(), "it is off");
+
+    w.switch(RULE, true, "replace").await;
+    for _ in 0..3 {
+        rules.work().await.unwrap();
+    }
+    assert!(w.case().is_none(), "nobody pressed the button");
+    assert_eq!(w.number("SELECT count(*) FROM download"), 1);
+    assert_eq!(w.number("SELECT count(*) FROM blocklist"), 0);
+
+    assert_eq!(rules.start_existing(RULE).unwrap(), 1);
+    assert_eq!((count().files, w.case().unwrap().state.as_str()), (0, "searching"));
+    let blocked = w.state.indexers.blocklist(10).unwrap();
+    assert_eq!(
+        (blocked.len(), blocked[0].release_title.as_str(), blocked[0].reason_kind.as_str()),
+        (1, FIRST, "Dolby Vision 5")
+    );
+    assert_eq!(w.search().await.unwrap().1, "Made.Up.Film.2020.2160p.WEB-DL.H.265-TWO");
+
+    // Switched off, it lets go of everything, and the file is as before.
+    w.switch(RULE, false, "replace").await;
+    assert!(w.case().is_none());
+    assert!(w.state.indexers.blocklist(10).unwrap().is_empty());
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'cancel_download'"), 1);
+    let download = w.number("SELECT max(id) FROM download");
+    w.arrived(download, &film(&w, "plain", "3840x2160", "x"));
+    assert_eq!(w.import(download).await.unwrap_err(), "not wanted");
+    assert_eq!((w.films().0.len(), w.films().1.len()), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_old_file_stays_until_another_one_is_as_good_and_was_read_to_its_end() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "3840x2160", VISION_5);
+    w.first(&vision).await;
+    let case = w.case().unwrap();
+    assert_eq!((case.state.as_str(), case.rule_name.as_str()), ("searching", "Dolby Vision 5"));
+    let old = std::fs::read(&vision).unwrap();
+    let same = |path: &Path| std::fs::read(path).unwrap() == old;
+
+    // The same release at another indexer, one whose name says it, a smaller picture, a pack of films.
+    w.has(&[
+        "Made Up Film 2020 2160p WEB-DL H 265-ONE",
+        "Made.Up.Film.2020.2160p.WEB-DL.DV.H.265-VISION",
+        "Made.Up.Film.2020.1080p.BluRay.x264-SMALL",
+    ]);
+    assert!(w.search().await.is_none());
+
+    // One that is broken in the middle, one that is Dolby Vision 5 after all: refused, one after the other.
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-BROKEN"]);
+    let (download, _) = w.search().await.unwrap();
+    let plain = film(&w, "plain", "3840x2160", "x");
+    w.arrived(download, &broken(&plain));
+    let why = w.import(download).await.unwrap_err();
+    assert!(why.starts_with("The new file is not right: reading it to its end gave an error"), "{why}");
+    assert!(same(&w.films().0[0]));
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-BROKEN", "Made.Up.Film.2020.2160p.WEB-DL.H.265-HIDDEN"]);
+    let (download, name) = w.search().await.unwrap();
+    assert!(name.ends_with("HIDDEN"), "the refused one is not taken again");
+    w.arrived(download, &vision);
+    let why = w.import(download).await.unwrap_err();
+    assert!(why.starts_with("Dolby Vision 5: "), "{why}");
+    let case = w.case().unwrap();
+    assert_eq!((case.state.as_str(), case.tries), ("searching", 2));
+    assert_eq!(w.state.indexers.blocklist(10).unwrap().len(), 3);
+    assert!(same(&w.films().0[0]) && w.films().1.is_empty());
+
+    // The right one has the same name in the library. The one from before is kept.
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-GOOD"]);
+    let (download, _) = w.search().await.unwrap();
+    w.arrived(download, &plain);
+    w.import(download).await.unwrap();
+    let (films, kept) = w.films();
+    assert_eq!((films.len(), kept.len()), (1, 1));
+    assert!(std::fs::read(&films[0]).unwrap() == std::fs::read(&plain).unwrap() && same(&kept[0]));
+    let case = w.case().unwrap();
+    assert_eq!(case.state, "solved");
+    assert!(case.note.unwrap().contains("kept for 30 days"));
+    assert!(w.search().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_that_are_not_right_are_enough_and_a_version_is_made_after_seven_days() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "3840x2160", VISION_5);
+    w.first(&vision).await;
+    for (n, file) in [("A", film(&w, "small", "1280x720", "x")), ("B", vision.clone()), ("C", vision.clone())] {
+        let name = format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{n}");
+        w.has(&[&name]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, &file);
+        w.import(download).await.unwrap_err();
+    }
+    assert_eq!(w.case().unwrap().state, "given_up");
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-D"]);
+    assert!(w.search().await.is_none());
+    assert_eq!(w.number("SELECT count(*) FROM media_version"), 0);
+
+    w.db().write().execute("UPDATE file_case SET since = since - 7 * 86400 - 1", []).unwrap();
+    w.state.file_rules.work().await.unwrap();
+    // No library and no title has a profile, and it is made all the same: 1080 lines, and not a copy.
+    w.state.streaming.look_at_versions().unwrap();
+    while w.state.streaming.make_next_version().await.unwrap() {}
+    let case = w.case().unwrap();
+    assert_eq!((case.version_state.as_deref(), case.version_reason), (Some("ready"), None));
+    let made: (bool, String) = w
+        .db()
+        .read()
+        .unwrap()
+        .query_row("SELECT copied, facts FROM media_version", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    let facts: Value = serde_json::from_str(&made.1).unwrap();
+    assert_eq!(
+        (made.0, facts["streams"][0]["height"].as_i64(), facts["streams"][0]["hdr"].is_null()),
+        (false, Some(1080), true)
+    );
+
+    // Asked for by a person, the search goes on.
+    w.state.file_rules.search_again(w.number("SELECT max(id) FROM media_file")).unwrap();
+    assert!(w.search().await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_person_decides_goes_before_every_rule() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let rules = &w.state.file_rules;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "3840x2160", VISION_5);
+    let file = w.first(&vision).await;
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-TWO"]);
+    let (download, _) = w.search().await.unwrap();
+
+    // Kept: the download on its way is stopped, the release is allowed, and nothing replaces the file.
+    rules.keep(file).unwrap();
+    assert!(w.state.indexers.blocklist(10).unwrap().is_empty());
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'cancel_download'"), 1);
+    w.arrived(download, &film(&w, "plain", "3840x2160", "x"));
+    assert_eq!(w.import(download).await.unwrap_err(), "not wanted");
+    w.db().write().execute("UPDATE download SET state = 'cancelled' WHERE id = ?1", [download]).unwrap();
+    assert!(w.search().await.is_none());
+    assert_eq!(rules.count().unwrap()[0].left_alone, 1);
+
+    // Not kept any more, the rule holds as for a new file; a release can be taken off the blocklist.
+    rules.do_not_keep(file).unwrap();
+    rules.work().await.unwrap();
+    assert_eq!(w.case().unwrap().rule_id, Some(RULE));
+    let entry = w.state.indexers.blocklist(10).unwrap()[0].id;
+    w.state.indexers.unblock(entry).unwrap();
+    assert!(w.state.indexers.blocklist(10).unwrap().is_empty());
+    w.db().write().execute("DELETE FROM file_case", []).unwrap();
+    w.db().write().execute("UPDATE download SET state = 'cancelled' WHERE state = 'queued'", []).unwrap();
+
+    // A release chosen by hand is not looked at, whatever it is.
+    let by_hand = w.download("Made.Up.Film.2020.2160p.WEB-DL.H.265-HAND", ", is_upgrade, by_hand");
+    w.arrived(by_hand, &vision);
+    w.import(by_hand).await.unwrap();
+    assert!(w.case().is_none());
+    assert_eq!(rules.start_existing(RULE).unwrap(), 0);
+
+    // A better quality found by the search for upgrades is not put there when a rule does not want it.
+    let upgrade = w.download("Made.Up.Film.2020.2160p.BluRay.H.265-UP", ", is_upgrade, for_rule");
+    w.db().write().execute("UPDATE download SET for_rule = 0 WHERE id = ?1", [upgrade]).unwrap();
+    w.arrived(upgrade, &vision);
+    assert!(w.import(upgrade).await.unwrap_err().starts_with("Dolby Vision 5: "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_a_rule_does_not_want_does_not_replace_a_good_file() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let plain = film(&w, "plain", "3840x2160", "x");
+    w.first(&plain).await;
+    assert!(w.case().is_none());
+    let upgrade = w.download("Made.Up.Film.2020.2160p.BluRay.H.265-UP", ", is_upgrade, for_rule");
+    w.db().write().execute("UPDATE download SET for_rule = 0 WHERE id = ?1", [upgrade]).unwrap();
+    w.arrived(upgrade, &film(&w, "vision", "3840x2160", VISION_5));
+    assert!(w.import(upgrade).await.unwrap_err().starts_with("Dolby Vision 5: "));
+    assert!(std::fs::read(&w.films().0[0]).unwrap() == std::fs::read(&plain).unwrap());
+    assert_eq!(w.state.indexers.blocklist(10).unwrap().len(), 1);
+
+    // A title can be taken out of the rules.
+    w.state.file_rules.set_title_rules(1, false).unwrap();
+    let again = w.download("Made.Up.Film.2020.2160p.BluRay.H.265-UP2", ", is_upgrade, for_rule");
+    w.db().write().execute("UPDATE download SET for_rule = 0 WHERE id = ?1", [again]).unwrap();
+    w.arrived(again, &film(&w, "vision", "3840x2160", VISION_5));
+    w.import(again).await.unwrap();
+    assert!(w.case().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_rules_mark_or_convert_and_only_admins_see_them() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let router = ar_server::router(w.state.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
+    for (name, role) in [("ana", "admin"), ("ben", "user")] {
+        ar_server::auth::create_user(w.db(), name, "a made-up password", role).unwrap();
+    }
+    let http = reqwest::Client::new();
+    let mut cookies = Vec::new();
+    for name in ["ana", "ben"] {
+        let body = json!({"username": name, "password": "a made-up password"});
+        let answer = http.post(format!("{base}/auth/login")).json(&body).send().await.unwrap();
+        let cookie = answer.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+        cookies.push(cookie);
+    }
+    let call = async |who: usize, method: &str, path: &str, body: Value| {
+        let request = http.request(method.parse().unwrap(), format!("{base}{path}")).header("cookie", &cookies[who]);
+        let answer = request.json(&body).send().await.unwrap();
+        (answer.status().as_u16(), answer.json::<Value>().await.unwrap_or_default())
+    };
+    for path in ["/file-rules", "/file-rules/found", "/file-rules/cases", "/titles/1/file-rules"] {
+        assert_eq!(call(1, "GET", path, json!({})).await.0, 403, "{path}");
+        assert_eq!(call(0, "GET", path, json!({})).await.0, 200, "{path}");
+    }
+    let rule = |action: &str, value: &str| json!({"name": "Small pictures", "condition": "smaller_than", "value": value, "action": action, "enabled": true});
+    assert_eq!(call(0, "POST", "/file-rules", rule("convert", "1080")).await.0, 400, "a larger picture cannot be made");
+    assert_eq!(call(0, "POST", "/file-rules", rule("mark", "700")).await.0, 400);
+    let (status, made) = call(0, "POST", "/file-rules", rule("mark", "1080")).await;
+    assert_eq!(status, 200, "{made}");
+    let id = made["rule"]["id"].as_i64().unwrap();
+    assert_eq!(call(0, "POST", "/file-rules", rule("mark", "1080")).await.0, 400, "the name is taken");
+    assert_eq!(call(0, "DELETE", "/file-rules/1", json!({})).await.0, 400, "it came with AlphaReign");
+
+    w.first(&film(&w, "small", "1280x720", "x")).await;
+    let cases = call(0, "GET", "/titles/1/file-rules", json!({})).await.1;
+    assert_eq!((&cases["on"], &cases["cases"][0]["state"]), (&json!(true), &json!("marked")), "{cases}");
+    assert_eq!(w.number("SELECT count(*) FROM blocklist"), 0);
+
+    // Another action: the file is counted anew, and converted after the button only.
+    let convert =
+        json!({"name": "x264", "condition": "container", "value": "ts", "action": "convert", "enabled": true});
+    assert_eq!(call(0, "PUT", &format!("/file-rules/{id}"), convert).await.0, 200);
+    assert_eq!(call(0, "GET", "/file-rules/cases", json!({})).await.1["cases"], json!([]));
+    let larger = json!({"name": "HD", "condition": "smaller_than", "value": "1080", "action": "mark", "enabled": true});
+    assert_eq!(call(0, "PUT", &format!("/file-rules/{id}"), larger).await.0, 200);
+    let (_, found) = call(0, "GET", "/file-rules/found", json!({})).await;
+    assert_eq!(found["found"].as_array().unwrap().iter().find(|f| f["ruleId"] == id).unwrap()["files"], 1);
+    assert_eq!(call(0, "POST", &format!("/file-rules/{id}/existing"), json!({})).await.1["started"], 1);
+    let file = w.number("SELECT max(id) FROM media_file");
+    assert_eq!(call(0, "POST", &format!("/media-files/{file}/keep"), json!({})).await.0, 200);
+    assert_eq!(call(0, "GET", "/file-rules/cases", json!({})).await.1["cases"][0]["state"], "kept");
+    assert_eq!(call(0, "DELETE", &format!("/file-rules/{id}"), json!({})).await.0, 200);
+}

@@ -58,6 +58,13 @@ pub enum ImportError {
     /// went. No fault of the release.
     #[error("the item is no longer wanted")]
     NotWanted,
+    /// The file rules do not want it in the place of the file that is there, which stays. The release is
+    /// not broken: no other is tried at once, and a torrent goes on seeding.
+    #[error("{0}")]
+    Unwanted(String),
+    /// It is to take the place of a file, and has to be read to its end first.
+    #[error("the new file has to be read to its end first")]
+    NotProven(PathBuf),
     /// What a person asked for cannot be done, with the reason.
     #[error("{0}")]
     Refused(String),
@@ -81,6 +88,33 @@ pub struct Imported {
     pub quality: Option<String>,
 }
 
+/// A video of a download that is about to go into a library.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub download_id: i64,
+    pub item_ids: Vec<i64>,
+    pub source: PathBuf,
+    /// The quality its release has by its name.
+    pub quality: Option<String>,
+}
+
+/// What the file rules say to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// It goes in. `keep_replaced`: the file it replaces is kept in [`REPLACED_FOLDER`].
+    Take { keep_replaced: bool },
+    /// The file that is there stays, and why.
+    Refuse(String),
+    /// First it has to be read to its end.
+    NotProven,
+    /// Nobody waits for it any more.
+    NotWanted,
+}
+
+pub type Judge = std::sync::Arc<
+    dyn Fn(Candidate) -> std::pin::Pin<Box<dyn std::future::Future<Output = Verdict> + Send>> + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct Importer {
     db: Db,
@@ -93,6 +127,8 @@ pub struct Importer {
     read_facts: facts::ReadFacts,
     /// Checks that a video can be read before it goes into a library.
     check_video: facts::CheckVideo,
+    /// What the file rules say to a video; none: everything goes in.
+    judge: Option<Judge>,
 }
 
 /// The job that imports a finished download; its payload is `{"downloadId": id}`.
@@ -106,7 +142,7 @@ pub fn requeue_stranded_imports(db: &Db, jobs: &Jobs) -> ImportResult<Vec<i64>> 
         let conn = db.read()?;
         let mut stmt = conn.prepare(
             "SELECT d.id FROM download d WHERE d.state = 'importing'
-                AND NOT EXISTS (SELECT 1 FROM job j WHERE j.kind = ?1 AND j.state IN ('queued', 'running')
+                AND NOT EXISTS (SELECT 1 FROM job j WHERE j.kind IN (?1, 'prove_replacement') AND j.state IN ('queued', 'running')
                                   AND json_extract(j.payload, '$.downloadId') = d.id)
               ORDER BY d.id",
         )?;
@@ -152,6 +188,7 @@ impl Importer {
             ffmpeg: std::sync::Arc::new(|| PathBuf::from("ffmpeg")),
             read_facts: facts::ffprobe_reader(),
             check_video: facts::ffprobe_check(),
+            judge: None,
         }
     }
 
@@ -187,6 +224,12 @@ impl Importer {
     /// made-up check in tests.
     pub fn with_video_check(mut self, check_video: facts::CheckVideo) -> Self {
         self.check_video = check_video;
+        self
+    }
+
+    /// Ask the file rules before a video of a download takes the place of a file.
+    pub fn with_judge(mut self, judge: Judge) -> Self {
+        self.judge = Some(judge);
         self
     }
 
@@ -320,7 +363,8 @@ impl Importer {
             .filter(|q| q != "Unknown");
         let release_group =
             parsed.as_ref().and_then(|p| p.release_group.clone()).or_else(|| anime_posted.and_then(|a| a.group));
-        let place = Place {
+        let mut place = Place {
+            unjudged: !by_hand,
             title_name: self.title_folder(title_id, &title.name, title.year)?,
             library_id: library.id,
             library_root: self.catalog.library_path(&library),
@@ -453,12 +497,41 @@ impl Importer {
                 }
             }
         }
-        let plan = checked;
+        // A file rule may not want one of them in the place of the file that is there. What a person
+        // chose by hand goes before every rule.
+        let mut plan = Vec::with_capacity(checked.len());
+        for (source, item_ids) in checked {
+            let verdict = match &self.judge {
+                Some(judge) if !by_hand => {
+                    judge(Candidate {
+                        download_id,
+                        item_ids: item_ids.clone(),
+                        source: source.clone(),
+                        quality: place.quality.clone(),
+                    })
+                    .await
+                }
+                _ => Verdict::Take { keep_replaced: false },
+            };
+            let is_own = item_ids.contains(&item_id);
+            match verdict {
+                Verdict::Take { keep_replaced } => plan.push((source, item_ids, keep_replaced)),
+                Verdict::Refuse(why) if is_own => return Err(ImportError::Unwanted(why)),
+                Verdict::NotProven if is_own => return Err(ImportError::NotProven(source)),
+                Verdict::NotWanted if is_own => return Err(ImportError::NotWanted),
+                left_out => {
+                    let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    tracing::info!(download = download_id, %file, verdict = ?left_out, "a file rule leaves a video of the pack out");
+                }
+            }
+        }
 
         let mut own: Option<Imported> = None;
         let mut all_item_ids: Vec<i64> = Vec::new();
         let mut names = Vec::new();
-        for (source, item_ids) in &plan {
+        for (source, item_ids, keep_replaced) in &plan {
+            place.keep_replaced =
+                keep_replaced.then(|| place.library_root.join(REPLACED_FOLDER).join(manual::day_name(ar_db::now())));
             let (relative, size_bytes, file_name) = self.place_file(&place, source, item_ids).await?;
             for placed in item_ids {
                 if !all_item_ids.contains(placed) {
@@ -826,18 +899,27 @@ impl Importer {
         let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
         let same_file = source == target.as_path();
         // Another file already where this one goes is kept aside, when files are kept.
-        if let Some(aside) = &place.keep_replaced
-            && !same_file
-            && target.is_file()
-        {
-            set_aside(&place.library_root, &relative, aside)?;
-        }
-        if same_file {
+        let aside = match &place.keep_replaced {
+            Some(aside) if !same_file && target.is_file() => Some(set_aside(&place.library_root, &relative, aside)?),
+            _ => None,
+        };
+        let placed = if same_file {
             // Named as AlphaReign names it already: it stays where it is.
+            Ok(())
         } else if place.keep_source {
-            link_or_copy(source, &target)?;
+            link_or_copy(source, &target)
         } else {
-            move_file(source, &target)?;
+            move_file(source, &target)
+        };
+        if let Err(error) = placed {
+            // The new one did not come: the one from before goes back to its place.
+            if let Some(aside) = aside
+                && !target.exists()
+                && let Err(error) = put_back(&aside, &target)
+            {
+                tracing::error!(file = %aside.display(), %error, "a file that was set aside could not be put back");
+            }
+            return Err(error.into());
         }
         let target_stem = target.with_extension("");
         for (subtitle, ending) in subtitles {
@@ -857,8 +939,8 @@ impl Importer {
                 params![now(), item_id],
             )?;
             tx.execute(
-                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, media_info, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, media_info, added_at, unjudged)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     item_id,
                     place.library_id,
@@ -868,7 +950,8 @@ impl Importer {
                     place.release_name,
                     place.release_group,
                     media_info.as_ref().map(|v| v.to_string()),
-                    now()
+                    now(),
+                    place.unjudged
                 ],
             )?;
         }
@@ -966,6 +1049,8 @@ struct Place {
     season_folders: bool,
     /// Where a file this one replaces is moved to, kept. `None`: it is deleted, as after a download.
     keep_replaced: Option<PathBuf>,
+    /// It came by a download, and the file rules have not looked at it yet.
+    unjudged: bool,
 }
 
 /// A name made safe as a file or folder name on every platform, and still easy to read:
@@ -1222,8 +1307,8 @@ fn readable_by_all(path: &Path) {
 }
 
 /// Move the library file at `relative`, and the subtitles beside it, into `aside` under the same
-/// path, instead of deleting it. A name already taken there gets the time added.
-fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<()> {
+/// path, instead of deleting it. A name already taken there gets the time added. Returns where it is.
+fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<PathBuf> {
     let file = library_root.join(relative);
     let mut to = aside.join(relative);
     if to.exists() {
@@ -1235,15 +1320,26 @@ fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Resu
         std::fs::create_dir_all(parent)?;
     }
     ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
+    move_with_subtitles(&file, &to)?;
+    Ok(to)
+}
+
+/// Move a video and the subtitles named like it.
+fn move_with_subtitles(file: &Path, to: &Path) -> std::io::Result<()> {
     let file_stem = file.with_extension("");
     let to_stem = to.with_extension("");
-    for subtitle in ar_catalog::subtitle_siblings(&file) {
+    for subtitle in ar_catalog::subtitle_siblings(file) {
         let name = subtitle.to_string_lossy().into_owned();
         if let Some(ending) = name.strip_prefix(&*file_stem.to_string_lossy()) {
             let _ = move_file(&subtitle, &PathBuf::from(format!("{}{ending}", to_stem.display())));
         }
     }
-    move_file(&file, &to)
+    move_file(file, to)
+}
+
+/// Put a file that was set aside back to where it was.
+fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
+    move_with_subtitles(aside, to)
 }
 
 /// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
