@@ -247,7 +247,7 @@ pub fn pick_audio(facts: &MediaFacts, profile: &Profile) -> Option<u32> {
 const RUNGS: [u32; 6] = [2160, 1440, 1080, 720, 480, 360];
 
 /// The smallest picture height that fills a screen this tall.
-fn screen_rung(screen: u32) -> u32 {
+pub(crate) fn screen_rung(screen: u32) -> u32 {
     RUNGS.iter().rev().copied().find(|h| *h * 10 >= screen * 9).unwrap_or(2160)
 }
 

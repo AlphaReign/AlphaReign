@@ -9,6 +9,7 @@
 
 pub mod caps;
 pub mod command;
+pub mod conversion;
 pub mod facts;
 pub mod fmp4;
 pub mod keyframes;
@@ -20,6 +21,7 @@ pub mod plan;
 pub mod plays;
 pub mod session;
 pub mod tools;
+pub mod versions;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -71,6 +73,9 @@ pub enum Error {
     Ffmpeg(String),
     #[error("{0}")]
     Io(String),
+    /// What a person asked for cannot be.
+    #[error("{0}")]
+    Invalid(String),
     #[error("not found")]
     NotFound,
     #[error("the stream was not ready in time")]
@@ -184,6 +189,10 @@ struct Inner {
     hdr_metadata: Mutex<HashMap<i64, bool>>,
     /// Conversion work let in but not yet a session: starts at the same moment see each other.
     reserved: Arc<Mutex<f64>>,
+    library_root: std::sync::OnceLock<versions::LibraryRoot>,
+    /// The version being made now.
+    making: Mutex<Option<versions::Making>>,
+    versions_need_room: std::sync::atomic::AtomicBool,
 }
 
 /// Work let in by admission, given back when the session is listed (or the start fails).
@@ -204,6 +213,8 @@ impl Drop for Reservation {
 pub struct StartRequest {
     pub item_id: i64,
     pub media_file_id: Option<i64>,
+    /// A kept version, by its id; 0 the original; absent: the server chooses.
+    pub version_id: Option<i64>,
     pub audio_track: Option<u32>,
     pub subtitle_track: Option<u32>,
     pub start: Option<f64>,
@@ -247,6 +258,7 @@ struct Tried {
     way: Way,
     /// The height of a converted picture.
     height: Option<u32>,
+    device: String,
     /// What failed before it, for the same person and item.
     failed: Vec<(i64, Way)>,
     at: Instant,
@@ -294,8 +306,9 @@ fn next_way(tried: &Tried, failed: &str, files: &[i64]) -> Option<Next> {
     }
     next.failed.push((tried.file, tried.way));
     let others = files.iter().copied().filter(|f| *f != tried.file);
-    let (file, at_least) =
-        std::iter::once(tried.file).chain(others).find_map(|f| least(&next.failed, f).map(|way| (f, way)))?;
+    // A kept version that does not play is not converted: its original is there.
+    let own = Some(tried.file).filter(|f| *f >= 0);
+    let (file, at_least) = own.into_iter().chain(others).find_map(|f| least(&next.failed, f).map(|way| (f, way)))?;
     (next.file, next.at_least) = (file, at_least);
     Some(next)
 }
@@ -306,6 +319,10 @@ fn next_way(tried: &Tried, failed: &str, files: &[i64]) -> Option<Next> {
 pub struct Started {
     pub contract: u32,
     pub session_id: String,
+    /// What is played: a kept version by its id, or 0 for the original.
+    pub version_id: i64,
+    /// What the person may choose from, the original first.
+    pub versions: Vec<versions::VersionInfo>,
     #[serde(flatten)]
     pub decision: Decision,
     pub duration: f64,
@@ -366,6 +383,8 @@ pub struct SessionInfo {
     pub user_id: i64,
     pub item_id: i64,
     pub media_file_id: i64,
+    /// A kept version of the file, or 0 for the file itself.
+    pub version_id: i64,
     pub method: Method,
     pub reasons: Vec<&'static str>,
     pub hardware: Option<String>,
@@ -426,6 +445,9 @@ impl Streaming {
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),
                 reserved: Arc::new(Mutex::new(0.0)),
+                library_root: Default::default(),
+                making: Mutex::default(),
+                versions_need_room: Default::default(),
             }),
         }
     }
@@ -619,12 +641,20 @@ impl Streaming {
     /// Read and store one file's facts and keyframes. `scan_packets` allows reading the whole
     /// file when it has no index of its own.
     pub async fn read_facts(&self, media_file_id: i64, scan_packets: bool) -> Result<facts::Stored> {
-        let (path, _) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
+        let (path, _) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         facts::read_and_store(&self.inner.db, &self.ffprobe(), media_file_id, &path, scan_packets).await
+    }
+
+    /// Where a file is and the item it belongs to; minus the id of a kept version for that version.
+    pub(crate) fn locate(&self, file: i64) -> Option<(PathBuf, i64)> {
+        if file < 0 { self.version_file(-file) } else { (self.inner.resolve)(file) }
     }
 
     /// Stored facts, read now when missing or out of date.
     async fn facts_for(&self, media_file_id: i64, path: &Path) -> Result<(MediaFacts, Vec<f64>, (i64, i64))> {
+        if media_file_id < 0 {
+            return self.version_facts(-media_file_id, path);
+        }
         let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let stored = match facts::load(&self.inner.db, media_file_id)? {
             Some(s) if (s.size_bytes, s.modified_at) == stamp && s.facts.is_some() => s,
@@ -636,6 +666,10 @@ impl Streaming {
 
     /// The media file to play for an item: the one asked for, else the newest.
     fn pick_file(&self, item_id: i64, asked: Option<i64>) -> Result<i64> {
+        if let Some(version) = asked.filter(|f| *f < 0) {
+            let owner = self.version_file(-version).map(|(_, item)| item);
+            return owner.filter(|item| *item == item_id).map(|_| version).ok_or(Error::NotFound);
+        }
         let conn = self.inner.db.read()?;
         let id: Option<i64> = conn
             .query_row(
@@ -655,7 +689,11 @@ impl Streaming {
         let tried = self.inner.tried.lock().unwrap_or_else(|p| p.into_inner()).get(&previous.session_id).cloned();
         let Some(tried) = tried.filter(|t| t.user_id == user_id && t.item_id == item_id) else { return Ok(None) };
         self.end_because(&previous.session_id, plays::Stop::Failed);
-        let files: Vec<i64> = {
+        let original = self.original_of(tried.file).filter(|_| tried.file < 0);
+        if tried.file < 0 && matches!(previous.failed.as_str(), "open" | "decode") {
+            self.version_failed_to_play(-tried.file)?;
+        }
+        let mut files: Vec<i64> = {
             let conn = self.inner.db.read()?;
             let mut list = conn
                 .prepare("SELECT id FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL ORDER BY added_at DESC")
@@ -663,6 +701,8 @@ impl Streaming {
             let rows = list.query_map([item_id], |r| r.get(0)).map_err(ar_db::DbError::from)?;
             rows.collect::<std::result::Result<_, _>>().map_err(ar_db::DbError::from)?
         };
+        // Of a version the original comes first.
+        files.sort_by_key(|f| Some(*f) != original);
         let next = next_way(&tried, &previous.failed, &files);
         let error = format!(
             "{} on the device: {} (file {}, tried {:?}, next {:?})",
@@ -718,17 +758,20 @@ impl Streaming {
             Some(previous) => self.after_failure(user_id, request.item_id, &request.viewer.device, previous)?,
             None => None,
         };
-        let asked = after.as_ref().map(|n| n.file).or(request.media_file_id);
-        let media_file_id = self.pick_file(request.item_id, asked)?;
+        let numbered = self.numbered_by(user_id, &request);
+        let chosen = self.choose_version(&request, numbered, after, limit).await?;
+        let after = chosen.after;
+        let media_file_id = chosen.file;
         let at_least = after.as_ref().map_or(Way::Direct, |n| n.at_least);
-        let (path, item_id) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
+        let (path, item_id) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         if item_id != request.item_id {
             return Err(Error::NotFound);
         }
         let (facts, keyframes, stamp) = self.facts_for(media_file_id, &path).await?;
+        let (audio, subtitle) = self.tracks_in(numbered, media_file_id, &facts, &request);
         let mut choice = Choice {
-            audio: request.audio_track,
-            subtitle: request.subtitle_track,
+            audio,
+            subtitle,
             max_height: [quality_height(request.quality.as_deref()), after.as_ref().and_then(|n| n.max_height)]
                 .into_iter()
                 .flatten()
@@ -1068,6 +1111,7 @@ impl Streaming {
                     Method::Transcode => Way::Transcode,
                 },
                 height: decision.video.as_ref().and_then(|v| v.height),
+                device: request.viewer.device.clone(),
                 failed: after.map(|n| n.failed).unwrap_or_default(),
                 at: Instant::now(),
             },
@@ -1128,6 +1172,8 @@ impl Streaming {
             chapters,
             marks,
             contract: CONTRACT,
+            version_id: (-media_file_id).max(0),
+            versions: chosen.versions,
             session_id: id,
             decision,
             duration: facts.duration,
@@ -1310,6 +1356,9 @@ impl Streaming {
         format: SubtitleFormat,
         for_hls: bool,
     ) -> Result<PathBuf> {
+        // Beside a kept version it is a file of its own.
+        let side = self.side_file(media_file_id, index);
+        let (path, stream) = side.as_deref().map_or((path, index), |side| (side, 0));
         let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let dir = self.cache_dir().join("subs");
         let name = format!("{}-{}-{}-{index}", media_file_id, stamp.0, stamp.1);
@@ -1324,7 +1373,7 @@ impl Streaming {
             std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
             let tmp = dir.join(format!(".{name}.{}.part.{}", std::process::id(), format.extension()));
             let fut = tokio::process::Command::new(self.ffmpeg())
-                .args(command::subtitle_args(path, index, format, &tmp))
+                .args(command::subtitle_args(path, stream, format, &tmp))
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .output();
@@ -1375,6 +1424,9 @@ impl Streaming {
         stream_index: u32,
         safe_name: &str,
     ) -> Result<PathBuf> {
+        if let Some(side) = self.side_file(media_file_id, stream_index) {
+            return Ok(side);
+        }
         let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let dir = self.cache_dir().join("fonts").join(format!("{}-{}-{}", media_file_id, stamp.0, stamp.1));
         let plain = dir.join(safe_name);
@@ -1657,7 +1709,8 @@ impl Streaming {
                 session_id: s.id.clone(),
                 user_id: s.user_id,
                 item_id: s.item_id,
-                media_file_id: s.media_file_id,
+                media_file_id: self.original_of(s.media_file_id).unwrap_or(0),
+                version_id: (-s.media_file_id).max(0),
                 method: s.decision.method,
                 reasons: s.decision.reasons.clone(),
                 hardware: s.video.as_ref().and_then(|v| match v.spec().map {
@@ -1891,7 +1944,16 @@ mod recovery_tests {
     use super::*;
 
     fn tried(way: Way, height: Option<u32>, failed: &[(i64, Way)]) -> Tried {
-        Tried { user_id: 1, item_id: 1, file: 10, way, height, failed: failed.to_vec(), at: Instant::now() }
+        Tried {
+            user_id: 1,
+            item_id: 1,
+            file: 10,
+            way,
+            height,
+            device: String::new(),
+            failed: failed.to_vec(),
+            at: Instant::now(),
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ impl From<ar_stream::Error> for ApiError {
         match e {
             E::Db(inner) => inner.into(),
             E::NotFound => Self::not_found("That item has no file to play."),
+            E::Invalid(why) => Self::bad_request(&why),
             E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
             E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
             E::NoWayLeft => Self::new(StatusCode::CONFLICT, "no_way_left", e.to_string()),

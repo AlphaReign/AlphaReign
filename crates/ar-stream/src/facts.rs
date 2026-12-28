@@ -68,6 +68,9 @@ pub struct Stream {
     pub filename: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimetype: Option<String>,
+    /// In a kept version (`versions`): the stream of the original this one was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -205,6 +208,7 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
             (d > 0.0 && n > 0.0).then_some(n / d)
         });
         out.streams.push(Stream {
+            source_index: None,
             index: s["index"].as_u64().unwrap_or(0) as u32,
             kind: s["codec_type"].as_str().unwrap_or("data").to_string(),
             codec: s["codec_name"].as_str().unwrap_or("unknown").to_string(),

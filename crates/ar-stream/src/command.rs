@@ -738,6 +738,8 @@ pub enum SubtitleFormat {
     Ass,
     /// Blu-ray pictures (PGS), for players that draw them.
     Sup,
+    /// DVD pictures (VobSub) as they are, to be kept: no player here draws them.
+    Mks,
 }
 
 impl SubtitleFormat {
@@ -746,29 +748,56 @@ impl SubtitleFormat {
             SubtitleFormat::WebVtt => "vtt",
             SubtitleFormat::Ass => "ass",
             SubtitleFormat::Sup => "sup",
+            SubtitleFormat::Mks => "mks",
+        }
+    }
+
+    /// ffmpeg's encoder and container for it.
+    fn written_as(self) -> (&'static str, &'static str) {
+        match self {
+            SubtitleFormat::WebVtt => ("webvtt", "webvtt"),
+            SubtitleFormat::Ass => ("ass", "ass"),
+            SubtitleFormat::Sup => ("copy", "sup"),
+            SubtitleFormat::Mks => ("copy", "matroska"),
         }
     }
 }
 
 /// Arguments that extract one subtitle stream of the whole file into `out`.
 pub fn subtitle_args(input: &Path, index: u32, format: SubtitleFormat, out: &Path) -> Vec<String> {
-    let (codec, muxer) = match format {
-        SubtitleFormat::WebVtt => ("webvtt", "webvtt"),
-        SubtitleFormat::Ass => ("ass", "ass"),
-        SubtitleFormat::Sup => ("copy", "sup"),
-    };
+    subtitles_args(input, &[(index, format, out.to_path_buf())])
+}
+
+/// Arguments that extract several subtitles in one reading of the film.
+pub fn subtitles_args(input: &Path, wanted: &[(u32, SubtitleFormat, PathBuf)]) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-i"].map(String::from).to_vec();
     a.push(input.to_string_lossy().into_owned());
-    a.extend([
-        "-map".into(),
-        format!("0:{index}"),
-        "-c:s".into(),
-        codec.into(),
-        "-f".into(),
-        muxer.into(),
-        "-y".into(),
-    ]);
-    a.push(out.to_string_lossy().into_owned());
+    for (index, format, out) in wanted {
+        let (codec, muxer) = format.written_as();
+        a.extend(["-map".into(), format!("0:{index}")]);
+        a.extend(["-c:s", codec, "-f", muxer, "-y"].map(String::from));
+        a.push(out.to_string_lossy().into_owned());
+    }
+    a
+}
+
+/// Arguments that read the picture and the sound of a file to the end and write nothing: every error in
+/// it is told.
+pub fn read_through_args(input: &Path, hardware: Hardware) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
+    let on_chip: &[&str] = match hardware {
+        Hardware::None => &[],
+        Hardware::VideoToolbox => &["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"],
+        Hardware::Qsv => &["-init_hw_device", "qsv=hw", "-hwaccel", "qsv", "-hwaccel_output_format", "qsv"],
+        Hardware::Vaapi => &["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"],
+        Hardware::Nvenc => &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+    };
+    a.extend(on_chip.iter().map(|s| s.to_string()));
+    if hardware == Hardware::Vaapi {
+        a.extend(["-hwaccel_device".into(), vaapi_device()]);
+    }
+    a.extend(["-i".into(), input.to_string_lossy().into_owned()]);
+    a.extend(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"].map(String::from));
     a
 }
 

@@ -3,14 +3,16 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ar_db::rusqlite::{OptionalExtension, params};
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 use crate::command::{
-    AudioOp, Container, Hardware, Job, Map, Output, SubtitleFormat, VideoCodec, VideoEncode, VideoOp,
+    self, AudioOp, Container, Hardware, Job, Map, Output, SubtitleFormat, VideoCodec, VideoEncode, VideoOp,
 };
 use crate::facts::{self, MediaFacts};
 use crate::plan::{self, AudioSupport, Choice, Decision, Method, Profile};
@@ -121,7 +123,7 @@ fn fits(bytes: u64, used: u64, limit: u64, free: u64, reserve: u64) -> bool {
 }
 
 /// Whether a preparation has to step aside now; asked again and again while it runs.
-type StepAside<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+pub(crate) type StepAside<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
 fn mp4_profile(profile: &Profile) -> Profile {
     let mut out = profile.clone();
@@ -192,7 +194,7 @@ async fn make_file(
     let mut result = Err(Error::Ffmpeg("there was nothing to make".into()));
     for job in &ways {
         let _ = std::fs::remove_file(working);
-        result = run_ffmpeg_job(ffmpeg, job, &mut left, step_aside).await;
+        result = run_ffmpeg(ffmpeg, &command::args(job), &mut left, step_aside, &Arc::default()).await.map(|_| ());
         match &result {
             Ok(()) => return Ok(()),
             Err(Error::Timeout) => return Err(Error::TooLong(limit)),
@@ -205,20 +207,39 @@ async fn make_file(
 }
 
 /// Run ffmpeg to its end, for at most the time that is `left`, and take what it used from it. It runs
-/// at the lowest priority, and stands still while `step_aside` says so.
-async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, left: &mut Duration, step_aside: StepAside<'_>) -> Result<()> {
+/// at the lowest priority, and stands still while `step_aside` says so. `done` tells how many
+/// microseconds of film are made. Returns what it complained about.
+pub(crate) async fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[String],
+    left: &mut Duration,
+    step_aside: StepAside<'_>,
+    done: &Arc<AtomicU64>,
+) -> Result<String> {
     while step_aside() {
         tokio::time::sleep(LOOK).await;
     }
     let mut command = tokio::process::Command::new(ffmpeg);
     command
-        .args(crate::command::args(job))
+        .args(["-progress", "pipe:1", "-nostats"])
+        .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     lowest_priority(&mut command);
     let mut child = command.spawn().map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
+    if let Some(stdout) = child.stdout.take() {
+        let done = done.clone();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(at) = line.strip_prefix("out_time_us=").and_then(|t| t.trim().parse().ok()) {
+                    done.store(at, Ordering::Relaxed);
+                }
+            }
+        });
+    }
     let mut stderr = child.stderr.take();
     let errors = tokio::spawn(async move {
         let mut text = Vec::new();
@@ -246,10 +267,10 @@ async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, left: &mut Duration, step_asid
             paused = wanted;
         }
     };
-    if status.success() {
-        return Ok(());
-    }
     let errors = errors.await.unwrap_or_default();
+    if status.success() {
+        return Ok(errors);
+    }
     let why = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("offline conversion failed");
     Err(Error::Ffmpeg(why.trim().to_string()))
 }
@@ -326,7 +347,7 @@ impl Streaming {
     }
 
     /// Free space that stays free on the disk of the prepared files, in bytes.
-    fn reserve(&self) -> u64 {
+    pub(crate) fn reserve(&self) -> u64 {
         self.inner.settings.get_int("storage.min_free_gb").max(1) as u64 * GB
     }
 
@@ -351,7 +372,7 @@ impl Streaming {
 
     /// Resolve a media file's current path on disk.
     pub fn resolve_file(&self, media_file_id: i64) -> Option<(PathBuf, i64)> {
-        (self.inner.resolve)(media_file_id)
+        self.locate(media_file_id)
     }
 
     /// Inspect an item's media file and decide whether the device can download it directly or
@@ -364,7 +385,7 @@ impl Streaming {
         profile: &Profile,
     ) -> Result<OfflineInspection> {
         let media_file_id = self.pick_file(item_id, asked_file)?;
-        let (path, owner_item) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
+        let (path, owner_item) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         if owner_item != item_id {
             return Err(Error::NotFound);
         }
@@ -639,7 +660,7 @@ impl Streaming {
 
     /// Extract a subtitle track directly from a stored `media_file_id` for offline bundling.
     pub async fn subtitle_for_file(&self, media_file_id: i64, index: u32, format: SubtitleFormat) -> Result<PathBuf> {
-        let (path, _) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
+        let (path, _) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         let (facts, _, _) = self.facts_for(media_file_id, &path).await?;
         if !facts.subtitles().any(|s| s.index == index) {
             return Err(Error::NotFound);
@@ -653,7 +674,7 @@ impl Streaming {
 
     /// Extract an MKV font attachment directly from a stored `media_file_id` for offline bundling.
     pub async fn font_for_file(&self, media_file_id: i64, file: &str) -> Result<PathBuf> {
-        let (path, _) = (self.inner.resolve)(media_file_id).ok_or(Error::NotFound)?;
+        let (path, _) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         let (facts, _, _) = self.facts_for(media_file_id, &path).await?;
         let fonts = facts.font_attachments();
         let &(stream_index, ref safe_name) = fonts.iter().find(|(_, name)| name == file).ok_or(Error::NotFound)?;
