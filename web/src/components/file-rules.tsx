@@ -304,12 +304,12 @@ function CaseRow({ row, withTitle }: { row: FileCase; withTitle: boolean }) {
           {caseWords(row)}
           {next}
         </p>
+        {row.offer && (
+          <Button variant="outline" size="sm" className="mt-2" disabled={take.isPending} onClick={() => take.mutate()}>
+            {takeWords(row.offer)}
+          </Button>
+        )}
       </div>
-      {row.offer && (
-        <Button variant="outline" size="sm" disabled={take.isPending} onClick={() => take.mutate()}>
-          {takeWords(row.offer)}
-        </Button>
-      )}
       {(row.state === 'searching' || row.state === 'given_up') && (
         <Button variant="ghost" size="sm" disabled={search.isPending} onClick={() => search.mutate()}>
           <SearchIcon /> {row.state === 'given_up' ? 'Try three more' : 'Search now'}
