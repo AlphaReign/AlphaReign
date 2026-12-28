@@ -473,8 +473,19 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
             Hardware::None => {}
         }
     } else {
+        // Dolby Vision without a base layer: its colours are named "IPT" or not at all, and the scaler
+        // refuses both ("Function not implemented"). The names say nothing here, as the filter below
+        // takes the colours from the picture's own Dolby Vision data; so it gets names the scaler takes.
+        let dovi_only = e.tone_map.is_some() && source.hdr_base() == Some("dovi");
+        if dovi_only {
+            chain.push("setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc".into());
+        }
         if let Some(h) = height {
             chain.push(format!("scale=w=-2:h={h}"));
+        }
+        if dovi_only {
+            // Any other layout (p010 of a GPU) ends ffmpeg itself: "has to be yuv420p10".
+            chain.push("format=yuv420p10le".into());
         }
         if let Some(how) = e.tone_map {
             chain.push(software_tone_map(how).into());
@@ -899,7 +910,7 @@ mod tests {
             "DoVi 5 must decode on CPU to keep RPU and yuv420p10le: {enc_args}"
         );
         assert!(
-            enc_args.contains("-vf scale=w=-2:h=720,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p,format=nv12,hwupload"),
+            enc_args.contains("-vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,scale=w=-2:h=720,format=yuv420p10le,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p,format=nv12,hwupload"),
             "{enc_args}"
         );
         assert!(enc_args.contains("-c:v h264_vaapi"), "{enc_args}");
