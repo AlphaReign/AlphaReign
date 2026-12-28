@@ -454,6 +454,69 @@ async fn only_an_admin_may_list_or_import_a_titles_files() {
         .await
         .unwrap();
     assert_eq!(imported.status(), 403);
+    let made = server
+        .http
+        .post(format!("{}/api/v1/titles/1/import-folders", server.base))
+        .header("cookie", &person)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 403);
+    assert_eq!(std::fs::read_dir(server.catalog.library_path(&shows)).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn an_admin_makes_the_folders_of_a_series_to_put_files_in() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let shows = server.catalog.create_library("Shows", "series", "keep", 1).unwrap();
+    {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO title (kind, library_id, name, sort_name, year, added_at) VALUES ('series', ?1, 'Made Up Show', 'made up show', 2019, 1)",
+            [shows.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at) VALUES (1, 'episode', 1, 1, 'wanted', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let before = server.get(&admin, "/titles/1/import-files").await;
+    let wanted = |exists: bool| {
+        json!({
+            "path": "Shows/Made Up Show (2019)",
+            "folders": [
+                {"path": "Shows/Made Up Show (2019)", "season": null, "exists": exists},
+                {"path": "Shows/Made Up Show (2019)/Season 01", "season": 1, "exists": exists},
+            ],
+            "complete": exists,
+        })
+    };
+    assert_eq!(before["scan"]["titleFolders"], wanted(false));
+    let make = |title: i64| {
+        server
+            .http
+            .post(format!("{}/api/v1/titles/{title}/import-folders", server.base))
+            .header("cookie", &admin)
+            .send()
+    };
+    for made in [2, 0] {
+        let answer: Value = make(1).await.unwrap().json().await.unwrap();
+        assert_eq!(answer, json!({"made": made, "titleFolders": wanted(true)}));
+    }
+    let after = server.get(&admin, "/titles/1/import-files").await;
+    assert_eq!(after["scan"]["titleFolders"], wanted(true));
+    assert_eq!(make(99).await.unwrap().status(), 404);
+
+    // Without the library's folder: a sentence, and nothing is made.
+    let root = server.catalog.library_path(&shows);
+    std::fs::remove_dir_all(&root).unwrap();
+    let answer = make(1).await.unwrap();
+    assert_eq!(answer.status(), 400);
+    assert!(answer.text().await.unwrap().contains("Its disk may not be connected."));
+    assert!(!root.exists());
 }
 
 #[tokio::test]

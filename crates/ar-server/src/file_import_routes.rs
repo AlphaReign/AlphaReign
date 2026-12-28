@@ -3,7 +3,7 @@
 //! library to the current naming, with a preview first (see [`ar_import::rename`]).
 
 use axum::extract::{Path, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use crate::error::{ApiError, ApiResult};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/titles/{id}/import-files", get(scan).post(import))
+        .route("/titles/{id}/import-folders", post(make_folders))
         .route("/titles/{id}/rename", get(rename_preview).post(rename_title))
         .route("/libraries/{id}/rename", get(rename_library_preview).post(rename_library))
 }
@@ -39,6 +40,20 @@ fn import_error(error: ar_import::ImportError) -> ApiError {
 async fn scan(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let scan = importer(&state).manual_scan(id).await.map_err(import_error)?;
     Ok(Json(json!({"scan": scan})))
+}
+
+/// Make the title's folder and its season folders, under the names files get, to put files in.
+async fn make_folders(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let (made, folders) = importer(&state).make_title_folders(id, Some(admin.id)).map_err(import_error)?;
+    if made > 0 {
+        tracing::info!(title = id, made, folder = %folders.path, by = %admin.username, "folders made for files put in by hand");
+        state.publish("titles", json!({"id": id}));
+    }
+    Ok(Json(json!({"made": made, "titleFolders": folders})))
 }
 
 #[derive(Deserialize)]

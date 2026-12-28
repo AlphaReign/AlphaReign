@@ -1476,10 +1476,28 @@ export interface ImportFile {
   subtitles: number
 }
 
+/** A folder the title's files go in. */
+export interface TitleFolder {
+  /** From the media folder down, the library's folder first: "Shows/Dark (2017)/Season 01". */
+  path: string
+  /** The season it is for, 0 for the specials; null for the title's own folder. */
+  season: number | null
+  exists: boolean
+}
+
+export interface TitleFolders {
+  /** The title's own folder. */
+  path: string
+  folders: TitleFolder[]
+  /** Every one of them is there. */
+  complete: boolean
+}
+
 export interface ImportScan {
   /** Where to copy files for this title. */
   folder: string
   folders: string[]
+  titleFolders: TitleFolders
   files: ImportFile[]
 }
 
@@ -1492,6 +1510,7 @@ export interface ImportOutcome {
 
 export const importFilesApi = {
   scan: (titleId: number) => request<{ scan: ImportScan }>('GET', `/titles/${titleId}/import-files`),
+  makeFolders: (titleId: number) => request<{ made: number; titleFolders: TitleFolders }>('POST', `/titles/${titleId}/import-folders`),
   run: (titleId: number, files: { path: string; itemIds: number[]; replace: boolean }[], stopDownloads: boolean) =>
     request<{ outcomes: ImportOutcome[] }>('POST', `/titles/${titleId}/import-files`, { files, stopDownloads }),
 }
