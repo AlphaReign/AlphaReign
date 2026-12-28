@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { TypeSettingsFields } from '@/components/type-settings'
+import { LibraryVersions } from '@/components/versions'
 import { TYPE_SETTINGS_TITLE } from '@/lib/type-settings'
 import { api, type Conversion, type Library, type TitleDetail, type TypeSettings } from '@/lib/api'
 import { selectClass } from '@/lib/styles'
@@ -541,8 +542,9 @@ export function LibraryPreferences({ library, advanced }: { library: Library; ad
         {episodes && <SeasonFolders library={library} onSaved={put} />}
         {episodes && library.retention === 'jit' && <BySeason library={library} onSaved={put} />}
         {library.kind !== 'music' && (advanced || library.subtitleLanguages !== null) && <SubtitleLanguages library={library} onSaved={put} />}
-        {library.kind !== 'music' && (advanced || library.convert !== null) && <Convert library={library} onSaved={put} />}
-        {!advanced && <p className="text-xs text-muted-foreground">Press “Show advanced” at the top for this library’s indexers and for converting videos.</p>}
+        {library.kind !== 'music' && <LibraryVersions libraryId={library.id} />}
+        {library.convert !== null && <Convert library={library} onSaved={put} />}
+        {!advanced && <p className="text-xs text-muted-foreground">Press “Show advanced” at the top for this library’s indexers.</p>}
       </div>
     </div>
   )

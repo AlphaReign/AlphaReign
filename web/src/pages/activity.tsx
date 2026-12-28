@@ -14,6 +14,7 @@ import { MissingCard } from '@/components/missing-card'
 import { NowPlaying } from '@/components/now-playing'
 import { PendingRequests } from '@/components/pending-requests'
 import { ProblemsCard } from '@/components/report-problem'
+import { VersionsNow } from '@/components/versions'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -130,6 +131,7 @@ export function ActivityPage() {
         <>
           <NowPlaying />
           <NowDownloading downloads={downloadList} loading={downloads.isPending} />
+          <VersionsNow />
           <NowWorking jobs={jobList} loading={jobs.isPending} />
         </>
       )}

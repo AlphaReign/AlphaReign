@@ -1522,3 +1522,98 @@ export const renameApi = {
   libraryPlans: (libraryId: number) => request<{ plans: RenamePlan[] }>('GET', `/libraries/${libraryId}/rename`),
   renameLibrary: (libraryId: number) => request<{ report: RenameReport }>('POST', `/libraries/${libraryId}/rename`),
 }
+
+/** What a conversion profile makes: a file kept beside the original. */
+export interface ConversionSettings {
+  copyPicture: boolean
+  /** 2160, 1080, 720, or 0 for as it is. */
+  maxHeight: number
+  /** Megabits a second; 0 for no limit. */
+  maxMbps: number
+  quality: 18 | 21 | 24
+  onlySmaller: boolean
+  surround: boolean
+  atmosFirst: boolean
+}
+
+export interface ConversionProfile {
+  id: number
+  name: string
+  builtIn: boolean
+  settings: ConversionSettings
+  goOn: boolean
+  libraryCount: number
+  titleCount: number
+}
+
+export interface VersionRow {
+  id: number
+  itemId: number
+  titleId: number | null
+  titleName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+  itemName: string | null
+  profileId: number | null
+  /** The name of its profile. */
+  name: string
+  state: 'waiting' | 'making' | 'ready' | 'left' | 'failed'
+  reason: string | null
+  sizeBytes: number | null
+  sourceBytes: number | null
+  height: number | null
+  copied: boolean
+  playFailed: boolean
+  updatedAt: number
+}
+
+export interface VersionEstimate {
+  files: number
+  make: number
+  sampleOnly: number
+  native: number
+  unread: number
+  seconds: number
+  bytes: number
+  freeBytes: number | null
+}
+
+export interface VersionActivity {
+  paused: boolean
+  waitsFor: 'paused' | 'playback' | 'download' | 'space' | null
+  making: VersionRow | null
+  progress: { id: number; step: 'sample' | 'convert' | 'check'; progress: number; speed: number | null; secondsLeft: number | null } | null
+  waiting: VersionRow[]
+  ready: VersionRow[]
+  left: VersionRow[]
+  failed: VersionRow[]
+  counts: Partial<Record<VersionRow['state'], { files: number; bytes: number }>>
+  toLookAt: { profileId: number; name: string; waiting: number }[]
+}
+
+/** Whose versions: a library's or a title's. */
+export interface VersionOwner {
+  kind: 'libraries' | 'titles'
+  id: number
+}
+
+export const versionsApi = {
+  profiles: () => request<{ profiles: ConversionProfile[] }>('GET', '/conversion-profiles'),
+  createProfile: (body: { name: string; settings: ConversionSettings }) => request<{ profile: ConversionProfile }>('POST', '/conversion-profiles', body),
+  updateProfile: (id: number, body: { name: string; settings: ConversionSettings }) =>
+    request<{ profile: ConversionProfile }>('PUT', `/conversion-profiles/${id}`, body),
+  deleteProfile: (id: number) => request<{ ok: boolean }>('DELETE', `/conversion-profiles/${id}`),
+  goOn: (id: number) => request<{ ok: boolean }>('POST', `/conversion-profiles/${id}/go-on`),
+  cancelExisting: (id: number) => request<{ cancelled: number }>('DELETE', `/conversion-profiles/${id}/waiting`),
+  library: (id: number) => request<{ profileIds: number[] }>('GET', `/libraries/${id}/versions`),
+  title: (id: number) => request<{ own: boolean; profileIds: number[]; versions: VersionRow[] }>('GET', `/titles/${id}/versions`),
+  /** Null, for a title: as its library. */
+  setProfiles: (of: VersionOwner, profileIds: number[] | null) => request<{ profileIds: number[] }>('PUT', `/${of.kind}/${of.id}/versions`, { profileIds }),
+  estimate: (of: VersionOwner, profileId: number) =>
+    request<{ estimate: VersionEstimate }>('GET', `/${of.kind}/${of.id}/versions/estimate?profileId=${profileId}`),
+  convertExisting: (of: VersionOwner, profileId: number) => request<{ files: number }>('POST', `/${of.kind}/${of.id}/versions`, { profileId }),
+  activity: () => request<VersionActivity>('GET', '/versions'),
+  pause: (paused: boolean) => request<{ paused: boolean }>('PUT', '/versions/paused', { paused }),
+  remove: (id: number) => request<{ ok: boolean }>('DELETE', `/versions/${id}`),
+  retry: (id: number) => request<{ ok: boolean }>('POST', `/versions/${id}/retry`),
+}

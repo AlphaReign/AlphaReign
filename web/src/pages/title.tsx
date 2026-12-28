@@ -17,6 +17,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Albums } from '@/components/albums'
 import { Episodes, WatchedButton } from '@/components/episodes'
 import { ImportFiles } from '@/components/import-files'
+import { TitleVersions } from '@/components/versions'
 import { RenamePanel } from '@/components/rename-panel'
 import { ReleasesPanel } from '@/components/releases-panel'
 import { ReportProblem } from '@/components/report-problem'
@@ -391,6 +392,7 @@ function TitleSettings({ title, startOpen, isAdmin, request }: { title: TitleDet
         <>
           {isAdmin && <TitleLibrary title={title} />}
           {isAdmin && title.kind !== 'artist' && <TitleQuality title={title} />}
+          {isAdmin && title.kind !== 'artist' && <TitleVersions titleId={title.id} />}
           {request && (
             <div className="grid gap-2 rounded-xl border border-border/60 p-4">
               <div>
