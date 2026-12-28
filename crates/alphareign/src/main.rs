@@ -1096,8 +1096,11 @@ impl JobHandler for FileRules {
     }
 }
 
+/// Files, each with the items it is for.
+type FilesForItems = Vec<(std::path::PathBuf, Vec<i64>)>;
+
 /// The download and its files, as [`ar_rules::JOB_PROVE`] names them.
-fn files_to_prove(payload: &Value) -> Option<(i64, Vec<(std::path::PathBuf, Vec<i64>)>)> {
+fn files_to_prove(payload: &Value) -> Option<(i64, FilesForItems)> {
     Some((payload["downloadId"].as_i64()?, serde_json::from_value(payload["files"].clone()).ok()?))
 }
 
