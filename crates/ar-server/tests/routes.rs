@@ -33,8 +33,14 @@ async fn serve(app: Router) -> String {
     format!("http://{address}")
 }
 
+#[cfg(unix)]
+#[path = "offline/mod.rs"]
+mod offline;
+
 struct Server {
     db: Db,
+    settings: Settings,
+    streaming: ar_stream::Streaming,
     catalog: ar_catalog::Catalog,
     base: String,
     http: reqwest::Client,
@@ -55,12 +61,16 @@ impl Server {
         let jobs = Jobs::new(db.clone(), 1);
         let mut state =
             AppState::new(db.clone(), settings.clone(), jobs, data_dir.clone(), None, data_dir.join("media"));
-        let tmdb =
-            Tmdb::with_bases(settings, data_dir.join("cache"), &format!("{tmdb_url}/3"), &format!("{tmdb_url}/img"));
+        let tmdb = Tmdb::with_bases(
+            settings.clone(),
+            data_dir.join("cache"),
+            &format!("{tmdb_url}/3"),
+            &format!("{tmdb_url}/img"),
+        );
         state.catalog = state.catalog.clone().with_tmdb(tmdb);
-        let catalog = state.catalog.clone();
+        let (catalog, streaming) = (state.catalog.clone(), state.streaming.clone());
         let base = serve(ar_server::router(state)).await;
-        Self { db, catalog, base, http: reqwest::Client::new() }
+        Self { db, settings, streaming, catalog, base, http: reqwest::Client::new() }
     }
 
     /// Make the first account, which is the admin, and return its session cookie.

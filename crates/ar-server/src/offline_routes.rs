@@ -32,7 +32,9 @@ use crate::login_guard::PeerIp;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/play/downloads", get(list_downloads).post(create_download))
+        .route("/play/downloads/devices", get(downloads_of_all_devices))
         .route("/play/downloads/{id}", delete(remove_download))
+        .route("/play/downloads/{id}/retry", post(retry_download))
         .route("/play/downloads/{id}/complete", post(complete_download))
         .route("/play/downloads/rules/{id}", delete(remove_rule))
         .route("/play/offline/sync", post(sync_offline))
@@ -159,7 +161,12 @@ struct DownloadOut {
     urls: UrlsOut,
     /// True when a smart `unwatched` rule has moved past a watched episode that the device still holds.
     remove_from_device: bool,
+    /// Why the last try to prepare it failed, in words to show. With `state == "preparing"` it is
+    /// tried again at `retry_at`; with `failed` the server has given up until somebody asks again.
     error: Option<String>,
+    /// How many tries failed so far.
+    attempts: i64,
+    retry_at: Option<i64>,
     position: Option<f64>,
     watched: bool,
     created_at: i64,
@@ -218,37 +225,37 @@ struct UpsertDownload<'a> {
     quality: &'a str,
     profile_json: &'a str,
     profile: &'a Profile,
+    /// The person asks for it now, rather than a rule at one of its regular looks: what failed is
+    /// tried anew.
+    asked: bool,
 }
 
 /// Insert or refresh one `offline_download` row and advance it if the file is already on disk.
 async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResult<i64> {
     let ts = now();
-    let existing: Option<(i64, String, String)> = state
+    let existing: Option<(i64, String, String, i64)> = state
         .db
         .read()?
         .query_row(
-            "SELECT id, state, quality FROM offline_download
+            "SELECT id, state, quality, attempts FROM offline_download
               WHERE user_id = ?1 AND device_key = ?2 AND item_id = ?3",
             params![d.user_id, d.device_key, d.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
     let row_id = match existing {
-        Some((id, prev_state, prev_quality)) => {
-            let reset = prev_quality != d.quality || prev_state == "failed";
-            if reset {
+        Some((id, prev_state, prev_quality, attempts)) => {
+            if prev_quality != d.quality || (d.asked && (prev_state == "failed" || attempts > 0)) {
                 state.db.write().execute(
-                    "UPDATE offline_download
-                        SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3,
-                            state = 'waiting_for_server', prepared_key = NULL, size_bytes = NULL,
-                            error = NULL, updated_at = ?4
-                      WHERE id = ?5",
-                    params![d.rule_id, d.quality, d.profile_json, ts, id],
+                    "UPDATE offline_download SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3
+                      WHERE id = ?4",
+                    params![d.rule_id, d.quality, d.profile_json, id],
                 )?;
+                state.streaming.reset_download(id)?;
             } else if d.rule_id.is_some() {
                 state.db.write().execute(
-                    "UPDATE offline_download SET rule_id = coalesce(rule_id, ?1), updated_at = ?2 WHERE id = ?3",
+                    "UPDATE offline_download SET rule_id = ?1, updated_at = ?2 WHERE id = ?3 AND rule_id IS NULL",
                     params![d.rule_id, ts, id],
                 )?;
             }
@@ -291,16 +298,31 @@ pub async fn advance_download_row(
     quality: &str,
     profile: &Profile,
 ) -> ApiResult<()> {
-    let current: Option<(String, Option<String>)> = state
+    let current: Option<(String, Option<String>, Option<i64>, i64)> = state
         .db
         .read()?
-        .query_row("SELECT state, prepared_key FROM offline_download WHERE id = ?1", [download_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT state, prepared_key, retry_at, updated_at FROM offline_download WHERE id = ?1",
+            [download_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .optional()?;
-    let Some((cur_state, cur_key)) = current else { return Ok(()) };
+    let Some((cur_state, cur_key, retry_at, changed_at)) = current else { return Ok(()) };
     if cur_state == "downloaded" {
         return Ok(());
+    }
+    if cur_state == "failed" || retry_at.is_some_and(|at| at > now()) {
+        // It failed: the pause before the next try holds, and what was given up stays so, until
+        // somebody asks again or the item has another file (or none: then it waits for one).
+        let same_files: bool = state.db.read()?.query_row(
+            "SELECT count(*) > 0 AND max(added_at) < ?2 FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL",
+            params![item_id, changed_at],
+            |r| r.get::<_, Option<bool>>(0).map(|same| same == Some(true)),
+        )?;
+        if same_files {
+            return Ok(());
+        }
+        state.streaming.reset_download(download_id)?;
     }
     // If a prepared file was evicted before the client transferred it, re-prepare it.
     let evicted =
@@ -342,48 +364,16 @@ pub async fn advance_download_row(
         if cur_state != "waiting_for_server" {
             state.db.write().execute(
                 "UPDATE offline_download SET state = 'waiting_for_server', media_file_id = NULL,
-                        prepared_key = NULL, size_bytes = NULL, updated_at = ?1 WHERE id = ?2",
+                        prepared_key = NULL, size_bytes = NULL, error = NULL, attempts = 0, retry_at = NULL,
+                        updated_at = ?1 WHERE id = ?2",
                 params![now(), download_id],
             )?;
         }
         return Ok(());
     }
 
-    match state.streaming.inspect_offline(item_id, None, quality, profile).await {
-        Ok(info) => {
-            if info.prepared_key.is_none() || info.size_bytes.is_some() {
-                state.db.write().execute(
-                    "UPDATE offline_download
-                        SET state = 'ready', media_file_id = ?1, prepared_key = ?2, method = ?3,
-                            container = ?4, size_bytes = ?5, error = NULL, updated_at = ?6
-                      WHERE id = ?7",
-                    params![
-                        info.media_file_id,
-                        info.prepared_key,
-                        info.method,
-                        info.container,
-                        info.size_bytes,
-                        now(),
-                        download_id
-                    ],
-                )?;
-            } else {
-                state.db.write().execute(
-                    "UPDATE offline_download
-                        SET state = 'preparing', media_file_id = ?1, prepared_key = ?2, method = ?3,
-                            container = ?4, size_bytes = NULL, error = NULL, updated_at = ?5
-                      WHERE id = ?6",
-                    params![info.media_file_id, info.prepared_key, info.method, info.container, now(), download_id],
-                )?;
-                let _ = state.jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
-            }
-        }
-        Err(e) => {
-            state.db.write().execute(
-                "UPDATE offline_download SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
-                params![e.to_string(), now(), download_id],
-            )?;
-        }
+    if state.streaming.place_download(download_id, item_id, quality, profile).await? {
+        let _ = state.jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
     }
     Ok(())
 }
@@ -417,40 +407,8 @@ pub async fn notify_items_imported(
         };
         for (download_id, quality, profile_json) in rows {
             let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
-            match streaming.inspect_offline(item_id, None, &quality, &profile).await {
-                Ok(info) if info.prepared_key.is_none() || info.size_bytes.is_some() => {
-                    let _ = db.write().execute(
-                        "UPDATE offline_download
-                            SET state = 'ready', media_file_id = ?1, prepared_key = ?2, method = ?3,
-                                container = ?4, size_bytes = ?5, error = NULL, updated_at = ?6
-                          WHERE id = ?7",
-                        params![
-                            info.media_file_id,
-                            info.prepared_key,
-                            info.method,
-                            info.container,
-                            info.size_bytes,
-                            now(),
-                            download_id
-                        ],
-                    );
-                }
-                Ok(info) => {
-                    let _ = db.write().execute(
-                        "UPDATE offline_download
-                            SET state = 'preparing', media_file_id = ?1, prepared_key = ?2, method = ?3,
-                                container = ?4, size_bytes = NULL, error = NULL, updated_at = ?5
-                          WHERE id = ?6",
-                        params![info.media_file_id, info.prepared_key, info.method, info.container, now(), download_id],
-                    );
-                    let _ = jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
-                }
-                Err(e) => {
-                    let _ = db.write().execute(
-                        "UPDATE offline_download SET state = 'failed', error = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![e.to_string(), now(), download_id],
-                    );
-                }
+            if let Ok(true) = streaming.place_download(download_id, item_id, &quality, &profile).await {
+                let _ = jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
             }
         }
     }
@@ -512,6 +470,7 @@ async fn reconcile_and_build(
                     quality: &quality,
                     profile_json: &profile_json,
                     profile: &profile,
+                    asked: false,
                 },
             )
             .await;
@@ -565,12 +524,14 @@ async fn reconcile_and_build(
         Option<String>,
         i64,
         i64,
+        (i64, Option<i64>),
     );
     let rows: Vec<RawDl> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at
+                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at,
+                    attempts, retry_at
                FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
         )?;
         stmt.query_map(params![user.id, device_key], |r| {
@@ -591,6 +552,7 @@ async fn reconcile_and_build(
                 r.get(13)?,
                 r.get(14)?,
                 r.get(15)?,
+                (r.get(16)?, r.get(17)?),
             ))
         })?
         .collect::<Result<_, _>>()?
@@ -606,7 +568,8 @@ async fn reconcile_and_build(
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at
+                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at,
+                    attempts, retry_at
                FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
         )?;
         stmt.query_map(params![user.id, device_key], |r| {
@@ -627,6 +590,7 @@ async fn reconcile_and_build(
                 r.get(13)?,
                 r.get(14)?,
                 r.get(15)?,
+                (r.get(16)?, r.get(17)?),
             ))
         })?
         .collect::<Result<_, _>>()?
@@ -650,6 +614,7 @@ async fn reconcile_and_build(
         error,
         created_at,
         updated_at,
+        (attempts, retry_at),
     ) in rows
     {
         if !crate::access::may_see_title(&state.db, user, title_id)? {
@@ -805,6 +770,8 @@ async fn reconcile_and_build(
             urls: UrlsOut { file: file_url, subtitles: subtitles_urls, fonts: fonts_urls },
             remove_from_device: obsolete_items.contains(&item_id),
             error,
+            attempts,
+            retry_at,
             position,
             watched,
             created_at,
@@ -995,6 +962,7 @@ async fn create_download(
                 quality,
                 profile_json: &profile_json,
                 profile: &body.profile,
+                asked: true,
             },
         )
         .await?;
@@ -1021,6 +989,97 @@ async fn complete_download(
         return Err(ApiError::not_found("There is no such download for this device."));
     }
     state.publish("offline_downloads", json!({"id": id, "state": "downloaded"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A download of one of the person's devices, for the page that shows them all.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceDownloadOut {
+    id: i64,
+    device_name: Option<String>,
+    title_id: i64,
+    title_name: String,
+    item_name: Option<String>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    quality: String,
+    state: String,
+    size_bytes: Option<i64>,
+    error: Option<String>,
+    attempts: i64,
+    retry_at: Option<i64>,
+    updated_at: i64,
+}
+
+/// What the person's devices keep or wait for, over all of them. Changes nothing.
+async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let rows: Vec<DeviceDownloadOut> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT o.id, d.name, o.title_id, t.name, i.name, coalesce(i.alt_season, i.season_number),
+                    coalesce(i.alt_episode, i.episode_number), o.quality, o.state, o.size_bytes, o.error,
+                    o.attempts, o.retry_at, o.updated_at
+               FROM offline_download o
+               JOIN title t ON t.id = o.title_id
+               JOIN item i ON i.id = o.item_id
+               LEFT JOIN device d ON d.id = o.device_id
+              WHERE o.user_id = ?1
+              ORDER BY d.name, t.sort_name, 6, 7, o.id",
+        )?;
+        stmt.query_map([user.id], |r| {
+            Ok(DeviceDownloadOut {
+                id: r.get(0)?,
+                device_name: r.get(1)?,
+                title_id: r.get(2)?,
+                title_name: r.get(3)?,
+                item_name: r.get(4)?,
+                season_number: r.get(5)?,
+                episode_number: r.get(6)?,
+                quality: r.get(7)?,
+                state: r.get(8)?,
+                size_bytes: r.get(9)?,
+                error: r.get(10)?,
+                attempts: r.get(11)?,
+                retry_at: r.get(12)?,
+                updated_at: r.get(13)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    let mut downloads = Vec::with_capacity(rows.len());
+    for row in rows {
+        if crate::access::may_see_title(&state.db, &user, row.title_id)? {
+            downloads.push(row);
+        }
+    }
+    Ok(Json(json!({"downloads": downloads})))
+}
+
+/// Try a download again that failed, at once and with all its tries. Also from the web app, for a
+/// download of any of the person's devices.
+async fn retry_download(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    ensure_streaming_on(&state)?;
+    let row: Option<(i64, String, String, bool)> = state
+        .db
+        .read()?
+        .query_row(
+            "SELECT item_id, quality, profile_json, state = 'failed' OR attempts > 0
+               FROM offline_download WHERE id = ?1 AND user_id = ?2",
+            params![id, user.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((item_id, quality, profile, has_failed)) = row else {
+        return Err(ApiError::not_found("There is no such download."));
+    };
+    crate::access::ensure_item(&state.db, &user, item_id)?;
+    if has_failed {
+        state.streaming.reset_download(id)?;
+        let profile: Profile = serde_json::from_str(&profile).unwrap_or_default();
+        advance_download_row(&state, id, item_id, &quality, &profile).await?;
+        state.publish("offline_downloads", json!({"id": id}));
+    }
     Ok(Json(json!({"ok": true})))
 }
 

@@ -1027,6 +1027,26 @@ export interface Device {
   mine: boolean
 }
 
+/** Something a phone or tablet of this person keeps, or waits for, to watch without the server. */
+export interface DeviceDownload {
+  id: number
+  deviceName: string | null
+  titleId: number
+  titleName: string
+  itemName: string | null
+  seasonNumber: number | null
+  episodeNumber: number | null
+  quality: string
+  state: 'waiting_for_server' | 'preparing' | 'ready' | 'downloaded' | 'failed'
+  sizeBytes: number | null
+  /** Why the last try to prepare it failed. */
+  error: string | null
+  attempts: number
+  /** When the next try begins, after one that failed. */
+  retryAt: number | null
+  updatedAt: number
+}
+
 /** One tile of the watch-first home: an item to play (or one still to come), or a title to open. */
 export interface HomeTile {
   titleId: number
@@ -1291,6 +1311,8 @@ export const api = {
   clearAvatar: () => request<{ avatar: PersonPicture | null }>('DELETE', '/auth/avatar'),
   devices: () => request<{ devices: Device[] }>('GET', '/auth/devices'),
   revokeDevice: (id: number) => request<{ ok: boolean }>('DELETE', `/auth/devices/${id}`),
+  deviceDownloads: () => request<{ downloads: DeviceDownload[] }>('GET', '/play/downloads/devices'),
+  retryDeviceDownload: (id: number) => request<{ ok: boolean }>('POST', `/play/downloads/${id}/retry`),
   confirmDeviceCode: (code: string) => request<{ name: string }>('POST', '/auth/devices/code/confirm', { code }),
   titlePlay: (titleId: number, season?: number) =>
     request<{ play: SeriesPlay | null }>('GET', `/play/titles/${titleId}/play${season !== undefined ? `?season=${season}` : ''}`),

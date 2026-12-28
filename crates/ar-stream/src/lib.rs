@@ -14,6 +14,7 @@ pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
 pub mod offline;
+pub mod offline_queue;
 pub mod plan;
 pub mod plays;
 pub mod session;
@@ -73,6 +74,9 @@ pub enum Error {
     NotFound,
     #[error("the stream was not ready in time")]
     Timeout,
+    /// Preparing a download used up the time one try may take.
+    #[error("not done after {} s", .0.as_secs())]
+    TooLong(std::time::Duration),
     #[error("{0}")]
     NotPlayable(&'static str),
     #[error("no way of playing this file worked on this device")]

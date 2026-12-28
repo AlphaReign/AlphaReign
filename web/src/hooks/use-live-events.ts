@@ -8,6 +8,7 @@ import { NEW_VERSION_EVENT, SERVER_VERSION_KEY, isOtherVersion } from '../lib/ve
 // matching queries are refetched. The browser reconnects by itself.
 const QUERIES_BY_EVENT: Record<string, string[][]> = {
   job: [['jobs']],
+  offline_downloads: [['device-downloads']],
   titles: [['titles'], ['title'], ['home'], ['watch-home'], ['title-play'], ['play-position'], ['watched'], ['search'], ['history'], ['releases']],
   requests: [['requests'], ['home'], ['watch-home'], ['title-play'], ['history']],
   libraries: [['libraries'], ['home'], ['watch-home']],

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ar_db::rusqlite::{OptionalExtension, params};
 
@@ -79,6 +79,18 @@ impl Drop for ActiveItemGuard {
     }
 }
 
+/// A file a device can fetch now.
+#[derive(Debug, Clone)]
+pub struct OfflineFile {
+    pub media_file_id: i64,
+    /// None when it is the file of the library itself.
+    pub prepared_key: Option<String>,
+    pub path: PathBuf,
+    pub size_bytes: i64,
+    pub method: &'static str,
+    pub container: String,
+}
+
 fn mp4_profile(profile: &Profile) -> Profile {
     let mut out = profile.clone();
     out.containers = vec!["mp4".into()];
@@ -135,7 +147,27 @@ fn chapters_and_marks(facts: &MediaFacts) -> (Vec<facts::Chapter>, Vec<labels::M
     (chapters, marks)
 }
 
-async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, timeout: Duration) -> Result<()> {
+/// Try these ways of making a file one after another until one works, all together within `limit`.
+async fn make_file(ffmpeg: &Path, ways: Vec<Job>, working: &Path, limit: Duration) -> Result<()> {
+    let mut left = limit;
+    let mut result = Err(Error::Ffmpeg("there was nothing to make".into()));
+    for job in &ways {
+        let _ = std::fs::remove_file(working);
+        result = run_ffmpeg_job(ffmpeg, job, &mut left).await;
+        match &result {
+            Ok(()) => return Ok(()),
+            Err(Error::Timeout) => return Err(Error::TooLong(limit)),
+            // ffmpeg itself does not start: the next way would not either.
+            Err(Error::Tool(_)) => return result,
+            Err(_) => {}
+        }
+    }
+    result
+}
+
+/// Run ffmpeg to its end, for at most the time that is `left`, and take what it used from it.
+async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, left: &mut Duration) -> Result<()> {
+    let since = Instant::now();
     let fut = tokio::process::Command::new(ffmpeg)
         .args(crate::command::args(job))
         .stdin(Stdio::null())
@@ -143,7 +175,9 @@ async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, timeout: Duration) -> Result<(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
-    let out = match tokio::time::timeout(timeout, fut).await {
+    let out = tokio::time::timeout(*left, fut).await;
+    *left = left.saturating_sub(since.elapsed());
+    let out = match out {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(Error::Tool(format!("ffmpeg could not be started: {e}"))),
         Err(_) => return Err(Error::Timeout),
@@ -353,79 +387,66 @@ impl Streaming {
     }
 
     /// Build the prepared `.mp4` file for an offline download if it is not already cached.
-    /// Returns `(media_file_id, prepared_key, path, size_bytes, method)`.
     pub async fn prepare_offline(
         &self,
         item_id: i64,
         asked_file: Option<i64>,
         quality: &str,
         profile: &Profile,
-    ) -> Result<(i64, Option<String>, PathBuf, i64, &'static str)> {
+    ) -> Result<OfflineFile> {
         let _guard = self.hold_offline_item(item_id);
         let inspected = self.inspect_offline(item_id, asked_file, quality, profile).await?;
-        let Some(prepared_key) = inspected.prepared_key else {
-            let size = inspected.size_bytes.unwrap_or(0);
-            return Ok((inspected.media_file_id, None, inspected.source_path, size, "direct"));
+        let file = |path: PathBuf, size_bytes: i64| OfflineFile {
+            media_file_id: inspected.media_file_id,
+            prepared_key: inspected.prepared_key.clone(),
+            path,
+            size_bytes,
+            method: inspected.method,
+            container: inspected.container.clone(),
         };
-        let target = self.offline_file_path(&prepared_key);
-        if let Ok(meta) = std::fs::metadata(&target) {
-            return Ok((inspected.media_file_id, Some(prepared_key), target, meta.len() as i64, inspected.method));
-        }
-
+        let Some(prepared_key) = &inspected.prepared_key else {
+            return Ok(file(inspected.source_path.clone(), inspected.size_bytes.unwrap_or(0)));
+        };
         // Run one offline preparation at a time so preparing a whole season never overwhelms
         // live playback on a small NAS.
         let _one = self.inner.preparing_offline.lock().await;
+        let target = self.offline_file_path(prepared_key);
         if let Ok(meta) = std::fs::metadata(&target) {
-            return Ok((inspected.media_file_id, Some(prepared_key), target, meta.len() as i64, inspected.method));
+            return Ok(file(target, meta.len() as i64));
         }
 
         let dir = self.offline_dir();
         std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
         let nonce: u32 = rand::random();
         let working = dir.join(format!(".{prepared_key}.{nonce:08x}.part.mp4"));
-        let ffmpeg = self.ffmpeg();
-        // Offline full-file transcodes can legitimately run up to several hours on a low-power CPU.
-        let timeout = Duration::from_secs((inspected.duration.max(300.0) * 6.0).clamp(600.0, 14_400.0) as u64);
-
-        let try_maps = |maps: Vec<Map>| Job {
+        let job = |maps: Vec<Map>| Job {
             input: inspected.source_path.clone(),
             start: None,
             maps,
             output: Output::File { path: working.clone(), container: Container::Mp4 },
         };
-        let without_subs = |maps: &[Map]| -> Vec<Map> {
-            maps.iter().filter(|m| !matches!(m, Map::Subtitle { .. })).cloned().collect()
-        };
-        let had_subs = inspected.maps.iter().any(|m| matches!(m, Map::Subtitle { .. }));
-
-        let mut res = run_ffmpeg_job(&ffmpeg, &try_maps(inspected.maps.clone()), timeout).await;
-        if res.is_err() && had_subs {
-            let _ = std::fs::remove_file(&working);
-            res = run_ffmpeg_job(&ffmpeg, &try_maps(without_subs(&inspected.maps)), timeout).await;
-        }
-        if res.is_err()
-            && let Some(fallback) = &inspected.fallback_maps
-        {
-            let _ = std::fs::remove_file(&working);
-            res = run_ffmpeg_job(&ffmpeg, &try_maps(fallback.clone()), timeout).await;
-            if res.is_err() && had_subs {
-                let _ = std::fs::remove_file(&working);
-                res = run_ffmpeg_job(&ffmpeg, &try_maps(without_subs(fallback)), timeout).await;
+        // As decided; without the subtitles, which some files have broken; then both on the processor.
+        let mut ways = Vec::new();
+        for maps in std::iter::once(&inspected.maps).chain(&inspected.fallback_maps) {
+            ways.push(job(maps.clone()));
+            if maps.iter().any(|m| matches!(m, Map::Subtitle { .. })) {
+                ways.push(job(maps.iter().filter(|m| !matches!(m, Map::Subtitle { .. })).cloned().collect()));
             }
         }
-        if let Err(e) = res {
-            let _ = std::fs::remove_file(&working);
-            return Err(e);
+        // A whole film can take several hours on a low-power processor: that long for all ways together.
+        let limit = Duration::from_secs((inspected.duration.max(300.0) * 6.0).clamp(600.0, 14_400.0) as u64);
+        let made = make_file(&self.ffmpeg(), ways, &working, limit).await.and_then(|()| {
+            let size = std::fs::metadata(&working).map_err(|e| Error::Io(e.to_string()))?.len();
+            std::fs::rename(&working, &target).map_err(|e| Error::Io(e.to_string()))?;
+            Ok(size)
+        });
+        match made {
+            Ok(size) => Ok(file(target, size as i64)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&working);
+                Err(e)
+            }
         }
-        let size = std::fs::metadata(&working).map_err(|e| {
-            let _ = std::fs::remove_file(&working);
-            Error::Io(e.to_string())
-        })?;
-        std::fs::rename(&working, &target).map_err(|e| {
-            let _ = std::fs::remove_file(&working);
-            Error::Io(e.to_string())
-        })?;
-        Ok((inspected.media_file_id, Some(prepared_key), target, size.len() as i64, inspected.method))
     }
 
     /// Extract a subtitle track directly from a stored `media_file_id` for offline bundling.
@@ -599,5 +620,44 @@ impl Streaming {
                 let _ = std::fs::remove_file(&path);
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A folder with a made-up ffmpeg in it: a few lines of shell.
+    fn made_up_ffmpeg(name: &str, what: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ar-offline-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ffmpeg");
+        std::fs::write(&path, format!("#!/bin/sh\necho run >> '{}/runs'\n{what}\n", dir.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, path)
+    }
+
+    fn way(dir: &Path) -> Job {
+        Job {
+            input: dir.join("film.mkv"),
+            start: None,
+            maps: Vec::new(),
+            output: Output::File { path: dir.join("out.mp4"), container: Container::Mp4 },
+        }
+    }
+
+    #[tokio::test]
+    async fn all_ways_of_making_a_file_share_one_limit() {
+        // Each way fails only after a while: four of them would take four times as long.
+        let (dir, ffmpeg) = made_up_ffmpeg("limit", "sleep 1; exit 1");
+        let since = Instant::now();
+        let ways = (0..4).map(|_| way(&dir)).collect();
+        let result = make_file(&ffmpeg, ways, &dir.join("out.mp4"), Duration::from_millis(1600)).await;
+        assert!(matches!(result, Err(Error::TooLong(_))), "{result:?}");
+        assert!(since.elapsed() < Duration::from_millis(2800), "{:?}", since.elapsed());
+        assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
