@@ -792,7 +792,8 @@ mod tests {
 
     #[tokio::test]
     async fn films_without_light_data_get_the_same_lift_or_one_of_their_own() {
-        let known = Some((Some(Lift { brightness: 22, contrast: 95 }), 3.0));
+        let best = Some(Lift { brightness: 22, contrast: 95 });
+        let known = Some((best, 3.0));
         // The chip treats them alike: one look at it is enough.
         let tries = std::cell::Cell::new(0);
         let alike = |lift| {
@@ -800,16 +801,16 @@ mod tests {
             std::future::ready(Some(nas_chip(lift)))
         };
         let found = right_brightness(alike, true, known).await.unwrap();
-        assert_eq!((found.0, tries.get()), (known.unwrap().0, 2));
+        assert_eq!((found.0, tries.get()), (best, 2));
         // It takes them for brighter films, and makes them darker still.
         let darker = |lift: Option<Lift>| {
             let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
             let steps = nas_chip(Some(Lift { brightness: lift.brightness - 8, contrast: lift.contrast }));
             std::future::ready(Some(steps))
         };
-        let there = off_the_curve(&darker(known.unwrap().0).await.unwrap());
+        let there = off_the_curve(&darker(best).await.unwrap());
         let (lift, (before, after)) = right_brightness(darker, true, known).await.unwrap();
-        assert!(after < there - 1.0 && lift != known.unwrap().0, "{before:.1}, {there:.1}, {after:.1} {lift:?}");
+        assert!(after < there - 1.0 && lift != best, "{before:.1}, {there:.1}, {after:.1} {lift:?}");
         // Bright enough as it is: none.
         let right = |_| std::future::ready(Some(STEPS_RIGHT));
         assert_eq!(right_brightness(right, true, known).await.unwrap().0, None);
