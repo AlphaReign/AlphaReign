@@ -447,3 +447,80 @@ async fn every_piece_has_one_track_from_a_film_with_chapters_and_timecode() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A film the server converts at half the speed it plays: the stream ends with a sentence when the
+/// viewer has caught up, and the next one is smaller.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_that_cannot_keep_up_ends_instead_of_stuttering() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let db = ar_db::Db::open_temp().unwrap();
+    let dir = db.path().parent().unwrap().to_path_buf();
+    // A codec no client takes, so that it is converted.
+    let film = dir.join("film.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=60"])
+        .args(["-c:v", "mpeg4", "-g", "10"])
+        .arg(&film)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let slow = dir.join("slow-ffmpeg");
+    let text = "#!/bin/sh
+case \"$*\" in *film.mkv*)
+  for a do shift; if [ \"$a\" = -i ]; then set -- \"$@\" -readrate 0.5; fi; set -- \"$@\" \"$a\"; done;;
+esac
+exec ffmpeg \"$@\"
+";
+    // The server looks for ffprobe beside it.
+    for (path, text) in [(&slow, text), (&dir.join("ffprobe"), "#!/bin/sh\nexec ffprobe \"$@\"\n")] {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let settings = ar_db::settings::Settings::load(db.clone()).unwrap();
+    settings.set("streaming.enabled", serde_json::json!(true)).unwrap();
+    settings.set("streaming.hardware", serde_json::json!("none")).unwrap();
+    settings.set("streaming.max_conversions", serde_json::json!(4)).unwrap();
+    settings.set("streaming.ffmpeg_path", serde_json::json!(slow.to_string_lossy())).unwrap();
+    db.write()
+        .execute_batch(
+            "INSERT INTO user (id, username, password_hash, role, created_at) VALUES (1, 'sam', '', 'user', 0);
+             INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+               SELECT 1, 'Movies', 'movie', 'movies', id, 0 FROM quality_profile LIMIT 1;
+             INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', 1, 'Film', 'film', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 0);
+             INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, 1, 'film.mkv', 6, 1);",
+        )
+        .unwrap();
+    let streaming = ar_stream::Streaming::new(db, settings, dir, Arc::new(move |_| Some((film.clone(), 1))));
+    let request = || {
+        let profile = serde_json::json!({
+            "containers": ["mp4"], "video": [{"codec": "h264", "bitDepth": [8]}],
+            "audio": [{"codec": "aac", "maxChannels": 2}]
+        });
+        ar_stream::StartRequest { item_id: 1, profile: serde_json::from_value(profile).unwrap(), ..Default::default() }
+    };
+    let first = streaming.start(1, request(), 0).await.unwrap();
+    let session = streaming.by_id(&first.session_id).unwrap();
+    let video = session.video.clone().unwrap();
+    let mut n = 0;
+    let ended = loop {
+        // A player asks for one piece after the other, and is where the last one ends.
+        match video.segment_for(&session.id, n).await {
+            Ok(_) => n += 1,
+            Err(e) => break e,
+        }
+        *session.position.lock().unwrap() = n as f64 * 3.0;
+        streaming.housekeeping();
+        assert!(n < 20, "it went on to the end at half the speed");
+    };
+    assert!(matches!(ended, ar_stream::Error::TooSlow), "{ended}");
+    assert!(n >= 5, "judged after {n} pieces: too early");
+    let next = streaming.start(1, request(), 0).await.unwrap();
+    assert_eq!(next.decision.video.as_ref().unwrap().height, Some(480), "720p was too slow");
+    assert!(next.decision.reasons.contains(&"server_slow"));
+}

@@ -84,6 +84,11 @@ pub enum Error {
     TooLong(std::time::Duration),
     #[error("{0}")]
     NotPlayable(&'static str),
+    /// A conversion that cannot keep up with watching. It stops instead of stuttering without end.
+    #[error(
+        "The server cannot convert this film as fast as it plays. Start it again: the server then makes a smaller picture."
+    )]
+    TooSlow,
     #[error("no way of playing this file worked on this device")]
     NoWayLeft,
     #[error("watching in AlphaReign is switched off")]
@@ -93,6 +98,25 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Below this speed a conversion does not keep up with watching.
+const KEEPS_UP: f64 = 0.95;
+/// With less than this many seconds ready after the viewer, a conversion that does not keep up is at its end.
+const LAST_SECONDS: f64 = 12.0;
+/// How long the server remembers that converting a file was too slow or failed. Then it tries anew.
+const TROUBLE: Duration = Duration::from_secs(10 * 60);
+const TOO_SLOW: &str = "This server is too slow to convert this film for your device, even as a small picture. It plays on a device that shows the original picture, or as another version of the film that needs no conversion.";
+const TOO_SLOW_DOVI: &str = "This server is too slow to convert this Dolby Vision film for your device, even as a small picture. It plays on a device that shows Dolby Vision, or as another version of the film in HDR10 or SDR.";
+const CANNOT_CONVERT: &str = "This server cannot convert this film for your device: it failed twice. It plays on a device that shows the original picture, or as another version of the film.";
+
+/// What went wrong with converting a file a short while ago.
+#[derive(Debug, Default)]
+struct Trouble {
+    /// The smallest picture that was too much for the server.
+    too_slow: Option<(u32, Instant)>,
+    /// When sessions of it failed in the server.
+    failed: Vec<Instant>,
+}
 
 /// Finds where a media file is on disk: (path, item id). Given by the server, which knows the
 /// library folders.
@@ -126,6 +150,8 @@ struct Inner {
     active_offline: Mutex<HashMap<i64, usize>>,
     /// One ffmpeg test at a time: a start that needs it waits for the one already running.
     testing: tokio::sync::Mutex<()>,
+    /// Files that were too slow to convert, or could not be, a short while ago, by media file id.
+    trouble: Mutex<HashMap<i64, Trouble>>,
     /// How the last sessions were played (see `Tried`), by session id.
     tried: Mutex<HashMap<String, Tried>>,
     /// Files whose pictures were asked for HDR10's light data (see `hdr_metadata`).
@@ -369,6 +395,7 @@ impl Streaming {
                 preparing: Mutex::default(),
                 no_room: Mutex::default(),
                 testing: tokio::sync::Mutex::new(()),
+                trouble: Mutex::default(),
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),
                 reserved: Arc::new(Mutex::new(0.0)),
@@ -677,12 +704,22 @@ impl Streaming {
             force_transcode: at_least >= Way::Transcode,
             no_direct: at_least >= Way::Remux,
         };
-        let surest = at_least == Way::Surest;
+        let mut surest = at_least == Way::Surest;
+        let trouble = self.trouble_with(media_file_id);
         let mut decision = plan::decide(&facts, &request.profile, &choice);
         // A remux without a keyframe index must convert on a fixed grid: decide that before
         // capabilities, codec selection, and admission control so all transcode rules apply.
         if decision.method == Method::Remux && keyframes.is_empty() {
             choice.force_transcode = true;
+        }
+        if after.is_none() && (decision.method == Method::Transcode || choice.force_transcode) {
+            // A client that does not say what failed before: the server knows of its own failures. The
+            // surest way next, and then the truth.
+            match trouble.1 {
+                0 => {}
+                1 => surest = true,
+                _ => return Err(Error::NotPlayable(CANNOT_CONVERT)),
+            }
         }
         // Only a conversion needs the ffmpeg test (encoders, hardware, the budget): direct play
         // and repackaging start without it.
@@ -709,6 +746,20 @@ impl Streaming {
             choice.max_height = Some(720);
             decision = plan::decide(&facts, &request.profile, &choice);
             decision.reasons.retain(|r| *r != "quality_chosen");
+        }
+        // It was too slow a moment ago: smaller now, whoever asks, and the truth when nothing is smaller.
+        if let Some(limit) = trouble.0.filter(|_| decision.method == Method::Transcode)
+            && let Some(plan) = decision.video.as_ref().filter(|v| v.action != "copy")
+            && plan.height.or(facts.video().and_then(|v| v.height)).is_none_or(|h| h >= limit)
+        {
+            let Some(height) = [1080, 720, 480].into_iter().find(|h| *h < limit) else {
+                let dovi = facts.video().is_some_and(|s| s.hdr_base() == Some("dovi"));
+                return Err(Error::NotPlayable(if dovi { TOO_SLOW_DOVI } else { TOO_SLOW }));
+            };
+            choice.max_height = Some(height);
+            decision = plan::decide(&facts, &request.profile, &choice);
+            decision.reasons.retain(|r| *r != "quality_chosen");
+            decision.reasons.push("server_slow");
         }
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
@@ -1303,9 +1354,61 @@ impl Streaming {
             self.end_because(&id, plays::Stop::Silent);
         }
         self.rest_paused();
+        self.end_what_does_not_keep_up();
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
         self.keep_cache_under(cap);
         self.prune_offline_cache();
+    }
+
+    /// A conversion that is slower than watching, and whose viewer has nearly caught up with it, ends
+    /// with a sentence instead of stuttering without end. The next start makes a smaller picture.
+    fn end_what_does_not_keep_up(&self) {
+        let sessions: Vec<Arc<Session>> =
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        for s in sessions.iter().filter(|s| !s.is_paused()) {
+            let Some(video) = &s.video else { continue };
+            let Map::Video { op: VideoOp::Encode(plan), source, .. } = video.spec().map else { continue };
+            let at = *s.position.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(speed) = video.speed_now().filter(|speed| *speed < KEEPS_UP) else { continue };
+            if video.ready_from(at) >= LAST_SECONDS {
+                continue;
+            }
+            let height = plan.max_height.or(source.height).unwrap_or(1080);
+            self.trouble_was(s.media_file_id, |t| {
+                let smallest =
+                    t.too_slow.filter(|(_, at)| at.elapsed() < TROUBLE).map_or(height, |(h, _)| h.min(height));
+                t.too_slow = Some((smallest, Instant::now()));
+            });
+            video.give_up();
+            s.failure_logged.store(true, std::sync::atomic::Ordering::Relaxed);
+            let error = format!("too slow to convert at {height}p: {speed:.2} times the speed of watching");
+            self.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
+        }
+    }
+
+    fn trouble_was(&self, media_file_id: i64, change: impl FnOnce(&mut Trouble)) {
+        let mut all = self.inner.trouble.lock().unwrap_or_else(|p| p.into_inner());
+        all.retain(|_, t| {
+            t.failed.retain(|at| at.elapsed() < TROUBLE);
+            !t.failed.is_empty() || t.too_slow.is_some_and(|(_, at)| at.elapsed() < TROUBLE)
+        });
+        change(all.entry(media_file_id).or_default());
+    }
+
+    /// The smallest height that was too slow a short while ago, and how often converting it failed.
+    fn trouble_with(&self, media_file_id: i64) -> (Option<u32>, usize) {
+        let all = self.inner.trouble.lock().unwrap_or_else(|p| p.into_inner());
+        all.get(&media_file_id).map_or((None, 0), |t| {
+            let slow = t.too_slow.filter(|(_, at)| at.elapsed() < TROUBLE).map(|(h, _)| h);
+            (slow, t.failed.iter().filter(|at| at.elapsed() < TROUBLE).count())
+        })
+    }
+
+    /// The server could not make a piece of this session's picture or sound: told once for a session.
+    pub fn conversion_failed(&self, session: &Session) {
+        if session.decision.method == Method::Transcode {
+            self.trouble_was(session.media_file_id, |t| t.failed.push(Instant::now()));
+        }
     }
 
     /// Stop making what only people who paused a while ago would watch.
@@ -1681,6 +1784,114 @@ mod recovery_tests {
 }
 
 #[cfg(test)]
+mod trouble_tests {
+    use super::*;
+
+    /// A server with one film the client can only have converted: 1080p in a codec it does not know.
+    fn server(hdr: Option<&str>) -> Streaming {
+        let db = Db::open_temp().unwrap();
+        let settings = Settings::load(db.clone()).unwrap();
+        settings.set("streaming.enabled", serde_json::json!(true)).unwrap();
+        settings.set("streaming.max_conversions", serde_json::json!(4)).unwrap();
+        // No encoder can be tested with it; nothing here runs one.
+        settings.set("streaming.ffmpeg_path", serde_json::json!("/nowhere/ffmpeg")).unwrap();
+        let dir = db.path().parent().unwrap().to_path_buf();
+        let film = dir.join("film.mkv");
+        std::fs::write(&film, "a film").unwrap();
+        let stamp = facts::file_stamp(&film).unwrap();
+        let video = facts::Stream {
+            kind: "video".into(),
+            codec: "vc1".into(),
+            width: Some(1920),
+            height: Some(1080),
+            hdr: hdr.map(str::to_string),
+            dovi_profile: hdr.map(|_| 5),
+            ..Default::default()
+        };
+        let facts = MediaFacts {
+            container: "matroska".into(),
+            duration: 600.0,
+            start_time: 0.0,
+            bit_rate: Some(20_000_000),
+            streams: vec![video],
+            chapters: vec![],
+        };
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO user (id, username, password_hash, role, created_at) VALUES (1, 'sam', '', 'user', 0);
+             INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+               SELECT 1, 'Movies', 'movie', 'movies', id, 0 FROM quality_profile LIMIT 1;
+             INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', 1, 'Film', 'film', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 0);
+             INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, 1, 'film.mkv', 6, 1);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_facts (media_file_id, size_bytes, modified_at, read_at, facts, keyframes_from)
+             VALUES (1, ?1, ?2, 1, ?3, 'none')",
+            ar_db::rusqlite::params![stamp.0, stamp.1, serde_json::to_string(&facts).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+        Streaming::new(db, settings, dir, Arc::new(move |_| Some((film.clone(), 1))))
+    }
+
+    async fn start(streaming: &Streaming) -> Result<Started> {
+        let profile = serde_json::json!({
+            "containers": ["mp4"], "video": [{"codec": "h264", "bitDepth": [8]}],
+            "audio": [{"codec": "aac", "maxChannels": 2}]
+        });
+        let request =
+            StartRequest { item_id: 1, profile: serde_json::from_value(profile).unwrap(), ..Default::default() };
+        streaming.start(1, request, 0).await
+    }
+
+    #[tokio::test]
+    async fn what_was_too_slow_is_made_smaller_and_then_the_viewer_is_told() {
+        for (hdr, sentence) in [(None, TOO_SLOW), (Some("dovi"), TOO_SLOW_DOVI)] {
+            let streaming = server(hdr);
+            let first = start(&streaming).await.unwrap();
+            assert!(!first.decision.reasons.contains(&"server_slow"));
+            for (slow, smaller) in [(1080, 720), (720, 480)] {
+                streaming.trouble_was(1, |t| t.too_slow = Some((slow, Instant::now())));
+                let next = start(&streaming).await.unwrap();
+                assert_eq!(next.decision.video.as_ref().unwrap().height, Some(smaller));
+                assert!(next.decision.reasons.contains(&"server_slow"), "{:?}", next.decision.reasons);
+                assert!(!next.decision.reasons.contains(&"quality_chosen"));
+                streaming.end(&next.session_id);
+            }
+            streaming.trouble_was(1, |t| t.too_slow = Some((480, Instant::now())));
+            assert!(matches!(start(&streaming).await, Err(Error::NotPlayable(why)) if why == sentence));
+            // Never for good: a while later it is tried again.
+            streaming.trouble_was(1, |t| t.too_slow = Some((480, Instant::now() - TROUBLE)));
+            assert!(start(&streaming).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversion_that_fails_twice_is_said_to_be_impossible() {
+        let streaming = server(None);
+        for _ in 0..2 {
+            let id = start(&streaming).await.unwrap().session_id;
+            let session = streaming.by_id(&id).unwrap();
+            streaming.conversion_failed(&session);
+            streaming.end(&id);
+        }
+        assert!(matches!(start(&streaming).await, Err(Error::NotPlayable(why)) if why == CANNOT_CONVERT));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_was_given_up_keeps_nobody_out() {
+        let streaming = server(None);
+        streaming.inner.settings.set("streaming.max_conversions", serde_json::json!(1)).unwrap();
+        let id = start(&streaming).await.unwrap().session_id;
+        assert!(streaming.units_in_use() > 0.0);
+        streaming.by_id(&id).unwrap().video.as_ref().unwrap().give_up();
+        assert_eq!(streaming.units_in_use(), 0.0);
+    }
+}
+
+#[cfg(test)]
 mod time_map_tests {
     #[test]
     fn the_first_cue_is_apart_from_the_header() {
@@ -1802,6 +2013,8 @@ impl Streaming {
         let mut sum = 0.0;
         for s in sessions.values().filter(|s| !s.is_resting()) {
             match &s.video {
+                // Nothing is made for it any more.
+                Some(v) if v.gave_up() => {}
                 Some(v) => {
                     if seen.insert(Arc::as_ptr(v) as usize) {
                         sum += s.cost;

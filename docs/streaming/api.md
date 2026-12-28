@@ -139,9 +139,19 @@ Answer:
 - `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
   A client shows Up next near the end and starts it when the episode ends.
 - `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
+- `reasons` may also hold `server_slow`: converting this file larger was too slow a moment ago.
+- A conversion that cannot keep up ends instead of stuttering without end: when it is slower than
+  watching and the viewer has less than 12 s left, further pieces (`.m4s`) are answered 409
+  `too_slow`. Start again from there: with `previous` and `failed`: `stalled`, or simply anew, the
+  server makes a smaller picture (1080p, 720p, 480p; it remembers for 10 minutes what was too slow).
+  When 480p was too slow as well, the start is answered 409 `not_playable` with a sentence that says
+  so; show it. The same when converting the file failed in the server twice within 10 minutes and the
+  client did not send `previous`. After those 10 minutes the server tries again: it never refuses a
+  file for what it is.
 - Error codes: `not_found` (no file, or a library the user may not see), `not_playable`,
   `streaming_off`, `ffmpeg_missing`, `not_ready`, `stream_failed`, `server_busy` (503: the server is
-  converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`).
+  converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`),
+  `too_slow` (409, only for pieces of a stream).
 
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 

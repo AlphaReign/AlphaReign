@@ -12,6 +12,7 @@ export const PLAY_REASONS: Record<string, string> = {
   subtitle_burn_in: 'the subtitles are drawn into the picture',
   previous_failed: 'another way of playing did not work here',
   keyframes_not_read: 'the file is not read yet',
+  server_slow: 'the server is too slow for a larger picture of this film',
   server_busy: 'the server is busy, so a lighter picture is made',
 }
 

@@ -46,6 +46,47 @@ const CUSHION: usize = 3;
 const REST_AFTER: Duration = Duration::from_secs(120);
 /// Seconds a stream prepares ahead of its viewer while the machine has no room to spare.
 const BUSY_AHEAD: f64 = 30.0;
+/// Seconds of work a run's speed is taken from.
+const PACE_WINDOW: f64 = 20.0;
+/// A run that has not made one segment in this time makes none.
+const NOTHING_MADE: Duration = Duration::from_secs(60);
+
+/// How fast one run makes its segments, over its last `PACE_WINDOW` seconds of work.
+#[derive(Debug)]
+struct Pace {
+    started: Instant,
+    /// Seconds of media and seconds of work, for each segment after the first (which has the opening
+    /// of the file in it).
+    pieces: std::collections::VecDeque<(f64, f64)>,
+    first_made: bool,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Pace { started: Instant::now(), pieces: Default::default(), first_made: false }
+    }
+
+    fn add(&mut self, media: f64, work: f64) {
+        if !std::mem::replace(&mut self.first_made, true) {
+            return;
+        }
+        self.pieces.push_back((media, work));
+        let mut total: f64 = self.pieces.iter().map(|p| p.1).sum();
+        while let Some(front) = self.pieces.front().filter(|p| total - p.1 >= PACE_WINDOW) {
+            total -= front.1;
+            self.pieces.pop_front();
+        }
+    }
+
+    /// Media seconds made per second of work; None while it is too early to say.
+    fn speed(&self) -> Option<f64> {
+        if !self.first_made {
+            return (self.started.elapsed() >= NOTHING_MADE).then_some(0.0);
+        }
+        let (media, work) = self.pieces.iter().fold((0.0, 0.0), |sum, p| (sum.0 + p.0, sum.1 + p.1));
+        (work >= PACE_WINDOW).then_some(media / work)
+    }
+}
 
 /// What a rendition is made from and how.
 #[derive(Debug, Clone)]
@@ -134,6 +175,10 @@ struct RenditionState {
     generation: u64,
     /// The ffmpeg runs going now. A run that is no longer listed stops.
     running: Vec<Run>,
+    /// How fast the runs are, by their number.
+    paces: HashMap<u64, Pace>,
+    /// The server cannot make this as fast as it is watched: nothing more is made.
+    too_slow: bool,
     /// The last segment asked for (most recent viewer, fallback when `viewers` is empty).
     wanted: usize,
     /// Each active session's current segment index, so shared renditions never thrash or prune one another.
@@ -327,6 +372,8 @@ impl Rendition {
             let told = mine == Some(*failed_gen) || (*failed_gen > observed_gen && state.running.is_empty());
             told.then(|| Error::Ffmpeg(err.clone()))
         };
+        let failed =
+            |state: &RenditionState, mine| if state.too_slow { Some(Error::TooSlow) } else { failed(state, mine) };
         loop {
             if self.unused() {
                 return Err(Error::NotFound);
@@ -414,6 +461,8 @@ impl Rendition {
         state.runs += 1;
         state.running.push(Run { id: state.generation, next: n, pid: None, waiting: false });
         let generation = state.generation;
+        state.paces.retain(|id, _| state.running.iter().any(|r| r.id == *id));
+        state.paces.insert(generation, Pace::new());
         let rendition = self.clone();
         tokio::spawn(async move {
             let made_this_run = Arc::new(AtomicUsize::new(0));
@@ -548,7 +597,7 @@ impl Rendition {
                     if current.is_some_and(|c| c != n) {
                         let finished = current.take().expect("checked");
                         working += since.elapsed();
-                        self.record_speed(&grid, finished, working);
+                        self.record_speed(generation, &grid, finished, working);
                         working = Duration::ZERO;
                         made_this_run.fetch_add(1, Ordering::SeqCst);
                         self.finish(generation, finished, &mut buffer).await?;
@@ -565,7 +614,7 @@ impl Rendition {
                     if duration > 0.0 && segment_of(time + duration) > n {
                         current = None;
                         working += since.elapsed();
-                        self.record_speed(&grid, n, working);
+                        self.record_speed(generation, &grid, n, working);
                         working = Duration::ZERO;
                         made_this_run.fetch_add(1, Ordering::SeqCst);
                         self.finish(generation, n, &mut buffer).await?;
@@ -612,8 +661,46 @@ impl Rendition {
         Ok(())
     }
 
-    fn record_speed(&self, grid: &Grid, n: usize, spent: Duration) {
+    /// How fast it is made now, all its runs together; None when nothing is made, or too early to say.
+    pub fn speed_now(&self) -> Option<f64> {
+        let state = self.lock();
+        if state.running.is_empty() {
+            return None;
+        }
+        state.running.iter().map(|r| state.paces.get(&r.id)?.speed()).sum()
+    }
+
+    /// Seconds made without a gap from this place on.
+    pub fn ready_from(&self, position: f64) -> f64 {
+        let grid = self.spec().grid;
+        let state = self.lock();
+        let mut n = grid.segment_at(position);
+        let mut end = position;
+        while n < grid.len() && state.done.contains(&n) {
+            end = grid.starts[n] + grid.duration_of(n);
+            n += 1;
+        }
+        if n >= grid.len() { f64::INFINITY } else { (end - position).max(0.0) }
+    }
+
+    /// Stop making it: whoever asks for a segment that is not there is told `Error::TooSlow`.
+    pub fn give_up(&self) {
         let mut state = self.lock();
+        state.too_slow = true;
+        state.running.clear();
+        drop(state);
+        self.changed.notify_waiters();
+    }
+
+    pub fn gave_up(&self) -> bool {
+        self.lock().too_slow
+    }
+
+    fn record_speed(&self, generation: u64, grid: &Grid, n: usize, spent: Duration) {
+        let mut state = self.lock();
+        if let Some(pace) = state.paces.get_mut(&generation) {
+            pace.add(grid.duration_of(n), spent.as_secs_f64());
+        }
         state.made_seconds += grid.duration_of(n);
         state.spent_seconds += spent.as_secs_f64();
     }
@@ -886,5 +973,31 @@ impl Rendition {
         let made: f64 = state.done.range(wanted + 1..).map(|&n| grid.duration_of(n)).sum();
         let working = state.running.iter().filter(|r| !r.waiting).count();
         (grid.starts.get(wanted).copied().unwrap_or(0.0), ready, made, state.running.len(), working)
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    #[test]
+    fn the_speed_of_a_run_is_that_of_its_last_seconds_of_work() {
+        let mut pace = Pace::new();
+        assert_eq!(pace.speed(), None);
+        // Opening a large file on a slow disk is in the first segment, and says nothing.
+        pace.add(3.0, 19.0);
+        for _ in 0..4 {
+            pace.add(3.0, 4.0);
+            assert_eq!(pace.speed(), None, "too early");
+        }
+        pace.add(3.0, 4.0);
+        assert_eq!(pace.speed(), Some(0.75));
+        // An easier part: what was slow before is forgotten.
+        for _ in 0..30 {
+            pace.add(3.0, 1.0);
+        }
+        assert!(pace.speed().unwrap() > 2.5);
+        let stuck = Pace { started: Instant::now() - NOTHING_MADE, ..Pace::new() };
+        assert_eq!(stuck.speed(), Some(0.0));
     }
 }

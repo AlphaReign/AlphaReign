@@ -209,7 +209,9 @@ function WatchPlayer({
               player.recoverMediaError()
               return
             }
-            fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'decode', data.details)
+            // 409: the server gave up on this size (it cannot make it fast enough), so a smaller one.
+            if (data.response?.code === 409) fail('stalled', data.details)
+            else fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'decode', data.details)
           })
         } else {
           const mediaUrl = serverUrl((started.urls.hls ?? started.urls.file) as string)

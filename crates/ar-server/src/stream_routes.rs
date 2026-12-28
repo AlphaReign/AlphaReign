@@ -31,6 +31,7 @@ impl From<ar_stream::Error> for ApiError {
             E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
             E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
             E::NoWayLeft => Self::new(StatusCode::CONFLICT, "no_way_left", e.to_string()),
+            E::TooSlow => Self::new(StatusCode::CONFLICT, "too_slow", e.to_string()),
             E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
             E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
             E::Tool(why) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg_missing", why),
@@ -393,6 +394,9 @@ fn failed(e: ar_stream::Error) -> Response {
 fn piece_failed(state: &AppState, s: &ar_stream::session::Session, e: ar_stream::Error) -> Response {
     if !s.failure_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let error = format!("the server could not make the stream: {e}");
+        if matches!(e, ar_stream::Error::Ffmpeg(_)) {
+            state.streaming.conversion_failed(s);
+        }
         state.streaming.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
     }
     failed(e)

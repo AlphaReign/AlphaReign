@@ -454,3 +454,35 @@ What follows from it:
 - Cost on an Intel GPU: 1 for each 1080p made, 0.3 for each 1080p of source past the first, 0.1 for
   each 1080p tone mapped: 4K HDR to 1080p = 2.3 (127 / 55 measured), to 1440p 3.08, to 2160p 5.3,
   to 720p 1.74; 1080p to 1080p 1.0. Elsewhere the Docker-measured cost stays (4K HDR to 1080p 1.8).
+
+## 16. To be measured: Dolby Vision Profile 5 on the reference NAS
+
+Not run yet; it needs the owner's word, and nobody watching. A Profile 5 film (1080p) has no picture
+an ordinary screen can show; its colours are made on the processor (`tonemapx`), and only the encoder
+runs on the GPU. The question is at which size that keeps up with watching (speed 1.2 or more).
+
+In the container, with `F` the path of a real Profile 5 episode, one after the other. Each converts 60
+seconds from the tenth minute and stops by itself after 4 minutes at the latest:
+
+```sh
+FF=/usr/lib/jellyfin-ffmpeg/ffmpeg
+IN="setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+TM="format=yuv420p10le,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p"
+for H in 1080 720 480; do
+  echo "== $H, encoded by VA-API"
+  timeout 240 $FF -hide_banner -benchmark -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va \
+    -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "$IN,scale=w=-2:h=$H,$TM,format=nv12,hwupload" \
+    -c:v h264_vaapi -b:v 4M -f null - 2>&1 | grep -E "speed=|bench|rror" | tail -3
+done
+echo "== 720, decoding only"
+timeout 240 $FF -hide_banner -benchmark -ss 600 -t 60 -i "$F" -map 0:v:0 -f null - 2>&1 | grep -E "speed=" | tail -1
+echo "== 720, encoded by the processor"
+timeout 240 $FF -hide_banner -benchmark -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "$IN,scale=w=-2:h=720,$TM" \
+  -c:v libx264 -preset veryfast -crf 23 -f null - 2>&1 | grep -E "speed=|rror" | tail -2
+```
+
+About 5 to 12 minutes in all, up to 20 when every run meets its limit; the processor is fully busy
+for that time, and nothing is written. To write down: the last `speed=` of each run. What follows from
+it: at 1.2 or more the size is right for `auto`; the server now begins at 720p when its own start-up
+test says the processor is slow, goes one size down when a stream cannot keep up, and says so when
+480p is too slow as well.
