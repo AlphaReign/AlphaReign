@@ -1234,6 +1234,7 @@ fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Resu
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
     let file_stem = file.with_extension("");
     let to_stem = to.with_extension("");
     for subtitle in ar_catalog::subtitle_siblings(&file) {

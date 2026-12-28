@@ -630,6 +630,7 @@ impl Streaming {
             rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?
         };
         for root in libraries.into_iter().filter_map(|id| self.library_root(id)) {
+            ar_db::hide_folder(&root.join(FOLDER));
             for entry in std::fs::read_dir(root.join(FOLDER)).into_iter().flatten().flatten() {
                 if entry.file_name().to_string_lossy().starts_with(".making-") {
                     let _ = std::fs::remove_dir_all(entry.path());
@@ -915,6 +916,8 @@ impl Streaming {
         self.step(row.id, "sample");
         let made = self.make_version(&row, &root, &working).await;
         let _ = std::fs::remove_dir_all(&working);
+        // Not before: a library that cannot be written to is told of by the making itself.
+        ar_db::hide_folder(&root.join(FOLDER));
         let no_room = matches!(made, Err(Error::NoRoom | Error::DiskFull));
         self.inner.versions_need_room.store(no_room, Ordering::Relaxed);
         match made {

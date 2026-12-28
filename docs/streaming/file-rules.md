@@ -159,6 +159,9 @@ search goes on with new releases, at most three downloads. The nine files there 
   checks, choice). Routes in `ar-server/src/version_routes.rs`, contract in api.md.
 - A version is `.alphareign-versions/<file>-<profile>/film.mp4` in its library, with its styled and picture subtitles
   (`s<track>.ass`, `.sup`) and fonts beside it. The library scan passes over that folder.
+- Plex and Jellyfin pass over a folder whose name begins with a dot; Emby does not always. So `.alphareign-versions` and
+  `.alphareign-replaced` also hold `.ignore` (empty), `.embyignore` and `.plexignore`. Folders that are there already get them
+  when the server starts. Never put such a file into the library's own folder: it would hide its films.
 - In the engine a version has the negative number of its row where a media file is asked for.
 - Nothing here writes to or deletes an original. When an original is gone for a day, its versions go; when it was
   replaced, its version is made again.

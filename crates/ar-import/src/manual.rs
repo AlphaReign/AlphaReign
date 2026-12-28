@@ -636,8 +636,9 @@ pub fn clear_replaced(library_root: &Path, now: i64) -> Vec<PathBuf> {
         }
         remove_empty_folders(&day.path());
     }
-    // The folder itself goes once it holds nothing.
-    let _ = std::fs::remove_dir(&kept);
+    // The folder itself goes once it holds nothing; one from before gets what hides it.
+    ar_db::remove_hidden_folder(&kept);
+    ar_db::hide_folder(&kept);
     removed
 }
 

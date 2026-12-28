@@ -1,5 +1,6 @@
 //! SQLite storage for AlphaReign: connection handling, migrations and typed settings.
 
+mod hidden;
 mod migrate;
 pub mod settings;
 
@@ -16,6 +17,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 pub use rusqlite;
 use rusqlite::Connection;
 
+pub use hidden::{hide_folder, remove_hidden_folder};
 pub use settings::{SettingDef, SettingKind, Settings};
 
 #[derive(Debug, thiserror::Error)]

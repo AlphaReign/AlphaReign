@@ -543,7 +543,11 @@ async fn a_film_that_would_hardly_become_smaller_is_left_alone_with_the_reason()
     assert_eq!(of(2), "ready: ");
     let sizes = server.number("SELECT 100 * size_bytes / source_bytes FROM media_version WHERE media_file_id = 2");
     assert!(sizes < 75, "{sizes} percent");
-    assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 1, "nothing half-made stays");
+    assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 1 + 3, "nothing half-made stays");
+    // Other media servers that read the same library find no film twice.
+    for file in [".ignore", ".embyignore", ".plexignore"] {
+        assert!(server.root.join(FOLDER).join(file).exists() && !server.root.join(file).exists(), "{file}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -613,7 +617,7 @@ async fn a_version_with_another_picture_than_its_original_is_not_used_and_says_w
         server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
         server.make_all().await;
         assert!(reason().starts_with(&format!("failed: {why}")), "{more}: {}", reason());
-        assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 0, "nothing of it stays");
+        assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 3, "nothing of it stays");
         assert_eq!(server.play(1, |_| {}).await.version_id, 0);
         server.streaming.end_all();
     }
