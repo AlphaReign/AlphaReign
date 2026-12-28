@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use ar_db::{Db, Settings};
 use ar_stream::command::SubtitleFormat;
+use ar_stream::conversion::{ProfileInput, Settings as Wanted};
+use ar_stream::estimate::Files;
 use ar_stream::plan::Method;
 use ar_stream::versions::{FOLDER, SIDE};
 use ar_stream::{Previous, StartRequest, Started, Streaming, facts};
@@ -84,6 +86,26 @@ impl Server {
 
     fn text(&self, sql: &str) -> String {
         self.db.read().unwrap().query_row(sql, [], |r| r.get::<_, Option<String>>(0)).unwrap().unwrap_or_default()
+    }
+
+    /// From now on ffmpeg gets `more` before the argument `before` in runs that look like `which`.
+    fn change_ffmpeg(&self, which: &str, before: &str, more: &str) {
+        let dir = self.db.path().parent().unwrap();
+        let changed = format!(
+            "#!/bin/sh\ncase \"$*\" in {which})
+  for a do shift; if [ \"$a\" = {before} ]; then set -- \"$@\" {more}; fi; set -- \"$@\" \"$a\"; done;;
+esac\nexec ffmpeg \"$@\"\n"
+        );
+        for (name, text) in [("changed-ffmpeg", changed.as_str()), ("ffprobe", "#!/bin/sh\nexec ffprobe \"$@\"\n")] {
+            std::fs::write(dir.join(name), text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path = dir.join("changed-ffmpeg").to_string_lossy().into_owned();
+        self.settings.set("streaming.ffmpeg_path", serde_json::json!(path)).unwrap();
     }
 
     async fn make_all(&self) {
@@ -320,11 +342,13 @@ async fn an_anime_episode_becomes_a_file_every_device_plays_and_nothing_of_it_is
     assert_eq!(burnt.version_id, 0);
     assert_eq!(burnt.decision.subtitle.as_ref().unwrap().action, "burn");
 
-    // A version that does not play is not tried again, by nobody.
+    // A version that does not play is not sent to this device again, unless somebody chooses it.
     let previous = Previous { session_id: again.session_id.clone(), failed: "decode".into(), detail: None };
     let next = server.play(1, |r| r.previous = Some(previous)).await;
-    assert_eq!((next.version_id, next.versions.len()), (0, 1));
+    assert_eq!((next.version_id, next.versions.len()), (0, 2));
     assert_eq!(server.play(1, |_| {}).await.version_id, 0);
+    let version = again.version_id;
+    assert_eq!(server.play(1, |r| r.version_id = Some(version)).await.version_id, version);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -336,7 +360,7 @@ async fn a_picture_that_fits_is_taken_over_without_loss() {
     let film = simple(&server.root, "film.mkv", 6);
     server.add(1, "film.mkv", 1);
     server.streaming.set_title_profiles(1, Some(&[DEVICES])).unwrap();
-    assert_eq!(server.streaming.make_existing(None, Some(1), DEVICES).unwrap(), 1);
+    assert_eq!(server.streaming.make_existing(Files::Title(1), DEVICES).unwrap(), 1);
     server.make_all().await;
     let made = made_in(&server.root, 1, DEVICES).join("film.mp4");
     assert_eq!(server.text("SELECT state || copied FROM media_version"), "ready1");
@@ -362,11 +386,11 @@ async fn existing_files_wait_for_a_look_at_the_first_five_and_new_ones_do_not() 
     streaming.set_library_profiles(1, &[DEVICES]).unwrap();
     streaming.look_at_versions().unwrap();
     assert_eq!(server.number("SELECT count(*) FROM media_version"), 0, "nothing without being asked");
-    let estimate = streaming.estimate_existing(Some(1), None, DEVICES).await.unwrap();
+    let estimate = streaming.estimate_existing(Files::Library(1), DEVICES).await.unwrap();
     assert_eq!((estimate.files, estimate.make, estimate.unread), (7, 7, 0));
     assert!(estimate.bytes > 0 && estimate.seconds > 0 && estimate.free_bytes.is_some());
 
-    assert_eq!(streaming.make_existing(Some(1), None, DEVICES).unwrap(), 7);
+    assert_eq!(streaming.make_existing(Files::Library(1), DEVICES).unwrap(), 7);
     server.make_all().await;
     let ready = || server.number("SELECT count(*) FROM media_version WHERE state = 'ready'");
     assert_eq!(ready(), 5);
@@ -422,25 +446,9 @@ async fn it_stands_still_while_somebody_watches_and_survives_a_stop_at_any_time(
         server.add(id, &format!("{id}.mkv"), 1);
     }
     server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
-    // Slow enough to look at it: the encoder gets the film at a quarter of the speed of watching.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = server.db.path().parent().unwrap();
-        let slow = "#!/bin/sh
-case \"$*\" in *film.mp4*)
-  for a do shift; if [ \"$a\" = -i ]; then set -- \"$@\" -readrate 2; fi; set -- \"$@\" \"$a\"; done;;
-esac
-exec ffmpeg \"$@\"
-";
-        for (name, text) in [("slow-ffmpeg", slow), ("ffprobe", "#!/bin/sh\nexec ffprobe \"$@\"\n")] {
-            std::fs::write(dir.join(name), text).unwrap();
-            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = dir.join("slow-ffmpeg").to_string_lossy().into_owned();
-        server.settings.set("streaming.ffmpeg_path", serde_json::json!(path)).unwrap();
-    }
-    server.streaming.make_existing(None, Some(1), DEVICES).unwrap();
+    // Slow enough to look at it: the encoder gets the film at twice the speed of watching.
+    server.change_ffmpeg("*film.mp4*", "-i", "-readrate 2");
+    server.streaming.make_existing(Files::Title(1), DEVICES).unwrap();
     let until = async |streaming: &Streaming, step: &str| {
         let since = Instant::now();
         while streaming.making().is_none_or(|m| m.step != step || m.progress <= 0.0) {
@@ -505,12 +513,12 @@ async fn a_film_that_would_hardly_become_smaller_is_left_alone_with_the_reason()
         server.add(id, name, 1);
     }
     server.streaming.set_library_profiles(1, &[SMALLER]).unwrap();
-    server.streaming.make_existing(Some(1), None, SMALLER).unwrap();
+    server.streaming.make_existing(Files::Library(1), SMALLER).unwrap();
     // One title chooses to have none: it does not wait any more.
     server.streaming.set_title_profiles(2, Some(&[])).unwrap();
     assert_eq!(server.number("SELECT count(*) FROM media_version"), 1);
     server.streaming.set_title_profiles(2, None).unwrap();
-    server.streaming.make_existing(Some(1), None, SMALLER).unwrap();
+    server.streaming.make_existing(Files::Library(1), SMALLER).unwrap();
     server.make_all().await;
     let of = |id: i64| {
         server.text(&format!(
@@ -522,4 +530,192 @@ async fn a_film_that_would_hardly_become_smaller_is_left_alone_with_the_reason()
     let sizes = server.number("SELECT 100 * size_bytes / source_bytes FROM media_version WHERE media_file_id = 2");
     assert!(sizes < 75, "{sizes} percent");
     assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 1, "nothing half-made stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_another_picture_than_its_original_is_not_used_and_says_why() {
+    if !have_tools() || cfg!(windows) {
+        return;
+    }
+    let server = Server::new();
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    // Converted, as its picture is 10-bit H.264; and one that is taken over, whose picture is compared too.
+    anime(&server.root, "1.mkv");
+    server.add(1, "1.mkv", 1);
+    let reason = || server.text("SELECT state || ': ' || coalesce(reason, '') FROM media_version");
+    let film = "*film.mp4*";
+    for (which, before, more, why) in [
+        (film, "-y", "-vf lutyuv=u=60:v=60,format=yuv420p10le", "Its picture is green"),
+        (film, "-y", "-vf lutyuv=y=64:u=512:v=512", "Its picture is black"),
+        (film, "-y", "-vf crop=632:360:8:0,pad=640:360:0:0", "Its picture is shifted"),
+        (film, "-y", "-vf trim=start=3,setpts=PTS-STARTPTS,tpad=stop=-1:stop_mode=clone -t 12", "Its picture is"),
+        (film, "-y", "-vf scale=64:36,scale=640:360", "Its picture is"),
+        ("*sample.mp4*", "-y", "-vf lutyuv=u=60:v=60,format=yuv420p10le", "The picture of a sample is green"),
+    ] {
+        server.change_ffmpeg(which, before, more);
+        server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+        server.make_all().await;
+        assert!(reason().starts_with(&format!("failed: {why}")), "{more}: {}", reason());
+        assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 0, "nothing of it stays");
+        assert_eq!(server.play(1, |_| {}).await.version_id, 0);
+        server.streaming.end_all();
+    }
+    server.settings.set("streaming.ffmpeg_path", serde_json::json!("ffmpeg")).unwrap();
+    server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+    server.make_all().await;
+    assert_eq!(reason(), "ready: ");
+    let (places, like) = (
+        server.number("SELECT places FROM media_version"),
+        server.number("SELECT CAST(1000 * min(likeness, detail) AS INTEGER) FROM media_version"),
+    );
+    assert!(places >= 4 && like > 800, "{places} places, {like}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_is_left_out_for_the_device_it_failed_on_and_for_all_when_different_ones_fail() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    simple(&server.root, "1.mkv", 4);
+    server.add(1, "1.mkv", 1);
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+    server.make_all().await;
+    // `tv`: a device of another kind, that says it plays something else.
+    let play = async |id: i64, tv: bool, failed: Option<String>| {
+        server
+            .play(1, |r| {
+                (r.viewer.device_id, r.viewer.device) = (Some(id), format!("Device {id}"));
+                if tv {
+                    r.profile.video.truncate(1);
+                }
+                r.previous = failed.map(|session_id| Previous { session_id, failed: "decode".into(), detail: None });
+            })
+            .await
+    };
+    let fails = async |id: i64, tv: bool| {
+        let first = play(id, tv, None).await;
+        assert!(first.version_id > 0, "device {id} gets it at first");
+        assert_eq!(play(id, tv, Some(first.session_id)).await.version_id, 0);
+    };
+    let gets = async |id: i64, tv: bool| play(id, tv, None).await.version_id > 0;
+    fails(1, false).await;
+    assert_eq!((gets(1, false).await, gets(2, false).await, gets(3, true).await), (false, true, true));
+    let row = || server.streaming.version_rows(None, None, 10).unwrap().remove(0);
+    assert_eq!((row().play_failed, row().failed_on), (false, vec!["Device 1".to_string()]));
+    // A second of the same kind: its kind does not get it, others do.
+    fails(2, false).await;
+    assert_eq!((gets(4, false).await, gets(3, true).await, row().play_failed), (false, true, false));
+    fails(3, true).await;
+    assert_eq!((gets(5, true).await, row().play_failed), (false, true));
+    server.streaming.retry_version(row().id).unwrap();
+    assert_eq!((gets(1, false).await, gets(3, true).await, row().failed_on.len()), (true, true, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_of_a_changed_profile_stay_until_somebody_wants_them_anew() {
+    if !have_tools() {
+        return;
+    }
+    let mut server = Server::new();
+    simple(&server.root, "1.mkv", 4);
+    for id in 1..=2 {
+        if id > 1 {
+            std::fs::copy(server.root.join("1.mkv"), server.root.join("2.mkv")).unwrap();
+        }
+        server.add(id, &format!("{id}.mkv"), 1);
+        server.streaming.read_facts(id, false).await.unwrap();
+    }
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+    server.make_all().await;
+    let copied = |server: &Server| server.number("SELECT sum(copied) FROM media_version WHERE state = 'ready'");
+    let older = |server: &Server| server.streaming.conversion_profile(DEVICES).unwrap().older;
+    assert_eq!((copied(&server), older(&server)), (2, 0));
+    let change = |server: &Server, settings: Wanted| {
+        let name = "For iPhone, iPad and Mac".to_string();
+        server.streaming.save_conversion_profile(Some(DEVICES), &ProfileInput { name, settings }).unwrap();
+    };
+    // Changed, and changed back: nothing is older then.
+    change(&server, Wanted { copy_picture: false, ..Default::default() });
+    assert_eq!(older(&server), 2);
+    change(&server, Wanted::default());
+    assert_eq!(older(&server), 0);
+    change(&server, Wanted { copy_picture: false, ..Default::default() });
+    server.streaming.look_at_versions().unwrap();
+    server.make_all().await;
+    assert_eq!((copied(&server), older(&server)), (2, 2), "nothing by itself");
+
+    let estimate = server.streaming.estimate_existing(Files::Older, DEVICES).await.unwrap();
+    assert_eq!((estimate.files, estimate.make), (2, 2));
+    assert!(estimate.replaces_bytes > 0 && estimate.seconds_low < estimate.seconds_high);
+    assert_eq!(server.streaming.make_existing(Files::Older, DEVICES).unwrap(), 2);
+    assert_eq!(server.streaming.version_rows(None, Some("waiting"), 10).unwrap().len(), 2);
+    // Until then the older one plays, also after a stop in the middle.
+    assert!(server.play(1, |_| {}).await.version_id > 0);
+    server.streaming.end_all();
+    server.db.write().execute_batch("UPDATE media_version SET again = 2 WHERE media_file_id = 1").unwrap();
+    server.restart();
+    assert!(server.play(1, |_| {}).await.version_id > 0);
+    server.streaming.end_all();
+    server.make_all().await;
+    assert_eq!((copied(&server), older(&server)), (0, 0));
+    assert!(server.play(1, |_| {}).await.version_id > 0);
+    server.streaming.end_all();
+
+    // One that would be left alone under new settings keeps what it has, with the reason.
+    change(&server, Wanted { copy_picture: false, only_smaller: true, quality: 18, ..Default::default() });
+    server.streaming.make_existing(Files::Older, DEVICES).unwrap();
+    server.make_all().await;
+    assert_eq!(server.number("SELECT count(*) FROM media_version WHERE state = 'ready' AND again = 0"), 2);
+    let reason = server.text("SELECT reason FROM media_version WHERE media_file_id = 1");
+    assert!(reason.is_empty() || reason.starts_with("Not made anew, the older one stays: "), "{reason}");
+    assert_eq!(older(&server), 0, "not offered again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_numbers_come_from_a_test_of_some_files_and_then_from_what_was_made() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let streaming = &server.streaming;
+    // Far more than a film of this size usually needs.
+    let film = server.root.join("1.mkv");
+    let noise = "testsrc2=size=320x180:rate=24:duration=12,noise=alls=40:allf=t";
+    ffmpeg(&["-f", "lavfi", "-i", noise, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le"], &film);
+    for id in 1..=7 {
+        if id > 1 {
+            std::fs::copy(&film, server.root.join(format!("{id}.mkv"))).unwrap();
+        }
+        server.add(id, &format!("{id}.mkv"), 1);
+        streaming.read_facts(id, false).await.unwrap();
+    }
+    streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    let numbers = async || streaming.estimate_existing(Files::Library(1), DEVICES).await.unwrap();
+    let before = numbers().await;
+    assert_eq!((before.make, before.tested, before.testing), (7, 0, None));
+    assert!(before.bytes_high > 4 * before.bytes_low, "nothing is known: {before:?}");
+    streaming.test_existing(Files::Library(1), DEVICES).unwrap();
+    let since = Instant::now();
+    let tested = loop {
+        let now = numbers().await;
+        if now.testing.is_none() {
+            break now;
+        }
+        assert!(since.elapsed() < Duration::from_secs(240), "{now:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!((tested.tested, tested.made), (5, 0));
+    assert!(tested.bytes_high < 2 * tested.bytes_low, "{tested:?}");
+    assert_eq!(server.number("SELECT count(*) FROM media_version"), 0, "a test makes nothing");
+    streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+    server.make_all().await;
+    let made = server.number("SELECT sum(size_bytes) * 7 / 5 FROM media_version WHERE state = 'ready'");
+    assert!((tested.bytes_low..=tested.bytes_high).contains(&made), "{made} in {tested:?}");
+    assert!(before.bytes < made / 2, "the usual number would have been wrong: {before:?}");
+    let rest = streaming.estimate_existing(Files::Waiting, DEVICES).await.unwrap();
+    assert_eq!((rest.files, rest.made), (2, 5));
+    assert!((rest.bytes_low..=rest.bytes_high).contains(&(made * 2 / 7)), "{made} in {rest:?}");
 }

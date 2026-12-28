@@ -55,10 +55,13 @@ impl Streaming {
     /// Look at the file of a download and store what comes of it: ready, or to be prepared.
     /// Returns whether it has to be prepared.
     pub async fn place_download(&self, id: i64, item_id: i64, quality: &str, profile: &Profile) -> Result<bool> {
-        let wanted: Option<i64> = {
+        let (wanted, device): (Option<i64>, Option<String>) = {
             let conn = self.inner.db.read()?;
-            let sql = "SELECT wanted_version FROM offline_download WHERE id = ?1";
-            conn.query_row(sql, [id], |r| r.get(0)).optional().map_err(DbError::from)?.flatten()
+            let sql = "SELECT wanted_version, device_key FROM offline_download WHERE id = ?1";
+            conn.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(DbError::from)?
+                .unwrap_or_default()
         };
         let asked = match wanted {
             Some(0) => self.pick_file(item_id, None).ok(),
@@ -66,7 +69,7 @@ impl Streaming {
             Some(version) => self.pick_file(item_id, Some(-version)).ok(),
             None => None,
         };
-        let info = match self.inspect_offline(item_id, asked, quality, profile).await {
+        let info = match self.inspect_offline(item_id, asked, quality, profile, device.as_deref()).await {
             Ok(info) => info,
             Err(e) => {
                 self.download_failed(id, None, &e)?;

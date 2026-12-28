@@ -10,10 +10,12 @@
 pub mod caps;
 pub mod command;
 pub mod conversion;
+pub mod estimate;
 pub mod facts;
 pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
+pub(crate) mod look;
 pub mod offline;
 pub mod offline_queue;
 pub mod plain;
@@ -76,6 +78,9 @@ pub enum Error {
     /// What a person asked for cannot be.
     #[error("{0}")]
     Invalid(String),
+    /// A version that was made and is not used, and why.
+    #[error("{0}")]
+    NotRight(String),
     #[error("not found")]
     NotFound,
     #[error("the stream was not ready in time")]
@@ -193,6 +198,8 @@ struct Inner {
     /// The version being made now.
     making: Mutex<Option<versions::Making>>,
     versions_need_room: std::sync::atomic::AtomicBool,
+    /// The test of a few films before existing files are converted.
+    tests: Mutex<Option<estimate::Tests>>,
 }
 
 /// Work let in by admission, given back when the session is listed (or the start fails).
@@ -259,6 +266,8 @@ struct Tried {
     /// The height of a converted picture.
     height: Option<u32>,
     device: String,
+    /// What the device said it plays (`versions::kind_of`).
+    kind: String,
     /// What failed before it, for the same person and item.
     failed: Vec<(i64, Way)>,
     at: Instant,
@@ -447,6 +456,7 @@ impl Streaming {
                 reserved: Arc::new(Mutex::new(0.0)),
                 library_root: Default::default(),
                 making: Mutex::default(),
+                tests: Mutex::default(),
                 versions_need_room: Default::default(),
             }),
         }
@@ -613,7 +623,7 @@ impl Streaming {
     /// Remove pieces left by an earlier run of the program.
     pub fn clear_cache(&self) {
         let dir = self.cache_dir();
-        for sub in ["r", "subs", "fonts"] {
+        for sub in ["r", "subs", "fonts", "version-test"] {
             let _ = std::fs::remove_dir_all(dir.join(sub));
         }
     }
@@ -685,13 +695,17 @@ impl Streaming {
 
     /// Where to go on when `previous` failed: None when it is not known (the server started anew, or
     /// it was another person's). The session itself is ended, so its room is free.
-    fn after_failure(&self, user_id: i64, item_id: i64, device: &str, previous: &Previous) -> Result<Option<Next>> {
+    fn after_failure(&self, user_id: i64, request: &StartRequest, previous: &Previous) -> Result<Option<Next>> {
+        let (item_id, device) = (request.item_id, request.viewer.device.as_str());
         let tried = self.inner.tried.lock().unwrap_or_else(|p| p.into_inner()).get(&previous.session_id).cloned();
         let Some(tried) = tried.filter(|t| t.user_id == user_id && t.item_id == item_id) else { return Ok(None) };
         self.end_because(&previous.session_id, plays::Stop::Failed);
         let original = self.original_of(tried.file).filter(|_| tried.file < 0);
         if tried.file < 0 && matches!(previous.failed.as_str(), "open" | "decode") {
-            self.version_failed_to_play(-tried.file)?;
+            // The one that failed is the one it was sent to: a client may ask for less now.
+            let mut on = versions::Device::new(user_id, &request.viewer, &request.profile);
+            on.kind.clone_from(&tried.kind);
+            self.version_failed_to_play(-tried.file, &on, device)?;
         }
         let mut files: Vec<i64> = {
             let conn = self.inner.db.read()?;
@@ -755,11 +769,12 @@ impl Streaming {
             return Err(Error::Disabled);
         }
         let after = match &request.previous {
-            Some(previous) => self.after_failure(user_id, request.item_id, &request.viewer.device, previous)?,
+            Some(previous) => self.after_failure(user_id, &request, previous)?,
             None => None,
         };
         let numbered = self.numbered_by(user_id, &request);
-        let chosen = self.choose_version(&request, numbered, after, limit).await?;
+        let device = versions::Device::new(user_id, &request.viewer, &request.profile);
+        let chosen = self.choose_version(&device, &request, numbered, after, limit).await?;
         let after = chosen.after;
         let media_file_id = chosen.file;
         let at_least = after.as_ref().map_or(Way::Direct, |n| n.at_least);
@@ -1112,6 +1127,7 @@ impl Streaming {
                 },
                 height: decision.video.as_ref().and_then(|v| v.height),
                 device: request.viewer.device.clone(),
+                kind: device.kind,
                 failed: after.map(|n| n.failed).unwrap_or_default(),
                 at: Instant::now(),
             },
@@ -1951,6 +1967,7 @@ mod recovery_tests {
             way,
             height,
             device: String::new(),
+            kind: String::new(),
             failed: failed.to_vec(),
             at: Instant::now(),
         }

@@ -778,7 +778,7 @@ async fn reconcile_and_build(
 
         if matches!(dl_state.as_str(), "ready" | "downloaded" | "preparing") {
             let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
-            if let Ok(info) = state.streaming.inspect_offline(item_id, media_file_id, &quality, &profile).await {
+            if let Ok(info) = state.streaming.inspect_offline(item_id, media_file_id, &quality, &profile, None).await {
                 duration = Some(info.duration);
                 video = info.decision.video;
                 audio = info.decision.audio;

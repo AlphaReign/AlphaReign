@@ -276,7 +276,7 @@ pub(crate) async fn run_ffmpeg(
 }
 
 /// Everything else on the machine goes before it.
-fn lowest_priority(command: &mut tokio::process::Command) {
+pub(crate) fn lowest_priority(command: &mut tokio::process::Command) {
     #[cfg(unix)]
     // SAFETY: between fork and exec only setpriority runs, for the new process itself; it takes no
     // lock and allocates nothing. Raising the nice value needs no privilege.
@@ -378,16 +378,18 @@ impl Streaming {
     /// Inspect an item's media file and decide whether the device can download it directly or
     /// needs a prepared MP4 from the server. `asked_file`: this file and no other (minus the id of a
     /// kept version for that version); None: what is best for the device, which can be a version.
+    /// `device`: its key (`versions::Device`), to leave out what it could not play.
     pub async fn inspect_offline(
         &self,
         item_id: i64,
         asked_file: Option<i64>,
         quality: &str,
         profile: &Profile,
+        device: Option<&str>,
     ) -> Result<OfflineInspection> {
         let media_file_id = match asked_file {
             Some(_) => self.pick_file(item_id, asked_file)?,
-            None => self.version_to_download(self.pick_file(item_id, None)?, quality, profile).await?,
+            None => self.version_to_download(self.pick_file(item_id, None)?, quality, profile, device).await?,
         };
         let (path, owner_item) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         if owner_item != item_id {
@@ -578,7 +580,7 @@ impl Streaming {
         profile: &Profile,
     ) -> Result<OfflineFile> {
         let _guard = self.hold_offline_item(item_id);
-        let inspected = self.inspect_offline(item_id, asked_file, quality, profile).await?;
+        let inspected = self.inspect_offline(item_id, asked_file, quality, profile, None).await?;
         let file = |path: PathBuf, size_bytes: i64| OfflineFile {
             media_file_id: inspected.media_file_id,
             prepared_key: inspected.prepared_key.clone(),

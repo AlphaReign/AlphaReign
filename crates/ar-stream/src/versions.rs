@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::command::{self, Container, Hardware, Job, Map, Output, SubtitleFormat, VideoCodec, VideoEncode, VideoOp};
 use crate::conversion::{self, Picture, Work};
 use crate::facts::{self, MediaFacts, Stream};
+use crate::look::{self, Seen};
 use crate::plan::{self, Choice, Decision, Method};
 use crate::{Error, Next, Result, StartRequest, Streaming, Way, keyframes, offline, offline_queue, plain};
 
@@ -37,11 +38,17 @@ const PIECE: f64 = 10.0;
 const TOO_MANY_MBPS: f64 = 10.0;
 const NEXT_QUALITY: u32 = 3;
 /// `only_smaller`: at most this much of the original's size.
-const SMALLER: f64 = 0.75;
+pub(crate) const SMALLER: f64 = 0.75;
+/// The picture of a version is compared with the original's at so many places.
+const PLACES: usize = 20;
 /// A film that would take longer is left alone.
 const TOO_LONG_HOURS: f64 = 24.0;
 /// A deleted original may come back (a disk that was away): its versions stay for a day.
 const GRACE: i64 = 86_400;
+
+/// How many versions of existing files the profile `p` made as it is now.
+const FIRST_MADE: &str = "(SELECT count(*) FROM media_version r WHERE r.profile_id = p.id AND r.existing = 1
+      AND r.state = 'ready' AND r.again = 0 AND r.settings = p.settings)";
 
 /// The folder of a library, by its id.
 pub type LibraryRoot = Arc<dyn Fn(i64) -> Option<PathBuf> + Send + Sync>;
@@ -58,6 +65,9 @@ pub struct Making {
     /// Times the speed of watching, when it is known.
     pub speed: Option<f64>,
     pub seconds_left: Option<i64>,
+    /// Of all steps, without the time it stood still.
+    #[serde(skip)]
+    worked: Duration,
 }
 
 /// What a client may choose from: the original (id 0) and its versions.
@@ -93,27 +103,16 @@ pub struct VersionRow {
     pub reason: Option<String>,
     pub size_bytes: Option<i64>,
     pub source_bytes: Option<i64>,
+    pub width: Option<u32>,
     pub height: Option<u32>,
     pub copied: bool,
-    /// A device could not play it, so it is not sent any more.
+    /// It is made anew, and in use until then.
+    pub again: bool,
+    /// Devices of different kinds could not play it, so it is not sent any more.
     pub play_failed: bool,
+    /// The devices that could not play it. Others get it.
+    pub failed_on: Vec<String>,
     pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Estimate {
-    /// Files without a version of this profile.
-    pub files: i64,
-    /// Of these: probably made, probably left alone after a sample, and fine as they are.
-    pub make: i64,
-    pub sample_only: i64,
-    pub native: i64,
-    /// Not read yet: nothing can be said about them.
-    pub unread: i64,
-    pub seconds: i64,
-    pub bytes: i64,
-    pub free_bytes: Option<i64>,
 }
 
 struct Row {
@@ -121,6 +120,27 @@ struct Row {
     media_file_id: i64,
     library_id: i64,
     profile_id: Option<i64>,
+    /// One is there and stays in use until this one is made.
+    again: bool,
+}
+
+/// A device, for what it could not play.
+#[derive(Debug, Clone)]
+pub(crate) struct Device {
+    pub key: String,
+    /// What it says it plays: devices that say the same are of one kind.
+    pub kind: String,
+}
+
+impl Device {
+    pub fn new(user_id: i64, viewer: &crate::plays::Viewer, profile: &plan::Profile) -> Device {
+        let key = viewer.device_id.map_or_else(|| format!("u:{user_id}:{}", viewer.device), |id| format!("d:{id}"));
+        Device { key, kind: kind_of(profile) }
+    }
+}
+
+pub(crate) fn kind_of(profile: &plan::Profile) -> String {
+    serde_json::to_string(&(&profile.containers, &profile.video, &profile.audio)).unwrap_or_default()
 }
 
 /// The original (its id) or a version (minus its id), as something to play.
@@ -130,6 +150,8 @@ pub(crate) struct Candidate {
     pub facts: MediaFacts,
     /// Its keyframes are known: it can be repackaged without encoding.
     pub indexed: bool,
+    /// This device could not play it: it is sent only when somebody chooses it.
+    pub left_out: bool,
 }
 
 /// What a start plays.
@@ -149,11 +171,21 @@ enum Outcome {
 /// One way to make the picture, from the quickest to the surest.
 type Ways = Vec<Option<VideoEncode>>;
 
-struct Sampled {
+pub(crate) struct Sampled {
     way: usize,
     quality: u32,
-    bits: f64,
-    speed: f64,
+    /// Of the picture, a second.
+    pub bits: f64,
+    /// Times the speed of watching.
+    pub speed: f64,
+}
+
+/// What came of the look at a version.
+struct Checked {
+    facts: MediaFacts,
+    places: usize,
+    likeness: f64,
+    detail: f64,
 }
 
 struct MakingGuard<'a>(&'a Streaming);
@@ -207,7 +239,8 @@ impl Streaming {
     }
 
     fn step(&self, id: i64, step: &'static str) {
-        *self.making_now() = Some(Making { id, step, progress: 0.0, speed: None, seconds_left: None });
+        let worked = self.making().filter(|m| m.id == id).map_or(Duration::ZERO, |m| m.worked);
+        *self.making_now() = Some(Making { id, step, progress: 0.0, speed: None, seconds_left: None, worked });
     }
 
     /// What making versions waits for now: `paused` (by the owner), `playback` (somebody watches),
@@ -216,6 +249,11 @@ impl Streaming {
         if self.inner.settings.get_bool("streaming.versions_paused") {
             return Some("paused");
         }
+        self.watched_or_preparing()
+    }
+
+    /// Somebody watches, or a download is prepared for a device.
+    pub(crate) fn watched_or_preparing(&self) -> Option<&'static str> {
         let watched = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().any(|s| !s.is_resting());
         if watched || *self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner()) > 0.0 {
             return Some("playback");
@@ -274,25 +312,52 @@ impl Streaming {
         Ok((facts, keys.map(|k| keyframes::from_blob(&k)).unwrap_or_default(), stamp))
     }
 
-    /// The versions of a file that are ready and that no device failed to play, by id.
-    pub(crate) fn ready_versions(&self, media_file_id: i64) -> Result<Vec<(i64, String)>> {
+    /// The versions of a file that are ready, by id, and whether they are left out for this device: it, or
+    /// two others of its kind, could not play them.
+    pub(crate) fn ready_versions(
+        &self,
+        media_file_id: i64,
+        device: Option<&Device>,
+    ) -> Result<Vec<(i64, String, bool)>> {
+        let (key, kind) = device.map(|d| (&d.key, &d.kind)).unzip();
         let conn = self.db().read()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name FROM media_version
-                  WHERE media_file_id = ?1 AND state = 'ready' AND play_failed_at IS NULL ORDER BY id",
+                "SELECT v.id, v.name,
+                        EXISTS (SELECT 1 FROM version_failure x WHERE x.version_id = v.id AND x.device_key = ?2)
+                        OR (SELECT count(*) FROM version_failure x WHERE x.version_id = v.id AND x.kind = ?3) >= 2
+                   FROM media_version v
+                  WHERE v.media_file_id = ?1 AND v.state = 'ready' AND v.play_failed_at IS NULL ORDER BY v.id",
             )
             .map_err(DbError::from)?;
-        let rows = stmt.query_map([media_file_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params![media_file_id, key, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(DbError::from)?;
         Ok(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?)
     }
 
-    /// A device could not play a version: from now on it is not chosen by itself.
-    pub(crate) fn version_failed_to_play(&self, id: i64) -> Result<()> {
-        tracing::warn!(version = id, "a kept version did not play; the original is sent instead");
-        let sql = "UPDATE media_version SET play_failed_at = ?1 WHERE id = ?2";
-        self.db().write().execute(sql, params![facts::now(), id]).map_err(DbError::from)?;
+    /// A device could not play a version: from now on it is not chosen by itself for it, for its kind
+    /// when a second one of that kind fails, and for nobody when one of another kind does.
+    pub(crate) fn version_failed_to_play(&self, id: i64, device: &Device, name: &str) -> Result<()> {
+        tracing::warn!(version = id, device = name, "a kept version did not play; the original is sent instead");
+        let conn = self.db().write();
+        conn.execute(
+            "INSERT OR REPLACE INTO version_failure (version_id, device_key, device, kind, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, device.key, name, device.kind, facts::now()],
+        )
+        .map_err(DbError::from)?;
+        conn.execute(
+            "UPDATE media_version SET play_failed_at = ?1 WHERE id = ?2
+                AND (SELECT count(DISTINCT kind) FROM version_failure WHERE version_id = ?2) >= 2",
+            params![facts::now(), id],
+        )
+        .map_err(DbError::from)?;
         Ok(())
+    }
+
+    fn forget_failures(&self, id: i64) -> Result<usize> {
+        let sql = "DELETE FROM version_failure WHERE version_id = ?1";
+        Ok(self.db().write().execute(sql, [id]).map_err(DbError::from)?)
     }
 
     /// A subtitle or font that lies beside a version, by its number.
@@ -311,9 +376,9 @@ impl Streaming {
     }
 
     /// The original and its versions with their facts, the original first: what playing chooses from.
-    pub(crate) async fn all_versions(&self, media_file_id: i64) -> Result<Vec<Candidate>> {
+    pub(crate) async fn all_versions(&self, media_file_id: i64, device: Option<&Device>) -> Result<Vec<Candidate>> {
         let mut out = Vec::new();
-        let mut add = |file: i64, name: Option<String>, facts: MediaFacts, keys: &[f64], bytes: i64| {
+        let mut add = |file: i64, name: Option<String>, facts: MediaFacts, keys: &[f64], bytes: i64, left_out: bool| {
             let video = facts.video();
             let info = VersionInfo {
                 version_id: (-file).max(0),
@@ -325,15 +390,15 @@ impl Streaming {
                 size_bytes: bytes,
                 bitrate: facts.bit_rate,
             };
-            out.push(Candidate { file, info, facts, indexed: !keys.is_empty() });
+            out.push(Candidate { file, info, facts, indexed: !keys.is_empty(), left_out });
         };
         let (path, _) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         let (facts, keys, stamp) = self.facts_for(media_file_id, &path).await?;
-        add(media_file_id, None, facts, &keys, stamp.0);
-        for (id, name) in self.ready_versions(media_file_id)? {
+        add(media_file_id, None, facts, &keys, stamp.0, false);
+        for (id, name, left_out) in self.ready_versions(media_file_id, device)? {
             let Some((path, _)) = self.version_file(id) else { continue };
             if let Ok((facts, keys, stamp)) = self.version_facts(id, &path) {
-                add(-id, Some(name), facts, &keys, stamp.0);
+                add(-id, Some(name), facts, &keys, stamp.0, left_out);
             }
         }
         Ok(out)
@@ -342,7 +407,7 @@ impl Streaming {
     /// What an app may offer for an item: the original and its versions.
     pub async fn versions_of_item(&self, item_id: i64) -> Result<Vec<VersionInfo>> {
         let file = self.pick_file(item_id, None)?;
-        Ok(self.all_versions(file).await?.into_iter().map(|c| c.info).collect())
+        Ok(self.all_versions(file, None).await?.into_iter().map(|c| c.info).collect())
     }
 
     /// The file to play for a client: one that needs no encoding, with the best picture for its screen;
@@ -362,7 +427,8 @@ impl Streaming {
         };
         // Which tracks are wanted is told in the numbers of one file, and says nothing about the others.
         let choice = Choice { audio: None, subtitle: None, ..choice.clone() };
-        let decided: Vec<_> = files.iter().map(|c| (c, plan::decide(&c.facts, profile, &choice))).collect();
+        let decided: Vec<_> =
+            files.iter().filter(|c| !c.left_out).map(|c| (c, plan::decide(&c.facts, profile, &choice))).collect();
         let encodes = |c: &Candidate, d: &Decision| match d.method {
             Method::Direct => false,
             Method::Remux => !c.indexed,
@@ -400,11 +466,13 @@ impl Streaming {
         original: i64,
         quality: &str,
         profile: &plan::Profile,
+        device: Option<&str>,
     ) -> Result<i64> {
-        if self.ready_versions(original)?.is_empty() {
+        let device = device.map(|key| Device { key: key.into(), kind: kind_of(profile) });
+        if self.ready_versions(original, None)?.is_empty() {
             return Ok(original);
         }
-        let mut files = self.all_versions(original).await?;
+        let mut files = self.all_versions(original, device.as_ref()).await?;
         let lines = |c: &Candidate| c.facts.video().map_or(0, |v| v.width.unwrap_or(0).max(v.height.unwrap_or(0)));
         let of_original = lines(&files[0]);
         let max_height = crate::quality_height(Some(quality));
@@ -474,6 +542,7 @@ impl Streaming {
     /// for the device (see `best_version`).
     pub(crate) async fn choose_version(
         &self,
+        device: &Device,
         request: &StartRequest,
         numbered: Option<i64>,
         mut after: Option<Next>,
@@ -484,7 +553,7 @@ impl Streaming {
             Some(original) => self.pick_file(request.item_id, Some(original))?,
             None => self.pick_file(request.item_id, first.or(request.media_file_id.filter(|f| *f >= 0)))?,
         };
-        let files = self.all_versions(original).await?;
+        let files = self.all_versions(original, Some(device)).await?;
         let there = |file: i64| files.iter().any(|c| c.file == file);
         let choice = Choice {
             max_height: crate::quality_height(request.quality.as_deref()),
@@ -504,7 +573,9 @@ impl Streaming {
             let now = files.iter().find(|c| c.file == file).map_or(0, rate);
             let smaller = files
                 .iter()
-                .filter(|c| c.file < 0 && c.file != file && rate(c) > 0 && (rate(c) as f64) < now as f64 * 0.75)
+                .filter(|c| {
+                    c.file < 0 && !c.left_out && c.file != file && rate(c) > 0 && (rate(c) as f64) < now as f64 * 0.75
+                })
                 .filter(|c| !next.failed.iter().any(|(f, _)| *f == c.file))
                 .filter(|c| plan::decide(&c.facts, &request.profile, &choice).method != Method::Transcode)
                 .max_by_key(|c| rate(c));
@@ -531,8 +602,11 @@ impl Streaming {
     pub fn recover_versions(&self) -> Result<()> {
         let libraries: Vec<i64> = {
             let conn = self.db().write();
-            conn.execute("UPDATE media_version SET state = 'waiting' WHERE state = 'making'", [])
-                .map_err(DbError::from)?;
+            conn.execute_batch(
+                "UPDATE media_version SET state = 'waiting' WHERE state = 'making';
+                 UPDATE media_version SET again = 1 WHERE again = 2;",
+            )
+            .map_err(DbError::from)?;
             let mut stmt = conn.prepare("SELECT id FROM library").map_err(DbError::from)?;
             let rows = stmt.query_map([], |r| r.get(0)).map_err(DbError::from)?;
             rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?
@@ -542,6 +616,16 @@ impl Streaming {
                 if entry.file_name().to_string_lossy().starts_with(".making-") {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
+            }
+        }
+        // Stopped between taking the older one away and putting the new one there.
+        let ready = "SELECT id, library_id, folder FROM media_version WHERE state = 'ready' AND again = 1 AND ?1 = 0";
+        for (id, library, folder) in self.folders(ready, 0)? {
+            let versions = self.library_root(library).map(|root| (root.join(FOLDER).is_dir(), root));
+            if let (Some((true, root)), Some(folder)) = (versions, folder)
+                && !root.join(folder).exists()
+            {
+                self.set_state(id, "waiting", None)?;
             }
         }
         Ok(())
@@ -571,7 +655,7 @@ impl Streaming {
             .map_err(DbError::from)?;
         let gone = "SELECT v.id, v.library_id, v.folder FROM media_version v
                       LEFT JOIN media_file f ON f.id = v.media_file_id AND f.item_id = v.item_id
-                     WHERE v.state != 'making' AND (f.id IS NULL OR f.deleted_at < ?1)";
+                     WHERE v.state != 'making' AND v.again != 2 AND (f.id IS NULL OR f.deleted_at < ?1)";
         for (id, library, folder) in self.folders(gone, now - GRACE)? {
             if self.remove_folder(library, folder.as_deref()) {
                 let conn = self.db().write();
@@ -580,7 +664,7 @@ impl Streaming {
         }
         let changed = "SELECT v.id, v.library_id, v.folder FROM media_version v
                          JOIN media_file f ON f.id = v.media_file_id AND f.deleted_at IS NULL
-                        WHERE v.state NOT IN ('making', 'waiting') AND v.source_bytes != f.size_bytes AND ?1 > 0";
+                        WHERE v.state NOT IN ('making', 'waiting') AND v.again != 2 AND v.source_bytes != f.size_bytes AND ?1 > 0";
         for (id, library, folder) in self.folders(changed, now)? {
             if self.remove_folder(library, folder.as_deref()) {
                 self.set_state(id, "waiting", None)?;
@@ -612,150 +696,16 @@ impl Streaming {
 
     /// What waits for a profile its title no longer has does not wait any more.
     pub(crate) fn drop_unwanted(&self) -> Result<()> {
+        let unwanted = "NOT EXISTS (SELECT 1 FROM title_profile e JOIN item i ON i.title_id = e.title_id
+                                     WHERE i.id = media_version.item_id AND e.profile_id = media_version.profile_id)";
         self.db()
             .write()
-            .execute(
-                "DELETE FROM media_version WHERE state = 'waiting' AND folder IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM title_profile e JOIN item i ON i.title_id = e.title_id
-                     WHERE i.id = media_version.item_id AND e.profile_id = media_version.profile_id)",
-                [],
-            )
+            .execute_batch(&format!(
+                "DELETE FROM media_version WHERE state = 'waiting' AND folder IS NULL AND {unwanted};
+                 UPDATE media_version SET again = 0 WHERE again = 1 AND {unwanted};"
+            ))
             .map_err(DbError::from)?;
         Ok(())
-    }
-
-    /// The files of a library or title that have no version of a profile yet, or whose last try failed.
-    fn without_version(&self, library: Option<i64>, title: Option<i64>, profile_id: i64) -> Result<Vec<i64>> {
-        let conn = self.db().read()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT f.id FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
-                   JOIN title_profile e ON e.title_id = t.id AND e.profile_id = ?3
-                  WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
-                    AND (?1 IS NULL OR t.library_id = ?1) AND (?2 IS NULL OR t.id = ?2)
-                    AND NOT EXISTS (SELECT 1 FROM media_version v
-                                     WHERE v.media_file_id = f.id AND v.profile_id = ?3 AND v.state != 'failed')
-                  ORDER BY t.sort_name, i.season_number, i.episode_number, f.id",
-            )
-            .map_err(DbError::from)?;
-        let rows = stmt.query_map(params![library, title, profile_id], |r| r.get(0)).map_err(DbError::from)?;
-        Ok(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?)
-    }
-
-    /// What making the versions of existing files would take. Changes nothing.
-    pub async fn estimate_existing(
-        &self,
-        library: Option<i64>,
-        title: Option<i64>,
-        profile_id: i64,
-    ) -> Result<Estimate> {
-        let settings = self.conversion_profile(profile_id)?.settings;
-        self.ensure_capabilities().await;
-        let speeds = self.measured_speeds()?;
-        let mut out = Estimate::default();
-        let mut root = None;
-        for file in self.without_version(library, title, profile_id)? {
-            out.files += 1;
-            let stored = facts::load(self.db(), file)?;
-            let Some((bytes, facts)) = stored.and_then(|s| Some((s.size_bytes, s.facts?))) else {
-                out.unread += 1;
-                continue;
-            };
-            if root.is_none() {
-                root = self.locate(file).and_then(|(path, _)| path.parent().map(Path::to_path_buf));
-            }
-            match conversion::work_on(&facts, &settings, bytes) {
-                Work::Nothing(_) => out.native += 1,
-                Work::Make { picture: Picture::Copy, .. } => {
-                    out.make += 1;
-                    out.seconds += 60;
-                    out.bytes += bytes;
-                }
-                Work::Make { picture: Picture::Encode { height }, audio } => {
-                    // The sample.
-                    out.seconds += 60;
-                    let bits =
-                        usual_bits(&facts, height, settings.quality) + conversion::sound_bits(&facts, &audio) as f64;
-                    let size = bits / 8.0 * facts.duration;
-                    if settings.only_smaller && size > bytes as f64 * SMALLER {
-                        out.sample_only += 1;
-                        continue;
-                    }
-                    out.make += 1;
-                    out.bytes += size as i64;
-                    out.seconds += (facts.duration / self.usual_speed(&facts, speeds)) as i64;
-                }
-            }
-        }
-        out.free_bytes = root.and_then(|r| fs4::available_space(r).ok()).map(|b| b as i64);
-        Ok(out)
-    }
-
-    /// Times the speed of watching that encoding took here: for sources larger than 1080p, and others.
-    fn measured_speeds(&self) -> Result<(Option<f64>, Option<f64>)> {
-        let conn = self.db().read()?;
-        let speed = |large: bool| {
-            conn.query_row(
-                "SELECT sum(seconds) / sum(work_seconds) FROM media_version
-                  WHERE state = 'ready' AND copied = 0 AND work_seconds > 0 AND (source_height > 1200) = ?1
-                 HAVING count(*) >= 3",
-                [large],
-                |r| r.get::<_, Option<f64>>(0),
-            )
-            .optional()
-            .map(Option::flatten)
-            .map_err(DbError::from)
-        };
-        Ok((speed(true)?, speed(false)?))
-    }
-
-    fn usual_speed(&self, facts: &MediaFacts, measured: (Option<f64>, Option<f64>)) -> f64 {
-        let video = facts.video();
-        let large = video.and_then(|v| v.height).unwrap_or(0) > 1200;
-        if let Some(speed) = if large { measured.0 } else { measured.1 } {
-            return speed.max(0.01);
-        }
-        if self.hevc_hardware() == Hardware::None {
-            // The slower way of the processor, against the quick one of the start-up test.
-            let quick = self.capabilities().and_then(|c| c.fps_1080).unwrap_or(48.0) / 24.0;
-            return (quick * if large { 0.12 } else { 0.2 }).max(0.01);
-        }
-        // As measured on a Celeron J4125 (docs/streaming/file-rules.md).
-        let by_processor =
-            video.is_some_and(|v| v.codec == "av1" || (v.codec == "h264" && v.bit_depth.unwrap_or(8) > 8));
-        match (by_processor, large) {
-            (true, true) => 0.6,
-            (true, false) => 1.6,
-            (false, true) => 2.4,
-            (false, false) => 3.5,
-        }
-    }
-
-    /// Put the existing files of a library or title in the list. Returns how many.
-    pub fn make_existing(&self, library: Option<i64>, title: Option<i64>, profile_id: i64) -> Result<usize> {
-        let name = self.conversion_profile(profile_id)?.name;
-        let files = self.without_version(library, title, profile_id)?;
-        let mut conn = self.db().write();
-        let tx = conn.transaction().map_err(DbError::from)?;
-        for file in &files {
-            tx.execute(
-                "INSERT INTO media_version
-                        (media_file_id, item_id, library_id, profile_id, name, state, existing, created_at, updated_at)
-                 SELECT id, item_id, library_id, ?2, ?3, 'waiting', 1, ?4, ?4 FROM media_file WHERE id = ?1
-                 ON CONFLICT(media_file_id, profile_id) DO UPDATE SET state = 'waiting', reason = NULL, updated_at = ?4",
-                params![file, profile_id, name, facts::now()],
-            )
-            .map_err(DbError::from)?;
-        }
-        tx.commit().map_err(DbError::from)?;
-        Ok(files.len())
-    }
-
-    /// Take what still waits of the existing files off the list.
-    pub fn cancel_existing(&self, profile_id: i64) -> Result<usize> {
-        let sql =
-            "DELETE FROM media_version WHERE state = 'waiting' AND existing = 1 AND folder IS NULL AND profile_id = ?1";
-        Ok(self.db().write().execute(sql, [profile_id]).map_err(DbError::from)?)
     }
 
     /// Somebody looked at the first versions of a profile: the rest may be made.
@@ -770,13 +720,12 @@ impl Streaming {
     pub fn profiles_to_look_at(&self) -> Result<Vec<(i64, String, i64)>> {
         let conn = self.db().read()?;
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT p.id, p.name, count(*) FROM conversion_profile p JOIN media_version v ON v.profile_id = p.id
-                  WHERE p.go_on = 0 AND v.state = 'waiting' AND v.existing = 1
-                    AND (SELECT count(*) FROM media_version r
-                          WHERE r.profile_id = p.id AND r.existing = 1 AND r.state = 'ready') >= ?1
-                  GROUP BY p.id ORDER BY p.id",
-            )
+                  WHERE p.go_on = 0 AND ((v.state = 'waiting' AND v.existing = 1) OR v.again = 1)
+                    AND {FIRST_MADE} >= ?1
+                  GROUP BY p.id ORDER BY p.id"
+            ))
             .map_err(DbError::from)?;
         let rows = stmt.query_map([FIRST], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(DbError::from)?;
         Ok(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?)
@@ -786,9 +735,11 @@ impl Streaming {
     pub fn remove_version(&self, id: i64) -> Result<()> {
         let conn = self.db().read()?;
         let row: Option<(String, i64, Option<String>)> = conn
-            .query_row("SELECT state, library_id, folder FROM media_version WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(
+                "SELECT iif(again = 2, 'making', state), library_id, folder FROM media_version WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()
             .map_err(DbError::from)?;
         drop(conn);
@@ -809,20 +760,21 @@ impl Streaming {
 
     /// Make one anew that failed or was left alone; use one again that a device could not play.
     pub fn retry_version(&self, id: i64) -> Result<()> {
+        let failures = self.forget_failures(id)?;
         let conn = self.db().write();
-        let played = "UPDATE media_version SET play_failed_at = NULL WHERE id = ?1 AND state = 'ready'";
+        let played = "UPDATE media_version SET play_failed_at = NULL WHERE id = ?1 AND play_failed_at IS NOT NULL";
         let made = "UPDATE media_version SET state = 'waiting', reason = NULL, updated_at = ?2
                      WHERE id = ?1 AND state IN ('failed', 'left') AND profile_id IS NOT NULL";
         let changed = conn.execute(played, [id]).map_err(DbError::from)?
             + conn.execute(made, params![id, facts::now()]).map_err(DbError::from)?;
-        if changed == 0 { Err(Error::NotFound) } else { Ok(()) }
+        if changed + failures == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
 
     fn set_state(&self, id: i64, state: &str, reason: Option<&str>) -> Result<()> {
         self.db()
             .write()
             .execute(
-                "UPDATE media_version SET state = ?1, reason = ?2, updated_at = ?3,
+                "UPDATE media_version SET state = ?1, reason = ?2, updated_at = ?3, again = 0, settings = NULL,
                         folder = CASE WHEN ?1 = 'ready' THEN folder END,
                         source_bytes = coalesce((SELECT size_bytes FROM media_file WHERE id = media_file_id), source_bytes)
                   WHERE id = ?4",
@@ -841,11 +793,14 @@ impl Streaming {
                 "SELECT v.id, v.item_id, t.id, t.name, coalesce(i.alt_season, i.season_number),
                         coalesce(i.alt_episode, i.episode_number), i.name, v.profile_id, v.name, v.state, v.reason,
                         v.size_bytes, coalesce(v.source_bytes, f.size_bytes), v.copied, v.updated_at, v.facts,
-                        v.play_failed_at IS NOT NULL
+                        v.play_failed_at IS NOT NULL, v.again,
+                        (SELECT json_group_array(x.device) FROM version_failure x WHERE x.version_id = v.id)
                    FROM media_version v LEFT JOIN item i ON i.id = v.item_id LEFT JOIN title t ON t.id = i.title_id
                    LEFT JOIN media_file f ON f.id = v.media_file_id
-                  WHERE (?1 IS NULL OR t.id = ?1) AND (?2 IS NULL OR v.state = ?2)
-                  ORDER BY CASE WHEN ?2 = 'waiting' THEN v.existing END, CASE WHEN ?2 = 'waiting' THEN v.id END,
+                  WHERE (?1 IS NULL OR t.id = ?1) AND CASE ?2 WHEN 'waiting' THEN v.state = 'waiting' OR v.again = 1
+                                                  WHEN 'making' THEN v.state = 'making' OR v.again = 2
+                                                  ELSE ?2 IS NULL OR v.state = ?2 END
+                  ORDER BY CASE WHEN ?2 = 'waiting' THEN v.existing OR v.again END, CASE WHEN ?2 = 'waiting' THEN v.id END,
                            CASE WHEN ?1 IS NOT NULL THEN i.season_number END,
                            CASE WHEN ?1 IS NOT NULL THEN i.episode_number END, v.updated_at DESC, v.id DESC LIMIT ?3",
             )
@@ -854,6 +809,7 @@ impl Streaming {
             .query_map(params![title, state, limit], |r| {
                 let facts: Option<MediaFacts> =
                     r.get::<_, Option<String>>(15)?.and_then(|f| serde_json::from_str(&f).ok());
+                let video = facts.as_ref().and_then(|f| f.video());
                 Ok(VersionRow {
                     id: r.get(0)?,
                     item_id: r.get(1)?,
@@ -868,9 +824,12 @@ impl Streaming {
                     reason: r.get(10)?,
                     size_bytes: r.get(11)?,
                     source_bytes: r.get(12)?,
-                    height: facts.and_then(|f| f.video().and_then(|v| v.height)),
+                    width: video.and_then(|v| v.width),
+                    height: video.and_then(|v| v.height),
                     copied: r.get(13)?,
+                    again: r.get::<_, i64>(17)? > 0,
                     play_failed: r.get(16)?,
+                    failed_on: serde_json::from_str(&r.get::<_, String>(18)?).unwrap_or_default(),
                     updated_at: r.get(14)?,
                 })
             })
@@ -884,7 +843,8 @@ impl Streaming {
         let mut stmt = conn
             .prepare(
                 "SELECT state, count(*), sum(CASE WHEN state = 'ready' THEN coalesce(size_bytes, 0) ELSE 0 END)
-                   FROM media_version GROUP BY state",
+                   FROM media_version GROUP BY state
+                 UNION ALL SELECT 'again', count(*), 0 FROM media_version WHERE again = 1 HAVING count(*) > 0",
             )
             .map_err(DbError::from)?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(DbError::from)?;
@@ -896,21 +856,30 @@ impl Streaming {
     /// Make the next version of the list, if there is one and nothing holds it back. Returns whether
     /// something was done, so that the next can follow at once.
     pub async fn make_next_version(&self) -> Result<bool> {
-        if self.versions_wait_for().is_some() {
+        if self.versions_wait_for().is_some() || self.is_testing() {
             return Ok(false);
         }
         let row: Option<Row> = {
             let conn = self.db().read()?;
             conn.query_row(
-                "SELECT v.id, v.media_file_id, v.library_id, v.profile_id
+                &format!(
+                    "SELECT v.id, v.media_file_id, v.library_id, v.profile_id, v.again
                    FROM media_version v JOIN conversion_profile p ON p.id = v.profile_id
                    JOIN media_file f ON f.id = v.media_file_id AND f.deleted_at IS NULL
-                  WHERE v.state = 'waiting' AND (v.existing = 0 OR p.go_on = 1 OR
-                        (SELECT count(*) FROM media_version r
-                          WHERE r.profile_id = p.id AND r.existing = 1 AND r.state = 'ready') < ?1)
-                  ORDER BY v.existing, v.id LIMIT 1",
+                  WHERE (v.state = 'waiting' OR v.again = 1)
+                    AND ((v.existing = 0 AND v.again = 0) OR p.go_on = 1 OR {FIRST_MADE} < ?1)
+                  ORDER BY v.existing OR v.again, v.id LIMIT 1"
+                ),
                 [FIRST],
-                |r| Ok(Row { id: r.get(0)?, media_file_id: r.get(1)?, library_id: r.get(2)?, profile_id: r.get(3)? }),
+                |r| {
+                    Ok(Row {
+                        id: r.get(0)?,
+                        media_file_id: r.get(1)?,
+                        library_id: r.get(2)?,
+                        profile_id: r.get(3)?,
+                        again: r.get(4)?,
+                    })
+                },
             )
             .optional()
             .map_err(DbError::from)?
@@ -922,7 +891,7 @@ impl Streaming {
         // An empty folder is a disk that is not there now.
         let is_there = |root: &PathBuf| std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
         let Some(root) = self.library_root(row.library_id).filter(is_there) else { return Ok(false) };
-        self.set_state(row.id, "making", None)?;
+        self.begin(&row, true)?;
         let working = root.join(FOLDER).join(format!(".making-{}", row.id));
         let _guard = MakingGuard(self);
         self.step(row.id, "sample");
@@ -932,32 +901,65 @@ impl Streaming {
         self.inner.versions_need_room.store(no_room, Ordering::Relaxed);
         match made {
             Ok(Outcome::Ready) => {}
-            Ok(Outcome::Left(why)) => self.set_state(row.id, "left", Some(&why))?,
+            Ok(Outcome::Left(why)) => self.not_made(&row, "left", &why)?,
             Ok(Outcome::Later) | Err(Error::NoRoom | Error::DiskFull) => {
-                self.set_state(row.id, "waiting", None)?;
+                self.begin(&row, false)?;
                 return Ok(false);
             }
             // ffmpeg itself does not start: that says nothing about the film.
             Err(e @ Error::Tool(_)) => {
-                self.set_state(row.id, "waiting", None)?;
+                self.begin(&row, false)?;
                 return Err(e);
             }
             Err(e) => {
                 tracing::warn!(version = row.id, "a version could not be made: {e}");
-                self.set_state(row.id, "failed", Some(&offline_queue::reason(&e)))?;
+                let why = if let Error::NotRight(why) = e { why } else { offline_queue::reason(&e) };
+                self.not_made(&row, "failed", &why)?;
             }
         }
         Ok(true)
     }
 
-    fn hevc_hardware(&self) -> Hardware {
+    /// It is being made now, or it waits again.
+    fn begin(&self, row: &Row, now: bool) -> Result<()> {
+        if !row.again {
+            return self.set_state(row.id, if now { "making" } else { "waiting" }, None);
+        }
+        let sql = "UPDATE media_version SET again = ?1, updated_at = ?2 WHERE id = ?3 AND again > 0";
+        self.db()
+            .write()
+            .execute(sql, params![if now { 2 } else { 1 }, facts::now(), row.id])
+            .map_err(DbError::from)?;
+        Ok(())
+    }
+
+    /// Nothing came of it, and why. An older version that is there stays.
+    fn not_made(&self, row: &Row, state: &str, why: &str) -> Result<()> {
+        let left = state == "left";
+        if !row.again {
+            self.set_state(row.id, state, Some(why))?;
+        }
+        // Left alone under these settings: it is not offered again until they change.
+        self.db()
+            .write()
+            .execute(
+                "UPDATE media_version SET again = 0, updated_at = ?1, reason = iif(?2, ?3, reason),
+                        settings = iif(?4, (SELECT p.settings FROM conversion_profile p WHERE p.id = profile_id), settings)
+                  WHERE id = ?5",
+                params![facts::now(), row.again, format!("Not made anew, the older one stays: {why}"), left, row.id],
+            )
+            .map_err(DbError::from)?;
+        Ok(())
+    }
+
+    pub(crate) fn hevc_hardware(&self) -> Hardware {
         let hardware = self.hardware_for(VideoCodec::Hevc);
         let works = self.capabilities().is_some_and(|c| c.encoder_works(VideoCodec::Hevc.encoder(hardware)));
         if works { hardware } else { Hardware::None }
     }
 
     /// The ways to make the picture of a film, the quickest first.
-    fn ways(&self, source: &Stream, picture: Picture, quality: u32) -> Ways {
+    pub(crate) fn ways(&self, source: &Stream, picture: Picture, quality: u32) -> Ways {
         let Picture::Encode { height } = picture else { return vec![None] };
         // Dolby Vision without a base layer has no colours other devices show: it becomes SDR.
         let tone_map = (source.hdr_base() == Some("dovi")).then(|| self.software_tone_map());
@@ -982,9 +984,10 @@ impl Streaming {
 
     async fn make_version(&self, row: &Row, root: &Path, working: &Path) -> Result<Outcome> {
         let profile = self.conversion_profile(row.profile_id.unwrap_or(0))?;
+        let made_with = serde_json::to_string(&profile.settings).unwrap_or_default();
         let (path, item_id) = self.locate(row.media_file_id).ok_or(Error::NotFound)?;
         let _held = self.hold_offline_item(item_id);
-        let (facts, _, stamp) = self.facts_for(row.media_file_id, &path).await?;
+        let (facts, keys, stamp) = self.facts_for(row.media_file_id, &path).await?;
         let (picture, audio) = match conversion::work_on(&facts, &profile.settings, stamp.0) {
             Work::Nothing(why) => return Ok(Outcome::Left(why.into())),
             Work::Make { picture, audio } => (picture, audio),
@@ -996,9 +999,12 @@ impl Streaming {
         if picture != Picture::Copy {
             self.ensure_capabilities().await;
             ways = self.ways(source, picture, profile.settings.quality);
-            let Some(sample) = self.sample(row.id, &path, &facts, source, &ways, working).await? else {
-                return Ok(Outcome::Later);
-            };
+            let sample = self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES).await?;
+            if let Picture::Encode { height } = picture {
+                let file = (row.media_file_id, row.library_id, stamp.0);
+                let measured = (sample.bits, sample.speed);
+                self.keep_sample(file, &facts, height, profile.settings.quality, measured, None)?;
+            }
             bytes = (sample.bits + conversion::sound_bits(&facts, &audio) as f64) / 8.0 * facts.duration;
             let hours = facts.duration / 3600.0 / sample.speed.max(0.001);
             if hours > TOO_LONG_HOURS {
@@ -1048,7 +1054,7 @@ impl Streaming {
                     maps: std::iter::once(video).chain(maps.iter().cloned()).collect(),
                     output: Output::File { path: film.clone(), container: Container::Mp4 },
                 };
-                result = self.run_step(&command::args(&job), facts.duration, (0.0, 1.0)).await;
+                result = self.run_step(true, &command::args(&job), facts.duration, (0.0, 1.0)).await;
                 match &result {
                     Ok(_) | Err(Error::Tool(_) | Error::TooLong(_)) => break,
                     Err(e) => tracing::info!(version = row.id, "one way to make a version failed: {e}"),
@@ -1057,13 +1063,13 @@ impl Streaming {
             result
         };
         let worked = tokio::select! {
-            worked = work => worked?,
+            worked = work => worked?.0,
             () = disk_is_full => return Err(Error::DiskFull),
         };
 
         self.step(row.id, "check");
         let copied = picture == Picture::Copy;
-        let made = self.check(&film, &facts, copied, audio.len()).await?;
+        let checked = self.check(row.id, (&path, &facts, &keys), &film, copied, audio.len()).await?;
         // The original was replaced meanwhile: this is a version of something that is gone.
         let same = self
             .locate(row.media_file_id)
@@ -1077,7 +1083,7 @@ impl Streaming {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        let made = with_what_lies_beside(made, &facts, &audio, beside);
+        let made = with_what_lies_beside(checked.facts, &facts, &audio, beside);
         let film_stamp = facts::file_stamp(&film).map_err(io)?;
         let keys = {
             let film = film.clone();
@@ -1086,6 +1092,14 @@ impl Streaming {
         };
         let folder = format!("{FOLDER}/{}-{}", row.media_file_id, profile.id);
         let target = root.join(&folder);
+        // Somebody may have begun to watch the older one.
+        let in_use = || {
+            let watched = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            watched.values().any(|s| s.media_file_id == -row.id)
+        };
+        while row.again && in_use() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         if target.exists() {
             std::fs::remove_dir_all(&target).map_err(io)?;
         }
@@ -1097,7 +1111,8 @@ impl Streaming {
                 "UPDATE media_version SET state = 'ready', reason = ?1, folder = ?2,
                         source_bytes = coalesce((SELECT size_bytes FROM media_file WHERE id = media_file_id), ?3), size_bytes = ?4,
                         modified_at = ?5, facts = ?6, keyframes = ?7, copied = ?8, work_seconds = ?9, seconds = ?10,
-                        source_height = ?11, play_failed_at = NULL, updated_at = ?12 WHERE id = ?13",
+                        source_height = ?11, play_failed_at = NULL, updated_at = ?12, settings = ?14, again = 0,
+                        places = ?15, likeness = ?16, detail = ?17 WHERE id = ?13",
                 params![
                     notes,
                     folder,
@@ -1111,10 +1126,26 @@ impl Streaming {
                     facts.duration,
                     source.height,
                     facts::now(),
-                    row.id
+                    row.id,
+                    made_with,
+                    checked.places as i64,
+                    checked.likeness,
+                    checked.detail
                 ],
             )
             .map_err(DbError::from)?;
+        self.forget_failures(row.id)?;
+        if let Picture::Encode { height } = picture {
+            // What it took in truth, for the next estimate.
+            let seconds = facts.duration.max(0.1);
+            let sound = conversion::sound_bits(&facts, &audio) as f64;
+            let bits = (film_stamp.0 as f64 * 8.0 / seconds - sound).max(1.0);
+            let all = self.making().map_or(worked, |m| m.worked);
+            let rest = all.saturating_sub(worked).as_secs_f64() / seconds;
+            let measured = (bits, seconds / worked.as_secs_f64().max(0.001));
+            let file = (row.media_file_id, row.library_id, stamp.0);
+            self.keep_sample(file, &facts, height, profile.settings.quality, measured, Some(rest))?;
+        }
         tracing::info!(
             version = row.id,
             profile = profile.name,
@@ -1122,26 +1153,38 @@ impl Streaming {
             bytes = film_stamp.0,
             of = stamp.0,
             seconds = begun.elapsed().as_secs(),
+            likeness = checked.likeness,
+            detail = checked.detail,
             "a version was made"
         );
         Ok(Outcome::Ready)
     }
 
-    /// Run ffmpeg for a version, standing still while somebody watches. `length`: seconds of film in it;
-    /// `part`: where in the step it begins, and how much of the step it is. Returns the time it worked.
-    async fn run_step(&self, args: &[String], length: f64, part: (f64, f64)) -> Result<Duration> {
+    /// Run ffmpeg for a version, or (`making` false) for a test before; it stands still while somebody
+    /// watches. `length`: seconds of film in it;
+    /// `part`: where in the step it begins, and how much of the step it is. Returns the time it worked, and what ffmpeg complained about.
+    async fn run_step(
+        &self,
+        making: bool,
+        args: &[String],
+        length: f64,
+        part: (f64, f64),
+    ) -> Result<(Duration, String)> {
         let limit = Duration::from_secs_f64((length * 30.0).clamp(3600.0, 36.0 * 3600.0));
         let mut left = limit;
         let done = Arc::new(AtomicU64::new(0));
         let worked = std::sync::Mutex::new((Instant::now(), Duration::ZERO));
         let look = || {
-            let still = self.versions_wait_for().is_some();
+            let still = self.stands_still(making);
             let mut worked = worked.lock().unwrap_or_else(|p| p.into_inner());
             let since = std::mem::replace(&mut worked.0, Instant::now()).elapsed();
             if !still {
                 worked.1 += since;
             }
-            if let Some(m) = self.making_now().as_mut() {
+            if let Some(m) = self.making_now().as_mut().filter(|_| making) {
+                if !still {
+                    m.worked += since;
+                }
                 let made = done.load(Ordering::Relaxed) as f64 / 1e6;
                 m.progress = part.0 + part.1 * (made / length.max(0.1)).clamp(0.0, 1.0);
                 let speed = made / worked.1.as_secs_f64().max(0.1);
@@ -1151,30 +1194,43 @@ impl Streaming {
             still
         };
         match offline::run_ffmpeg(&self.ffmpeg(), args, &mut left, &look, &done).await {
-            Ok(_) => Ok(limit.saturating_sub(left)),
+            Ok(errors) => Ok((limit.saturating_sub(left), errors)),
             Err(Error::Timeout) => Err(Error::TooLong(limit)),
             Err(e) => Err(e),
         }
     }
 
-    /// Make pieces of a film to learn how large and how quickly it is made, and which way works.
-    async fn sample(
+    /// Whether the work has to stand still now. A test before converting goes before the making itself,
+    /// and is not held by its pause.
+    fn stands_still(&self, making: bool) -> bool {
+        if making {
+            self.versions_wait_for().is_some() || self.is_testing()
+        } else {
+            self.watched_or_preparing().is_some()
+        }
+    }
+
+    /// Make pieces of a film to learn how large and how quickly it is made, and which way works. `id`: the
+    /// version it is for, or none for a test.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn sample(
         &self,
-        id: i64,
+        id: Option<i64>,
         path: &Path,
         facts: &MediaFacts,
         source: &Stream,
         ways: &Ways,
         working: &Path,
-    ) -> Result<Option<Sampled>> {
-        let pieces = ((facts.duration / PIECE / 2.0) as usize).clamp(1, PIECES);
+        pieces: usize,
+    ) -> Result<Sampled> {
+        let pieces = ((facts.duration / PIECE / 2.0) as usize).clamp(1, pieces);
         let length = PIECE.min(facts.duration.max(0.5));
         let mut last = Error::Ffmpeg("there was no way to make it".into());
         for (n, way) in ways.iter().enumerate() {
             let Some(mut encode) = way.clone() else { continue };
             let mut tried = Err(Error::NotFound);
             for _ in 0..2 {
-                tried = self.sample_once(path, facts, source, &encode, working, pieces, length).await;
+                tried = self.sample_once(id.is_some(), path, facts, source, &encode, working, pieces, length).await;
                 let quality = encode.quality.unwrap_or(0);
                 match &tried {
                     Ok((bits, _))
@@ -1187,11 +1243,11 @@ impl Streaming {
             }
             match tried {
                 Ok((bits, speed)) => {
-                    return Ok(Some(Sampled { way: n, quality: encode.quality.unwrap_or(0), bits, speed }));
+                    return Ok(Sampled { way: n, quality: encode.quality.unwrap_or(0), bits, speed });
                 }
                 Err(e @ (Error::Tool(_) | Error::Io(_) | Error::DiskFull)) => return Err(e),
                 Err(e) => {
-                    tracing::info!(version = id, "a sample failed, the next way is tried: {e}");
+                    tracing::info!(version = ?id, "a sample failed, the next way is tried: {e}");
                     last = e;
                 }
             }
@@ -1203,6 +1259,7 @@ impl Streaming {
     #[allow(clippy::too_many_arguments)]
     async fn sample_once(
         &self,
+        making: bool,
         path: &Path,
         facts: &MediaFacts,
         source: &Stream,
@@ -1224,8 +1281,20 @@ impl Streaming {
                 output: Output::File { path: out.clone(), container: Container::Mp4 },
             };
             let share = 1.0 / pieces as f64;
-            work += self.run_step(&command::args(&job), length, (n as f64 * share, share)).await?;
+            work += self.run_step(making, &command::args(&job), length, (n as f64 * share, share)).await?.0;
             let made = facts::probe(&self.ffprobe(), &out).await?;
+            // One look is enough to find a chip that makes another picture: then the next way is tried.
+            if n == pieces / 2
+                && let Some(video) = made.video()
+            {
+                let at = made.duration / 2.0;
+                let original = look::Film { path, video: source, tone_map: encode.tone_map };
+                let film = look::Film { path: &out, video, tone_map: None };
+                let start = (middle - length / 2.0).max(0.0);
+                if let Seen::Wrong(why) = look::compare(&self.ffmpeg(), &original, start + at, &film, at).await? {
+                    return Err(Error::NotRight(format!("The picture of a sample is {why}.")));
+                }
+            }
             bytes += std::fs::metadata(&out).map_err(io)?.len();
             seconds += made.duration;
         }
@@ -1268,7 +1337,7 @@ impl Streaming {
         let all: Vec<_> = wanted.iter().map(out).collect();
         let mut together = !all.is_empty();
         if together
-            && let Err(e) = self.run_step(&command::subtitles_args(path, &all), facts.duration, (0.0, 0.0)).await
+            && let Err(e) = self.run_step(true, &command::subtitles_args(path, &all), facts.duration, (0.0, 0.0)).await
         {
             if matches!(e, Error::Tool(_)) {
                 return Err(e);
@@ -1278,7 +1347,7 @@ impl Streaming {
         for one in wanted {
             if !together {
                 let read =
-                    self.run_step(&command::subtitles_args(path, &[out(&one)]), facts.duration, (0.0, 0.0)).await;
+                    self.run_step(true, &command::subtitles_args(path, &[out(&one)]), facts.duration, (0.0, 0.0)).await;
                 if let Err(e) = read {
                     let _ = std::fs::remove_file(working.join(&one.2));
                     tracing::warn!(file, index = one.0.index, "a subtitle could not be kept beside a version: {e}");
@@ -1327,25 +1396,43 @@ impl Streaming {
     }
 
     /// Whether what was made is whole: as long as the original, every sound track in it, the right kind
-    /// of HDR, and (when the picture was made anew) readable to its last picture.
-    async fn check(&self, film: &Path, original: &MediaFacts, copied: bool, sounds: usize) -> Result<MediaFacts> {
+    /// of HDR, the same picture, and (when that was made anew) readable to its end.
+    async fn check(
+        &self,
+        id: i64,
+        (path, original, keys): (&Path, &MediaFacts, &[f64]),
+        film: &Path,
+        copied: bool,
+        sounds: usize,
+    ) -> Result<Checked> {
         let made = facts::probe(&self.ffprobe(), film).await?;
-        let wrong = |why: String| Err(Error::Ffmpeg(format!("the version is not right: {why}")));
+        let wrong = |why: String| Err(Error::NotRight(format!("The version is not right, so it is not used: {why}.")));
         // A text or sound track of the original may go on a little after the picture.
         if made.duration < original.duration - (original.duration * 0.002).max(2.0) {
-            return wrong(format!("{:.0} of {:.0} seconds", made.duration, original.duration));
+            return wrong(format!("it has {:.0} of {:.0} seconds", made.duration, original.duration));
         }
         if made.audio().count() != sounds {
-            return wrong(format!("{} of {sounds} sound tracks", made.audio().count()));
+            return wrong(format!("it has {} of {sounds} sound tracks", made.audio().count()));
         }
-        let Some(video) = made.video() else { return wrong("no picture".into()) };
-        let wanted = original.video().and_then(|v| v.hdr_base()).filter(|b| !matches!(*b, "sdr" | "dovi"));
-        let dolby = copied && original.video().is_some_and(|v| v.hdr_base() == Some("dovi"));
-        if !dolby && video.hdr_base().filter(|b| *b != "sdr") != wanted {
+        let (Some(video), Some(source)) = (made.video(), original.video()) else {
+            return wrong("it has no picture".into());
+        };
+        let wanted = source.hdr_base().filter(|b| !matches!(*b, "sdr" | "dovi"));
+        let dovi_only = source.hdr_base() == Some("dovi");
+        if !(copied && dovi_only) && video.hdr_base().filter(|b| *b != "sdr") != wanted {
             return wrong(format!("its colours are {:?} and not {wanted:?}", video.hdr));
         }
+        // The looks at the picture are about a tenth of this step.
+        let looks = if copied { 1.0 } else { 0.1 };
+        let tone_map = (dovi_only && !copied).then(|| self.software_tone_map());
+        let original_film = look::Film { path, video: source, tone_map };
+        let made_film = look::Film { path: film, video, tone_map: None };
+        let length = made.duration.min(original.duration);
+        let (places, likeness, detail) =
+            self.compare_pictures(id, &original_film, &made_film, length, keys, looks).await?;
+        let checked = Checked { places, likeness, detail, facts: made.clone() };
         if copied {
-            return Ok(made);
+            return Ok(checked);
         }
         let hardware = self.hevc_hardware();
         let mut hardwares = vec![hardware];
@@ -1356,38 +1443,85 @@ impl Streaming {
         let mut why = String::new();
         for hardware in hardwares {
             let args = command::read_through_args(film, hardware);
-            let mut left = Duration::from_secs_f64((original.duration * 10.0).clamp(600.0, 12.0 * 3600.0));
-            let done = Arc::new(AtomicU64::new(0));
-            let wait = || {
-                if let Some(m) = self.making_now().as_mut() {
-                    m.progress = (done.load(Ordering::Relaxed) as f64 / 1e6 / made.duration.max(0.1)).min(1.0);
-                }
-                self.versions_wait_for().is_some()
-            };
-            match offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &wait, &done).await {
-                Ok(errors) if errors.trim().is_empty() => return Ok(made),
-                Ok(errors) => why = errors.lines().next().unwrap_or_default().to_string(),
+            match self.run_step(true, &args, made.duration, (looks, 1.0 - looks)).await {
+                Ok(errors) if errors.1.trim().is_empty() => return Ok(checked),
+                Ok(errors) => why = errors.1.lines().next().unwrap_or_default().to_string(),
                 Err(e @ Error::Tool(_)) => return Err(e),
                 Err(e) => why = e.to_string(),
             }
         }
-        wrong(why)
+        wrong(format!("reading it to its end gave an error ({why})"))
+    }
+
+    /// Compare the picture of a version with the original's at places all over the film. Returns at how
+    /// many, how alike they are on average, and how much of the detail is left. `part`: how much of the
+    /// step it is.
+    async fn compare_pictures(
+        &self,
+        id: i64,
+        original: &look::Film<'_>,
+        made: &look::Film<'_>,
+        length: f64,
+        keys: &[f64],
+        part: f64,
+    ) -> Result<(usize, f64, f64)> {
+        let wrong = |why: String| Err(Error::NotRight(why));
+        let (mut same, mut likeness, mut detail) = (0usize, 0.0, 0.0);
+        let places = places(length, keys);
+        for (n, at) in places.iter().enumerate() {
+            let mut seen = Seen::Nothing;
+            // A second look a little later, before it is called wrong: a film may have a broken moment.
+            for at in [*at, (at + 1.0).min((length - 0.2).max(0.0))] {
+                while self.stands_still(true) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let since = Instant::now();
+                seen = look::compare(&self.ffmpeg(), original, at, made, at).await?;
+                if let Some(m) = self.making_now().as_mut() {
+                    m.worked += since.elapsed();
+                    m.progress = part * (n + 1) as f64 / places.len() as f64;
+                }
+                if matches!(seen, Seen::Same(..)) {
+                    break;
+                }
+            }
+            match seen {
+                Seen::Same(like, kept) => {
+                    (same, likeness, detail) = (same + 1, likeness + like, detail + kept);
+                }
+                Seen::Wrong(why) => {
+                    let (h, m, s) = (*at as u64 / 3600, *at as u64 / 60 % 60, *at as u64 % 60);
+                    return wrong(format!("Its picture is {why} (at {h}:{m:02}:{s:02}), so it is not used."));
+                }
+                Seen::Nothing => {}
+            }
+        }
+        if same * 2 < places.len() || same == 0 {
+            return wrong("Its picture could not be compared with the original, so it is not used.".into());
+        }
+        let (likeness, detail) = (likeness / same as f64, detail / same as f64);
+        if !look::good_enough(likeness, detail) {
+            tracing::warn!(version = id, likeness, detail, "a version looks worse than its original");
+            return wrong("Its picture is clearly worse than the original's, so it is not used.".into());
+        }
+        Ok((same, likeness, detail))
     }
 }
 
-/// Bits a second HEVC usually needs, as measured on films and series in 1080p, by the size of the
-/// picture made; never more than the original has.
-fn usual_bits(facts: &MediaFacts, height: Option<u32>, quality: u32) -> f64 {
-    let at_1080 = match quality {
-        0..=18 => 4.5e6,
-        19..=21 => 2.7e6,
-        _ => 1.6e6,
-    };
-    let video = facts.video();
-    let (w, h) = (video.and_then(|v| v.width).unwrap_or(1920), video.and_then(|v| v.height).unwrap_or(1080));
-    let scale = height.map_or(1.0, |to| f64::from(to) / f64::from(h.max(1)));
-    let pixels = f64::from(w) * f64::from(h) * scale * scale / (1920.0 * 1080.0);
-    at_1080 * pixels.powf(0.75)
+/// Moments all over a film, each just after a keyframe where they are known: from there a picture is read
+/// quickly.
+fn places(length: f64, keys: &[f64]) -> Vec<f64> {
+    let count = ((length / 2.0) as usize).clamp(1, PLACES);
+    let mut out: Vec<f64> = Vec::with_capacity(count);
+    for n in 0..count {
+        let middle = length * (n as f64 + 0.5) / count as f64;
+        let key = keys.partition_point(|k| *k <= middle).checked_sub(1).map(|i| keys[i] + 0.15);
+        let at = key.filter(|k| middle - k < length / count as f64 && *k < length - 0.2).unwrap_or(middle);
+        if out.last().is_none_or(|last| at > last + 0.5) {
+            out.push(at);
+        }
+    }
+    out
 }
 
 /// The facts of a version: what the probe says, the names of the sound tracks (which MP4 does not keep),
@@ -1467,7 +1601,7 @@ mod tests {
             size_bytes: 0,
             bitrate: None,
         };
-        Candidate { file, info, facts, indexed: true }
+        Candidate { file, info, facts, indexed: true, left_out: false }
     }
 
     fn device(screen: Option<u32>) -> plan::Profile {

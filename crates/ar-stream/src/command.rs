@@ -263,6 +263,9 @@ fn quote_filter_path(path: &Path) -> String {
     level2
 }
 
+/// Names for the colours of Dolby Vision without a base layer that the scaler takes.
+const DOVI_NAMES: &str = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+
 /// The software filter chain that turns HDR into SDR BT.709.
 fn software_tone_map(how: ToneMap) -> &'static str {
     match how {
@@ -539,7 +542,7 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         // takes the colours from the picture's own Dolby Vision data; so it gets names the scaler takes.
         let dovi_only = e.tone_map.is_some() && source.hdr_base() == Some("dovi");
         if dovi_only {
-            chain.push("setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc".into());
+            chain.push(DOVI_NAMES.into());
         }
         if let Some(h) = height {
             chain.push(format!("scale=w=-2:h={h}"));
@@ -798,6 +801,34 @@ pub fn read_through_args(input: &Path, hardware: Hardware) -> Vec<String> {
     }
     a.extend(["-i".into(), input.to_string_lossy().into_owned()]);
     a.extend(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"].map(String::from));
+    a
+}
+
+/// Arguments that write `count` pictures of a film from `at` seconds on to stdout, as plain values in
+/// 4:2:0 with 10 bits, in this size. Read by the processor, whose word counts. `tone_map`: as SDR.
+pub fn pictures_args(
+    input: &Path,
+    source: &Stream,
+    tone_map: Option<ToneMap>,
+    at: f64,
+    count: usize,
+    (w, h): (u32, u32),
+) -> Vec<String> {
+    let mut chain = Vec::new();
+    if source.hdr_base() == Some("dovi") && tone_map.is_some() {
+        chain.push(DOVI_NAMES.to_string());
+    }
+    chain.push(format!("scale=w={w}:h={h}:out_range=tv"));
+    if let Some(how) = tone_map {
+        chain.push(format!("format=yuv420p10le,{}", software_tone_map(how)));
+    }
+    chain.push("format=yuv420p10le".into());
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin", "-ss"].map(String::from).to_vec();
+    a.extend([format!("{at:.4}"), "-i".into(), input.to_string_lossy().into_owned()]);
+    a.extend(["-map".into(), format!("0:{}", source.index), "-vf".into(), chain.join(",")]);
+    // As many as there are: none is made twice where the times have a hole.
+    a.extend(["-fps_mode", "passthrough", "-frames:v"].map(String::from));
+    a.extend([count.to_string(), "-f".into(), "rawvideo".into(), "pipe:1".into()]);
     a
 }
 

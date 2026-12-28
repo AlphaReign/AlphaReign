@@ -2,6 +2,7 @@
 //! All of it is for admins, except the list of versions a person can choose from.
 
 use ar_stream::conversion::ProfileInput;
+use ar_stream::estimate::Files;
 use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -18,10 +19,12 @@ pub fn routes() -> Router<AppState> {
         .route("/conversion-profiles/{id}", put(update_profile).delete(delete_profile))
         .route("/conversion-profiles/{id}/go-on", post(go_on))
         .route("/conversion-profiles/{id}/waiting", delete(cancel_existing))
+        .route("/conversion-profiles/{id}/estimate", get(estimate_profile).post(test_profile))
+        .route("/conversion-profiles/{id}/again", post(again))
         .route("/libraries/{id}/versions", get(library).put(set_library).post(convert_library))
-        .route("/libraries/{id}/versions/estimate", get(estimate_library))
+        .route("/libraries/{id}/versions/estimate", get(estimate_library).post(test_library))
         .route("/titles/{id}/versions", get(title).put(set_title).post(convert_title))
-        .route("/titles/{id}/versions/estimate", get(estimate_title))
+        .route("/titles/{id}/versions/estimate", get(estimate_title).post(test_title))
         .route("/versions", get(activity))
         .route("/versions/paused", put(pause))
         .route("/versions/{id}", delete(remove))
@@ -133,7 +136,79 @@ async fn estimate_library(
     Path(id): Path<i64>,
     Query(query): Query<OneProfile>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"estimate": state.streaming.estimate_existing(Some(id), None, query.profile_id).await?})))
+    Ok(Json(json!({"estimate": state.streaming.estimate_existing(Files::Library(id), query.profile_id).await?})))
+}
+
+/// Try a few of the files, so that the numbers come from them. Makes nothing.
+async fn test_library(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(query): Query<OneProfile>,
+) -> ApiResult<Json<Value>> {
+    state.streaming.test_existing(Files::Library(id), query.profile_id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn test_title(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(query): Query<OneProfile>,
+) -> ApiResult<Json<Value>> {
+    state.streaming.test_existing(Files::Title(id), query.profile_id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Which files of a profile the numbers are for.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OfProfile {
+    /// Those whose version was made before the profile was changed.
+    Older,
+    /// Those that wait to be made.
+    Waiting,
+}
+
+#[derive(Deserialize)]
+struct WhichFiles {
+    files: OfProfile,
+}
+
+impl From<WhichFiles> for Files {
+    fn from(which: WhichFiles) -> Files {
+        match which.files {
+            OfProfile::Older => Files::Older,
+            OfProfile::Waiting => Files::Waiting,
+        }
+    }
+}
+
+async fn estimate_profile(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(which): Query<WhichFiles>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"estimate": state.streaming.estimate_existing(which.into(), id).await?})))
+}
+
+async fn test_profile(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path(id): Path<i64>,
+    Query(which): Query<WhichFiles>,
+) -> ApiResult<Json<Value>> {
+    state.streaming.test_existing(which.into(), id)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Make the versions anew that a profile made before it was changed.
+async fn again(State(state): State<AppState>, Admin(admin): Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let files = state.streaming.make_existing(Files::Older, id)?;
+    tracing::info!(profile = id, files, by = %admin.username, "versions are made anew");
+    changed(&state);
+    Ok(Json(json!({"files": files})))
 }
 
 async fn convert_library(
@@ -142,7 +217,7 @@ async fn convert_library(
     Path(id): Path<i64>,
     Json(body): Json<OneProfile>,
 ) -> ApiResult<Json<Value>> {
-    let files = state.streaming.make_existing(Some(id), None, body.profile_id)?;
+    let files = state.streaming.make_existing(Files::Library(id), body.profile_id)?;
     tracing::info!(library = id, profile = body.profile_id, files, by = %admin.username, "existing files get versions");
     changed(&state);
     Ok(Json(json!({"files": files})))
@@ -173,7 +248,7 @@ async fn estimate_title(
     Path(id): Path<i64>,
     Query(query): Query<OneProfile>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(json!({"estimate": state.streaming.estimate_existing(None, Some(id), query.profile_id).await?})))
+    Ok(Json(json!({"estimate": state.streaming.estimate_existing(Files::Title(id), query.profile_id).await?})))
 }
 
 async fn convert_title(
@@ -182,7 +257,7 @@ async fn convert_title(
     Path(id): Path<i64>,
     Json(body): Json<OneProfile>,
 ) -> ApiResult<Json<Value>> {
-    let files = state.streaming.make_existing(None, Some(id), body.profile_id)?;
+    let files = state.streaming.make_existing(Files::Title(id), body.profile_id)?;
     tracing::info!(title = id, profile = body.profile_id, files, by = %admin.username, "existing files get versions");
     changed(&state);
     Ok(Json(json!({"files": files})))
@@ -192,11 +267,14 @@ async fn convert_title(
 async fn activity(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
     let streaming = &state.streaming;
     let rows = |state: &str| streaming.version_rows(None, Some(state), SHOWN);
-    let counts: serde_json::Map<String, Value> = streaming
-        .version_counts()?
-        .into_iter()
-        .map(|(state, files, bytes)| (state, json!({"files": files, "bytes": bytes})))
-        .collect();
+    // One that is made anew is ready, and waits as well.
+    let mut found: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+    for (state, files, bytes) in streaming.version_counts()? {
+        let sum = found.entry(if state == "again" { "waiting".into() } else { state }).or_default();
+        *sum = (sum.0 + files, sum.1 + bytes);
+    }
+    let counts: serde_json::Map<String, Value> =
+        found.into_iter().map(|(state, (files, bytes))| (state, json!({"files": files, "bytes": bytes}))).collect();
     let to_look_at: Vec<Value> = streaming
         .profiles_to_look_at()?
         .into_iter()

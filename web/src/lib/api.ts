@@ -1544,6 +1544,8 @@ export interface ConversionProfile {
   goOn: boolean
   libraryCount: number
   titleCount: number
+  /** Versions it made before it was changed. */
+  older: number
 }
 
 export interface VersionRow {
@@ -1561,9 +1563,15 @@ export interface VersionRow {
   reason: string | null
   sizeBytes: number | null
   sourceBytes: number | null
+  width: number | null
   height: number | null
   copied: boolean
+  /** It is made anew, and in use until then. */
+  again: boolean
+  /** Devices of different kinds could not play it: nobody gets it. */
   playFailed: boolean
+  /** Devices that could not play it. */
+  failedOn: string[]
   updatedAt: number
 }
 
@@ -1573,8 +1581,17 @@ export interface VersionEstimate {
   sampleOnly: number
   native: number
   unread: number
-  seconds: number
-  bytes: number
+  secondsLow: number
+  secondsHigh: number
+  bytesLow: number
+  bytesHigh: number
+  /** Of the versions that go when these are made anew. */
+  replacesBytes: number
+  /** How many films the numbers come from: tested, and made whole. */
+  tested: number
+  made: number
+  testing: { done: number; of: number } | null
+  waitsFor: 'playback' | 'download' | null
   freeBytes: number | null
 }
 
@@ -1611,6 +1628,13 @@ export const versionsApi = {
   setProfiles: (of: VersionOwner, profileIds: number[] | null) => request<{ profileIds: number[] }>('PUT', `/${of.kind}/${of.id}/versions`, { profileIds }),
   estimate: (of: VersionOwner, profileId: number) =>
     request<{ estimate: VersionEstimate }>('GET', `/${of.kind}/${of.id}/versions/estimate?profileId=${profileId}`),
+  /** Tries a few of the files, so that the numbers come from them. */
+  test: (of: VersionOwner, profileId: number) => request<{ ok: boolean }>('POST', `/${of.kind}/${of.id}/versions/estimate?profileId=${profileId}`),
+  estimateOf: (profileId: number, files: 'older' | 'waiting') =>
+    request<{ estimate: VersionEstimate }>('GET', `/conversion-profiles/${profileId}/estimate?files=${files}`),
+  testOf: (profileId: number, files: 'older' | 'waiting') =>
+    request<{ ok: boolean }>('POST', `/conversion-profiles/${profileId}/estimate?files=${files}`),
+  makeAgain: (profileId: number) => request<{ files: number }>('POST', `/conversion-profiles/${profileId}/again`),
   convertExisting: (of: VersionOwner, profileId: number) => request<{ files: number }>('POST', `/${of.kind}/${of.id}/versions`, { profileId }),
   activity: () => request<VersionActivity>('GET', '/versions'),
   pause: (paused: boolean) => request<{ paused: boolean }>('PUT', '/versions/paused', { paused }),

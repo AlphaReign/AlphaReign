@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { versionsApi, type ConversionProfile, type ConversionSettings } from '@/lib/api'
+import { OlderVersions } from '@/components/versions'
 import { selectClass } from '@/lib/styles'
 import { settingsWords } from '@/lib/versions'
 
@@ -33,7 +34,8 @@ function ProfileForm({ initial, profile, onDone, onCopy }: { initial: Draft; pro
   }
   const save = useMutation({
     mutationFn: () => (profile ? versionsApi.updateProfile(profile.id, form) : versionsApi.createProfile(form)),
-    onSuccess: () => done('Saved'),
+    onSuccess: ({ profile: saved }) =>
+      done(saved.older > 0 ? `Saved. ${saved.older} ${saved.older === 1 ? 'version stays as it is' : 'versions stay as they are'}.` : 'Saved'),
     onError: (error) => toast.error(error.message),
   })
   const remove = useMutation({
@@ -113,7 +115,7 @@ function ProfileForm({ initial, profile, onDone, onCopy }: { initial: Draft; pro
       </div>
       <p className="text-xs text-muted-foreground">
         Every sound track and subtitle comes along, and the original file is not changed. A change here counts for what is made from now on; versions that are
-        there stay as they are.
+        there stay as they are, and you can have them made again.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button type="submit" disabled={save.isPending}>
@@ -187,6 +189,7 @@ export function ConversionProfilesCard() {
                 </Badge>
               )}
             </button>
+            <OlderVersions profile={profile} />
             {open === profile.id && (
               <ProfileForm
                 initial={{ name: profile.name, settings: profile.settings }}

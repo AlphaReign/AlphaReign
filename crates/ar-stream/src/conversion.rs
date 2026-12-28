@@ -70,6 +70,8 @@ pub struct Profile {
     pub go_on: bool,
     pub library_count: i64,
     pub title_count: i64,
+    /// Versions it made before it was changed. They stay as they are until somebody wants them anew.
+    pub older: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,7 +111,10 @@ impl Streaming {
                 "SELECT p.id, p.name, p.built_in, p.settings, p.go_on,
                         (SELECT count(*) FROM library_conversion l WHERE l.profile_id = p.id),
                         (SELECT count(*) FROM title_conversion c JOIN title t ON t.id = c.title_id
-                          WHERE c.profile_id = p.id AND t.own_conversion = 1)
+                          WHERE c.profile_id = p.id AND t.own_conversion = 1),
+                        (SELECT count(*) FROM media_version v JOIN item i ON i.id = v.item_id
+                           JOIN title_profile e ON e.title_id = i.title_id AND e.profile_id = p.id
+                          WHERE v.profile_id = p.id AND v.state = 'ready' AND v.again = 0 AND v.settings != p.settings)
                    FROM conversion_profile p ORDER BY p.built_in DESC, p.id",
             )
             .map_err(DbError::from)?;
@@ -123,6 +128,7 @@ impl Streaming {
                     go_on: r.get(4)?,
                     library_count: r.get(5)?,
                     title_count: r.get(6)?,
+                    older: r.get(7)?,
                 })
             })
             .map_err(DbError::from)?;
