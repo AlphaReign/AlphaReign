@@ -130,13 +130,15 @@ impl Streaming {
     }
 
     /// Prepare the downloads whose turn it is, one after another: this one, or all that wait.
-    /// `changed` is told each download and its new state at once.
+    /// `allowed` says whether a person may have an item now: without that it waits. `changed` is told
+    /// each download and its new state at once.
     pub async fn prepare_downloads(
         &self,
         only: Option<i64>,
+        allowed: impl Fn(i64, i64) -> bool + Send + Sync,
         changed: impl Fn(i64, &str) + Send + Sync,
     ) -> Result<Prepared> {
-        type Row = (i64, Option<i64>, String, String);
+        type Row = (i64, Option<i64>, String, String, i64);
         let mut out = Prepared::default();
         let ids: Vec<i64> = {
             let conn = self.inner.db.read()?;
@@ -157,14 +159,17 @@ impl Streaming {
                 .db
                 .read()?
                 .query_row(
-                    "SELECT item_id, media_file_id, quality, profile_json FROM offline_download
+                    "SELECT item_id, media_file_id, quality, profile_json, user_id FROM offline_download
                       WHERE id = ?1 AND state = 'preparing' AND coalesce(retry_at, 0) <= ?2",
                     params![id, facts::now()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(DbError::from)?;
-            let Some((item_id, media_file_id, quality, profile)) = row else { continue };
+            let Some((item_id, media_file_id, quality, profile, user_id)) = row else { continue };
+            if !allowed(user_id, item_id) {
+                continue;
+            }
             let profile: Profile = serde_json::from_str(&profile).unwrap_or_default();
             match self.prepare_offline(item_id, media_file_id, &quality, &profile).await {
                 Ok(file) => {

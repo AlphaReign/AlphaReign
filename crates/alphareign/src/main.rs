@@ -1157,6 +1157,7 @@ impl JobHandler for UpgradeSearch {
 
 /// Prepares offline `.mp4` files requested by mobile or desktop clients, one at a time.
 struct PrepareOffline {
+    db: ar_db::Db,
     streaming: ar_stream::Streaming,
     events: tokio::sync::broadcast::Sender<Value>,
 }
@@ -1168,7 +1169,9 @@ impl JobHandler for PrepareOffline {
             let _ = self.events.send(json!({"type": "offline_downloads", "data": {"id": id, "state": state}}));
         };
         let only = payload["offlineDownloadId"].as_i64();
-        let done = self.streaming.prepare_downloads(only, tell).await.map_err(|e| e.to_string())?;
+        let done = ar_server::offline_routes::prepare(&self.db, &self.streaming, only, tell)
+            .await
+            .map_err(|e| e.to_string())?;
         let failed: Vec<Value> =
             done.failed.iter().map(|(id, why, over)| json!({"id": id, "error": why, "givenUp": over})).collect();
         Ok(json!({"prepared": done.ready.len(), "failed": failed}))
@@ -1886,7 +1889,7 @@ async fn run(
     jobs.schedule(ar_stream::JOB_READ_FACTS, 600)?;
     jobs.register(
         ar_stream::offline::JOB_PREPARE_OFFLINE,
-        PrepareOffline { streaming: state.streaming.clone(), events: state.events.clone() },
+        PrepareOffline { db: state.db.clone(), streaming: state.streaming.clone(), events: state.events.clone() },
     );
     jobs.schedule_with_delay(ar_stream::offline::JOB_PREPARE_OFFLINE, 300, 30)?;
     // Start the job queue only after every handler is registered and interrupted downloads have

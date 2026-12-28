@@ -578,6 +578,9 @@ async fn reconcile_and_build(
     };
 
     for row in &rows {
+        if !crate::access::may_see_title(&state.db, user, row.3)? {
+            continue;
+        }
         let profile: Profile = serde_json::from_str(&row.6).unwrap_or_default();
         let _ = advance_download_row(state, row.0, row.4, &row.5, &profile).await;
     }
@@ -1329,27 +1332,37 @@ struct ResolvedOffline {
     state: String,
 }
 
+/// What a download link leads to, for as long as the person it was made for is active and may see the
+/// item: a library, a profile or an account that is taken away takes its links with it.
 fn lookup_token(state: &AppState, token: &str, headers: &HeaderMap) -> Result<ResolvedOffline, StatusCode> {
     if !state.settings.get_bool("streaming.enabled") {
         return Err(StatusCode::FORBIDDEN);
     }
-    type TokenRow = (i64, i64, Option<i64>, Option<String>, String, String, bool);
-    let conn = state.db.read().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let row: Option<TokenRow> = conn
+    let row: Option<(i64, ResolvedOffline)> = state
+        .db
+        .read()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .query_row(
-            "SELECT d.user_id, d.item_id, d.media_file_id, d.prepared_key, d.container, d.state, u.disabled = 0
-               FROM offline_download d JOIN user u ON u.id = d.user_id
-              WHERE d.token = ?1",
+            "SELECT user_id, item_id, media_file_id, prepared_key, container, state FROM offline_download WHERE token = ?1",
             [token],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| {
+                let resolved = ResolvedOffline {
+                    item_id: r.get(1)?,
+                    media_file_id: r.get(2)?,
+                    prepared_key: r.get(3)?,
+                    container: r.get(4)?,
+                    state: r.get(5)?,
+                };
+                Ok((r.get(0)?, resolved))
+            },
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((user_id, item_id, media_file_id, prepared_key, container, dl_state, enabled)) = row else {
+    let Some((user_id, resolved)) = row else { return Err(StatusCode::NOT_FOUND) };
+    let person = crate::profiles::person_by_id(&state.db, user_id).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let Some(person) = person else { return Err(StatusCode::UNAUTHORIZED) };
+    if !crate::access::may_see_item(&state.db, &person, resolved.item_id).unwrap_or(false) {
         return Err(StatusCode::NOT_FOUND);
-    };
-    if !enabled {
-        return Err(StatusCode::UNAUTHORIZED);
     }
     // If a Bearer device token was provided, verify it belongs to the same active user/profile.
     if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
@@ -1360,7 +1373,49 @@ fn lookup_token(state: &AppState, token: &str, headers: &HeaderMap) -> Result<Re
             return Err(StatusCode::FORBIDDEN);
         }
     }
-    Ok(ResolvedOffline { item_id, media_file_id, prepared_key, container, state: dl_state })
+    Ok(resolved)
+}
+
+/// How often a transfer that runs looks whether the person may still have it.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The body of a transfer: it breaks off when the link no longer leads anywhere, and holds the file
+/// against being removed or converted while it runs.
+fn while_allowed(state: AppState, token: String, guard: ar_stream::offline::ActiveItemGuard, body: Body) -> Body {
+    let start = (body.into_data_stream(), std::time::Instant::now(), false);
+    Body::from_stream(futures_util::stream::unfold(start, move |(mut data, mut looked, ended)| {
+        let _held = &guard;
+        let (state, token) = (state.clone(), token.clone());
+        async move {
+            if ended {
+                return None;
+            }
+            let piece = futures_util::StreamExt::next(&mut data).await?;
+            if looked.elapsed() >= LOOK_AGAIN {
+                if lookup_token(&state, &token, &HeaderMap::new()).is_err() {
+                    return Some((Err(axum::Error::new("this download is no longer allowed")), (data, looked, true)));
+                }
+                looked = std::time::Instant::now();
+            }
+            Some((piece, (data, looked, false)))
+        }
+    }))
+}
+
+/// Prepare what waits for it, for the background job.
+pub async fn prepare(
+    db: &ar_db::Db,
+    streaming: &ar_stream::Streaming,
+    only: Option<i64>,
+    changed: impl Fn(i64, &str) + Send + Sync,
+) -> ar_stream::Result<ar_stream::offline_queue::Prepared> {
+    let allowed = |user_id: i64, item_id: i64| {
+        crate::profiles::person_by_id(db, user_id)
+            .ok()
+            .flatten()
+            .is_some_and(|person| crate::access::may_see_item(db, &person, item_id).unwrap_or(false))
+    };
+    streaming.prepare_downloads(only, allowed, changed).await
 }
 
 async fn download_file(State(state): State<AppState>, Path(token): Path<String>, request: Request) -> Response {
@@ -1371,7 +1426,7 @@ async fn download_file(State(state): State<AppState>, Path(token): Path<String>,
     if !matches!(resolved.state.as_str(), "ready" | "downloaded") {
         return StatusCode::CONFLICT.into_response();
     }
-    let _guard = state.streaming.hold_offline_item(resolved.item_id);
+    let guard = state.streaming.hold_offline_item(resolved.item_id);
     // Its days count from the last time the device was here.
     let day = now() - 86_400;
     let _ = state.db.write().execute(
@@ -1401,6 +1456,7 @@ async fn download_file(State(state): State<AppState>, Path(token): Path<String>,
             if res.status().is_success() {
                 res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
                 res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-transform"));
+                return res.map(|body| while_allowed(state, token, guard, body));
             }
             res
         }

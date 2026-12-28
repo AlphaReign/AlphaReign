@@ -126,6 +126,24 @@ pub fn child_user(conn: &Connection, profile_id: i64) -> ApiResult<Option<User>>
         .optional()?)
 }
 
+/// Somebody active by id: an account, or a child with the limits of its profile.
+pub fn person_by_id(db: &Db, id: i64) -> ApiResult<Option<User>> {
+    let Some(user) = auth::user_by_id(db, id)? else { return Ok(None) };
+    let conn = db.read()?;
+    let child: bool =
+        conn.query_row("SELECT parent_id IS NOT NULL FROM user WHERE id = ?1", [id], |r| r.get(0)).optional()?
+            == Some(true);
+    if !child {
+        return Ok(Some(user));
+    }
+    let profile: Option<i64> =
+        conn.query_row("SELECT id FROM profile WHERE person_id = ?1 AND child = 1", [id], |r| r.get(0)).optional()?;
+    match profile {
+        Some(profile) => child_user(&conn, profile),
+        None => Ok(None),
+    }
+}
+
 /// Who acts: the account, or the child whose profile it is in. A profile that cannot be read refuses
 /// the call; it never falls back to the account.
 pub fn acting(conn: &Connection, account: User, profile_id: Option<i64>) -> ApiResult<Option<User>> {

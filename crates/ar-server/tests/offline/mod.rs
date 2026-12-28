@@ -167,7 +167,7 @@ impl Home {
 
     /// The server looks at what is to be prepared.
     async fn prepare(&self) -> ar_stream::offline_queue::Prepared {
-        self.server.streaming.prepare_downloads(None, |_, _| {}).await.unwrap()
+        ar_server::offline_routes::prepare(&self.server.db, &self.server.streaming, None, |_, _| {}).await.unwrap()
     }
 
     fn sql(&self, sql: &str) {
@@ -325,4 +325,99 @@ async fn a_prepared_file_nobody_fetches_goes_after_some_days_and_is_made_again_w
     assert_eq!(home.list().await[0]["state"], "preparing");
     home.prepare().await;
     assert_eq!((home.list().await[0]["state"].as_str(), home.runs()), (Some("ready"), 2));
+}
+
+#[tokio::test]
+async fn a_download_link_ends_with_the_right_to_see_the_film() {
+    let home = Home::new(2).await;
+    home.ffmpeg(MAKES);
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+    let first = "UPDATE offline_download SET state = CASE WHEN id = (SELECT min(id) FROM offline_download) THEN 'preparing' ELSE 'failed' END";
+    home.sql(first);
+    home.prepare().await;
+    home.sql("UPDATE offline_download SET state = 'preparing', prepared_key = 'x' WHERE state = 'failed'");
+    let url = format!("{}{}", home.server.base, home.list().await[0]["urls"]["file"].as_str().unwrap());
+    let get = |url: String| {
+        let http = home.server.http.clone();
+        async move { http.get(url).send().await.unwrap().status().as_u16() }
+    };
+    let part = url.replace("/file", "/s/0.vtt");
+    assert_eq!(get(url.clone()).await, 200);
+    let sam: i64 = home
+        .server
+        .db
+        .read()
+        .unwrap()
+        .query_row("SELECT id FROM user WHERE username = 'sam'", [], |r| r.get(0))
+        .unwrap();
+
+    // The library is taken away: no file, no subtitles, and nothing is prepared for them any more.
+    let runs = home.runs();
+    home.server.put(&home.admin, &format!("/users/{sam}"), json!({"allLibraries": false, "libraries": []})).await;
+    assert_eq!((get(url.clone()).await, get(part.clone()).await), (404, 404));
+    home.prepare().await;
+    assert_eq!(home.runs(), runs);
+    home.server.put(&home.admin, &format!("/users/{sam}"), json!({"allLibraries": true})).await;
+    assert_eq!(get(url.clone()).await, 200);
+
+    // The device is signed out, and the account switched off.
+    home.sql(&format!("UPDATE user SET disabled = 1 WHERE id = {sam}"));
+    assert_eq!(get(url.clone()).await, 401);
+    home.sql(&format!("UPDATE user SET disabled = 0 WHERE id = {sam}; DELETE FROM device"));
+    assert_eq!(get(url).await, 404);
+}
+
+#[tokio::test]
+async fn a_transfer_that_runs_breaks_off_when_access_is_taken_away() {
+    let home = Home::new(1).await;
+    home.ffmpeg("dd if=/dev/zero of=\"$out\" bs=1 count=0 seek=1073741824 2>/dev/null");
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+    home.prepare().await;
+    let url = format!("{}{}", home.server.base, home.list().await[0]["urls"]["file"].as_str().unwrap());
+    let mut answer = home.server.http.get(url).send().await.unwrap();
+    let item = home.episodes[0];
+    assert!(answer.chunk().await.unwrap().is_some());
+    assert!(home.server.streaming.has_active_session_for_item(item), "the file is held while it is sent");
+    home.sql("UPDATE user SET all_libraries = 0 WHERE username = 'sam'");
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let mut got = 0;
+    let broke_off = loop {
+        match answer.chunk().await {
+            Ok(Some(piece)) => got += piece.len(),
+            Ok(None) => break false,
+            Err(_) => break true,
+        }
+    };
+    assert!(broke_off && got < 1 << 29, "{got}");
+    drop(answer);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!home.server.streaming.has_active_session_for_item(item));
+}
+
+#[tokio::test]
+async fn a_childs_link_ends_with_what_its_profile_allows() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    server.put(&admin, "/settings/streaming.enabled", json!({"value": true})).await;
+    let (_, profile) = server.child("sam").await;
+    let status = || async {
+        server.http.get(format!("{}/stream/offline/link/file", server.base)).send().await.unwrap().status().as_u16()
+    };
+    // A download of the child with a file that is not there: 404 either way, so look at the state,
+    // which is asked only of somebody who may have it.
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "INSERT INTO offline_download (token, user_id, device_key, title_id, item_id, profile_json, state, created_at, updated_at)
+             SELECT 'link', person_id, 'u:1', 1, 1, '{{}}', 'preparing', 1, 1 FROM profile WHERE id = {profile}"
+        ))
+        .unwrap();
+    assert_eq!(status().await, 409);
+    server.db.write().execute("UPDATE profile SET max_age = 0 WHERE id = ?1", [profile]).unwrap();
+    assert_eq!(status().await, 404, "too old for it now");
+    server.db.write().execute("UPDATE profile SET max_age = 12 WHERE id = ?1", [profile]).unwrap();
+    assert_eq!(status().await, 409);
+    server.db.write().execute("UPDATE user SET disabled = 1 WHERE username = 'sam'", []).unwrap();
+    assert_eq!(status().await, 401, "the account it is under");
 }
