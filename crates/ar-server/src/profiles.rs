@@ -57,6 +57,7 @@ pub const FOR_A_CHILD: &[(&str, &str)] = &[
     ("GET", "/play/history/filters"),
     ("GET", "/play/downloads"),
     ("POST", "/play/downloads"),
+    ("POST", "/play/downloads/{id}/retry"),
     ("DELETE", "/play/downloads/{id}"),
     ("POST", "/play/downloads/{id}/complete"),
     ("DELETE", "/play/downloads/rules/{id}"),

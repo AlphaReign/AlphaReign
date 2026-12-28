@@ -350,16 +350,17 @@ pub async fn advance_download_row(
     quality: &str,
     profile: &Profile,
 ) -> ApiResult<()> {
-    let current: Option<(String, Option<String>, Option<i64>, i64)> = state
+    type Current = (String, Option<String>, Option<i64>, i64, Option<i64>);
+    let current: Option<Current> = state
         .db
         .read()?
         .query_row(
-            "SELECT state, prepared_key, retry_at, updated_at FROM offline_download WHERE id = ?1",
+            "SELECT state, prepared_key, retry_at, updated_at, media_file_id FROM offline_download WHERE id = ?1",
             [download_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((cur_state, cur_key, retry_at, changed_at)) = current else { return Ok(()) };
+    let Some((cur_state, cur_key, retry_at, changed_at, file_id)) = current else { return Ok(()) };
     if cur_state == "downloaded" {
         return Ok(());
     }
@@ -380,11 +381,11 @@ pub async fn advance_download_row(
     let evicted =
         cur_state == "ready" && cur_key.as_deref().is_some_and(|key| !state.streaming.offline_file_path(key).is_file());
     if cur_state == "ready" && !evicted {
-        // Also verify the underlying source file still exists for direct downloads.
+        // One that is sent as it is leads to this very file: when a better one took its place, to that.
         if cur_key.is_none() {
             let has_live_file: bool = state.db.read()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL)",
-                [item_id],
+                "SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?1 AND item_id = ?2 AND deleted_at IS NULL)",
+                params![file_id, item_id],
                 |r| r.get(0),
             )?;
             if has_live_file {

@@ -58,7 +58,7 @@ impl Streaming {
         let info = match self.inspect_offline(item_id, None, quality, profile).await {
             Ok(info) => info,
             Err(e) => {
-                self.download_failed(id, &e)?;
+                self.download_failed(id, None, &e)?;
                 return Ok(false);
             }
         };
@@ -89,14 +89,21 @@ impl Streaming {
     }
 
     /// Store that a try failed: tried again after a pause, or given up. Every device that waits for
-    /// the same prepared file gets the same answer. Returns whether it is given up.
-    pub fn download_failed(&self, id: i64, error: &Error) -> Result<bool> {
+    /// the same prepared file gets the same answer. `tried`: the quality that was being prepared; when
+    /// somebody asked for another one meanwhile, or took the download off the list, the failure says
+    /// nothing about it. Returns whether it is given up; None when it concerned nobody any more.
+    pub fn download_failed(&self, id: i64, tried: Option<&str>, error: &Error) -> Result<Option<bool>> {
         let conn = self.inner.db.write();
         let tries: Option<i64> = conn
-            .query_row("SELECT attempts + 1 FROM offline_download WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT attempts + 1 FROM offline_download
+                  WHERE id = ?1 AND (?2 IS NULL OR (state = 'preparing' AND quality = ?2))",
+                params![id, tried],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(DbError::from)?;
-        let Some(tries) = tries else { return Ok(true) };
+        let Some(tries) = tries else { return Ok(None) };
         // What took too long once takes too long again.
         let over = tries >= TRIES || matches!(error, Error::TooLong(_));
         let now = facts::now();
@@ -110,7 +117,7 @@ impl Streaming {
             params![if over { "failed" } else { "preparing" }, tries, retry_at, reason(error), now, id],
         )
         .map_err(DbError::from)?;
-        Ok(over)
+        Ok(Some(over))
     }
 
     /// Forget the failed tries of a download, so that it is looked at anew.
@@ -200,7 +207,7 @@ impl Streaming {
                 // Not a failure: it waits until others are fetched or removed.
                 Err(Error::NoRoom) => {}
                 Err(e) => {
-                    let over = self.download_failed(id, &e)?;
+                    let Some(over) = self.download_failed(id, Some(&quality), &e)? else { continue };
                     changed(id, if over { "failed" } else { "preparing" });
                     out.failed.push((id, e.to_string(), over));
                 }

@@ -403,7 +403,7 @@ async fn a_childs_link_ends_with_what_its_profile_allows() {
     let server = Server::start().await;
     let admin = server.admin().await;
     server.put(&admin, "/settings/streaming.enabled", json!({"value": true})).await;
-    let (_, profile) = server.child("sam").await;
+    let (child, profile) = server.child("sam").await;
     let status = || async {
         server.http.get(format!("{}/stream/offline/link/file", server.base)).send().await.unwrap().status().as_u16()
     };
@@ -418,7 +418,11 @@ async fn a_childs_link_ends_with_what_its_profile_allows() {
         ))
         .unwrap();
     assert_eq!(status().await, 409);
+    // "Try again" is for a child too, with its own downloads only.
+    let retry = |id: i64| server.call(&child, "POST", format!("/play/downloads/{id}/retry").leak(), json!({}));
+    assert_eq!((retry(1).await.0, retry(2).await.0), (200, 404));
     server.db.write().execute("UPDATE profile SET max_age = 0 WHERE id = ?1", [profile]).unwrap();
+    assert_eq!(retry(1).await.0, 404);
     assert_eq!(status().await, 404, "too old for it now");
     server.db.write().execute("UPDATE profile SET max_age = 12 WHERE id = ?1", [profile]).unwrap();
     assert_eq!(status().await, 409);
@@ -504,4 +508,43 @@ async fn an_episode_taken_off_the_device_stays_away_until_asked_for_again() {
     assert_eq!(home.items().await, [home.episodes[0], home.episodes[2]]);
     home.want(season).await;
     assert_eq!(home.items().await.len(), 3);
+}
+
+/// A phone whose own player reads the file as it is: nothing has to be prepared for it.
+fn reads_all() -> Value {
+    let mut profile = phone();
+    profile["containers"] = json!(["mp4", "mkv"]);
+    profile
+}
+
+#[tokio::test]
+async fn a_download_that_is_ready_leads_to_the_file_that_took_the_place_of_the_first() {
+    let home = Home::new(1).await;
+    let body = json!({"titleId": home.title, "itemId": home.episodes[0], "scope": "episode", "profile": reads_all()});
+    let (status, answer) = home.ask("POST", "/play/downloads", body).await;
+    assert_eq!((status, &answer["downloads"][0]["state"]), (200, &json!("ready")), "{answer}");
+    // A better version comes before the phone has fetched this one.
+    home.sql("UPDATE media_file SET deleted_at = 300");
+    home.add_file(home.episodes[0], "Horizon/E1 better.mkv", 300);
+    let download = home.list().await.remove(0);
+    assert_eq!(download["state"], "ready");
+    let url = format!("{}{}", home.server.base, download["urls"]["file"].as_str().unwrap());
+    assert_eq!(home.server.http.get(url).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn a_try_that_fails_says_nothing_about_another_quality_asked_for_meanwhile() {
+    let home = Home::new(1).await;
+    home.ffmpeg("sleep 1; exit 1");
+    let mut body = json!({"titleId": home.title, "itemId": home.episodes[0], "scope": "episode", "quality": "720p", "profile": reads_all()});
+    assert_eq!(home.ask("POST", "/play/downloads", body.clone()).await.0, 200);
+    let ask_again = async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        body["quality"] = json!("original");
+        home.ask("POST", "/play/downloads", body).await
+    };
+    let (_, (_, answer)) = tokio::join!(home.prepare(), ask_again);
+    assert_eq!(answer["downloads"][0]["state"], "ready", "{answer}");
+    let download = home.list().await.remove(0);
+    assert_eq!((&download["state"], &download["error"]), (&json!("ready"), &Value::Null), "{download}");
 }

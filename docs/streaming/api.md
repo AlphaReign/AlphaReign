@@ -336,7 +336,7 @@ its picture are its own. `GET /api/v1/auth/me` has `profile`: null in the accoun
 
 In a child's profile the server refuses every call with 403 `child_profile` except: `auth/me`,
 `auth/preferences`, `events`, `images`, `avatars`, `libraries`, `notices`, `titles` and one title, marking as
-watched, everything a player needs under `play/` (home, library, positions, sessions, history, offline sync, and downloading titles already in the library), `profiles`
+watched, everything a player needs under `play/` (home, library, positions, sessions, history, offline sync, and downloading titles already in the library, with trying such a download again), `profiles`
 and entering one. So no searching beyond the library, no adding, no requests, no settings. Titles of
 other libraries, titles rated above `maxAge`, and titles without a rating (unless `showUnrated`) are a 404
 and are left out of every list. Ratings are fetched over some hours after an update; until then a
