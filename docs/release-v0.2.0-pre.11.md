@@ -24,6 +24,10 @@ The database moves from schema 62 to 65. AlphaReign copies the database to `alph
 
 - HDR films converted by an Intel graphics chip were much too dark. They are now close to the right brightness.
 
+## Import files
+
+- "Create folders" on a title makes its folder and its season folders, with the names an import gives them, ready to drop files in. Each folder's path is shown, with Copy.
+
 ## The app
 
 Build 11 goes on working. Older builds get the kept version for downloads too. The reasons for downloads that were taken away show in a later build.
