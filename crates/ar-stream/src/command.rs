@@ -177,6 +177,13 @@ pub enum Map {
         index: u32,
         mov_text: bool,
     },
+    /// A SubRip file beside the source, for a text track of an MP4.
+    SubtitleFile {
+        path: PathBuf,
+        language: Option<String>,
+        default: bool,
+        forced: bool,
+    },
     /// Font attachments of an MKV (files only), so ASS keeps its look.
     Attachments,
 }
@@ -200,6 +207,8 @@ pub struct Job {
     pub input: PathBuf,
     /// Start reading here (seconds of the source).
     pub start: Option<f64>,
+    /// And for so many seconds; None to the end.
+    pub length: Option<f64>,
     pub maps: Vec<Map>,
     pub output: Output,
 }
@@ -331,8 +340,17 @@ pub fn args(job: &Job) -> Vec<String> {
     if let Some(start) = job.start.filter(|s| *s > 0.0) {
         a.extend(["-ss".into(), format!("{start:.6}")]);
     }
+    if let Some(length) = job.length {
+        a.extend(["-t".into(), format!("{length:.3}")]);
+    }
     a.extend(["-i".into(), job.input.to_string_lossy().into_owned()]);
+    for map in &job.maps {
+        if let Map::SubtitleFile { path, .. } = map {
+            a.extend(["-i".into(), path.to_string_lossy().into_owned()]);
+        }
+    }
 
+    let mut files = 0usize;
     let mut audio_out = 0usize;
     let mut subtitle_out = 0usize;
     for map in &job.maps {
@@ -378,6 +396,21 @@ pub fn args(job: &Job) -> Vec<String> {
             Map::Subtitle { index, mov_text } => {
                 a.extend(["-map".into(), format!("0:{index}")]);
                 a.extend([format!("-c:s:{subtitle_out}"), if *mov_text { "mov_text".into() } else { "copy".into() }]);
+                subtitle_out += 1;
+            }
+            Map::SubtitleFile { language, default, forced, .. } => {
+                files += 1;
+                a.extend(["-map".into(), format!("{files}:0"), format!("-c:s:{subtitle_out}"), "mov_text".into()]);
+                if let Some(language) = language {
+                    a.extend([format!("-metadata:s:s:{subtitle_out}"), format!("language={language}")]);
+                }
+                let marks = match (default, forced) {
+                    (true, true) => "default+forced",
+                    (true, false) => "default",
+                    (false, true) => "forced",
+                    (false, false) => "0",
+                };
+                a.extend([format!("-disposition:s:{subtitle_out}"), marks.into()]);
                 subtitle_out += 1;
             }
             Map::Attachments => a.extend(["-map".into(), "0:t?".into(), "-c:t".into(), "copy".into()]),
@@ -640,6 +673,10 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         },
         (None, None) => {}
     }
+    if e.keyframes_at.is_empty() && e.quality.is_some() {
+        // A file that is watched later: a jump finds a place to begin within a few seconds.
+        a.extend(["-g".into(), "120".into()]);
+    }
     if !e.keyframes_at.is_empty() {
         let times: Vec<f64> = e.keyframes_at.iter().copied().filter(|t| *t + 1e-3 >= start_at).collect();
         if !times.is_empty() {
@@ -777,6 +814,7 @@ mod tests {
         Job {
             input: PathBuf::from("/m/a b.mkv"),
             start: Some(13.013),
+            length: None,
             maps: vec![Map::Video {
                 index: 0,
                 op: VideoOp::Encode(Box::new(VideoEncode {
@@ -895,6 +933,7 @@ mod tests {
         let job = Job {
             input: PathBuf::from("in.mkv"),
             start: None,
+            length: None,
             maps: vec![
                 Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(hdr_4k()) },
                 Map::Audio { index: 2, op: AudioOp::Copy, default: true },
@@ -946,6 +985,7 @@ mod tests {
             let a = joined(&Job {
                 input: PathBuf::from("film.mkv"),
                 start: None,
+                length: None,
                 maps: vec![Map::Video { index: 0, op, source }],
                 output: Output::Stream { offset: 10.0 },
             });
@@ -969,6 +1009,7 @@ mod tests {
         let copy_job = Job {
             input: PathBuf::from("ep04.mkv"),
             start: None,
+            length: None,
             maps: vec![Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(dovi5.clone()) }],
             output: Output::Stream { offset: 10.0 },
         };
@@ -981,6 +1022,7 @@ mod tests {
         let encode_job = Job {
             input: PathBuf::from("ep04.mkv"),
             start: None,
+            length: None,
             maps: vec![Map::Video {
                 index: 0,
                 op: VideoOp::Encode(Box::new(VideoEncode {

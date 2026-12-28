@@ -484,6 +484,7 @@ async fn convert(
     let job = Job {
         input: file.to_path_buf(),
         start: None,
+        length: None,
         maps: vec![Map::Video { index: 0, op: VideoOp::Encode(Box::new(encode)), source: Box::new(stream) }],
         output: Output::File { path: made.clone(), container: crate::command::Container::Mp4 },
     };

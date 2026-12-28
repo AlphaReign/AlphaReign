@@ -320,6 +320,7 @@ fn a_stream_goes_on_with_another_encoder_under_the_first_ones_header() {
         let mut args = ar_stream::command::args(&ar_stream::command::Job {
             input: input.clone(),
             start: None,
+            length: None,
             maps: vec![Map::Video {
                 index: 0,
                 op: VideoOp::Encode(Box::new(VideoEncode {

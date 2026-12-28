@@ -261,7 +261,7 @@ impl Rendition {
     pub fn stream_index(&self) -> u32 {
         match self.spec().map {
             Map::Video { index, .. } | Map::Audio { index, .. } | Map::Subtitle { index, .. } => index,
-            Map::Attachments => 0,
+            Map::SubtitleFile { .. } | Map::Attachments => 0,
         }
     }
 
@@ -521,6 +521,7 @@ impl Rendition {
         let job = command::Job {
             input: spec.input.clone(),
             start: (start > 0).then(|| grid.starts[start]),
+            length: None,
             maps: vec![spec.map.clone()],
             output: Output::Stream { offset: TIMELINE_OFFSET },
         };

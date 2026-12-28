@@ -15,6 +15,7 @@ pub mod keyframes;
 pub mod labels;
 pub mod offline;
 pub mod offline_queue;
+pub mod plain;
 pub mod plan;
 pub mod plays;
 pub mod session;

@@ -587,6 +587,7 @@ impl Streaming {
         let job = |maps: Vec<Map>| Job {
             input: inspected.source_path.clone(),
             start: None,
+            length: None,
             maps,
             output: Output::File { path: working.clone(), container: Container::Mp4 },
         };
@@ -838,6 +839,7 @@ mod tests {
         Job {
             input: dir.join("film.mkv"),
             start: None,
+            length: None,
             maps: Vec::new(),
             output: Output::File { path: dir.join("out.mp4"), container: Container::Mp4 },
         }
