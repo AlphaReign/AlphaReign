@@ -32,6 +32,8 @@ pub struct ManualScan {
     /// Every folder that was looked through, in full: the one above, and any other the title's
     /// files are in already.
     pub folders: Vec<String>,
+    /// The folders its files go in, inside the library, and whether each is there.
+    pub title_folders: crate::folders::TitleFolders,
     pub files: Vec<ManualFile>,
 }
 
@@ -216,6 +218,7 @@ impl Importer {
         Ok(ManualScan {
             folder: root.join(&folders[0]).display().to_string(),
             folders: folders.iter().map(|f| root.join(f).display().to_string()).collect(),
+            title_folders: self.folders_of_title(title_id)?,
             files,
         })
     }
@@ -403,7 +406,7 @@ fn relative_inside(root: &Path, path: &Path) -> Option<String> {
 }
 
 /// `relative` under `root`, when it stays inside it.
-fn inside(root: &Path, relative: &str) -> Option<PathBuf> {
+pub(crate) fn inside(root: &Path, relative: &str) -> Option<PathBuf> {
     let mut path = root.to_path_buf();
     for part in Path::new(relative).components() {
         match part {

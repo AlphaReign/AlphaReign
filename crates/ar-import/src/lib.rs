@@ -2,6 +2,7 @@
 
 pub mod convert;
 pub mod facts;
+pub mod folders;
 pub mod manual;
 pub mod rename;
 
@@ -57,6 +58,9 @@ pub enum ImportError {
     /// went. No fault of the release.
     #[error("the item is no longer wanted")]
     NotWanted,
+    /// What a person asked for cannot be done, with the reason.
+    #[error("{0}")]
+    Refused(String),
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -1026,7 +1030,7 @@ pub fn library_name(
     let quality_part = quality.map(|q| format!(" {q}")).unwrap_or_default();
     let tail = format!("{quality_part}.{extension}");
     let season_folder = |season: &i64| {
-        if season_folders { format!("{title_folder}/Season {season:02}") } else { title_folder.to_string() }
+        if season_folders { season_folder(title_folder, *season) } else { title_folder.to_string() }
     };
     match episodes {
         [] => (title_folder.to_string(), file_name_within(title_folder, "", None, &tail)),
@@ -1042,6 +1046,11 @@ pub fn library_name(
             file_name_within(title_folder, &format!(" - S{season:02}E{first:02}-E{last:02}"), None, &tail),
         ),
     }
+}
+
+/// "Dark (2017)/Season 01": the folder of a season in its title's folder. Specials are season 0.
+pub fn season_folder(title_folder: &str, season: i64) -> String {
+    format!("{title_folder}/Season {season:02}")
 }
 
 /// "Heat (1995)", safe as a file or folder name on every platform: see [`clean_name`].

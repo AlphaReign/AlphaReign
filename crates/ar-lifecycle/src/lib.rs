@@ -16,6 +16,11 @@ use serde_json::json;
 
 pub use state::ItemState;
 
+/// The kind of history entry for folders a person had made for a title, to put files in.
+pub const FOLDERS_MADE: &str = "folders_made";
+/// How long such folders stay when they are empty, in days.
+pub const KEEP_MADE_FOLDERS_DAYS: i64 = 30;
+
 /// Job kinds this module queues for other modules to handle.
 /// Job that tells the notifications about one history entry.
 pub const JOB_NOTIFY: &str = "notify";
@@ -2274,6 +2279,25 @@ impl Lifecycle {
         Ok(bytes)
     }
 
+    /// Keep in the history that a person had the folders of a title made. Nobody is notified of it.
+    pub fn record_folders_made(&self, title_id: i64, by_user: Option<i64>, message: &str) -> LifecycleResult<()> {
+        self.db.write().execute(
+            "INSERT INTO history (at, kind, title_id, user_id, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now(), FOLDERS_MADE, title_id, by_user, message],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the folders of a title stay when they are empty: a person had them made to put files
+    /// in, at most [`KEEP_MADE_FOLDERS_DAYS`] days ago.
+    pub fn keeps_empty_folders(&self, title_id: i64) -> LifecycleResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE title_id = ?1 AND kind = ?2 AND at > ?3)",
+            params![title_id, FOLDERS_MADE, now() - KEEP_MADE_FOLDERS_DAYS * 86_400],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Move a title to another library that can hold its kind: a movie to another movie
     /// library, a series to a series or anime library, an artist to another music library.
     ///
@@ -2538,7 +2562,9 @@ impl Lifecycle {
                         }
                     }
                     remove_album_leftovers(&path, &root);
-                    remove_empty_parents(&path, &root);
+                    if !self.keeps_empty_folders(item.title_id)? {
+                        remove_empty_parents(&path, &root);
+                    }
                 }
                 None => {
                     tracing::error!(file = file_id, path = %relative, "refusing to delete a path outside its library")

@@ -310,6 +310,9 @@ person signed in, and always only for the libraries they may see: another librar
 | `POST /api/v1/items/{id}/search` | admin | Search for one film or episode now: `{"jobId", "searching": 1}`; 0 when it has a file or a download |
 | `POST /api/v1/titles/{id}/search` | admin | The same for all of it, or `{"season": 2}` |
 
+| `GET /api/v1/titles/{id}/import-files` | admin | What was put in the title's folder by hand: `{"scan": {"folder", "folders", "titleFolders", "files"}}`. `titleFolders`: `{"path", "folders": [{"path", "season", "exists"}], "complete"}`, the title's own folder (`season` null) and one for each season (0: specials) when the library has season folders; each `path` starts with the library's folder |
+| `POST /api/v1/titles/{id}/import-folders` | admin | Make the ones of `titleFolders` that are missing: `{"made": 3, "titleFolders"}`, `made` 0 when all were there. Empty, they stay for at least 30 days. 400 with a sentence when the library's folder is missing or cannot be written in |
+
 So the button is "Add" for an admin and "Request" for the rest, and both may send `POST /requests`.
 
 `POST /api/v1/requests` takes `titleId`, or `tmdbId` with `kind` and, to choose the library,

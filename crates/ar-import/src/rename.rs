@@ -227,9 +227,12 @@ impl Importer {
                 Err(why) => report.skipped.push(RenameStep { problem: Some(why), ..step }),
             }
         }
-        // Folders the files left behind, when nothing else is in them.
-        for folder in old_folders {
-            remove_empty_folders(&root.join(folder));
+        // Folders the files left behind, when nothing else is in them. Ones a person had made a
+        // short while ago, to put files in, stay.
+        if !self.lifecycle.keeps_empty_folders(title_id)? {
+            for folder in old_folders {
+                remove_empty_folders(&root.join(folder));
+            }
         }
         if !report.done.is_empty() {
             self.jobs

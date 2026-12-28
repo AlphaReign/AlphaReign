@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowDownToLineIcon, CheckIcon, ChevronDownIcon, FolderInputIcon, Loader2Icon, RefreshCwIcon, TriangleAlertIcon, XIcon } from 'lucide-react'
+import { ArrowDownToLineIcon, CheckIcon, ChevronDownIcon, CopyIcon, FolderInputIcon, FolderPlusIcon, Loader2Icon, RefreshCwIcon, TriangleAlertIcon, XIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { importFilesApi, type ImportFile, type ImportOutcome, type Item, type MediaFile } from '@/lib/api'
+import { importFilesApi, type ImportFile, type ImportOutcome, type Item, type MediaFile, type TitleFolders } from '@/lib/api'
+import { copyText } from '@/lib/copy-text'
 import { formatBytes } from '@/lib/format'
 import { selectClass } from '@/lib/styles'
 
@@ -64,6 +65,27 @@ export function ImportFiles({ titleId, items, files }: { titleId: number; items:
         </CardContent>
       )}
     </Card>
+  )
+}
+
+/** The title's folders that are there, each with its path from the media folder down, to copy. */
+function FolderList({ folders }: { folders: TitleFolders }) {
+  const copy = (path: string) =>
+    void copyText(path).then((done) => (done ? toast.success('Copied') : toast.error('Could not copy. Select the path and copy it.')))
+  return (
+    <ul className="grid max-h-72 gap-1 overflow-y-auto rounded-lg border border-border/60 p-2" aria-label="Folders of this title">
+      {folders.folders.map((folder) => (
+        <li key={folder.path} className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 px-1.5">
+            <code className="wrap-anywhere select-all">{folder.path}</code>
+            {folder.season === 0 && <span className="text-xs text-muted-foreground"> (specials)</span>}
+          </span>
+          <Button variant="ghost" size="sm" aria-label={`Copy ${folder.path}`} onClick={() => copy(folder.path)}>
+            <CopyIcon /> Copy
+          </Button>
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -144,19 +166,50 @@ function ImportPanel({ titleId, items, files }: { titleId: number; items: Item[]
     onError: (error) => toast.error(error.message),
   })
 
+  const makeFolders = useMutation({
+    mutationFn: () => importFilesApi.makeFolders(titleId),
+    onSuccess: ({ made }) => {
+      toast.success(made === 1 ? 'Created the folder.' : `Created ${made} folders.`)
+      void queryClient.invalidateQueries({ queryKey: ['import-files', titleId] })
+    },
+    onError: (error) => toast.error(error.message),
+  })
+
   if (scan.isPending) return <p className="text-sm text-muted-foreground">Looking through the folder…</p>
   if (scan.isError) return <p className="text-sm text-destructive">The folder could not be read: {scan.error.message}</p>
-  const { folder, folders } = scan.data.scan
+  const { folder, folders, titleFolders } = scan.data.scan
+  const seasons = titleFolders.folders.length > 1
 
   return (
     <div className="grid gap-4 text-sm">
       <div className="grid gap-1">
-        <p>
-          Copy video files into <code className="rounded bg-muted px-1.5 py-0.5 break-all">{folder}</code>, in any folder inside it and under any name. Subtitle
-          files with the same name go along. Then look again.
-        </p>
+        {titleFolders.complete ? (
+          <>
+            <p>
+              {seasons ? 'The folders are there.' : 'The folder is there.'} Open {seasons ? 'one' : 'it'} in Finder or Explorer, on the network share that holds
+              your library, and drop video files in, under any name. Subtitle files with the same name go along. They appear here after “Look again”.
+            </p>
+            <FolderList folders={titleFolders} />
+          </>
+        ) : (
+          <>
+            <p>
+              Copy video files into <code className="rounded bg-muted px-1.5 py-0.5 break-all">{folder}</code>, in any folder inside it and under any name.
+              Subtitle files with the same name go along. Then look again.
+            </p>
+            <p className="text-muted-foreground">
+              “{seasons ? 'Create folders' : 'Create folder'}” makes {seasons ? 'the folder of this series and one for each season' : 'the folder of this title'},
+              named as AlphaReign names {seasons ? 'them' : 'it'}, so that you only have to drop the files in.
+            </p>
+          </>
+        )}
         {folders.length > 1 && <p className="text-muted-foreground">Also looked through: {folders.slice(1).join(', ')}</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
+          {!titleFolders.complete && (
+            <Button size="sm" disabled={makeFolders.isPending || scan.isFetching} onClick={() => makeFolders.mutate()}>
+              {makeFolders.isPending ? <Loader2Icon className="animate-spin" /> : <FolderPlusIcon />} {seasons ? 'Create folders' : 'Create folder'}
+            </Button>
+          )}
           <Button variant="outline" size="sm" disabled={scan.isFetching} onClick={() => void scan.refetch()}>
             {scan.isFetching ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />} Look again
           </Button>
