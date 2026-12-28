@@ -1405,6 +1405,30 @@ async fn image(
         .into_response())
 }
 
+#[derive(Deserialize)]
+struct LibraryOrder {
+    /// Library ids, first to last.
+    ids: Vec<i64>,
+}
+
+/// The server's default order of the libraries (an admin drags them in Settings, Libraries).
+async fn set_library_order(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(body): Json<LibraryOrder>,
+) -> ApiResult<Json<Value>> {
+    {
+        let conn = state.db.write();
+        conn.execute("UPDATE library SET position = NULL", [])?;
+        for (n, id) in body.ids.iter().enumerate() {
+            conn.execute("UPDATE library SET position = ?1 WHERE id = ?2", ar_db::rusqlite::params![n as i64, id])?;
+        }
+    }
+    tracing::info!(by = %admin.username, "library order changed");
+    state.publish("libraries", json!({}));
+    Ok(Json(json!({"libraries": state.catalog.libraries()?})))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,28 +1504,4 @@ mod tests {
         assert_eq!(read, [1, 2]);
         assert_eq!((filled.page, filled.pages), (2, 2));
     }
-}
-
-#[derive(Deserialize)]
-struct LibraryOrder {
-    /// Library ids, first to last.
-    ids: Vec<i64>,
-}
-
-/// The server's default order of the libraries (an admin drags them in Settings, Libraries).
-async fn set_library_order(
-    State(state): State<AppState>,
-    Admin(admin): Admin,
-    Json(body): Json<LibraryOrder>,
-) -> ApiResult<Json<Value>> {
-    {
-        let conn = state.db.write();
-        conn.execute("UPDATE library SET position = NULL", [])?;
-        for (n, id) in body.ids.iter().enumerate() {
-            conn.execute("UPDATE library SET position = ?1 WHERE id = ?2", ar_db::rusqlite::params![n as i64, id])?;
-        }
-    }
-    tracing::info!(by = %admin.username, "library order changed");
-    state.publish("libraries", json!({}));
-    Ok(Json(json!({"libraries": state.catalog.libraries()?})))
 }

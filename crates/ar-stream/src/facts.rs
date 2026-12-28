@@ -202,7 +202,7 @@ pub fn from_ffprobe(report: &Value) -> Option<MediaFacts> {
         let frame_rate = s["avg_frame_rate"].as_str().and_then(|r| {
             let (n, d) = r.split_once('/')?;
             let (n, d) = (n.parse::<f64>().ok()?, d.parse::<f64>().ok()?);
-            (d > 0.0 && n > 0.0).then(|| n / d)
+            (d > 0.0 && n > 0.0).then_some(n / d)
         });
         out.streams.push(Stream {
             index: s["index"].as_u64().unwrap_or(0) as u32,

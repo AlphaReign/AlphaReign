@@ -2,8 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # A branch such as pre10 gathers what the next trial release will have.
+    branches: [main, "pre*"]
   pull_request:
+  # The release runs the same checks on its own commit (release.yml).
+  workflow_call:
+    inputs:
+      checks_only:
+        description: Lint and test, without the builds (the release makes its own)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -75,6 +83,7 @@ jobs:
       - run: cargo test
 
   build:
+    if: ${{ !inputs.checks_only }}
     needs: web
     strategy:
       fail-fast: false
@@ -120,6 +129,7 @@ jobs:
           if-no-files-found: error
 
   docker:
+    if: ${{ !inputs.checks_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

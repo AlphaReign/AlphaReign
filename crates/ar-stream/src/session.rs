@@ -771,7 +771,7 @@ impl Session {
             c.ffmpeg_runs += runs;
             c.segments_made += segments;
         }
-        c.speed = (spent > 0.0).then(|| made / spent);
+        c.speed = (spent > 0.0).then_some(made / spent);
         if let Some(v) = &self.video {
             let (at, ready, made, runs, working) = v.readiness_for(Some(&self.id));
             c.viewer_at = at;

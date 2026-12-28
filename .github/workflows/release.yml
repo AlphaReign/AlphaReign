@@ -16,6 +16,15 @@ env:
   IMAGE: ghcr.io/alphareign/alphareign
 
 jobs:
+  # The checks and tests of this very commit. Nothing is published before they have passed, whatever
+  # CI said or did not say about it: `release` and `image` wait for this job.
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+    with:
+      checks_only: true
+
   web:
     runs-on: ubuntu-latest
     steps:
@@ -44,7 +53,7 @@ jobs:
         working-directory: web
       - uses: actions/upload-artifact@v7
         with:
-          name: web-dist
+          name: release-web-dist
           path: web/dist
 
   binaries:
@@ -64,7 +73,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: web-dist
+          name: release-web-dist
           path: web/dist
       # A fault of the runner or of a registry here is not the project's: the step is tried again once.
       - id: rust-first
@@ -100,7 +109,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: binaries
+    needs: [checks, binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -190,7 +199,7 @@ jobs:
   # Joins the two builds under the version's name, so `docker pull` takes the one that fits the
   # machine. :latest moves only for a real release, not for a trial such as v0.1.0-rc1.
   image:
-    needs: image-build
+    needs: [checks, image-build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

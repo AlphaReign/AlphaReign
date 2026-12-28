@@ -1250,191 +1250,6 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_replaced_file_is_there_until_the_new_one_is_whole() {
-        let dir = std::env::temp_dir().join(format!("ar-import-replace-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (from, to) = (dir.join("new.mkv"), dir.join("film.mkv"));
-        std::fs::write(&to, b"old").unwrap();
-        // The source is gone: the old file is not.
-        assert!(move_file(&from, &to).is_err());
-        assert!(link_or_copy(&from, &to).is_err());
-        assert_eq!(std::fs::read(&to).unwrap(), b"old");
-        std::fs::write(&from, b"new").unwrap();
-        link_or_copy(&from, &to).unwrap();
-        // Again, now that both names are one file.
-        link_or_copy(&from, &to).unwrap();
-        move_file(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-made is left");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn disc_folders_are_told_from_other_folders_of_an_album() {
-        for name in ["CD1", "cd 02", "Disc 1", "disk-3", "CD1 - Live"] {
-            assert!(is_disc_folder(name), "{name}");
-        }
-        for name in ["FLAC", "MP3", "Scans", "CD", "Discography"] {
-            assert!(!is_disc_folder(name), "{name}");
-        }
-        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/CD1/01.flac").as_deref(), Some("Pink Floyd/The Wall (1979)"));
-        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/01.flac"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_file_that_comes_into_a_library_can_be_read_by_every_user() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("ar-import-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        for (name, moved) in [("moved", true), ("linked", false)] {
-            let from = dir.join(format!("{name}.src"));
-            let to = dir.join(format!("{name}.mkv"));
-            std::fs::write(&from, b"x").unwrap();
-            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
-            if moved {
-                move_file(&from, &to).unwrap()
-            } else {
-                link_or_copy(&from, &to).unwrap()
-            }
-            assert_eq!(mode(&to), 0o644, "{name}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn album_tags_are_written_and_the_track_keeps_its_own() {
-        use lofty::file::TaggedFileExt;
-        use lofty::tag::{Accessor, ItemKey};
-        // The smallest sound file: a WAV header and one second of silence.
-        let folder = std::env::temp_dir().join(format!("alphareign-tags-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("01 - Song.wav");
-        let samples = vec![0u8; 8000];
-        let mut wav = Vec::new();
-        wav.extend(b"RIFF");
-        wav.extend((36 + samples.len() as u32).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16u32.to_le_bytes());
-        wav.extend(1u16.to_le_bytes()); // PCM
-        wav.extend(1u16.to_le_bytes()); // one channel
-        wav.extend(8000u32.to_le_bytes()); // samples a second
-        wav.extend(8000u32.to_le_bytes()); // bytes a second
-        wav.extend(1u16.to_le_bytes()); // bytes a sample
-        wav.extend(8u16.to_le_bytes()); // bits a sample
-        wav.extend(b"data");
-        wav.extend((samples.len() as u32).to_le_bytes());
-        wav.extend(&samples);
-        std::fs::write(&path, wav).unwrap();
-
-        write_album_tags(&path, "The Artist", "The Album", Some(1999)).unwrap();
-        let file = lofty::read_from_path(&path).unwrap();
-        let tag = file.primary_tag().unwrap();
-        assert_eq!(tag.album().as_deref(), Some("The Album"));
-        assert_eq!(tag.get_string(ItemKey::AlbumArtist), Some("The Artist"));
-        assert_eq!(tag.artist().as_deref(), Some("The Artist"));
-        // A second write, for another artist, keeps the artist the track has.
-        write_album_tags(&path, "Various", "The Album", None).unwrap();
-        let file = lofty::read_from_path(&path).unwrap();
-        assert_eq!(file.primary_tag().unwrap().artist().as_deref(), Some("The Artist"));
-        let _ = std::fs::remove_dir_all(folder);
-    }
-
-    #[test]
-    fn names_are_safe_on_every_platform() {
-        assert_eq!(movie_name("Heat", Some(1995)), "Heat (1995)");
-        assert_eq!(movie_name("Mission: Impossible", Some(1996)), "Mission - Impossible (1996)");
-        assert_eq!(movie_name("Face/Off", Some(1997)), "Face Off (1997)");
-        assert_eq!(movie_name("What If...?", None), "What If");
-        assert_eq!(movie_name("../../etc", Some(2000)), "etc (2000)");
-        assert_eq!(movie_name("???", None), "Untitled");
-    }
-
-    #[test]
-    fn a_colon_and_the_other_unsafe_marks_read_well_in_a_name() {
-        let cases = [
-            (
-                "Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
-                "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
-            ),
-            ("Title: Subtitle: More", "Title - Subtitle - More"),
-            ("Star Wars: Episode IV - A New Hope", "Star Wars - Episode IV - A New Hope"),
-            ("Re:Zero kara Hajimeru Isekai Seikatsu", "Re-Zero kara Hajimeru Isekai Seikatsu"),
-            ("Re: Zero", "Re - Zero"),
-            ("Title :Odd", "Title - Odd"),
-            ("Ending:", "Ending"),
-            (": Opening", "Opening"),
-            ("Title: - Sub", "Title - Sub"),
-            ("3:10 to Yuma", "3-10 to Yuma"),
-            ("1:1 Scale", "1-1 Scale"),
-            ("Face/Off", "Face Off"),
-            ("Fate / Zero", "Fate Zero"),
-            ("AC\\DC", "AC DC"),
-            ("What If...?", "What If"),
-            ("Who? Me", "Who Me"),
-            ("M*A*S*H", "MASH"),
-            ("Star *", "Star"),
-            ("The \"Best\" Show", "The 'Best' Show"),
-            ("Left | Right", "Left - Right"),
-            ("<Infinite> Stratos", "Infinite Stratos"),
-            (".hack//Sign", "hack Sign"),
-            ("  Spaced   out  ", "Spaced out"),
-            ("Tab\tand\nline", "Tab and line"),
-        ];
-        for (title, wanted) in cases {
-            assert_eq!(clean_name(title), wanted, "{title}");
-        }
-        assert_eq!(
-            folder_name("Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!", Some(2025)),
-            "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster! (2025)"
-        );
-        // The 240-byte limit holds with the wider dashes.
-        let long = "Word: ".repeat(80);
-        assert!(folder_name(&long, Some(2020)).len() <= MAX_NAME_BYTES);
-        let (_, file) = library_name(
-            &folder_name(&long, Some(2020)),
-            true,
-            &[(1, 2, Some(long.clone()))],
-            Some("WEB-1080p"),
-            "mkv",
-        );
-        assert!(file.len() <= MAX_NAME_BYTES && file.ends_with(" WEB-1080p.mkv"), "{file}");
-    }
-
-    #[test]
-    fn a_long_episode_name_is_cut_to_fit_the_file_system() {
-        let tail = " Bluray-1080p.mkv";
-        // 300 letters, and the same with letters of two and three bytes.
-        for word in ["Word ", "Wört ", "言葉 "] {
-            let long = word.repeat(300 / word.chars().count());
-            let name = file_name_within("Made Up Show (2019)", " - S01E10", Some(&long), tail);
-            assert!(name.len() <= MAX_NAME_BYTES, "{} bytes", name.len());
-            assert!(name.starts_with("Made Up Show (2019) - S01E10 - "), "{name}");
-            assert!(name.ends_with(tail), "{name}");
-            assert!(!name.contains(" .mkv") && !name.contains("  "), "{name}");
-        }
-        // A short name is left whole.
-        assert_eq!(
-            file_name_within("Dark (2017)", " - S01E02", Some("Lies"), tail),
-            "Dark (2017) - S01E02 - Lies Bluray-1080p.mkv"
-        );
-        // A series name too long on its own keeps the episode number and the tail.
-        let name = file_name_within(&folder_name(&"Long ".repeat(80), Some(2001)), " - S01E02-E03", None, tail);
-        assert!(name.len() <= MAX_NAME_BYTES && name.ends_with(" - S01E02-E03 Bluray-1080p.mkv"), "{name}");
-        let folder = folder_name(&"Ünïcode ".repeat(60), Some(2001));
-        assert!(
-            folder.len() <= MAX_NAME_BYTES && folder.starts_with("Ünïcode") && folder.ends_with(" (2001)"),
-            "{folder}"
-        );
-    }
-}
-
 // ----- files that were there before AlphaReign ------------------------------------------------
 
 /// Job that looks through a library folder for files AlphaReign does not know yet.
@@ -2054,4 +1869,189 @@ struct PackPlan<'a> {
 enum ScanMiss {
     Skip(String),
     Stop(ImportError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_file_is_there_until_the_new_one_is_whole() {
+        let dir = std::env::temp_dir().join(format!("ar-import-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("new.mkv"), dir.join("film.mkv"));
+        std::fs::write(&to, b"old").unwrap();
+        // The source is gone: the old file is not.
+        assert!(move_file(&from, &to).is_err());
+        assert!(link_or_copy(&from, &to).is_err());
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        std::fs::write(&from, b"new").unwrap();
+        link_or_copy(&from, &to).unwrap();
+        // Again, now that both names are one file.
+        link_or_copy(&from, &to).unwrap();
+        move_file(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-made is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disc_folders_are_told_from_other_folders_of_an_album() {
+        for name in ["CD1", "cd 02", "Disc 1", "disk-3", "CD1 - Live"] {
+            assert!(is_disc_folder(name), "{name}");
+        }
+        for name in ["FLAC", "MP3", "Scans", "CD", "Discography"] {
+            assert!(!is_disc_folder(name), "{name}");
+        }
+        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/CD1/01.flac").as_deref(), Some("Pink Floyd/The Wall (1979)"));
+        assert_eq!(disc_album("Pink Floyd/The Wall (1979)/01.flac"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_comes_into_a_library_can_be_read_by_every_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ar-import-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (name, moved) in [("moved", true), ("linked", false)] {
+            let from = dir.join(format!("{name}.src"));
+            let to = dir.join(format!("{name}.mkv"));
+            std::fs::write(&from, b"x").unwrap();
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
+            if moved {
+                move_file(&from, &to).unwrap()
+            } else {
+                link_or_copy(&from, &to).unwrap()
+            }
+            assert_eq!(mode(&to), 0o644, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn album_tags_are_written_and_the_track_keeps_its_own() {
+        use lofty::file::TaggedFileExt;
+        use lofty::tag::{Accessor, ItemKey};
+        // The smallest sound file: a WAV header and one second of silence.
+        let folder = std::env::temp_dir().join(format!("alphareign-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("01 - Song.wav");
+        let samples = vec![0u8; 8000];
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // one channel
+        wav.extend(8000u32.to_le_bytes()); // samples a second
+        wav.extend(8000u32.to_le_bytes()); // bytes a second
+        wav.extend(1u16.to_le_bytes()); // bytes a sample
+        wav.extend(8u16.to_le_bytes()); // bits a sample
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(&samples);
+        std::fs::write(&path, wav).unwrap();
+
+        write_album_tags(&path, "The Artist", "The Album", Some(1999)).unwrap();
+        let file = lofty::read_from_path(&path).unwrap();
+        let tag = file.primary_tag().unwrap();
+        assert_eq!(tag.album().as_deref(), Some("The Album"));
+        assert_eq!(tag.get_string(ItemKey::AlbumArtist), Some("The Artist"));
+        assert_eq!(tag.artist().as_deref(), Some("The Artist"));
+        // A second write, for another artist, keeps the artist the track has.
+        write_album_tags(&path, "Various", "The Album", None).unwrap();
+        let file = lofty::read_from_path(&path).unwrap();
+        assert_eq!(file.primary_tag().unwrap().artist().as_deref(), Some("The Artist"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn names_are_safe_on_every_platform() {
+        assert_eq!(movie_name("Heat", Some(1995)), "Heat (1995)");
+        assert_eq!(movie_name("Mission: Impossible", Some(1996)), "Mission - Impossible (1996)");
+        assert_eq!(movie_name("Face/Off", Some(1997)), "Face Off (1997)");
+        assert_eq!(movie_name("What If...?", None), "What If");
+        assert_eq!(movie_name("../../etc", Some(2000)), "etc (2000)");
+        assert_eq!(movie_name("???", None), "Untitled");
+    }
+
+    #[test]
+    fn a_colon_and_the_other_unsafe_marks_read_well_in_a_name() {
+        let cases = [
+            (
+                "Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
+                "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster!",
+            ),
+            ("Title: Subtitle: More", "Title - Subtitle - More"),
+            ("Star Wars: Episode IV - A New Hope", "Star Wars - Episode IV - A New Hope"),
+            ("Re:Zero kara Hajimeru Isekai Seikatsu", "Re-Zero kara Hajimeru Isekai Seikatsu"),
+            ("Re: Zero", "Re - Zero"),
+            ("Title :Odd", "Title - Odd"),
+            ("Ending:", "Ending"),
+            (": Opening", "Opening"),
+            ("Title: - Sub", "Title - Sub"),
+            ("3:10 to Yuma", "3-10 to Yuma"),
+            ("1:1 Scale", "1-1 Scale"),
+            ("Face/Off", "Face Off"),
+            ("Fate / Zero", "Fate Zero"),
+            ("AC\\DC", "AC DC"),
+            ("What If...?", "What If"),
+            ("Who? Me", "Who Me"),
+            ("M*A*S*H", "MASH"),
+            ("Star *", "Star"),
+            ("The \"Best\" Show", "The 'Best' Show"),
+            ("Left | Right", "Left - Right"),
+            ("<Infinite> Stratos", "Infinite Stratos"),
+            (".hack//Sign", "hack Sign"),
+            ("  Spaced   out  ", "Spaced out"),
+            ("Tab\tand\nline", "Tab and line"),
+        ];
+        for (title, wanted) in cases {
+            assert_eq!(clean_name(title), wanted, "{title}");
+        }
+        assert_eq!(
+            folder_name("Beheneko: The Elf-Girl's Cat Is Secretly an S-Ranked Monster!", Some(2025)),
+            "Beheneko - The Elf-Girl's Cat Is Secretly an S-Ranked Monster! (2025)"
+        );
+        // The 240-byte limit holds with the wider dashes.
+        let long = "Word: ".repeat(80);
+        assert!(folder_name(&long, Some(2020)).len() <= MAX_NAME_BYTES);
+        let (_, file) = library_name(
+            &folder_name(&long, Some(2020)),
+            true,
+            &[(1, 2, Some(long.clone()))],
+            Some("WEB-1080p"),
+            "mkv",
+        );
+        assert!(file.len() <= MAX_NAME_BYTES && file.ends_with(" WEB-1080p.mkv"), "{file}");
+    }
+
+    #[test]
+    fn a_long_episode_name_is_cut_to_fit_the_file_system() {
+        let tail = " Bluray-1080p.mkv";
+        // 300 letters, and the same with letters of two and three bytes.
+        for word in ["Word ", "Wört ", "言葉 "] {
+            let long = word.repeat(300 / word.chars().count());
+            let name = file_name_within("Made Up Show (2019)", " - S01E10", Some(&long), tail);
+            assert!(name.len() <= MAX_NAME_BYTES, "{} bytes", name.len());
+            assert!(name.starts_with("Made Up Show (2019) - S01E10 - "), "{name}");
+            assert!(name.ends_with(tail), "{name}");
+            assert!(!name.contains(" .mkv") && !name.contains("  "), "{name}");
+        }
+        // A short name is left whole.
+        assert_eq!(
+            file_name_within("Dark (2017)", " - S01E02", Some("Lies"), tail),
+            "Dark (2017) - S01E02 - Lies Bluray-1080p.mkv"
+        );
+        // A series name too long on its own keeps the episode number and the tail.
+        let name = file_name_within(&folder_name(&"Long ".repeat(80), Some(2001)), " - S01E02-E03", None, tail);
+        assert!(name.len() <= MAX_NAME_BYTES && name.ends_with(" - S01E02-E03 Bluray-1080p.mkv"), "{name}");
+        let folder = folder_name(&"Ünïcode ".repeat(60), Some(2001));
+        assert!(
+            folder.len() <= MAX_NAME_BYTES && folder.starts_with("Ünïcode") && folder.ends_with(" (2001)"),
+            "{folder}"
+        );
+    }
 }

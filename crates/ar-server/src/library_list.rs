@@ -194,7 +194,7 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
                 } else if movie {
                     along.filter(|a| *a > 0.0)
                 } else {
-                    (seen > 0).then(|| seen as f64 / items as f64)
+                    (seen > 0).then_some(seen as f64 / items as f64)
                 },
             })
         })?
