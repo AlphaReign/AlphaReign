@@ -1662,3 +1662,76 @@ export const versionsApi = {
   remove: (id: number) => request<{ ok: boolean }>('DELETE', `/versions/${id}`),
   retry: (id: number) => request<{ ok: boolean }>('POST', `/versions/${id}/retry`),
 }
+
+/** A rule for files that are not wanted. */
+export interface FileRule {
+  id: number
+  name: string
+  /** It came with AlphaReign: its name and what it is for stay. */
+  readyMade: boolean
+  condition: string
+  value: string
+  action: 'mark' | 'convert' | 'replace'
+  profileId: number | null
+  /** None: every library. */
+  libraryIds: number[]
+  enabled: boolean
+}
+
+export type FileRuleInput = Omit<FileRule, 'id' | 'readyMade'>
+
+/** The files that are there and that a rule would meet. */
+export interface FileRuleFound {
+  ruleId: number
+  files: number
+  bytes: number
+  leftAlone: number
+  unread: number
+  list: {
+    mediaFileId: number
+    titleId: number
+    titleName: string
+    seasonNumber: number | null
+    episodeNumber: number | null
+    quality: string | null
+    bytes: number
+    found: string
+  }[]
+}
+
+/** A file a rule met, and what became of it. */
+export interface FileCase {
+  mediaFileId: number
+  itemId: number
+  titleId: number
+  titleName: string
+  seasonNumber: number | null
+  episodeNumber: number | null
+  ruleId: number | null
+  ruleName: string
+  state: 'marked' | 'converting' | 'searching' | 'downloading' | 'given_up' | 'kept' | 'solved'
+  found: string
+  note: string | null
+  since: number
+  updatedAt: number
+  nextSearchAt: number | null
+  tries: number
+  release: string | null
+  versionState: VersionRow['state'] | null
+  versionReason: string | null
+}
+
+export const fileRulesApi = {
+  rules: () => request<{ rules: FileRule[] }>('GET', '/file-rules'),
+  create: (body: FileRuleInput) => request<{ rule: FileRule }>('POST', '/file-rules', body),
+  update: (id: number, body: FileRuleInput) => request<{ rule: FileRule }>('PUT', `/file-rules/${id}`, body),
+  remove: (id: number) => request<{ ok: boolean }>('DELETE', `/file-rules/${id}`),
+  found: () => request<{ found: FileRuleFound[] }>('GET', '/file-rules/found'),
+  startExisting: (id: number) => request<{ started: number }>('POST', `/file-rules/${id}/existing`),
+  cases: () => request<{ cases: FileCase[] }>('GET', '/file-rules/cases'),
+  title: (id: number) => request<{ on: boolean; cases: FileCase[] }>('GET', `/titles/${id}/file-rules`),
+  setTitle: (id: number, on: boolean) => request<{ on: boolean; cases: FileCase[] }>('PUT', `/titles/${id}/file-rules`, { on }),
+  keep: (mediaFileId: number) => request<{ ok: boolean }>('POST', `/media-files/${mediaFileId}/keep`),
+  doNotKeep: (mediaFileId: number) => request<{ ok: boolean }>('DELETE', `/media-files/${mediaFileId}/keep`),
+  searchAgain: (mediaFileId: number) => request<{ ok: boolean }>('POST', `/media-files/${mediaFileId}/search-another`),
+}

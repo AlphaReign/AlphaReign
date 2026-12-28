@@ -24,7 +24,8 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   playback: [['play-sessions'], ['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched'], ['watch-history']],
   notices: [['notices']],
   problems: [['problems']],
-  versions: [['versions'], ['conversion-profiles']],
+  versions: [['versions'], ['conversion-profiles'], ['file-rules']],
+  file_rules: [['file-rules'], ['blocklist']],
   resync: [
     ['jobs'],
     ['settings'],

@@ -63,7 +63,7 @@ export function BlocklistCard() {
       <CardHeader>
         <CardTitle>Blocklist</CardTitle>
         <CardDescription>
-          Releases that failed to download. One that failed for good is not taken again; one that may have failed for the moment (no peer answered, nothing
+          Releases that failed to download, or that a rule for unwanted files keeps off its film. One that failed for good is not taken again; one that may have failed for the moment (no peer answered, nothing
           arrived) is kept off for a while and then tried again. Take any off to let it be taken.
         </CardDescription>
       </CardHeader>

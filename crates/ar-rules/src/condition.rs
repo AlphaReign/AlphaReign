@@ -60,7 +60,7 @@ pub fn holds(condition: &str, value: &str, file: &File<'_>) -> Option<String> {
     let number = value.parse::<u32>().unwrap_or(0);
     match condition {
         "dolby_vision_5" => (video?.hdr_base() == Some("dovi"))
-            .then(|| "It is Dolby Vision 5, which has no picture for other devices".into()),
+            .then(|| "It is green and purple on everything without Dolby Vision".into()),
         "hdr" => {
             let video = video?;
             let base = video.hdr_base().filter(|b| *b != "sdr");

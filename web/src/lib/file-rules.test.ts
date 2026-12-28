@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import type { FileCase, FileRule, FileRuleFound } from './api.ts'
+import { CONDITIONS, caseWords, conditionWords, firstValue, leftWords, startWords, stateWords } from './file-rules.ts'
+
+const rule: FileRule = {
+  id: 1,
+  name: 'Dolby Vision 5',
+  readyMade: true,
+  condition: 'dolby_vision_5',
+  value: '',
+  action: 'replace',
+  profileId: null,
+  libraryIds: [],
+  enabled: true,
+}
+const found: FileRuleFound = { ruleId: 1, files: 9, bytes: 1, leftAlone: 1, unread: 0, list: [] }
+const row: FileCase = {
+  mediaFileId: 1,
+  itemId: 1,
+  titleId: 1,
+  titleName: 'Made Up Film',
+  seasonNumber: null,
+  episodeNumber: null,
+  ruleId: 1,
+  ruleName: 'Dolby Vision 5',
+  state: 'searching',
+  found: 'It is Dolby Vision 5',
+  note: null,
+  since: 0,
+  updatedAt: 0,
+  nextSearchAt: null,
+  tries: 0,
+  release: null,
+  versionState: null,
+  versionReason: null,
+}
+
+test('every condition has a first choice and reads as a sentence', () => {
+  for (const { condition, choices, number } of CONDITIONS) {
+    assert.equal(firstValue(condition) === '', !choices && !number, condition)
+    assert.ok(!conditionWords({ condition, value: firstValue(condition) }).includes('undefined'), condition)
+  }
+  assert.equal(conditionWords({ condition: 'larger_than', value: '1080' }), 'A picture larger than 1080p')
+  assert.equal(conditionWords({ condition: 'too_short', value: '70' }), 'Shorter than 70% of the length it should have')
+})
+
+test('before the button is pressed it says what will happen', () => {
+  assert.match(startWords(rule, found), /^Another release of 9 files .* Each file stays until .* After 7 days/)
+  assert.doesNotMatch(startWords({ ...rule, condition: 'too_short' }, found), /7 days/)
+  assert.match(startWords({ ...rule, action: 'mark' }, { ...found, files: 1 }), /^1 file will be marked\. Nothing else happens to it\.$/)
+  assert.equal(leftWords(found), '1 file you chose or keep is left alone.')
+  assert.equal(leftWords({ ...found, leftAlone: 0 }), null)
+})
+
+test('a case says what it is, what happened and what comes', () => {
+  assert.equal(caseWords(row), 'It is Dolby Vision 5.')
+  assert.equal(caseWords({ ...row, note: 'A.Release: It has 720 lines.', versionState: 'waiting' }), 'It is Dolby Vision 5. A.Release: It has 720 lines. A version waits to be made.')
+  assert.equal(stateWords({ ...row, state: 'converting', versionState: 'ready' }), 'Version ready')
+  assert.equal(stateWords({ ...row, state: 'converting', versionState: 'failed' }), 'Not converted')
+  assert.equal(caseWords({ ...row, state: 'kept' }), 'You keep this file, whatever the rules say.')
+})
