@@ -62,6 +62,9 @@ Measured on the NAS on 2026-12-27, with `hevc_vaapi` in 10 bit; clips of 14 to 2
   a cap (QVBR, 6 and 10 Mb/s) the chip ignored the quality: 21, 24 and 27 gave the same file.
 - **A sample first:** eight pieces of 10 seconds, about a minute of work. Above 10 Mb/s, 21 is tried. A film that would not get
   a quarter smaller is **left alone, and the reason shown**: so a grainy film never grows.
+- **Nor does a version for devices.** When the pieces say that it would be larger than its original (5 % are allowed), the next lower
+  quality is taken, in steps of 3 down to 30. If that does not do, a picture the devices can play is copied instead. Is there none, the
+  version is made in the lowest quality tried, and a note says that it is larger. Copied pictures are not measured.
 
 ## Hours and space
 
@@ -89,7 +92,12 @@ A day has 16 hours in which nobody watches.
 1. What the person chose. 2. Without what is too large for the connection. 3. What plays without encoding; of that, the best
 picture for the screen; the original wins a tie. 4. Else a live conversion of the cheapest one.
 
-Changing while playing means a short pause; a stream that stalls takes the smaller version first. Apps show "Version: iPhone, iPad and Mac, 1080p, 700 MB" and offer *Automatic, Original, …*, also for
+Changing while playing means a short pause; a stream that stalls takes the smaller version first.
+
+**Downloads:** the version kept for that kind of device, also when it is smaller than the original; for a film, a season and a rule alike. Only
+who chooses *Original* gets the original. A download asked for before the version was made stays the original.
+
+Apps show "Version: iPhone, iPad and Mac, 1080p, 700 MB" and offer *Automatic, Original, …*, also for
 downloads. Older apps get the right version by themselves. The app must learn to say that it is on mobile data.
 
 ## Deleting the original
@@ -163,6 +171,8 @@ search goes on with new releases, at most three downloads. The nine files there 
   corrected by what was made. No hours or space are shown before the first file was tried.
 - A version that does not play is left out for that device; after two of one kind, for that kind; after different kinds, for all.
   "Use it again" forgets it.
+- After the update no library has a profile, so nothing is converted until one is chosen. Then new files are converted by themselves, and
+  existing ones after "Convert existing files".
 - Changing a profile leaves its versions as they are. "Make them again" shows count, hours and space first.
 - Not as planned: AC-3 is converted; only AAC and E-AC-3 are copied.
 

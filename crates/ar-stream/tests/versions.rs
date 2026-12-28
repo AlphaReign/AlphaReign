@@ -217,7 +217,21 @@ fn anime(root: &Path, name: &str) -> PathBuf {
                 &path(&srt),
             ],
             &["-map", "0", "-map", "1", "-map", "1", "-map", "2", "-map", "3", "-map", "4"],
-            &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-g", "48", "-bf", "0"],
+            // As large as real ones are beside their version, so that this one is no larger than its original.
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "10",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-g",
+                "48",
+                "-bf",
+                "0",
+            ],
             &[
                 "-c:a:0", "flac", "-ac:a:0", "6", "-c:a:1", "aac", "-ac:a:1", "2", "-c:s:0", "ass", "-c:s:1", "copy",
                 "-c:s:2", "srt",
@@ -530,6 +544,49 @@ async fn a_film_that_would_hardly_become_smaller_is_left_alone_with_the_reason()
     let sizes = server.number("SELECT 100 * size_bytes / source_bytes FROM media_version WHERE media_file_id = 2");
     assert!(sizes < 75, "{sizes} percent");
     assert_eq!(std::fs::read_dir(server.root.join(FOLDER)).unwrap().count(), 1, "nothing half-made stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_does_not_become_larger_than_its_original() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    // Grain, stored in different sizes: 10-bit H.264 has to be converted, 8-bit only for its bitrate.
+    let picture = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=12,noise=alls=14:allf=t"];
+    for (id, name, depth, bits) in [
+        (1, "large.mkv", "yuv420p10le", "20M"),
+        (2, "middle.mkv", "yuv420p10le", "3500k"),
+        (3, "tight.mkv", "yuv420p10le", "150k"),
+        (4, "kept.mkv", "yuv420p", "1300k"),
+    ] {
+        let how = ["-c:v", "libx264", "-preset", "medium", "-b:v", bits, "-maxrate", bits, "-bufsize", bits];
+        ffmpeg(&[&picture[..], &how, &["-pix_fmt", depth, "-g", "48"]].concat(), &server.root.join(name));
+        server.add(id, name, 1);
+    }
+    let settings = Wanted { max_mbps: 1, ..Default::default() };
+    let input = ProfileInput { name: "Test".into(), settings };
+    let profile = server.streaming.save_conversion_profile(None, &input).unwrap().id;
+    server.streaming.set_library_profiles(1, &[profile]).unwrap();
+    for id in 1..=3 {
+        server.streaming.make_existing(Files::Title(id), profile).unwrap();
+    }
+    server.make_all().await;
+    // A film that no quality makes smaller, as far as the samples say.
+    server.change_ffmpeg("*sample.mp4*", "-y", "-crf 2 -q:v 98");
+    server.streaming.make_existing(Files::Title(4), profile).unwrap();
+    server.make_all().await;
+    let of = |id: i64| {
+        let row = format!("FROM media_version WHERE media_file_id = {id}");
+        let part = server.number(&format!("SELECT 100 * coalesce(size_bytes, 0) / source_bytes {row}"));
+        let copied = server.number(&format!("SELECT copied {row}")) == 1;
+        (server.text(&format!("SELECT state || ': ' || coalesce(reason, '') {row}")), part, copied)
+    };
+    let all = [of(1), of(2), of(3), of(4)];
+    assert!(all[0].0 == "ready: " && all[0].1 < 100, "{all:?}");
+    assert!(all[1].0.starts_with("ready: Made with quality 2") && all[1].1 <= 110, "{all:?}");
+    assert!(all[2].0.starts_with("ready: It is larger than the original") && !all[2].2, "{all:?}");
+    assert!(all[3].0 == "ready: " && all[3].1 <= 101 && all[3].2, "{all:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

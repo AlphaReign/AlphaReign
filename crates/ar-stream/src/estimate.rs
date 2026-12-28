@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::command::Hardware;
 use crate::conversion::{self, Picture, Work};
 use crate::facts::{self, MediaFacts};
-use crate::versions::{SMALLER, Sampled};
+use crate::versions::{SMALLER, Sampled, most_bits};
 use crate::{Result, Streaming};
 
 /// So many files are tested before the numbers are shown as tested.
@@ -284,7 +284,11 @@ impl Streaming {
             for f in &films {
                 let (bits, bits_off, speed, speed_off) = match own(f) {
                     Some(k) => (k.bits, 1.2, k.speed, 1.2),
-                    None => (f.usual_bits * size, size_off, f.usual_speed / time, time_off),
+                    None => {
+                        // The quality goes down before one becomes larger than its original.
+                        let most = most_bits(&settings, f.bytes, f.duration, f.sound).unwrap_or(f64::MAX);
+                        ((f.usual_bits * size).min(most), size_off, f.usual_speed / time, time_off)
+                    }
                 };
                 let bytes = (bits + f.sound) / 8.0 * f.duration;
                 if settings.only_smaller && bytes > f.bytes as f64 * SMALLER {
@@ -468,12 +472,13 @@ impl Streaming {
         for (file, library) in self.files_of(files, profile_id)? {
             let Some(stored) = facts::load(self.db(), file)? else { continue };
             let Some(facts) = stored.facts else { continue };
-            let Work::Make { picture: Picture::Encode { height }, .. } =
+            let Work::Make { picture: Picture::Encode { height }, audio } =
                 conversion::work_on(&facts, &settings, stored.size_bytes)
             else {
                 continue;
             };
             let film = self.film(file, library, stored.size_bytes, &facts, height, settings.quality);
+            let film = Film { sound: conversion::sound_bits(&facts, &audio) as f64, ..film };
             match known.iter().any(|k| (k.file, k.source_bytes) == (file, stored.size_bytes)) {
                 true => tested += 1,
                 false => films.push(film),
@@ -492,7 +497,7 @@ impl Streaming {
         for n in 0..wanted {
             let film = &films[(2 * n + 1) * films.len() / (2 * wanted)];
             let _ = std::fs::create_dir_all(&folder);
-            if let Err(e) = self.test_one(film, settings.quality, &folder).await {
+            if let Err(e) = self.test_one(film, &settings, &folder).await {
                 tracing::info!(file = film.file, "a film could not be tested before converting: {e}");
             }
             let _ = std::fs::remove_dir_all(&folder);
@@ -501,12 +506,14 @@ impl Streaming {
         Ok(())
     }
 
-    async fn test_one(&self, film: &Film, quality: u32, folder: &Path) -> Result<()> {
+    async fn test_one(&self, film: &Film, settings: &conversion::Settings, folder: &Path) -> Result<()> {
+        let quality = settings.quality;
         let Some((path, _)) = self.locate(film.file) else { return Ok(()) };
         let (facts, _, stamp) = self.facts_for(film.file, &path).await?;
         let Some(source) = facts.video() else { return Ok(()) };
         let ways = self.ways(source, Picture::Encode { height: film.height }, quality);
-        let Sampled { bits, speed, .. } = self.sample(None, &path, &facts, source, &ways, folder, PIECES).await?;
+        let most = most_bits(settings, stamp.0, facts.duration, film.sound);
+        let Sampled { bits, speed, .. } = self.sample(None, &path, &facts, source, &ways, folder, PIECES, most).await?;
         self.keep_sample((film.file, film.library, stamp.0), &facts, film.height, quality, (bits, speed), None)
     }
 }

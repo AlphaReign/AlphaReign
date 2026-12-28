@@ -37,6 +37,10 @@ const PIECE: f64 = 10.0;
 /// A sample with more megabits a second is made again at the next lower quality.
 const TOO_MANY_MBPS: f64 = 10.0;
 const NEXT_QUALITY: u32 = 3;
+/// It never goes below this one: a picture that is clearly worse helps nobody.
+const LAST_QUALITY: u32 = 30;
+/// A version is to be at most this much of its original's size.
+const AS_LARGE: f64 = 1.05;
 /// `only_smaller`: at most this much of the original's size.
 pub(crate) const SMALLER: f64 = 0.75;
 /// The picture of a version is compared with the original's at so many places.
@@ -178,6 +182,23 @@ pub(crate) struct Sampled {
     pub bits: f64,
     /// Times the speed of watching.
     pub speed: f64,
+    /// Its quality was lowered, or should have been even more, to stay within the original's size.
+    held: Held,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    No,
+    Lowered,
+    /// Even the lowest quality is larger.
+    InVain,
+}
+
+/// Bits a second the picture of a version may have, so that the version is about as large as its original
+/// at most. None: the profile takes only what becomes smaller anyway.
+pub(crate) fn most_bits(settings: &conversion::Settings, bytes: i64, duration: f64, sound: f64) -> Option<f64> {
+    let whole = bytes as f64 * AS_LARGE * 8.0 / duration.max(0.1);
+    (!settings.only_smaller).then(|| (whole - sound).max(1.0))
 }
 
 /// What came of the look at a version.
@@ -459,8 +480,9 @@ impl Streaming {
         least.map(|(file, _)| file)
     }
 
-    /// What a device downloads when the person did not choose: a version it plays as it is, in the
-    /// quality asked for, or the original.
+    /// What a device downloads when the person did not choose: a version it plays as it is, also when that is
+    /// smaller than the original (it was made to be kept on devices), within the quality asked for. Without
+    /// one, the original.
     pub(crate) async fn version_to_download(
         &self,
         original: i64,
@@ -473,14 +495,10 @@ impl Streaming {
             return Ok(original);
         }
         let mut files = self.all_versions(original, device.as_ref()).await?;
-        let lines = |c: &Candidate| c.facts.video().map_or(0, |v| v.width.unwrap_or(0).max(v.height.unwrap_or(0)));
-        let of_original = lines(&files[0]);
         let max_height = crate::quality_height(Some(quality));
         let profile = plan::Profile { max_bitrate: 0, ..profile.clone() };
         let choice = Choice { max_height, ..Default::default() };
-        // The original quality is the whole picture of the original.
-        files.retain(|c| c.file == original || max_height.is_some() || lines(c) * 50 >= of_original * 49);
-        files.retain(|c| plan::decide(&c.facts, &profile, &choice).method == Method::Direct);
+        files.retain(|c| c.file < 0 && plan::decide(&c.facts, &profile, &choice).method == Method::Direct);
         Ok(Self::best_version(&files, &profile, &choice).unwrap_or(original))
     }
 
@@ -988,7 +1006,7 @@ impl Streaming {
         let (path, item_id) = self.locate(row.media_file_id).ok_or(Error::NotFound)?;
         let _held = self.hold_offline_item(item_id);
         let (facts, keys, stamp) = self.facts_for(row.media_file_id, &path).await?;
-        let (picture, audio) = match conversion::work_on(&facts, &profile.settings, stamp.0) {
+        let (mut picture, audio) = match conversion::work_on(&facts, &profile.settings, stamp.0) {
             Work::Nothing(why) => return Ok(Outcome::Left(why.into())),
             Work::Make { picture, audio } => (picture, audio),
         };
@@ -996,16 +1014,19 @@ impl Streaming {
         std::fs::create_dir_all(working).map_err(io)?;
         let mut ways = self.ways(source, picture, profile.settings.quality);
         let mut bytes = stamp.0 as f64;
+        let mut lowered = None;
         if picture != Picture::Copy {
             self.ensure_capabilities().await;
             ways = self.ways(source, picture, profile.settings.quality);
-            let sample = self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES).await?;
+            let sound = conversion::sound_bits(&facts, &audio) as f64;
+            let most = most_bits(&profile.settings, stamp.0, facts.duration, sound);
+            let sample = self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES, most).await?;
             if let Picture::Encode { height } = picture {
                 let file = (row.media_file_id, row.library_id, stamp.0);
                 let measured = (sample.bits, sample.speed);
                 self.keep_sample(file, &facts, height, profile.settings.quality, measured, None)?;
             }
-            bytes = (sample.bits + conversion::sound_bits(&facts, &audio) as f64) / 8.0 * facts.duration;
+            bytes = (sample.bits + sound) / 8.0 * facts.duration;
             let hours = facts.duration / 3600.0 / sample.speed.max(0.001);
             if hours > TOO_LONG_HOURS {
                 return Ok(Outcome::Left(format!("It would take this server about {hours:.0} hours.")));
@@ -1019,6 +1040,11 @@ impl Streaming {
                 }));
             }
             ways = self.ways(source, picture, sample.quality).split_off(sample.way);
+            lowered = (sample.held == Held::Lowered).then_some(sample.quality);
+            if sample.held == Held::InVain && conversion::can_be_copied(&facts, &profile.settings) {
+                // Only its bitrate spoke against taking it over, and converting makes it no smaller.
+                (picture, ways, bytes) = (Picture::Copy, vec![None], stamp.0 as f64);
+            }
         }
         let reserve = self.reserve();
         let free = || fs4::available_space(root).unwrap_or(u64::MAX);
@@ -1033,7 +1059,7 @@ impl Streaming {
             .enumerate()
             .map(|(n, (index, op))| Map::Audio { index: *index, op: op.clone(), default: n == 0 })
             .collect();
-        let (texts, beside, notes) = self.subtitles_of(row.media_file_id, &path, &facts, working).await?;
+        let (texts, beside, mut notes) = self.subtitles_of(row.media_file_id, &path, &facts, working).await?;
         maps.extend(texts);
         let film = working.join(FILM);
         // It ends when the disk is full, whatever the sample said.
@@ -1104,6 +1130,11 @@ impl Streaming {
             std::fs::remove_dir_all(&target).map_err(io)?;
         }
         std::fs::rename(working, &target).map_err(io)?;
+        if !profile.settings.only_smaller && film_stamp.0 as f64 > stamp.0 as f64 * AS_LARGE {
+            notes.insert(0, "It is larger than the original: the file has to be converted for other devices, and a lower quality would look clearly worse.".into());
+        } else if let Some(quality) = lowered {
+            notes.insert(0, format!("Made with quality {quality}, so that it is not larger than the original."));
+        }
         let notes = (!notes.is_empty()).then(|| notes.join(" "));
         self.db()
             .write()
@@ -1211,7 +1242,8 @@ impl Streaming {
     }
 
     /// Make pieces of a film to learn how large and how quickly it is made, and which way works. `id`: the
-    /// version it is for, or none for a test.
+    /// version it is for, or none for a test. `most`: the picture's quality goes down, step by step, until it
+    /// has no more bits a second than this.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn sample(
         &self,
@@ -1222,29 +1254,32 @@ impl Streaming {
         ways: &Ways,
         working: &Path,
         pieces: usize,
+        most: Option<f64>,
     ) -> Result<Sampled> {
         let pieces = ((facts.duration / PIECE / 2.0) as usize).clamp(1, pieces);
         let length = PIECE.min(facts.duration.max(0.5));
         let mut last = Error::Ffmpeg("there was no way to make it".into());
         for (n, way) in ways.iter().enumerate() {
             let Some(mut encode) = way.clone() else { continue };
-            let mut tried = Err(Error::NotFound);
-            for _ in 0..2 {
-                tried = self.sample_once(id.is_some(), path, facts, source, &encode, working, pieces, length).await;
-                let quality = encode.quality.unwrap_or(0);
-                match &tried {
-                    Ok((bits, _))
-                        if bits / 1e6 > TOO_MANY_MBPS && way.as_ref().and_then(|w| w.quality) == Some(quality) =>
-                    {
-                        encode.quality = Some(quality + NEXT_QUALITY);
-                    }
-                    _ => break,
+            let wanted = encode.quality.unwrap_or(0);
+            let (mut quality, mut held) = (wanted, Held::No);
+            let tried = loop {
+                encode.quality = Some(quality);
+                let tried = self.sample_once(id.is_some(), path, facts, source, &encode, working, pieces, length).await;
+                let Ok((bits, _)) = &tried else { break tried };
+                let too_large = most.is_some_and(|most| *bits > most);
+                if !(too_large || (bits / 1e6 > TOO_MANY_MBPS && quality == wanted)) {
+                    break tried;
                 }
-            }
+                if quality + NEXT_QUALITY > LAST_QUALITY {
+                    held = if too_large { Held::InVain } else { held };
+                    break tried;
+                }
+                quality += NEXT_QUALITY;
+                held = if too_large { Held::Lowered } else { held };
+            };
             match tried {
-                Ok((bits, speed)) => {
-                    return Ok(Sampled { way: n, quality: encode.quality.unwrap_or(0), bits, speed });
-                }
+                Ok((bits, speed)) => return Ok(Sampled { way: n, quality, bits, speed, held }),
                 Err(e @ (Error::Tool(_) | Error::Io(_) | Error::DiskFull)) => return Err(e),
                 Err(e) => {
                     tracing::info!(version = ?id, "a sample failed, the next way is tried: {e}");

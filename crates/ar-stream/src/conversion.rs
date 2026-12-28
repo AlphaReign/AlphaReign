@@ -317,6 +317,12 @@ fn height_within(video: &Stream, max_height: u32) -> Option<u32> {
     Some(((h * (max_w / w).min(max_h / h) / 2.0).round() * 2.0) as u32)
 }
 
+/// Whether the picture could be taken over if its bitrate did not matter.
+pub fn can_be_copied(facts: &MediaFacts, settings: &Settings) -> bool {
+    let any = Settings { max_mbps: 0, ..settings.clone() };
+    matches!(work_on(facts, &any, 0), Work::Make { picture: Picture::Copy, .. })
+}
+
 pub fn work_on(facts: &MediaFacts, settings: &Settings, bytes: i64) -> Work {
     let Some(video) = facts.video() else { return Work::Nothing("There is no picture in the file.") };
     let height = height_within(video, settings.max_height);
