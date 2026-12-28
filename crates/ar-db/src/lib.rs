@@ -237,7 +237,7 @@ impl Db {
 
     /// Copy what the write-ahead log holds into the database now, without waiting for writers
     /// or readers: what cannot be copied yet is copied the next time. Returns the pages in the
-    /// log and the pages copied. A thread does this every few seconds by itself.
+    /// log and the pages copied. A thread does this by itself when enough has come together.
     pub fn checkpoint(&self) -> DbResult<(i64, i64)> {
         let conn = Connection::open(self.path.as_ref())?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -358,25 +358,46 @@ impl Db {
     }
 }
 
-/// How often the write-ahead log is copied into the database.
-const CHECKPOINT_EVERY: Duration = Duration::from_secs(10);
+/// How often it is looked whether the write-ahead log should be copied into the database.
+const CHECKPOINT_LOOK: Duration = Duration::from_secs(10);
+/// It is copied when it holds so many pages (4 MB), or after this time.
+///
+/// Not more often: when all of it was copied, the next write begins the log anew, and SQLite then waits for
+/// the disk inside that write, to be safe when the power fails. On a disk that is busy with a download this took
+/// seconds, in a write of one row that held the writer. Copied every ten seconds, it met one write in each ten seconds.
+const CHECKPOINT_PAGES: i64 = 1_000;
+const CHECKPOINT_AFTER: Duration = Duration::from_secs(15 * 60);
 
 /// A passive checkpoint: it takes no write lock, so writes go on meanwhile.
 fn checkpoint(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
     conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
 }
 
-/// Copy the log into the database every few seconds, on a thread and a connection of its own,
+/// Whether the log should be copied in now. `last`: when it was the last time.
+fn checkpoint_due(conn: &Connection, last: Instant) -> rusqlite::Result<bool> {
+    // This only counts.
+    let waiting = |r: &rusqlite::Row| Ok(r.get::<_, i64>(1)? - r.get::<_, i64>(2)?);
+    let pages: i64 = conn.query_row("PRAGMA wal_checkpoint(NOOP)", [], waiting)?;
+    Ok(pages >= CHECKPOINT_PAGES || (pages > 0 && last.elapsed() >= CHECKPOINT_AFTER))
+}
+
+/// Copy the log into the database now and then, on a thread and a connection of its own,
 /// for as long as the database is open (`alive` is the writer).
 fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
     let path = path.to_path_buf();
     let _ = std::thread::Builder::new().name("ar-checkpoint".into()).spawn(move || {
         let Ok(conn) = Connection::open(&path) else { return };
         let _ = conn.busy_timeout(Duration::from_secs(5));
+        let mut last = Instant::now();
         loop {
-            std::thread::sleep(CHECKPOINT_EVERY);
+            std::thread::sleep(CHECKPOINT_LOOK);
             if alive.upgrade().is_none() {
                 return;
+            }
+            match checkpoint_due(&conn, last) {
+                Ok(true) => last = Instant::now(),
+                Ok(false) => continue,
+                Err(error) => tracing::warn!(%error, "the database log could not be looked at"),
             }
             let started = Instant::now();
             match checkpoint(&conn) {
@@ -691,6 +712,45 @@ mod tests {
         assert!(std::fs::metadata(&wal).unwrap().len() > 4_000_000, "the log grew: no commit copied it in");
         let (log, copied) = db.checkpoint().unwrap();
         assert!(log > 1000 && copied == log, "{log} pages in the log, {copied} copied");
+    }
+
+    /// How often the log was begun anew: each time one write waits for the disk.
+    fn begun_anew(db: &Db) -> u32 {
+        let wal = std::fs::read(db.path().with_extension("db-wal")).unwrap();
+        u32::from_be_bytes(wal[12..16].try_into().unwrap())
+    }
+
+    #[test]
+    fn small_writes_do_not_begin_the_log_anew_again_and_again() {
+        let db = Db::open_temp().unwrap();
+        db.write().execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (0)").unwrap();
+        db.checkpoint().unwrap();
+        db.write().execute("UPDATE t SET x = 1", []).unwrap();
+        let look = Connection::open(db.path()).unwrap();
+        let (before, last) = (begun_anew(&db), Instant::now());
+        // What a download writes in some minutes, with a look after each write.
+        for n in 0..60 {
+            db.write().execute("UPDATE t SET x = ?1", [n]).unwrap();
+            if checkpoint_due(&look, last).unwrap() {
+                db.checkpoint().unwrap();
+            }
+        }
+        assert_eq!(begun_anew(&db), before);
+        // Copied after every write, as it was, each write begins it anew.
+        for n in 0..5 {
+            db.checkpoint().unwrap();
+            db.write().execute("UPDATE t SET x = ?1", [n]).unwrap();
+        }
+        assert_eq!(begun_anew(&db), before + 5);
+
+        // It is copied when much has come together, or after a time, and not when nothing waits.
+        db.write().execute_batch("CREATE TABLE b (x BLOB); INSERT INTO b VALUES (zeroblob(5000000))").unwrap();
+        assert!(checkpoint_due(&look, last).unwrap());
+        db.checkpoint().unwrap();
+        let long_ago = Instant::now() - CHECKPOINT_AFTER;
+        assert!(!checkpoint_due(&look, long_ago).unwrap());
+        db.write().execute("UPDATE t SET x = 9", []).unwrap();
+        assert!(!checkpoint_due(&look, last).unwrap() && checkpoint_due(&look, long_ago).unwrap());
     }
 
     #[test]
