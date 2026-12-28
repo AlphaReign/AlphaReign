@@ -165,6 +165,10 @@ impl Home {
         self.ask("GET", "/play/downloads", json!({})).await.1["downloads"].as_array().unwrap().clone()
     }
 
+    async fn items(&self) -> Vec<i64> {
+        self.list().await.iter().map(|d| d["itemId"].as_i64().unwrap()).collect()
+    }
+
     /// The server looks at what is to be prepared.
     async fn prepare(&self) -> ar_stream::offline_queue::Prepared {
         ar_server::offline_routes::prepare(&self.server.db, &self.server.streaming, None, |_, _| {}).await.unwrap()
@@ -448,4 +452,56 @@ async fn an_old_mark_from_a_device_does_not_delete_what_was_done_after_it() {
     // The mark is the newer one: from the start again.
     assert_eq!(sync("c", false, now - 60).await.0, 200);
     assert_eq!(place().await, None);
+}
+
+#[tokio::test]
+async fn an_episode_taken_off_the_device_stays_away_until_asked_for_again() {
+    let home = Home::new(5).await;
+    home.ffmpeg(MAKES);
+    let e = home.episodes.clone();
+    let remove = |item: i64| {
+        let home = &home;
+        async move {
+            let one = home.list().await.into_iter().find(|d| d["itemId"] == item).unwrap();
+            assert_eq!(home.ask("DELETE", &format!("/play/downloads/{}", one["id"]), json!({})).await.0, 204);
+        }
+    };
+    let next_two = json!({"scope": "unwatched", "keepCount": 2});
+    home.want(next_two.clone()).await;
+    assert_eq!(home.items().await, [e[0], e[1]]);
+
+    // Taken off by the person: the next one comes in its place, and it stays away.
+    remove(e[0]).await;
+    for _ in 0..3 {
+        assert_eq!(home.items().await, [e[1], e[2]]);
+    }
+
+    // Watched and gone from the device, as the app does by itself: that is no wish to keep it away.
+    let id = home.list().await[0]["id"].as_i64().unwrap();
+    home.ask("POST", &format!("/play/downloads/{id}/complete"), json!({})).await;
+    let mark = |watched: bool, n: i64| json!({"watched": [{"eventId": format!("m{n}"), "itemId": e[1], "watched": watched, "at": ar_db::now()}]});
+    let synced = home.ask("POST", "/play/offline/sync", mark(true, 1)).await.1;
+    assert_eq!(synced["downloads"][0]["removeFromDevice"], true);
+    remove(e[1]).await;
+    assert_eq!(home.items().await, [e[2], e[3]]);
+    home.ask("POST", "/play/offline/sync", mark(false, 2)).await;
+    assert_eq!(home.items().await, [e[2], e[1]], "not watched after all: it is among the next two again");
+
+    // Asked for by itself, and by asking for the rule once more.
+    let one = home.want(json!({"scope": "episode", "itemId": e[0]})).await;
+    assert!(one["downloads"].as_array().unwrap().iter().any(|d| d["itemId"] == e[0]));
+    remove(e[0]).await;
+    assert!(!home.items().await.contains(&e[0]));
+    home.want(next_two).await;
+    assert!(home.items().await.contains(&e[0]));
+
+    // A rule for the whole season does the same.
+    let home = Home::new(3).await;
+    let season = json!({"scope": "season", "seasonNumber": 1});
+    home.want(season.clone()).await;
+    let id = home.list().await[1]["id"].as_i64().unwrap();
+    home.ask("DELETE", &format!("/play/downloads/{id}"), json!({})).await;
+    assert_eq!(home.items().await, [home.episodes[0], home.episodes[2]]);
+    home.want(season).await;
+    assert_eq!(home.items().await.len(), 3);
 }

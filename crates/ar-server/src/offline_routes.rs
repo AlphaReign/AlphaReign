@@ -176,7 +176,7 @@ struct DownloadOut {
     updated_at: i64,
 }
 
-/// Items a series rule currently wants on the device.
+/// Items a series rule currently wants on the device, without those the person took off it (`skipped`).
 fn items_for_rule(
     state: &AppState,
     user_id: i64,
@@ -184,6 +184,7 @@ fn items_for_rule(
     scope: &str,
     season_number: Option<i64>,
     keep_count: Option<i64>,
+    skipped: &HashSet<i64>,
 ) -> ApiResult<Vec<i64>> {
     let today = ar_catalog::today();
     let split = title.items.iter().any(|i| i.alt_season.is_some());
@@ -192,7 +193,7 @@ fn items_for_rule(
         |i: &ar_catalog::Item| (if split { i.alt_episode } else { None }).or(i.episode_number).unwrap_or(0);
 
     let mut aired: Vec<&ar_catalog::Item> =
-        title.items.iter().filter(|i| i.kind == "episode" && i.has_aired(&today)).collect();
+        title.items.iter().filter(|i| i.kind == "episode" && i.has_aired(&today) && !skipped.contains(&i.id)).collect();
     aired.sort_by_key(|i| {
         let s = season_of(i);
         (s == 0, s, episode_of(i), i.id)
@@ -216,6 +217,42 @@ fn items_for_rule(
         }
         _ => Ok(Vec::new()),
     }
+}
+
+/// The episodes the person took off the device although this rule wants them there.
+fn skipped_of_rule(state: &AppState, rule_id: i64) -> ApiResult<HashSet<i64>> {
+    let conn = state.db.read()?;
+    let mut stmt = conn.prepare("SELECT item_id FROM offline_skip WHERE rule_id = ?1")?;
+    Ok(stmt.query_map([rule_id], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+/// The person takes this item off the device: the rules that want it there leave it away from now on,
+/// until it (or the rule) is asked for again. A rule that is through with it is not concerned: apps
+/// also remove what `removeFromDevice` names.
+fn skip_from_now_on(state: &AppState, user_id: i64, device_key: &str, item_id: i64) -> ApiResult<()> {
+    type Rule = (i64, i64, String, Option<i64>, Option<i64>);
+    let rules: Vec<Rule> = {
+        let conn = state.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title_id, scope, season_number, keep_count FROM offline_rule
+              WHERE user_id = ?1 AND device_key = ?2 AND title_id = (SELECT title_id FROM item WHERE id = ?3)",
+        )?;
+        stmt.query_map(params![user_id, device_key, item_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    for (rule_id, title_id, scope, season, keep) in rules {
+        let title = state.catalog.title(title_id)?;
+        let skipped = skipped_of_rule(state, rule_id)?;
+        if items_for_rule(state, user_id, &title, &scope, season, keep, &skipped)?.contains(&item_id) {
+            state.db.write().execute(
+                "INSERT OR IGNORE INTO offline_skip (rule_id, item_id) VALUES (?1, ?2)",
+                params![rule_id, item_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn waits_for(
@@ -462,7 +499,8 @@ async fn reconcile_and_build(
         }
         let Ok(title) = state.catalog.title(title_id) else { continue };
         let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
-        let wanted = items_for_rule(state, user.id, &title, &scope, season_number, keep_count)?;
+        let skipped = skipped_of_rule(state, rule_id)?;
+        let wanted = items_for_rule(state, user.id, &title, &scope, season_number, keep_count, &skipped)?;
         if user.child.is_none() && !wanted.is_empty() {
             let _ = state.lifecycle.ensure_items_for_offline(user.id, user.is_admin(), title_id, &wanted);
         }
@@ -880,7 +918,8 @@ async fn create_download(
             }
             let season_num = (scope == "season").then(|| body.season_number.unwrap_or(1));
             let keep_num = (scope == "unwatched").then(|| body.keep_count.unwrap_or(3).clamp(1, 50));
-            let items = items_for_rule(&state, user.id, &title, scope, season_num, keep_num)?;
+            // Asked for anew: also what was taken off the device before.
+            let items = items_for_rule(&state, user.id, &title, scope, season_num, keep_num, &HashSet::new())?;
             if user.child.is_some() {
                 let any_missing = items.iter().any(|id| {
                     !title
@@ -916,6 +955,7 @@ async fn create_download(
                           WHERE id = ?5",
                         params![keep_num, quality, profile_json, ts, id],
                     )?;
+                    state.db.write().execute("DELETE FROM offline_skip WHERE rule_id = ?1", [id])?;
                     id
                 }
                 None => {
@@ -974,6 +1014,11 @@ async fn create_download(
     }
 
     for &item_id in &target_items {
+        state.db.write().execute(
+            "DELETE FROM offline_skip WHERE item_id = ?1
+                AND rule_id IN (SELECT id FROM offline_rule WHERE user_id = ?2 AND device_key = ?3)",
+            params![item_id, user.id, device_key],
+        )?;
         upsert_download_row(
             &state,
             UpsertDownload {
@@ -1118,13 +1163,20 @@ async fn remove_download(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     let (_, device_key, _) = device_identity(&state, &user, &headers)?;
-    let removed = state.db.write().execute(
-        "DELETE FROM offline_download WHERE id = ?1 AND user_id = ?2 AND device_key = ?3",
-        params![id, user.id, device_key],
-    )?;
-    if removed == 0 {
+    let item: Option<i64> = state
+        .db
+        .read()?
+        .query_row(
+            "SELECT item_id FROM offline_download WHERE id = ?1 AND user_id = ?2 AND device_key = ?3",
+            params![id, user.id, device_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(item_id) = item else {
         return Err(ApiError::not_found("There is no such download for this device."));
-    }
+    };
+    skip_from_now_on(&state, user.id, &device_key, item_id)?;
+    state.db.write().execute("DELETE FROM offline_download WHERE id = ?1", [id])?;
     state.publish("offline_downloads", json!({"id": id, "removed": true}));
     Ok(StatusCode::NO_CONTENT)
 }
