@@ -455,14 +455,37 @@ What follows from it:
   each 1080p tone mapped: 4K HDR to 1080p = 2.3 (127 / 55 measured), to 1440p 3.08, to 2160p 5.3,
   to 720p 1.74; 1080p to 1080p 1.0. Elsewhere the Docker-measured cost stays (4K HDR to 1080p 1.8).
 
-## 16. To be measured: Dolby Vision Profile 5 on the reference NAS
+## 16. Dolby Vision Profile 5 on the reference NAS
 
-Not run yet; it needs the owner's word, and nobody watching. A Profile 5 film (1080p) has no picture
-an ordinary screen can show; its colours are made on the processor (`tonemapx`), and only the encoder
-runs on the GPU. The question is at which size that keeps up with watching (speed 1.2 or more).
+Measured in December 2026 with the owner's word, on the Celeron J4125 of section 15 with nobody
+watching. A Profile 5 film has no picture an ordinary screen can show; it is decoded and its colours
+are made on the processor (`tonemapx`), and only the encoder runs on the GPU. The question was at
+which size that keeps up with watching. 1 is the speed of watching.
 
-In the container, with `F` the path of a real Profile 5 episode, one after the other. Each converts 60
-seconds from the tenth minute and stops by itself after 4 minutes at the latest:
+| Run | 1080p source (an episode, 60 s) | 4K source (a film, full range, 15 s) |
+| --- | --- | --- |
+| to 1080p, VA-API encoder | 0.891 | not run |
+| to 720p, VA-API encoder | 1.48 | 0.647 |
+| to 480p, VA-API encoder | 2.19 | 0.747 |
+| to 720p, libx264 | 1.25 | not run |
+| decoding only | 4.01 | not run |
+
+No run gave an error. What follows from it:
+
+- A 1080p source keeps up from 720p down. The server begins there when its start-up test says that tone
+  mapping on the processor is slow, and stays there.
+- A 4K source keeps up at no size. Going from 720p to 480p, with less than half the pixels to map and
+  encode, gains only 15%: reading the film is the brake.
+- So a Profile 5 source larger than 1080p gets one short try at 480p on such a machine, inside the
+  start: the first pieces are made, and 5 seconds of work after the first piece decide. At 0.747 the
+  sentence comes after about 10 s from the beginning of a film (measured with an ffmpeg held to that
+  speed) and about 12 s from the middle, where the pieces are longer (calculated), plus the time the
+  disk takes to open the file. Before, the viewer went through 720p and 480p, each judged after 20 s
+  of work and at the next look of the housekeeping: 1 to 1.5 minutes (calculated).
+- What a try taught holds for an hour, for films with as many pixels or more. Then there is a real try
+  again: nothing is refused for what it is.
+
+The commands, in the container, with `F` the path of the film (for the 4K film `-t 15`, 720 and 480):
 
 ```sh
 FF=/usr/lib/jellyfin-ffmpeg/ffmpeg
@@ -480,9 +503,3 @@ echo "== 720, encoded by the processor"
 timeout 240 $FF -hide_banner -benchmark -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "$IN,scale=w=-2:h=720,$TM" \
   -c:v libx264 -preset veryfast -crf 23 -f null - 2>&1 | grep -E "speed=|rror" | tail -2
 ```
-
-About 5 to 12 minutes in all, up to 20 when every run meets its limit; the processor is fully busy
-for that time, and nothing is written. To write down: the last `speed=` of each run. What follows from
-it: at 1.2 or more the size is right for `auto`; the server now begins at 720p when its own start-up
-test says the processor is slow, goes one size down when a stream cannot keep up, and says so when
-480p is too slow as well.
