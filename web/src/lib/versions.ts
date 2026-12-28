@@ -41,11 +41,16 @@ export function spaceRange(low: number, high: number): string {
     : fromTo(low / size, high / size, units[unit])
 }
 
+/** False until the first file was tried: a guess would be far off for some films, so none is shown. */
+export function known(e: VersionEstimate): boolean {
+  return e.testing === null || e.tested + e.made > 0
+}
+
 /** Where the numbers come from, so that nobody takes a guess for more. */
 export function sourceWords(e: VersionEstimate): string {
   if (e.testing) {
     const wait = e.waitsFor === 'playback' ? ' It goes on when nobody watches.' : e.waitsFor === 'download' ? ' A download for a device goes first.' : ''
-    const some = e.testing.of > 0 ? `Trying short pieces of ${files(e.testing.of)} (${e.testing.done} done): the numbers become more exact.` : 'Choosing a few files to try.'
+    const some = e.testing.of > 0 ? `Trying short pieces of ${files(e.testing.of)} (${e.testing.done} done): ${known(e) ? 'the numbers become more exact' : 'hours and space come with the first'}.` : 'Choosing a few files to try.'
     return some + wait
   }
   if (e.made > 0) return `Reckoned from the ${files(e.made)} made so far${e.tested > 0 ? ` and short tests of ${e.tested} more` : ''}.`
@@ -63,7 +68,7 @@ export function rangeWords(e: VersionEstimate): string {
 export function estimateWords(e: VersionEstimate): string[] {
   if (e.files === 0) return ['Every file has its version already, or waits for it.']
   const lines: string[] = []
-  if (e.make > 0) lines.push(`${files(e.make)} to convert: ${rangeWords(e)}.`)
+  if (e.make > 0) lines.push(`${files(e.make)} to convert${known(e) ? `: ${rangeWords(e)}` : ''}.`)
   if (e.make > 0 && e.replacesBytes > 0) lines.push(`The versions they replace take ${formatBytes(e.replacesBytes)} now. Each stays in use until its new one is ready.`)
   if (e.sampleOnly > 0) lines.push(`${files(e.sampleOnly)} would hardly become smaller: a short test decides, and they are probably left alone.`)
   if (e.native > 0) lines.push(`${files(e.native)} already ${e.native === 1 ? 'plays' : 'play'} on every device and ${e.native === 1 ? 'is' : 'are'} left alone.`)

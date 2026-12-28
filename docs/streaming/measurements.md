@@ -529,7 +529,7 @@ Measured on the reference NAS on 2026-12-28 with nobody watching; the same for f
 | The chip, before | 16 16 16 20 28 39 50 64 81 101 124 152 184 209 217 229 | 23 |
 | With the lift the server chooses, `b=18 c=1` | 16 19 26 35 46 59 75 93 115 141 172 207 214 225 234 234 | 4 |
 
-- Black stays black. The step before the brightest four is still a little too bright (207, not 188).
+- Black stays black. One bright step is still too bright (207, not 188).
 - The lift costs little: a 4K HDR10 film becomes 1080p H.264 at 2.42 times the speed of watching, 2.53 without it.
 - Live H.264 gains nothing from `-compression_level 7`: 720p at 4 Mb/s has an SSIM of 0.95716 without it and 0.95727
   with it, at 9.3 and 9.7 times the speed of watching. It stays as it was.
@@ -558,6 +558,16 @@ for N in 1000 4000; do
     $FF -v error $VA -i $D/$N.mkv -vf "scale_vaapi=format=p010,procamp_vaapi=b=$B:c=$C,$TM,hwdownload,format=nv12,$SMALL" -frames:v 1 -f rawvideo - | steps
   done; done
 done
+```
+
+A finer choice was reckoned, not measured: a contrast of 0.9 with a brightness of 22 to 24 may come within 2 of 255. To find
+out, after the lines above:
+
+```sh
+for C in 0.85 0.9 0.95; do for B in 18 20 22 24 26; do
+  printf 'b=%-2s c=%-4s ' $B $C
+  $FF -v error $VA -i $D/1000.mkv -vf "scale_vaapi=format=p010,procamp_vaapi=b=$B:c=$C,$TM,hwdownload,format=nv12,$SMALL" -frames:v 1 -f rawvideo - | steps
+done; done
 ```
 
 Speed with the lift, with `F` a 4K HDR10 film, and `B` and `C` the ones found:

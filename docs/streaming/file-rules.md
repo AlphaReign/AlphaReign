@@ -154,9 +154,17 @@ search goes on with new releases, at most three downloads. The nine files there 
 - In the engine a version has the negative number of its row where a media file is asked for.
 - Nothing here writes to or deletes an original. When an original is gone for a day, its versions go; when it was
   replaced, its version is made again.
-- Not as planned: pictures at several places are not compared yet (lengths, tracks and a whole decode are). AC-3 is converted;
-  only AAC and E-AC-3 are copied. Changing a profile does not remake what it made. A version a player could not open
-  or decode is not chosen by itself any more, until "Use it again".
+- Before a version is ready (`look.rs`), its picture is compared with the original's at up to 20 places, on the size of the
+  version (at most 1920 wide), HDR with HDR, both decoded by the processor. A picture that is green, black, purple, shifted, of another
+  moment, too dark or bright, wrong in parts or clearly worse is not used, and the reason is shown. Copied pictures are compared too.
+  One place in the sample is looked at first, so a chip that makes a wrong picture leads to the next way of converting.
+  Lost grain is not an error. Blur alone, in a film without fine detail, is not always found.
+- The numbers before converting (`estimate.rs`) come from three short pieces of up to five of the files, as a range, and are
+  corrected by what was made. No hours or space are shown before the first file was tried.
+- A version that does not play is left out for that device; after two of one kind, for that kind; after different kinds, for all.
+  "Use it again" forgets it.
+- Changing a profile leaves its versions as they are. "Make them again" shows count, hours and space first.
+- Not as planned: AC-3 is converted; only AAC and E-AC-3 are copied.
 
 ## Tests and risks
 

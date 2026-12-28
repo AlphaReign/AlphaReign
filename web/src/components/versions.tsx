@@ -9,7 +9,7 @@ import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle }
 import { versionsApi, type ConversionProfile, type VersionActivity, type VersionEstimate, type VersionOwner, type VersionRow } from '@/lib/api'
 import { formatBytes, formatDuration } from '@/lib/format'
 import { selectClass } from '@/lib/styles'
-import { estimateWords, rangeWords, sourceWords, stepWords, versionFacts, versionTitle, waitWords } from '@/lib/versions'
+import { estimateWords, known, rangeWords, sourceWords, stepWords, versionFacts, versionTitle, waitWords } from '@/lib/versions'
 
 const STATE: Record<VersionRow['state'], { label: string; style: string }> = {
   waiting: { label: 'Waiting', style: 'bg-muted text-muted-foreground' },
@@ -86,6 +86,8 @@ function AskFirst({
     )
   }
   const numbers = estimate.data?.estimate
+  // Hours and space are shown before anything can start.
+  const ready = numbers !== undefined && (numbers.make === 0 || known(numbers))
   const any = numbers ? numbers.files - numbers.native > 0 : false
   return (
     <div className="grid basis-full gap-2 rounded-lg bg-muted/40 p-3 text-sm">
@@ -103,7 +105,7 @@ function AskFirst({
       )}
       <div className="flex flex-wrap gap-2">
         {any && (
-          <Button type="button" size="sm" disabled={begin.isPending} onClick={() => begin.mutate()}>
+          <Button type="button" size="sm" disabled={begin.isPending || !ready} onClick={() => begin.mutate()}>
             {begin.isPending && <Loader2Icon className="animate-spin" />} Start
           </Button>
         )}

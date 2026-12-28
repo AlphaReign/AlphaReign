@@ -91,6 +91,9 @@ made from the original and keeps beside it (file-rules.md). **Built.**
 - `mediaFileId` stays the original's number in every answer.
 - Track numbers: send those of the last answer. When the server goes from the original to a version or
   back, it translates the numbers this device was given last for the film.
+- A version that a device could not open or decode is not chosen by the server for that device any more; after
+  two devices that play the same formats, not for any device of that kind; after devices of different kinds, for none. It stays in
+  `versions`, and a person may still choose it.
 - A subtitle that must be drawn into the picture is only in the original, so choosing one gives the
   original.
 
@@ -404,13 +407,20 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `DELETE /conversion-profiles/{id}/waiting` | Do not make the existing files that wait |
 | `GET`, `PUT /libraries/{id}/versions` | `{"profileIds": [1]}`: what new files of the library get |
 | `GET`, `PUT /titles/{id}/versions` | The same for a title: `profileIds` null is as the library, `[]` none. `GET` also lists its versions |
-| `GET .../versions/estimate?profileId=1` (library or title) | Files, seconds of work and bytes for what is there already. Starts nothing |
+| `GET .../versions/estimate?profileId=1` (library or title) | What converting the files there would take. Starts nothing. `POST` to the same address tries short pieces of up to 5 of the files, for better numbers |
 | `POST .../versions` with `{"profileId"}` (library or title) | Convert what is there already |
+| `GET /conversion-profiles/{id}/estimate?files=older` or `waiting` | The same numbers for the versions made before the profile was changed, or for the files that wait. `POST` tests here too |
+| `POST /conversion-profiles/{id}/again` | Make those older versions again. Each stays in use until its new one is ready |
 | `GET /versions` | What is made, waits, is ready, was left alone or failed, and `waitsFor` |
 | `PUT /versions/paused` with `{"paused"}` | Pause and resume |
 | `DELETE /versions/{id}`, `POST /versions/{id}/retry` | Remove one version (never the original), or try or use it again |
 
   The event stream sends `versions` when something of it changed.
+
+  An estimate has `seconds` and `bytes` with a lower and an upper end (`secondsLow`, `secondsHigh`, `bytesLow`, `bytesHigh`),
+  `tested` and `made` (from how many files the numbers come; both 0: a rough guess, not to be shown while a test runs),
+  `testing` (`{"done", "of"}`, null when no test runs) and `waitsFor`. A profile has `older`: how many versions were made
+  before it was changed. A version has `failedOn`: the devices that could not play it.
 
 ## Media: `/stream/{token}/...` **built**
 

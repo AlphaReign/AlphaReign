@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import type { ConversionSettings, VersionEstimate } from './api.ts'
-import { estimateWords, settingsWords, sizeName, sourceWords, spaceRange, workRange } from './versions.ts'
+import { estimateWords, known, settingsWords, sizeName, sourceWords, spaceRange, workRange } from './versions.ts'
 
 const none: VersionEstimate = {
   files: 0,
@@ -48,6 +48,10 @@ test('a guess is called a guess', () => {
   assert.match(sourceWords(none), /rough guess/)
   assert.equal(sourceWords({ ...none, tested: 5 }), 'Reckoned from short tests of 5 files. After the first five it is corrected.')
   assert.equal(sourceWords({ ...none, made: 5, tested: 2 }), 'Reckoned from the 5 files made so far and short tests of 2 more.')
+  const first = { ...none, files: 9, make: 9, testing: { done: 0, of: 5 } }
+  assert.deepEqual([known(first), estimateWords(first)[0]], [false, '9 files to convert.'])
+  assert.match(sourceWords(first), /come with the first/)
+  assert.ok(known({ ...first, tested: 1 }) && known(none))
   assert.match(sourceWords({ ...none, testing: { done: 1, of: 5 }, waitsFor: 'playback' }), /1 done.*nobody watches/)
 })
 

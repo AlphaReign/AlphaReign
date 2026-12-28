@@ -990,6 +990,22 @@ async fn conversion_profiles_are_made_changed_and_used_by_admins_and_nothing_sta
     server.put(&admin, "/versions/paused", json!({"paused": true})).await;
     let now = server.get(&admin, "/versions").await;
     assert_eq!((&now["waitsFor"], &now["waiting"][0]["titleName"]), (&json!("paused"), &json!("Film")));
+    let rest = server.get(&admin, "/conversion-profiles/1/estimate?files=waiting").await;
+    assert_eq!((&rest["estimate"]["files"], &rest["estimate"]["testing"]), (&json!(1), &json!(null)));
+    // A version of another time: it is told, counted, and made again only when asked for.
+    server
+        .db
+        .write()
+        .execute_batch("UPDATE media_version SET state = 'ready', settings = '{}', size_bytes = 5")
+        .unwrap();
+    assert_eq!(server.get(&admin, "/conversion-profiles").await["profiles"][0]["older"], 1);
+    let older = server.get(&admin, "/conversion-profiles/1/estimate?files=older").await;
+    assert_eq!((&older["estimate"]["files"], &older["estimate"]["replacesBytes"]), (&json!(1), &json!(5)));
+    assert_eq!(server.call(&admin, "POST", "/conversion-profiles/1/again", json!({})).await.1["files"], 1);
+    let now = server.get(&admin, "/versions").await;
+    assert_eq!((&now["waiting"][0]["again"], &now["counts"]["waiting"]["files"]), (&json!(true), &json!(1)));
+    assert_eq!(now["ready"][0]["state"], "ready", "in use until then");
+    server.db.write().execute_batch("UPDATE media_version SET state = 'waiting', again = 0").unwrap();
     // The title does without: nothing waits any more. And back to what its library does.
     server.put(&admin, "/titles/1/versions", json!({"profileIds": []})).await;
     assert_eq!(server.get(&admin, "/versions").await["waiting"], json!([]));
@@ -1005,6 +1021,9 @@ async fn conversion_profiles_are_made_changed_and_used_by_admins_and_nothing_sta
         ("POST", of_library.as_str()),
         ("PUT", "/titles/1/versions"),
         ("DELETE", "/versions/1"),
+        ("POST", "/conversion-profiles/1/again"),
+        ("POST", "/conversion-profiles/1/estimate?files=older"),
+        ("POST", "/libraries/1/versions/estimate?profileId=1"),
     ] {
         let body = json!({"profileIds": [], "profileId": 1});
         assert_eq!(server.call(&sam, method, path, body).await.0, 403, "{method} {path}");
