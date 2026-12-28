@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::command::{Hardware, Job, Map, Output, ToneMap, VideoCodec, VideoEncode, VideoOp};
+use crate::command::{Hardware, Job, Lift, Map, Output, ToneMap, VideoCodec, VideoEncode, VideoOp};
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,13 @@ pub struct ToneMapTest {
     /// How fast 4K becomes 1080p this way, 1 being as fast as it plays; None when the colours were
     /// wrong already, or when it did not end in time.
     pub speed: Option<f64>,
+    /// What the picture gets first so that it is as bright as it should be (VA-API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lift: Option<Lift>,
+    /// How far grey steps are from the right curve, in values of 0 to 255: as the chip makes them, and
+    /// with `lift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness_off: Option<(f64, f64)>,
     /// The colours are right, and it is fast enough to watch.
     pub works: bool,
     pub error: Option<String>,
@@ -233,6 +240,14 @@ pub async fn detect(ffmpeg: &Path, ffprobe: &Path, wanted: &str, work: &Path) ->
 const HDR10_CLIP: &[u8] = include_bytes!("../assets/hdr10.mp4");
 const PLAIN_CLIP: &[u8] = include_bytes!("../assets/hdr10-plain.mp4");
 const HLG_CLIP: &[u8] = include_bytes!("../assets/hlg.mp4");
+/// Sixteen grey steps, evenly spread over HDR10 from black to 950 nits.
+const STEPS_CLIP: &[u8] = include_bytes!("../assets/hdr10-steps.mp4");
+/// The same steps in SDR as BT.2390 makes them for a screen of 100 nits (what `tonemapx` gives for the
+/// clip), in 8-bit video values.
+const STEPS_RIGHT: [f64; 16] =
+    [16.0, 23.0, 31.0, 40.0, 51.0, 63.0, 78.0, 96.0, 118.0, 142.0, 166.0, 188.0, 207.0, 222.0, 232.0, 235.0];
+/// Closer than this on average, a picture needs no lift.
+const CLOSE_ENOUGH: f64 = 4.0;
 const SPEED_CLIP: &[u8] = include_bytes!("../assets/hdr10-4k.mp4");
 /// How long the 4K film plays.
 const SPEED_SECONDS: f64 = 3.0;
@@ -292,26 +307,116 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
                 hardware: hardware.name().into(),
                 method: *method,
                 speed,
+                lift: None,
+                brightness_off: None,
                 works: result.is_ok(),
                 error: result.err(),
             });
         }
     }
+    // How bright each chip's way is. Intel's is dark: there, what makes it right is chosen.
+    let steps = dir.join("steps.mp4");
+    let written = tokio::fs::write(&steps, STEPS_CLIP).await.is_ok();
+    for i in 0..if written { out.len() } else { 0 } {
+        let test = &out[i];
+        if !test.works || test.source != "hdr10" || test.method != ToneMap::Hardware {
+            continue;
+        }
+        let hardware = Hardware::from_name(&test.hardware);
+        let steps = &steps;
+        let measure = |lift| async move { brightness_off(ffmpeg, steps, hardware, lift).await };
+        let Some((mut lift, mut off)) = right_brightness(measure, hardware == Hardware::Vaapi).await else { continue };
+        let mut speed = test.speed;
+        if lift.is_some() {
+            // It is one more pass for the chip.
+            let lifted = tone_map_speed_with(ffmpeg, &dir, hardware, ToneMap::Hardware, lift).await;
+            if lifted.is_some_and(|s| s >= FAST_ENOUGH) {
+                speed = lifted;
+            } else {
+                (lift, off) = (None, (off.0, off.0));
+            }
+        }
+        (out[i].lift, out[i].brightness_off, out[i].speed) = (lift, Some(off), speed);
+    }
     let _ = tokio::fs::remove_dir_all(&dir).await;
     out
+}
+
+/// The lift that brings the grey steps closest to the right curve, and how far they are off without
+/// and with it. None when the first measurement fails. `can_lift`: whether the hardware has a way.
+async fn right_brightness<F, R>(measure: F, can_lift: bool) -> Option<(Option<Lift>, (f64, f64))>
+where
+    F: Fn(Option<Lift>) -> R,
+    R: Future<Output = Option<f64>>,
+{
+    let before = measure(None).await?;
+    let mut best = (None, before);
+    if can_lift && before > CLOSE_ENOUGH {
+        for contrast in [100, 110, 120, 130] {
+            for brightness in [0, 6, 12, 18, 24] {
+                let lift = Lift { brightness, contrast };
+                if (brightness, contrast) != (0, 100)
+                    && let Some(off) = measure(Some(lift)).await
+                    && off < best.1
+                {
+                    best = (Some(lift), off);
+                }
+            }
+        }
+    }
+    Some((best.0, (before, best.1)))
+}
+
+async fn brightness_off(ffmpeg: &Path, steps: &Path, hardware: Hardware, lift: Option<Lift>) -> Option<f64> {
+    let limit = Duration::from_secs(15);
+    let made = convert(ffmpeg, steps, CLIP_SIZE, "hdr10", hardware, ToneMap::Hardware, lift, limit).await.ok()?;
+    off_the_curve(&first_picture(ffmpeg, &made).await.ok()?)
+}
+
+/// How far the grey steps of a picture are from the right ones, on average. A black that is not black
+/// counts more: it shows as grey bars above and below every wide film.
+fn off_the_curve(picture: &[u8]) -> Option<f64> {
+    let (w, h) = MADE_SIZE;
+    if picture.len() < w * h {
+        return None;
+    }
+    let wide = w / STEPS_RIGHT.len();
+    let mut sum = 0.0;
+    for (n, right) in STEPS_RIGHT.iter().enumerate() {
+        let mut got = 0usize;
+        for y in h / 2 - 8..h / 2 + 8 {
+            got += picture[y * w + n * wide + wide / 4..][..wide / 2].iter().map(|v| *v as usize).sum::<usize>();
+        }
+        let off = got as f64 / (16 * (wide / 2)) as f64 - right;
+        sum += off.abs();
+        if n == 0 {
+            sum += off.max(0.0) * STEPS_RIGHT.len() as f64;
+        }
+    }
+    Some(sum / STEPS_RIGHT.len() as f64)
 }
 
 /// How fast a way makes 1080p from 4K, its start left out. None when it takes longer than would be
 /// of any use.
 async fn tone_map_speed(ffmpeg: &Path, dir: &Path, hardware: Hardware, method: ToneMap) -> Option<f64> {
+    tone_map_speed_with(ffmpeg, dir, hardware, method, None).await
+}
+
+async fn tone_map_speed_with(
+    ffmpeg: &Path,
+    dir: &Path,
+    hardware: Hardware,
+    method: ToneMap,
+    lift: Option<Lift>,
+) -> Option<f64> {
     let (small, large) = (dir.join("speed-start.mp4"), dir.join("speed.mp4"));
     tokio::fs::write(&small, HDR10_CLIP).await.ok()?;
     tokio::fs::write(&large, SPEED_CLIP).await.ok()?;
     let started = Instant::now();
-    convert(ffmpeg, &small, CLIP_SIZE, "hdr10", hardware, method, Duration::from_secs(30)).await.ok()?;
+    convert(ffmpeg, &small, CLIP_SIZE, "hdr10", hardware, method, lift, Duration::from_secs(30)).await.ok()?;
     let start_up = started.elapsed().as_secs_f64();
     let started = Instant::now();
-    convert(ffmpeg, &large, (3840, 2160), "hdr10", hardware, method, Duration::from_secs(12)).await.ok()?;
+    convert(ffmpeg, &large, (3840, 2160), "hdr10", hardware, method, lift, Duration::from_secs(12)).await.ok()?;
     Some(SPEED_SECONDS / (started.elapsed().as_secs_f64() - start_up).max(0.05))
 }
 
@@ -322,23 +427,25 @@ async fn try_tone_map(
     hardware: Hardware,
     method: ToneMap,
 ) -> Result<(), String> {
-    let made = convert(ffmpeg, file, CLIP_SIZE, source, hardware, method, Duration::from_secs(30)).await?;
+    let made = convert(ffmpeg, file, CLIP_SIZE, source, hardware, method, None, Duration::from_secs(30)).await?;
+    is_sdr(source, &first_picture(ffmpeg, &made).await?)
+}
+
+/// The first picture of a film as plain values.
+async fn first_picture(ffmpeg: &Path, film: &Path) -> Result<Vec<u8>, String> {
     let read = tokio::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(&made)
+        .arg(film)
         .args(["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let picture = tokio::time::timeout(Duration::from_secs(15), read)
-        .await
-        .map_err(|_| "took too long".to_string())?
-        .map_err(|e| e.to_string())?
-        .stdout;
-    is_sdr(source, &picture)
+    let read = tokio::time::timeout(Duration::from_secs(15), read).await.map_err(|_| "took too long".to_string())?;
+    Ok(read.map_err(|e| e.to_string())?.stdout)
 }
 
 /// Convert a test film as a stream would be: decoded, made smaller, tone mapped and encoded.
+#[allow(clippy::too_many_arguments)]
 async fn convert(
     ffmpeg: &Path,
     file: &Path,
@@ -346,6 +453,7 @@ async fn convert(
     source: &str,
     hardware: Hardware,
     method: ToneMap,
+    lift: Option<Lift>,
     limit: Duration,
 ) -> Result<std::path::PathBuf, String> {
     let stream = crate::facts::Stream {
@@ -364,11 +472,13 @@ async fn convert(
         bitrate: Some(2_000_000),
         quality: None,
         tone_map: Some(method),
+        lift,
         ten_bit: false,
         keyframes_at: Vec::new(),
         burn: None,
         slow: false,
         inline_headers: false,
+        ..Default::default()
     };
     let made = file.with_extension(format!("{}.sdr.mp4", hardware.name()));
     let job = Job {
@@ -477,6 +587,34 @@ mod tests {
             p[v + y * w / 2 + w / 4..v + (y + 1) * w / 2].fill(red);
         }
         p
+    }
+
+    /// A chip as dark as the reference NAS's: it makes the right curve from a picture whose values are
+    /// a tenth of the range too low.
+    fn dark_chip(lift: Option<Lift>) -> Vec<u8> {
+        let (w, h) = MADE_SIZE;
+        let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
+        let step = |n: usize| {
+            let value = n as f64 * 0.05 * f64::from(lift.contrast) / 100.0 + f64::from(lift.brightness) / 219.0;
+            // Dark parts lose more, as measured; black stays black.
+            let at = (value - 0.08 * (value * 6.0).min(1.0)).max(0.0) / 0.05;
+            let (low, part) = ((at as usize).min(15), at.fract());
+            (STEPS_RIGHT[low] * (1.0 - part) + STEPS_RIGHT[(low + 1).min(15)] * part) as u8
+        };
+        (0..w * h).map(|i| step(i % w / (w / 16))).collect()
+    }
+
+    #[tokio::test]
+    async fn a_dark_chip_gets_the_lift_that_makes_it_right_and_black_stays_black() {
+        let measured = |lift| async move { off_the_curve(&dark_chip(lift)) };
+        let (lift, (before, after)) = right_brightness(measured, true).await.unwrap();
+        assert!(before > 12.0 && after < before / 2.0, "{before:.1} became {after:.1} with {lift:?}");
+        assert!(dark_chip(lift)[0] <= 18, "black became {}", dark_chip(lift)[0]);
+        // One that is right already gets none.
+        let right: Vec<u8> = (0..320 * 180).map(|i| STEPS_RIGHT[i % 320 / 20] as u8).collect();
+        let measured = |_| std::future::ready(off_the_curve(&right));
+        assert_eq!(right_brightness(measured, true).await, Some((None, (0.0, 0.0))));
+        assert_eq!(off_the_curve(&[]), None);
     }
 
     #[test]

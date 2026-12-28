@@ -442,11 +442,13 @@ impl Streaming {
                     bitrate: vplan.bitrate,
                     quality: None,
                     tone_map,
+                    lift: self.lift(source, hardware, tone_map),
                     ten_bit: codec == VideoCodec::Hevc && !vplan.tone_map && source.hdr.is_some(),
                     keyframes_at: Vec::new(),
                     burn: None,
                     slow: false,
                     inline_headers: false,
+                    ..Default::default()
                 };
                 if hardware != Hardware::None {
                     let mut sw = encode.clone();

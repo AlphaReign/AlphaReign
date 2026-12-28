@@ -176,6 +176,7 @@ async fn indexes_match_packets_and_a_seek_gives_the_same_segments() {
             burn: None,
             slow: false,
             inline_headers: false,
+            ..Default::default()
         })),
         source: Box::new(source.clone()),
     };
@@ -298,6 +299,9 @@ async fn the_hdr_test_runs_on_this_machine() {
             caps.tone_maps.iter().any(|t| t.source == s && t.works && t.method == ar_stream::command::ToneMap::Hardware)
         };
         assert!(gpu("hdr10") && gpu("hlg"), "{:?}", caps.tone_maps);
+        // Apple's chip is as bright as it should be; the same measurement finds Intel's too dark.
+        let off = caps.tone_maps.iter().find_map(|t| t.brightness_off);
+        assert!(off.is_some_and(|(chip, _)| chip < 10.0), "{off:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -330,6 +334,7 @@ fn a_stream_goes_on_with_another_encoder_under_the_first_ones_header() {
                     burn: None,
                     slow: false,
                     inline_headers: inline,
+                    ..Default::default()
                 })),
                 source: Box::new(ar_stream::facts::Stream { codec: "h264".into(), ..Default::default() }),
             }],
@@ -404,6 +409,7 @@ async fn every_piece_has_one_track_from_a_film_with_chapters_and_timecode() {
             burn: None,
             slow: false,
             inline_headers: false,
+            ..Default::default()
         }));
         let aac = AudioOp::Encode { codec: "aac".into(), channels: 2, bitrate: 128 };
         let video = |op| Map::Video { index: 0, op, source: Box::new(source.clone()) };

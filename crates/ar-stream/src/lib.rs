@@ -31,7 +31,7 @@ use ar_db::{Db, Settings};
 use serde::Serialize;
 
 use crate::caps::Capabilities;
-use crate::command::{AudioOp, Burn, Hardware, Map, SubtitleFormat, ToneMap, VideoCodec, VideoEncode, VideoOp};
+use crate::command::{AudioOp, Burn, Hardware, Lift, Map, SubtitleFormat, ToneMap, VideoCodec, VideoEncode, VideoOp};
 use crate::facts::MediaFacts;
 use crate::plan::{AudioEntry, Choice, Decision, Grid, Method, Profile, SubtitleEntry};
 use crate::session::{Rendition, Session, Spec};
@@ -466,7 +466,7 @@ impl Streaming {
         if let Some(version) = &caps.ffmpeg {
             let working: Vec<&str> = caps.encoders.iter().filter(|e| e.works).map(|e| e.encoder.as_str()).collect();
             for t in &caps.tone_maps {
-                tracing::info!(source = %t.source, hardware = %t.hardware, method = ?t.method, works = t.works, speed = t.speed.map(|s| (s * 10.0).round() / 10.0), error = t.error.as_deref().unwrap_or(""), "streaming: HDR to SDR tested");
+                tracing::info!(source = %t.source, hardware = %t.hardware, method = ?t.method, works = t.works, speed = t.speed.map(|s| (s * 10.0).round() / 10.0), lift = ?t.lift, brightness_off = ?t.brightness_off, error = t.error.as_deref().unwrap_or(""), "streaming: HDR to SDR tested");
             }
             tracing::info!(ffmpeg = %version, hardware = caps.hardware.as_deref().unwrap_or("none"), encoders = %working.join(", "), "streaming: ffmpeg tested");
         } else {
@@ -541,6 +541,13 @@ impl Streaming {
     fn tone_path(&self, source: &facts::Stream, codec: VideoCodec, metadata: bool) -> (Hardware, Option<ToneMap>) {
         let Some(caps) = self.capabilities() else { return (Hardware::None, Some(ToneMap::Basic)) };
         tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
+    }
+
+    /// What an HDR10 picture gets first where the chip makes SDR too dark.
+    fn lift(&self, source: &facts::Stream, hardware: Hardware, tone_map: Option<ToneMap>) -> Option<Lift> {
+        let measured = tone_map == Some(ToneMap::Hardware) && source.hdr_base() == Some("hdr10");
+        let caps = self.capabilities().filter(|_| measured)?;
+        caps.tone_maps.iter().find(|t| t.hardware == hardware.name() && t.lift.is_some())?.lift
     }
 
     /// Whether the startup HDR test found that software tone-mapping could not keep up at 1080p.
@@ -929,11 +936,13 @@ impl Streaming {
                         bitrate: plan.bitrate,
                         quality: None,
                         tone_map,
+                        lift: self.lift(source, hardware, tone_map),
                         ten_bit: codec == VideoCodec::Hevc && !plan.tone_map && source.hdr.is_some(),
                         keyframes_at: grid.starts.clone(),
                         burn,
                         slow: false,
                         inline_headers: false,
+                        ..Default::default()
                     }))
                 };
                 let shown = plan::worked_on_as(source, plan, &op);
@@ -1825,6 +1834,8 @@ mod tone_path_tests {
             hardware: hardware.into(),
             method,
             speed: None,
+            lift: None,
+            brightness_off: None,
             works: error.is_none(),
             error: error.map(str::to_string),
         };
@@ -1993,6 +2004,8 @@ mod trouble_tests {
             hardware: "vaapi".into(),
             method: ToneMap::Tonemapx,
             speed: Some(0.4),
+            lift: None,
+            brightness_off: None,
             works: false,
             error: Some("too slow".into()),
         };

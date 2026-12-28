@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::facts::Stream;
 
 /// Where frames are decoded, filtered and encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Hardware {
     /// The processor.
+    #[default]
     None,
     VideoToolbox,
     Qsv,
@@ -43,9 +44,10 @@ impl Hardware {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
+    #[default]
     H264,
     Hevc,
     Av1,
@@ -96,6 +98,16 @@ pub enum ToneMap {
     Basic,
 }
 
+/// What an HDR picture gets before Intel's chip makes SDR of it, which by itself comes out too dark.
+/// Chosen by the start-up test, which measures grey steps against the right curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct Lift {
+    /// Added to the picture's values, in steps of 8 bits.
+    pub brightness: i32,
+    /// They are stretched by this first, in hundredths.
+    pub contrast: u32,
+}
+
 /// A subtitle drawn into the picture.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Burn {
@@ -105,7 +117,7 @@ pub enum Burn {
     Image { index: u32 },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VideoEncode {
     pub codec: VideoCodec,
     pub hardware: Hardware,
@@ -116,6 +128,8 @@ pub struct VideoEncode {
     /// Constant quality instead of a bitrate (for files): x264 CRF scale.
     pub quality: Option<u32>,
     pub tone_map: Option<ToneMap>,
+    /// With `ToneMap::Hardware` on VA-API.
+    pub lift: Option<Lift>,
     /// 10-bit output (HEVC, AV1); else 8-bit.
     pub ten_bit: bool,
     /// Keyframes at these source times (the segment grid), as well as wherever the encoder likes.
@@ -127,6 +141,9 @@ pub struct VideoEncode {
     /// encoder failed in the middle: the player keeps the first one's init segment, and without
     /// these it cannot read a picture made by the second.
     pub inline_headers: bool,
+    /// The processor reads the film and the hardware only encodes: for what the chip cannot read (AV1
+    /// on older ones). 10-bit H.264, which no chip reads, is always done so.
+    pub decode_on_processor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -273,6 +290,8 @@ pub fn args(job: &Job) -> Vec<String> {
     let hw_frames = encode.is_some_and(|e| {
         e.hardware != Hardware::None
             && e.burn.is_none()
+            && !e.decode_on_processor
+            && !video.is_some_and(|(_, _, s)| s.codec == "h264" && s.bit_depth.unwrap_or(8) > 8)
             && !(soft_tonemap && (dovi_only || e.hardware == Hardware::Qsv))
     });
 
@@ -397,6 +416,11 @@ pub fn args(job: &Job) -> Vec<String> {
     a
 }
 
+/// The layout pictures have on the graphics chip.
+fn surface(e: &VideoEncode) -> &'static str {
+    if e.ten_bit && e.codec != VideoCodec::H264 { "p010" } else { "nv12" }
+}
+
 fn join_options(options: &[&str]) -> String {
     options.iter().copied().filter(|o| !o.is_empty()).collect::<Vec<_>>().join(":")
 }
@@ -453,6 +477,10 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
                     if height.is_some() {
                         chain.push(format!("scale_vaapi={scale}format=p010"));
                     }
+                    if let Some(lift) = e.lift {
+                        let contrast = f64::from(lift.contrast) / 100.0;
+                        chain.push(format!("procamp_vaapi=b={}:c={contrast}", lift.brightness));
+                    }
                     chain.push("tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709".into());
                 } else {
                     chain.push(format!("scale_vaapi={scale}format={}", if e.ten_bit { "p010" } else { "nv12" }));
@@ -496,8 +524,8 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
         }
         let pix = if e.ten_bit && e.codec != VideoCodec::H264 { "yuv420p10le" } else { "yuv420p" };
         match e.hardware {
-            Hardware::Vaapi => upload_tail.push("format=nv12,hwupload".into()),
-            Hardware::Qsv => upload_tail.push("format=nv12,hwupload=extra_hw_frames=64".into()),
+            Hardware::Vaapi => upload_tail.push(format!("format={},hwupload", surface(e))),
+            Hardware::Qsv => upload_tail.push(format!("format={},hwupload=extra_hw_frames=64", surface(e))),
             _ => upload_tail.push(format!("format={pix}")),
         }
     }
@@ -576,6 +604,9 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
             "-forced-idr".into(),
             "1".into(),
         ]),
+        // The chip's fastest way. Measured for HEVC on a Celeron J4125: twice as fast, the same size and
+        // the same picture. Not measured for H.264, which keeps the driver's own choice.
+        (VideoCodec::Hevc, Hardware::Vaapi) => a.extend(["-compression_level".into(), "7".into()]),
         (_, Hardware::Vaapi) => {}
     }
     if e.codec == VideoCodec::Hevc && e.hardware != Hardware::None && e.hardware != Hardware::VideoToolbox {
@@ -760,6 +791,7 @@ mod tests {
                     burn,
                     slow: false,
                     inline_headers: false,
+                    ..Default::default()
                 })),
                 source: Box::new(hdr_4k()),
             }],
@@ -785,6 +817,21 @@ mod tests {
     }
 
     #[test]
+    fn what_no_chip_reads_is_read_by_the_processor_and_encoded_on_the_chip() {
+        let anime = Stream { codec: "h264".into(), bit_depth: Some(10), height: Some(1080), ..Default::default() };
+        for (depth, by_processor, read) in [(10, false, true), (8, false, false), (8, true, true)] {
+            let mut job = encode(Hardware::Vaapi, None, None);
+            if let Map::Video { op: VideoOp::Encode(e), source, .. } = &mut job.maps[0] {
+                (e.codec, e.ten_bit, e.decode_on_processor) = (VideoCodec::Hevc, true, by_processor);
+                **source = Stream { bit_depth: Some(depth), ..anime.clone() };
+            }
+            let a = joined(&job);
+            assert_eq!(a.contains("-vf format=p010,hwupload -c:v hevc_vaapi -compression_level 7"), read, "{a}");
+            assert_eq!(a.contains("-hwaccel vaapi"), !read, "{a}");
+        }
+    }
+
+    #[test]
     fn each_hardware_path_keeps_frames_on_the_gpu() {
         let vt = joined(&encode(Hardware::VideoToolbox, Some(ToneMap::Hardware), None));
         assert!(!vt.contains("-colorspace"), "colour flags break frames on the GPU: {vt}");
@@ -796,6 +843,14 @@ mod tests {
         assert!(qsv.contains("-c:v h264_qsv") && qsv.contains("-forced_idr 1"), "{qsv}");
         let va = joined(&encode(Hardware::Vaapi, Some(ToneMap::Hardware), None));
         assert!(va.contains("-vf scale_vaapi=w=-2:h=1080:format=p010,tonemap_vaapi=format=nv12"), "{va}");
+        // A chip that is too dark gets the picture brighter; H.264 keeps the driver's own speed.
+        let mut lifted = encode(Hardware::Vaapi, Some(ToneMap::Hardware), None);
+        if let Map::Video { op: VideoOp::Encode(e), .. } = &mut lifted.maps[0] {
+            e.lift = Some(Lift { brightness: 12, contrast: 110 });
+        }
+        let lifted = joined(&lifted);
+        assert!(lifted.contains(":format=p010,procamp_vaapi=b=12:c=1.1,tonemap_vaapi=format=nv12"), "{lifted}");
+        assert!(!lifted.contains("compression_level"), "{lifted}");
         let nv = joined(&encode(Hardware::Nvenc, None, None));
         assert!(
             nv.contains("-hwaccel cuda") && nv.contains("scale_cuda=w=-2:h=1080") && nv.contains("-forced-idr 1"),
@@ -885,6 +940,7 @@ mod tests {
                 burn: None,
                 slow: false,
                 inline_headers: false,
+                ..Default::default()
             }));
             let source = Box::new(crate::plan::worked_on_as(&film, &plan, &op));
             let a = joined(&Job {
@@ -939,6 +995,7 @@ mod tests {
                     burn: None,
                     slow: false,
                     inline_headers: false,
+                    ..Default::default()
                 })),
                 source: Box::new(dovi5),
             }],
