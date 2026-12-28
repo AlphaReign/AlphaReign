@@ -555,7 +555,13 @@ impl Torrents {
         // A magnet link has to find peers before anything is known about the torrent.
         let wait_for_peers =
             Duration::from_secs(self.settings.get_int("torrents.stall_minutes").clamp(1, 1440) as u64 * 60);
+        // A pack of the file rules begins only when it is chosen what comes first: on a fast line all of it would
+        // be here before that.
+        let for_rule = "SELECT for_rule = 2 FROM download WHERE id = ?1";
+        let mut held_back =
+            self.first_look.get().is_some() && self.db.read()?.query_row(for_rule, [id], |r| r.get::<_, bool>(0))?;
         let options = AddTorrentOptions {
+            paused: held_back,
             output_folder: Some(folder.to_string_lossy().into_owned()),
             overwrite: true,
             // The announce addresses the admin wants on every torrent, beside the torrent's own.
@@ -659,7 +665,12 @@ impl Torrents {
             // The pause switch stops the torrent where it is; time spent paused is not time without peers.
             let pause = self.settings.get_bool("downloads.paused");
             if pause != paused {
-                let changed = if pause { session.pause(&handle).await } else { session.unpause(&handle).await };
+                // One that is held back did not begin yet, and begins by itself below.
+                let changed = match (held_back, pause) {
+                    (true, _) => Ok(()),
+                    (false, true) => session.pause(&handle).await,
+                    (false, false) => session.unpause(&handle).await,
+                };
                 if let Err(error) = changed {
                     tracing::warn!(download = id, %error, "the torrent could not be paused or started again");
                 }
@@ -674,13 +685,16 @@ impl Torrents {
             if let Some(error) = &stats.error {
                 return Ok(Outcome::Failed { reason: format!("the torrent stopped with an error: {error}") });
             }
+            // Only after the files that are there were checked can some be chosen.
+            if (held_back || to_look.is_some())
+                && matches!(stats.state, librqbit::TorrentStatsState::Initializing { .. })
+            {
+                last_progress_at = now();
+                continue;
+            }
+            // One of the last run may have been limited to its first episode, so all files are chosen where nothing is
+            // to be looked at.
             if let (Some(look), Some(waiting)) = (look, &mut to_look) {
-                // Only after the files that are there were checked can some be chosen. One of the last run may have
-                // been limited to its first episode, so all are chosen where nothing is to be looked at.
-                if matches!(stats.state, librqbit::TorrentStatsState::Initializing { .. }) {
-                    last_progress_at = now();
-                    continue;
-                }
                 let mut judged = false;
                 if let Some(Some(place)) = looking
                     && stats.finished
@@ -719,10 +733,23 @@ impl Torrents {
                     if next.is_none() {
                         to_look = None;
                     }
-                    continue;
+                    if !held_back {
+                        continue;
+                    }
                 }
                 // It is not at its end when its first episode is, and it is as large as all of it.
                 (stats.finished, stats.total_bytes) = (false, all_bytes);
+            }
+            if held_back {
+                held_back = false;
+                // After a restart it may be running already.
+                if matches!(stats.state, librqbit::TorrentStatsState::Paused)
+                    && let Err(error) = session.unpause(&handle).await
+                {
+                    return Ok(Outcome::Failed { reason: format!("the torrent could not be started: {error:#}") });
+                }
+                last_progress_at = now();
+                continue;
             }
             if !checked_space && stats.total_bytes > 0 {
                 checked_space = true;

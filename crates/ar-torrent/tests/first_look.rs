@@ -83,8 +83,8 @@ impl World {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO download (item_id, release_id, protocol, name, state, created_at)
-             VALUES (1, ?1, 'torrent', 'Made.Up.Show.S01', 'queued', ?2)",
+            "INSERT INTO download (item_id, release_id, protocol, name, state, for_rule, created_at)
+             VALUES (1, ?1, 'torrent', 'Made.Up.Show.S01', 'queued', 2, ?2)",
             params![conn.last_insert_rowid(), now()],
         )
         .unwrap();
