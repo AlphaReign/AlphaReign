@@ -269,8 +269,8 @@ export function VersionsNow() {
       <CardHeader>
         <CardTitle>Versions beside the originals</CardTitle>
         <CardDescription>
-          {count('ready')} ready, {formatBytes(data.counts.ready?.bytes ?? 0)} · {count('waiting')} waiting. They are made one after another while nobody
-          watches.
+          {count('ready') > 0 && `${count('ready')} ready, ${formatBytes(data.counts.ready?.bytes ?? 0)} · `}
+          {count('waiting')} waiting. They are made one after another while nobody watches.
         </CardDescription>
         <CardAction>
           <Button variant={data.paused ? 'default' : 'outline'} size="sm" disabled={pause.isPending} onClick={() => pause.mutate(!data.paused)}>

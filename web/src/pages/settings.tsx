@@ -369,7 +369,6 @@ export function SettingsPage({ user }: { user: User }) {
         {settings.data && tab === 'libraries' && <LibraryOrderCard />}
         {settings.data && tab === 'quality' && (
           <>
-            <ConversionProfilesCard />
             {advanced ? (
               <>
                 <ProfilesCard />
@@ -382,6 +381,7 @@ export function SettingsPage({ user }: { user: User }) {
                 Press “Show advanced” to change the qualities, and to set custom formats, scores and size limits yourself.
               </p>
             )}
+            <ConversionProfilesCard />
           </>
         )}
         {settings.data && tab === 'connections' && (
