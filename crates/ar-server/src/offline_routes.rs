@@ -164,6 +164,9 @@ struct DownloadOut {
     /// Why the last try to prepare it failed, in words to show. With `state == "preparing"` it is
     /// tried again at `retry_at`; with `failed` the server has given up until somebody asks again.
     error: Option<String>,
+    /// While `preparing` and not in a pause: `playback` (people who watch need the server), `turn`
+    /// (another one first), or null when it is worked on.
+    waiting_for: Option<&'static str>,
     /// How many tries failed so far.
     attempts: i64,
     retry_at: Option<i64>,
@@ -213,6 +216,18 @@ fn items_for_rule(
         }
         _ => Ok(Vec::new()),
     }
+}
+
+fn waits_for(
+    streaming: &ar_stream::Streaming,
+    state: &str,
+    retry_at: Option<i64>,
+    key: Option<&str>,
+) -> Option<&'static str> {
+    if state != "preparing" || retry_at.is_some_and(|at| at > now()) {
+        return None;
+    }
+    streaming.download_waits_for(key)
 }
 
 struct UpsertDownload<'a> {
@@ -607,7 +622,7 @@ async fn reconcile_and_build(
         profile_json,
         dl_state,
         media_file_id,
-        _prepared_key,
+        prepared_key,
         method,
         container,
         size_bytes,
@@ -738,6 +753,7 @@ async fn reconcile_and_build(
             |r| r.get(0),
         )?;
 
+        let waiting_for = waits_for(&state.streaming, &dl_state, retry_at, prepared_key.as_deref());
         downloads_out.push(DownloadOut {
             id,
             rule_id,
@@ -770,6 +786,7 @@ async fn reconcile_and_build(
             urls: UrlsOut { file: file_url, subtitles: subtitles_urls, fonts: fonts_urls },
             remove_from_device: obsolete_items.contains(&item_id),
             error,
+            waiting_for,
             attempts,
             retry_at,
             position,
@@ -1007,6 +1024,7 @@ struct DeviceDownloadOut {
     state: String,
     size_bytes: Option<i64>,
     error: Option<String>,
+    waiting_for: Option<&'static str>,
     attempts: i64,
     retry_at: Option<i64>,
     updated_at: i64,
@@ -1019,7 +1037,7 @@ async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> 
         let mut stmt = conn.prepare(
             "SELECT o.id, d.name, o.title_id, t.name, i.name, coalesce(i.alt_season, i.season_number),
                     coalesce(i.alt_episode, i.episode_number), o.quality, o.state, o.size_bytes, o.error,
-                    o.attempts, o.retry_at, o.updated_at
+                    o.attempts, o.retry_at, o.updated_at, o.prepared_key
                FROM offline_download o
                JOIN title t ON t.id = o.title_id
                JOIN item i ON i.id = o.item_id
@@ -1028,7 +1046,10 @@ async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> 
               ORDER BY d.name, t.sort_name, 6, 7, o.id",
         )?;
         stmt.query_map([user.id], |r| {
+            let (state_now, retry_at): (String, Option<i64>) = (r.get(8)?, r.get(12)?);
+            let key: Option<String> = r.get(14)?;
             Ok(DeviceDownloadOut {
+                waiting_for: waits_for(&state.streaming, &state_now, retry_at, key.as_deref()),
                 id: r.get(0)?,
                 device_name: r.get(1)?,
                 title_id: r.get(2)?,
@@ -1037,11 +1058,11 @@ async fn downloads_of_all_devices(State(state): State<AppState>, user: User) -> 
                 season_number: r.get(5)?,
                 episode_number: r.get(6)?,
                 quality: r.get(7)?,
-                state: r.get(8)?,
+                state: state_now,
                 size_bytes: r.get(9)?,
                 error: r.get(10)?,
                 attempts: r.get(11)?,
-                retry_at: r.get(12)?,
+                retry_at,
                 updated_at: r.get(13)?,
             })
         })?

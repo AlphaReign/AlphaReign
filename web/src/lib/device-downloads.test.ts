@@ -16,6 +16,7 @@ const download = (over: Partial<DeviceDownload>): DeviceDownload => ({
   state: 'preparing',
   sizeBytes: null,
   error: null,
+  waitingFor: null,
   attempts: 0,
   retryAt: null,
   updatedAt: 0,
@@ -27,6 +28,11 @@ test('a download that failed says why and can be tried again', () => {
   assert.deepEqual([failed.problem, failed.canRetry], ['The disk is full.', true])
   const pause = downloadStatus(download({ attempts: 2, retryAt: 2800, error: 'No.' }), 1000)
   assert.deepEqual([pause.text, pause.problem, pause.canRetry], ['Failed so far, tried again in 30 minutes', 'No.', true])
+})
+
+test('a download that steps aside says for whom', () => {
+  assert.equal(downloadStatus(download({ waitingFor: 'playback' }), 0).text, 'Waits while somebody watches')
+  assert.equal(downloadStatus(download({ waitingFor: 'turn' }), 0).text, 'Waits for its turn to be prepared')
 })
 
 test('what goes well has nothing to try again', () => {

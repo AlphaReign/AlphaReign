@@ -1039,6 +1039,8 @@ export interface DeviceDownload {
   quality: string
   state: 'waiting_for_server' | 'preparing' | 'ready' | 'downloaded' | 'failed'
   sizeBytes: number | null
+  /** While it is to be prepared: people who watch come first, or another download does. */
+  waitingFor: 'playback' | 'turn' | null
   /** Why the last try to prepare it failed. */
   error: string | null
   attempts: number

@@ -113,6 +113,8 @@ struct Inner {
     extracting: tokio::sync::Mutex<()>,
     /// One offline full-file preparation at a time so live streams never starve.
     preparing_offline: tokio::sync::Mutex<()>,
+    /// The download being prepared now, and whether it has stepped aside for people who watch.
+    preparing: Mutex<Option<offline::Preparing>>,
     /// Items actively being read for offline preparation or transfer, by item id -> ref count.
     active_offline: Mutex<HashMap<i64, usize>>,
     /// One ffmpeg test at a time: a start that needs it waits for the one already running.
@@ -357,6 +359,7 @@ impl Streaming {
                 extracting: tokio::sync::Mutex::new(()),
                 preparing_offline: tokio::sync::Mutex::new(()),
                 active_offline: Mutex::default(),
+                preparing: Mutex::default(),
                 testing: tokio::sync::Mutex::new(()),
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),
@@ -1803,13 +1806,28 @@ impl Streaming {
     }
 
     /// For Now playing and the harness, in 1080p conversions: the budget, what the sessions playing
-    /// cost, and what the runs working right now cost.
+    /// cost, and what the runs working right now cost, a download being prepared among them.
     pub fn load(&self) -> (f64, f64, f64) {
+        let preparing = self.preparing().filter(|p| !p.paused).map_or(0.0, |p| p.cost);
         (
             self.inner.load.budget.load(std::sync::atomic::Ordering::SeqCst) as f64 / 100.0,
             self.units_in_use(),
-            self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst) as f64 / 100.0,
+            self.working_for_viewers() + preparing,
         )
+    }
+
+    /// What is being converted for people who watch, at this moment, in 1080p conversions.
+    fn working_for_viewers(&self) -> f64 {
+        self.inner.load.working.load(std::sync::atomic::Ordering::SeqCst) as f64 / 100.0
+    }
+
+    /// Whether preparing a download that costs this much has to step aside: people watch, and what is
+    /// converted for them now (or about to start) leaves no room for it in the budget. A stream made
+    /// far enough ahead of its viewer rests and leaves room. The other way round it never counts:
+    /// nobody is told the server is busy because of a download.
+    pub fn viewers_need_the_machine(&self, cost: f64) -> bool {
+        let live = self.working_for_viewers() + *self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
+        live > 0.0 && live + cost > self.budget() as f64 + 0.01
     }
 }
 

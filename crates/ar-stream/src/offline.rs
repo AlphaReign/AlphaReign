@@ -7,6 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ar_db::rusqlite::{OptionalExtension, params};
 
+use tokio::io::AsyncReadExt;
+
 use crate::command::{
     AudioOp, Container, Hardware, Job, Map, Output, SubtitleFormat, VideoCodec, VideoEncode, VideoOp,
 };
@@ -37,6 +39,8 @@ pub struct OfflineInspection {
     pub fonts: Vec<String>,
     pub chapters: Vec<facts::Chapter>,
     pub marks: Vec<labels::Mark>,
+    /// What making it costs, in 1080p conversions.
+    pub(crate) cost: f64,
     pub(crate) maps: Vec<Map>,
     pub(crate) fallback_maps: Option<Vec<Map>>,
 }
@@ -90,6 +94,24 @@ pub struct OfflineFile {
     pub method: &'static str,
     pub container: String,
 }
+
+/// The download being prepared now.
+#[derive(Debug, Clone)]
+pub struct Preparing {
+    pub key: String,
+    /// The unfinished file.
+    pub working: PathBuf,
+    /// What it costs while it works, in 1080p conversions.
+    pub cost: f64,
+    /// It waits: people who watch need the machine.
+    pub paused: bool,
+}
+
+/// How often a preparation looks whether it has to step aside.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// Whether a preparation has to step aside now; asked again and again while it runs.
+type StepAside<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
 fn mp4_profile(profile: &Profile) -> Profile {
     let mut out = profile.clone();
@@ -148,12 +170,19 @@ fn chapters_and_marks(facts: &MediaFacts) -> (Vec<facts::Chapter>, Vec<labels::M
 }
 
 /// Try these ways of making a file one after another until one works, all together within `limit`.
-async fn make_file(ffmpeg: &Path, ways: Vec<Job>, working: &Path, limit: Duration) -> Result<()> {
+/// The time it steps aside for people who watch does not count.
+async fn make_file(
+    ffmpeg: &Path,
+    ways: Vec<Job>,
+    working: &Path,
+    limit: Duration,
+    step_aside: StepAside<'_>,
+) -> Result<()> {
     let mut left = limit;
     let mut result = Err(Error::Ffmpeg("there was nothing to make".into()));
     for job in &ways {
         let _ = std::fs::remove_file(working);
-        result = run_ffmpeg_job(ffmpeg, job, &mut left).await;
+        result = run_ffmpeg_job(ffmpeg, job, &mut left, step_aside).await;
         match &result {
             Ok(()) => return Ok(()),
             Err(Error::Timeout) => return Err(Error::TooLong(limit)),
@@ -165,29 +194,90 @@ async fn make_file(ffmpeg: &Path, ways: Vec<Job>, working: &Path, limit: Duratio
     result
 }
 
-/// Run ffmpeg to its end, for at most the time that is `left`, and take what it used from it.
-async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, left: &mut Duration) -> Result<()> {
-    let since = Instant::now();
-    let fut = tokio::process::Command::new(ffmpeg)
+/// Run ffmpeg to its end, for at most the time that is `left`, and take what it used from it. It runs
+/// at the lowest priority, and stands still while `step_aside` says so.
+async fn run_ffmpeg_job(ffmpeg: &Path, job: &Job, left: &mut Duration, step_aside: StepAside<'_>) -> Result<()> {
+    while step_aside() {
+        tokio::time::sleep(LOOK).await;
+    }
+    let mut command = tokio::process::Command::new(ffmpeg);
+    command
         .args(crate::command::args(job))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    let out = tokio::time::timeout(*left, fut).await;
-    *left = left.saturating_sub(since.elapsed());
-    let out = match out {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(Error::Tool(format!("ffmpeg could not be started: {e}"))),
-        Err(_) => return Err(Error::Timeout),
+        .kill_on_drop(true);
+    lowest_priority(&mut command);
+    let mut child = command.spawn().map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
+    let mut stderr = child.stderr.take();
+    let errors = tokio::spawn(async move {
+        let mut text = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_end(&mut text).await;
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let mut paused = false;
+    let status = loop {
+        let since = Instant::now();
+        let ended = tokio::time::timeout(LOOK.min(*left), child.wait()).await;
+        if !paused {
+            *left = left.saturating_sub(since.elapsed());
+        }
+        if let Ok(status) = ended {
+            break status.map_err(|e| Error::Io(e.to_string()))?;
+        }
+        if left.is_zero() {
+            let _ = child.kill().await;
+            return Err(Error::Timeout);
+        }
+        let wanted = step_aside();
+        if wanted != paused && stand_still(&child, wanted) {
+            paused = wanted;
+        }
     };
-    if out.status.success() {
+    if status.success() {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(&out.stderr);
-    let why = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("offline conversion failed");
+    let errors = errors.await.unwrap_or_default();
+    let why = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("offline conversion failed");
     Err(Error::Ffmpeg(why.trim().to_string()))
+}
+
+/// Everything else on the machine goes before it.
+fn lowest_priority(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: between fork and exec only setpriority runs, for the new process itself; it takes no
+    // lock and allocates nothing. Raising the nice value needs no privilege.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            Ok(())
+        });
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x0000_0040); // IDLE_PRIORITY_CLASS
+}
+
+/// Stop a process where it is, or let it go on. False where that is not possible (Windows: there the
+/// lowest priority has to do).
+fn stand_still(child: &tokio::process::Child, still: bool) -> bool {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: a signal to our own child, which is not reaped yet (it still has an id).
+        return unsafe { libc::kill(pid as libc::pid_t, if still { libc::SIGSTOP } else { libc::SIGCONT }) } == 0;
+    }
+    let _ = (child, still);
+    false
+}
+
+/// Takes the download off as the one being prepared, however that ends.
+struct PreparingGuard<'a>(&'a Streaming);
+
+impl Drop for PreparingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.preparing_now() = None;
+    }
 }
 
 impl Streaming {
@@ -196,6 +286,30 @@ impl Streaming {
         let mut map = self.inner.active_offline.lock().unwrap_or_else(|p| p.into_inner());
         *map.entry(item_id).or_insert(0) += 1;
         ActiveItemGuard { streaming: self.clone(), item_id }
+    }
+
+    fn preparing_now(&self) -> std::sync::MutexGuard<'_, Option<Preparing>> {
+        self.inner.preparing.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The download being prepared now.
+    pub fn preparing(&self) -> Option<Preparing> {
+        self.preparing_now().clone()
+    }
+
+    /// What a download that is to be prepared waits for now: `playback` (people who watch need the
+    /// machine), `turn` (another one is prepared first), or nothing.
+    pub fn download_waits_for(&self, key: Option<&str>) -> Option<&'static str> {
+        let now = self.preparing();
+        if now.as_ref().map_or_else(|| !self.can_prepare(), |p| p.paused) {
+            return Some("playback");
+        }
+        now.is_some_and(|p| Some(p.key.as_str()) != key).then_some("turn")
+    }
+
+    /// Whether preparing a download could go ahead now.
+    pub fn can_prepare(&self) -> bool {
+        !self.viewers_need_the_machine(0.1)
     }
 
     /// Folder where converted offline `.mp4` files live until transferred.
@@ -260,6 +374,7 @@ impl Streaming {
                 fonts,
                 chapters,
                 marks,
+                cost: 0.0,
                 maps: Vec::new(),
                 fallback_maps: None,
             });
@@ -367,6 +482,8 @@ impl Streaming {
         let size_bytes = std::fs::metadata(&ready_path).ok().map(|m| m.len() as i64);
         let method = if decision.method == Method::Remux { "remux" } else { "transcode" };
         let tracks = build_tracks(&facts, &audio_plans);
+        // Repackaging is little work, but not none.
+        let cost = self.cost(&facts, &decision, metadata).max(0.1);
 
         Ok(OfflineInspection {
             media_file_id,
@@ -381,6 +498,7 @@ impl Streaming {
             fonts,
             chapters,
             marks,
+            cost,
             maps,
             fallback_maps,
         })
@@ -435,7 +553,18 @@ impl Streaming {
         }
         // A whole film can take several hours on a low-power processor: that long for all ways together.
         let limit = Duration::from_secs((inspected.duration.max(300.0) * 6.0).clamp(600.0, 14_400.0) as u64);
-        let made = make_file(&self.ffmpeg(), ways, &working, limit).await.and_then(|()| {
+        let preparing =
+            Preparing { key: prepared_key.clone(), working: working.clone(), cost: inspected.cost, paused: false };
+        *self.preparing_now() = Some(preparing);
+        let _listed = PreparingGuard(self);
+        let step_aside = || {
+            let paused = self.viewers_need_the_machine(inspected.cost);
+            if let Some(p) = self.preparing_now().as_mut() {
+                p.paused = paused;
+            }
+            paused
+        };
+        let made = make_file(&self.ffmpeg(), ways, &working, limit, &step_aside).await.and_then(|()| {
             let size = std::fs::metadata(&working).map_err(|e| Error::Io(e.to_string()))?.len();
             std::fs::rename(&working, &target).map_err(|e| Error::Io(e.to_string()))?;
             Ok(size)
@@ -608,7 +737,8 @@ impl Streaming {
                 .and_then(|m| now_sys.duration_since(m).ok())
                 .unwrap_or(Duration::ZERO);
             if name.starts_with('.') && name.ends_with(".part.mp4") {
-                if age > Duration::from_secs(2 * 3600) {
+                // Not the one that only waits for people who watch.
+                if age > Duration::from_secs(2 * 3600) && self.preparing().is_none_or(|p| p.working != path) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
@@ -654,10 +784,70 @@ mod tests {
         let (dir, ffmpeg) = made_up_ffmpeg("limit", "sleep 1; exit 1");
         let since = Instant::now();
         let ways = (0..4).map(|_| way(&dir)).collect();
-        let result = make_file(&ffmpeg, ways, &dir.join("out.mp4"), Duration::from_millis(1600)).await;
+        let result = make_file(&ffmpeg, ways, &dir.join("out.mp4"), Duration::from_millis(1600), &|| false).await;
         assert!(matches!(result, Err(Error::TooLong(_))), "{result:?}");
         assert!(since.elapsed() < Duration::from_millis(2800), "{:?}", since.elapsed());
         assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_download_takes_only_what_viewers_leave_of_the_budget_and_never_theirs() {
+        use std::sync::atomic::Ordering;
+        let db = ar_db::Db::open_temp().unwrap();
+        let settings = ar_db::settings::Settings::load(db.clone()).unwrap();
+        settings.set("streaming.max_conversions", serde_json::json!(2)).unwrap();
+        let dir = db.path().parent().unwrap().to_path_buf();
+        let streaming = Streaming::new(db, settings, dir.clone(), std::sync::Arc::new(|_| None));
+        let working = |units: usize| streaming.inner.load.working.store(units, Ordering::SeqCst);
+        assert!(!streaming.viewers_need_the_machine(5.0), "nobody watches: also what is large goes ahead");
+        working(100);
+        assert!(!streaming.viewers_need_the_machine(1.0), "one of two");
+        assert!(streaming.viewers_need_the_machine(1.5));
+        // Someone who starts just now counts before their stream is made.
+        *streaming.inner.reserved.lock().unwrap() = 1.0;
+        assert!(streaming.viewers_need_the_machine(0.5) && !streaming.can_prepare());
+        assert_eq!(streaming.download_waits_for(Some("a")), Some("playback"));
+        *streaming.inner.reserved.lock().unwrap() = 0.0;
+        // It shows as work, and not as something that keeps people out.
+        working(0);
+        let preparing = Preparing { key: "a".into(), working: dir.join("a"), cost: 1.5, paused: false };
+        *streaming.preparing_now() = Some(preparing);
+        let (_, in_use, at_work) = streaming.load();
+        assert_eq!((in_use, at_work), (0.0, 1.5));
+        assert_eq!(streaming.download_waits_for(Some("a")), None);
+        assert_eq!(streaming.download_waits_for(Some("b")), Some("turn"));
+    }
+
+    #[tokio::test]
+    async fn a_preparation_stands_still_while_people_who_watch_need_the_machine() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Two seconds of work, a line at each tenth; it notes its priority first.
+        let work = "ps -o nice= -p $$ > \"$(dirname \"$0\")/nice\"
+i=0; while [ $i -lt 20 ]; do echo $i >> \"$(dirname \"$0\")/work\"; i=$((i+1)); sleep 0.1; done";
+        let (dir, ffmpeg) = made_up_ffmpeg("aside", work);
+        let watched = std::sync::Arc::new(AtomicBool::new(false));
+        let lines = |dir: &Path| std::fs::read_to_string(dir.join("work")).unwrap_or_default().lines().count();
+        let making = tokio::spawn({
+            let (dir, ffmpeg, watched) = (dir.clone(), ffmpeg.clone(), watched.clone());
+            async move {
+                let busy = move || watched.load(Ordering::SeqCst);
+                // Less time than work and pause together: the pause does not count.
+                let limit = Duration::from_millis(4500);
+                make_file(&ffmpeg, vec![way(&dir)], &dir.join("out.mp4"), limit, &busy).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        watched.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let at = lines(&dir);
+        assert!((1..20).contains(&at), "{at}");
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        assert_eq!(lines(&dir), at, "it went on while people watched");
+        watched.store(false, Ordering::SeqCst);
+        making.await.unwrap().unwrap();
+        assert_eq!(lines(&dir), 20);
+        assert_eq!(std::fs::read_to_string(dir.join("nice")).unwrap().trim(), "19");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

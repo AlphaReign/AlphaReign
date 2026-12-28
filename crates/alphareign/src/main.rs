@@ -1177,6 +1177,10 @@ impl JobHandler for PrepareOffline {
     fn concurrency(&self) -> usize {
         1
     }
+
+    fn ready(&self, _running: usize) -> bool {
+        self.streaming.can_prepare()
+    }
 }
 
 /// Reads what is in media files and where their keyframes are, for streaming. With a file id, that

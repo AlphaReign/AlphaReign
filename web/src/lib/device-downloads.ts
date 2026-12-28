@@ -1,5 +1,10 @@
 import type { DeviceDownload } from './api.ts'
 
+const WAITING: Record<string, string> = {
+  playback: 'Waits while somebody watches',
+  turn: 'Waits for its turn to be prepared',
+}
+
 /** What to say about a download of a phone or tablet, and whether "Try again" makes sense. */
 export function downloadStatus(d: DeviceDownload, now: number): { text: string; problem: string | null; canRetry: boolean } {
   switch (d.state) {
@@ -9,7 +14,7 @@ export function downloadStatus(d: DeviceDownload, now: number): { text: string; 
       if (d.retryAt !== null && d.attempts > 0) {
         return { text: `Failed so far, tried again ${inTime(d.retryAt - now)}`, problem: d.error, canRetry: true }
       }
-      return { text: 'The server prepares it', problem: null, canRetry: false }
+      return { text: WAITING[d.waitingFor ?? ''] ?? 'The server prepares it', problem: null, canRetry: false }
     case 'ready':
       return { text: 'Ready, the device can fetch it', problem: null, canRetry: false }
     case 'downloaded':
