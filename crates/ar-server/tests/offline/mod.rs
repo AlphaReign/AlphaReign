@@ -175,6 +175,19 @@ impl Home {
     }
 }
 
+/// The prepared files on the disk, unfinished ones too.
+fn prepared(home: &Home) -> usize {
+    std::fs::read_dir(home.server.streaming.offline_dir()).into_iter().flatten().count()
+}
+
+/// Let the prepared files be some minutes old: new ones are never removed.
+fn age(home: &Home) {
+    for file in std::fs::read_dir(home.server.streaming.offline_dir()).unwrap().flatten() {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options().write(true).open(file.path()).unwrap().set_modified(then).unwrap();
+    }
+}
+
 const MAKES: &str = "echo a prepared film > \"$out\"";
 
 #[tokio::test]
@@ -242,4 +255,74 @@ async fn what_was_given_up_starts_again_when_asked_for_or_when_the_item_has_anot
     let id = home.list().await[0]["id"].as_i64().unwrap();
     let (status, _) = home.server.call(&home.admin, "POST", &format!("/play/downloads/{id}/retry"), json!({})).await;
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn prepared_files_have_a_limit_and_go_when_every_device_has_them() {
+    let home = Home::new(2).await;
+    home.server.settings.set("streaming.offline_gb", json!(1)).unwrap();
+    // Two gigabytes, of which the disk keeps nothing.
+    home.ffmpeg("dd if=/dev/zero of=\"$out\" bs=1 count=0 seek=2147483648 2>/dev/null");
+    let tablet = Home::sign_in(&home.server, "Sam's tablet").await;
+    let one = json!({"titleId": home.title, "scope": "episode", "itemId": home.episodes[0], "profile": phone()});
+    assert_eq!(home.ask_as(&tablet, "POST", "/play/downloads", one).await.0, 200);
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+
+    // The first is larger than the limit, and made: there is nothing else. The second waits, however
+    // often the phone asks, and that is not a failure.
+    home.prepare().await;
+    for _ in 0..3 {
+        let list = home.list().await;
+        assert_eq!((&list[0]["state"], &list[1]["state"]), (&json!("ready"), &json!("preparing")));
+        assert_eq!((&list[1]["waitingFor"], &list[1]["attempts"]), (&json!("space"), &json!(0)), "{}", list[1]);
+        home.prepare().await;
+    }
+    assert_eq!((home.runs(), prepared(&home)), (1, 1));
+
+    // One device has it, the other not yet: it stays. Then it goes, and the second has its turn.
+    age(&home);
+    let id = home.list().await[0]["id"].as_i64().unwrap();
+    home.ask("POST", &format!("/play/downloads/{id}/complete"), json!({})).await;
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 1);
+    let other =
+        home.ask_as(&tablet, "GET", "/play/downloads", json!({})).await.1["downloads"][0]["id"].as_i64().unwrap();
+    home.ask_as(&tablet, "POST", &format!("/play/downloads/{other}/complete"), json!({})).await;
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 0);
+    home.prepare().await;
+    let list = home.list().await;
+    assert_eq!((&list[1]["state"], &list[1]["waitingFor"]), (&json!("ready"), &Value::Null));
+
+    // Without the rule nobody wants it.
+    let rules = home.ask("GET", "/play/downloads", json!({})).await.1["rules"].clone();
+    home.ask("DELETE", &format!("/play/downloads/rules/{}", rules[0]["id"]), json!({})).await;
+    age(&home);
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 0);
+}
+
+#[tokio::test]
+async fn a_prepared_file_nobody_fetches_goes_after_some_days_and_is_made_again_when_asked_for() {
+    let home = Home::new(1).await;
+    home.ffmpeg(MAKES);
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+    home.prepare().await;
+    age(&home);
+    home.sql("UPDATE offline_download SET ready_at = ready_at - 6 * 86400");
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 1);
+    // The device fetches some of it: the days start again.
+    let url = home.list().await[0]["urls"]["file"].as_str().unwrap().to_string();
+    let answer = home.server.http.get(format!("{}{url}", home.server.base)).send().await.unwrap();
+    assert_eq!(answer.text().await.unwrap(), "a prepared film\n");
+    home.sql("UPDATE offline_download SET ready_at = ready_at - 6 * 86400");
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 1);
+    home.sql("UPDATE offline_download SET ready_at = ready_at - 2 * 86400");
+    home.server.streaming.prune_offline_cache();
+    assert_eq!(prepared(&home), 0);
+    assert_eq!(home.list().await[0]["state"], "preparing");
+    home.prepare().await;
+    assert_eq!((home.list().await[0]["state"].as_str(), home.runs()), (Some("ready"), 2));
 }

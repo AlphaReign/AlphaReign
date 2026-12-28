@@ -30,7 +30,8 @@ test('a download that failed says why and can be tried again', () => {
   assert.deepEqual([pause.text, pause.problem, pause.canRetry], ['Failed so far, tried again in 30 minutes', 'No.', true])
 })
 
-test('a download that steps aside says for whom', () => {
+test('a download that waits says for what', () => {
+  assert.equal(downloadStatus(download({ waitingFor: 'space' }), 0).text, 'Waits for room on the server')
   assert.equal(downloadStatus(download({ waitingFor: 'playback' }), 0).text, 'Waits while somebody watches')
   assert.equal(downloadStatus(download({ waitingFor: 'turn' }), 0).text, 'Waits for its turn to be prepared')
 })

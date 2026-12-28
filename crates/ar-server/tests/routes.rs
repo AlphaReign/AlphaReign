@@ -52,6 +52,8 @@ impl Server {
         let data_dir = db.path().parent().unwrap().to_path_buf();
         let settings = Settings::load(db.clone()).unwrap();
         settings.set("metadata.tmdb_api_key", json!("made-up-key")).unwrap();
+        // Whatever the disk of the machine that tests has left.
+        settings.set("storage.min_free_gb", json!(0)).unwrap();
         let tmdb_url = serve(
             Router::new()
                 .route("/3/trending/movie/week", get(|q: Params| async move { movie_page(&q) }))

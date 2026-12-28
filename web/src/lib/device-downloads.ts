@@ -1,6 +1,7 @@
 import type { DeviceDownload } from './api.ts'
 
 const WAITING: Record<string, string> = {
+  space: 'Waits for room on the server',
   playback: 'Waits while somebody watches',
   turn: 'Waits for its turn to be prepared',
 }

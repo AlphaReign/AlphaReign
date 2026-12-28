@@ -41,6 +41,8 @@ pub struct OfflineInspection {
     pub marks: Vec<labels::Mark>,
     /// What making it costs, in 1080p conversions.
     pub(crate) cost: f64,
+    /// About how large it becomes, in bytes.
+    pub(crate) estimate: u64,
     pub(crate) maps: Vec<Map>,
     pub(crate) fallback_maps: Option<Vec<Map>>,
 }
@@ -109,6 +111,14 @@ pub struct Preparing {
 
 /// How often a preparation looks whether it has to step aside.
 const LOOK: Duration = Duration::from_millis(500);
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// Whether a file of `bytes` may be made beside the `used` ones: within the limit (alone it may be
+/// larger), and never so that less than the reserve stays free on the disk.
+fn fits(bytes: u64, used: u64, limit: u64, free: u64, reserve: u64) -> bool {
+    (used == 0 || used.saturating_add(bytes) <= limit) && free.saturating_sub(bytes) >= reserve && free > bytes
+}
 
 /// Whether a preparation has to step aside now; asked again and again while it runs.
 type StepAside<'a> = &'a (dyn Fn() -> bool + Send + Sync);
@@ -297,9 +307,12 @@ impl Streaming {
         self.preparing_now().clone()
     }
 
-    /// What a download that is to be prepared waits for now: `playback` (people who watch need the
-    /// machine), `turn` (another one is prepared first), or nothing.
+    /// What a download that is to be prepared waits for now: `space` (the prepared files take all
+    /// the room they may), `playback` (people who watch need the machine), `turn` (another one is prepared first), or nothing.
     pub fn download_waits_for(&self, key: Option<&str>) -> Option<&'static str> {
+        if key.is_some_and(|k| self.inner.no_room.lock().unwrap_or_else(|p| p.into_inner()).contains(k)) {
+            return Some("space");
+        }
         let now = self.preparing();
         if now.as_ref().map_or_else(|| !self.can_prepare(), |p| p.paused) {
             return Some("playback");
@@ -310,6 +323,21 @@ impl Streaming {
     /// Whether preparing a download could go ahead now.
     pub fn can_prepare(&self) -> bool {
         !self.viewers_need_the_machine(0.1)
+    }
+
+    /// Free space that stays free on the disk of the prepared files, in bytes.
+    fn reserve(&self) -> u64 {
+        self.inner.settings.get_int("storage.min_free_gb").max(1) as u64 * GB
+    }
+
+    /// Whether another prepared file of about this many bytes fits.
+    fn has_room_for(&self, bytes: u64) -> bool {
+        let dir = self.offline_dir();
+        let used = crate::folder_size(&dir);
+        let limit = self.inner.settings.get_int("streaming.offline_gb").max(1) as u64 * GB;
+        // A disk that cannot be measured is not seen as full.
+        let free = fs4::available_space(&dir).unwrap_or(u64::MAX);
+        fits(bytes, used, limit, free, self.reserve())
     }
 
     /// Folder where converted offline `.mp4` files live until transferred.
@@ -375,6 +403,7 @@ impl Streaming {
                 chapters,
                 marks,
                 cost: 0.0,
+                estimate: 0,
                 maps: Vec::new(),
                 fallback_maps: None,
             });
@@ -482,6 +511,14 @@ impl Streaming {
         let size_bytes = std::fs::metadata(&ready_path).ok().map(|m| m.len() as i64);
         let method = if decision.method == Method::Remux { "remux" } else { "transcode" };
         let tracks = build_tracks(&facts, &audio_plans);
+        let source_bytes = stamp.0.max(0) as u64;
+        let estimate = match decision.video.as_ref().filter(|v| v.action != "copy").and_then(|v| v.bitrate) {
+            // The sound is about 0.4 Mb/s for each track.
+            Some(bits) => {
+                ((bits + 400_000 * facts.audio().count() as u64) as f64 / 8.0 * facts.duration.max(0.0)) as u64
+            }
+            None => source_bytes,
+        };
         // Repackaging is little work, but not none.
         let cost = self.cost(&facts, &decision, metadata).max(0.1);
 
@@ -499,6 +536,7 @@ impl Streaming {
             chapters,
             marks,
             cost,
+            estimate,
             maps,
             fallback_maps,
         })
@@ -535,6 +573,15 @@ impl Streaming {
 
         let dir = self.offline_dir();
         std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+        let fits = self.has_room_for(inspected.estimate);
+        {
+            let mut no_room = self.inner.no_room.lock().unwrap_or_else(|p| p.into_inner());
+            if !fits {
+                no_room.insert(prepared_key.clone());
+                return Err(Error::NoRoom);
+            }
+            no_room.remove(prepared_key);
+        }
         let nonce: u32 = rand::random();
         let working = dir.join(format!(".{prepared_key}.{nonce:08x}.part.mp4"));
         let job = |maps: Vec<Map>| Job {
@@ -564,7 +611,18 @@ impl Streaming {
             }
             paused
         };
-        let made = make_file(&self.ffmpeg(), ways, &working, limit, &step_aside).await.and_then(|()| {
+        // The estimate can be wrong, and others use the disk too: past the reserve it ends.
+        let disk_is_full = async {
+            while fs4::available_space(&dir).map_or(true, |free| free >= self.reserve()) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        let ffmpeg = self.ffmpeg();
+        let made = tokio::select! {
+            made = make_file(&ffmpeg, ways, &working, limit, &step_aside) => made,
+            () = disk_is_full => Err(Error::DiskFull),
+        };
+        let made = made.and_then(|()| {
             let size = std::fs::metadata(&working).map_err(|e| Error::Io(e.to_string()))?.len();
             std::fs::rename(&working, &target).map_err(|e| Error::Io(e.to_string()))?;
             Ok(size)
@@ -714,14 +772,21 @@ impl Streaming {
     pub fn prune_offline_cache(&self) {
         let dir = self.offline_dir();
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        // Nobody fetched it for days: it goes, and is prepared again when its device asks for it.
+        let days = self.inner.settings.get_int("streaming.offline_days").max(1);
         let active_keys: std::collections::HashSet<String> = match self.inner.db.read() {
             Ok(conn) => match conn.prepare(
                 "SELECT DISTINCT prepared_key FROM offline_download
-                  WHERE prepared_key IS NOT NULL AND state IN ('preparing', 'ready')",
+                  WHERE prepared_key IS NOT NULL
+                    AND (state = 'preparing' OR (state = 'ready' AND coalesce(ready_at, updated_at) > ?1))",
             ) {
-                Ok(mut stmt) => {
-                    stmt.query_map([], |r| r.get::<_, String>(0)).ok().into_iter().flatten().flatten().collect()
-                }
+                Ok(mut stmt) => stmt
+                    .query_map([facts::now() - days * 86_400], |r| r.get::<_, String>(0))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect(),
                 Err(_) => return,
             },
             Err(_) => return,
@@ -789,6 +854,16 @@ mod tests {
         assert!(since.elapsed() < Duration::from_millis(2800), "{:?}", since.elapsed());
         assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 2);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_prepared_file_never_takes_the_last_free_space() {
+        // bytes, used, limit, free, reserve
+        assert!(fits(5, 0, 30, 100, 20));
+        assert!(fits(5, 25, 30, 100, 20) && !fits(6, 25, 30, 100, 20), "the limit");
+        assert!(fits(40, 0, 30, 100, 20), "a single large one");
+        assert!(fits(5, 0, 30, 25, 20) && !fits(6, 0, 30, 25, 20), "the reserve");
+        assert!(!fits(5, 0, 30, 4, 0));
     }
 
     #[test]

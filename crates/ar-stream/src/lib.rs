@@ -74,6 +74,11 @@ pub enum Error {
     NotFound,
     #[error("the stream was not ready in time")]
     Timeout,
+    #[error("the disk of the prepared files is full")]
+    DiskFull,
+    /// The prepared files take all the room they may.
+    #[error("no room for another prepared file")]
+    NoRoom,
     /// Preparing a download used up the time one try may take.
     #[error("not done after {} s", .0.as_secs())]
     TooLong(std::time::Duration),
@@ -115,6 +120,8 @@ struct Inner {
     preparing_offline: tokio::sync::Mutex<()>,
     /// The download being prepared now, and whether it has stepped aside for people who watch.
     preparing: Mutex<Option<offline::Preparing>>,
+    /// Downloads there was no room for at the last look, by the name of their prepared file.
+    no_room: Mutex<std::collections::HashSet<String>>,
     /// Items actively being read for offline preparation or transfer, by item id -> ref count.
     active_offline: Mutex<HashMap<i64, usize>>,
     /// One ffmpeg test at a time: a start that needs it waits for the one already running.
@@ -360,6 +367,7 @@ impl Streaming {
                 preparing_offline: tokio::sync::Mutex::new(()),
                 active_offline: Mutex::default(),
                 preparing: Mutex::default(),
+                no_room: Mutex::default(),
                 testing: tokio::sync::Mutex::new(()),
                 tried: Mutex::default(),
                 hdr_metadata: Mutex::default(),

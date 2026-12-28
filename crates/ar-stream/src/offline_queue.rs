@@ -33,6 +33,7 @@ pub fn reason(error: &Error) -> String {
         Error::NotFound => "The file is not in the library any more.".into(),
         Error::Unreadable(_) => "The file cannot be read. It may be damaged.".into(),
         Error::Tool(_) => "The server's converter (ffmpeg) does not start.".into(),
+        Error::DiskFull => "The disk of the server is too full to prepare this file.".into(),
         Error::Io(_) => "The server could not write the prepared file. Its disk may be full.".into(),
         Error::Ffmpeg(_) => "The server could not convert this file.".into(),
         _ => "The server could not prepare this file.".into(),
@@ -69,6 +70,7 @@ impl Streaming {
                 "UPDATE offline_download
                     SET state = ?1, media_file_id = ?2, prepared_key = ?3, method = ?4, container = ?5,
                         size_bytes = ?6, error = NULL, retry_at = NULL,
+                        ready_at = CASE WHEN ?1 = 'ready' THEN ?7 END,
                         attempts = CASE WHEN ?1 = 'ready' THEN 0 ELSE attempts END, updated_at = ?7
                   WHERE id = ?8",
                 params![
@@ -142,7 +144,7 @@ impl Streaming {
                 .prepare(
                     "SELECT id FROM offline_download
                       WHERE state = 'preparing' AND coalesce(retry_at, 0) <= ?1 AND (?2 IS NULL OR id = ?2)
-                      ORDER BY id LIMIT 25",
+                      ORDER BY id",
                 )
                 .map_err(DbError::from)?;
             let rows = stmt.query_map(params![facts::now(), only], |r| r.get(0)).map_err(DbError::from)?;
@@ -173,7 +175,7 @@ impl Streaming {
                         .execute(
                             "UPDATE offline_download
                                 SET state = 'ready', media_file_id = ?1, prepared_key = ?2, size_bytes = ?3, method = ?4,
-                                    container = ?5, error = NULL, attempts = 0, retry_at = NULL, updated_at = ?6
+                                    container = ?5, error = NULL, attempts = 0, retry_at = NULL, ready_at = ?6, updated_at = ?6
                               WHERE state = 'preparing' AND ((id = ?7 AND quality = ?8) OR prepared_key = ?2)",
                             params![
                                 file.media_file_id,
@@ -190,6 +192,8 @@ impl Streaming {
                     changed(id, "ready");
                     out.ready.push(id);
                 }
+                // Not a failure: it waits until others are fetched or removed.
+                Err(Error::NoRoom) => {}
                 Err(e) => {
                     let over = self.download_failed(id, &e)?;
                     changed(id, if over { "failed" } else { "preparing" });

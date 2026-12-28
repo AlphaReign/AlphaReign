@@ -164,7 +164,7 @@ struct DownloadOut {
     /// Why the last try to prepare it failed, in words to show. With `state == "preparing"` it is
     /// tried again at `retry_at`; with `failed` the server has given up until somebody asks again.
     error: Option<String>,
-    /// While `preparing` and not in a pause: `playback` (people who watch need the server), `turn`
+    /// While `preparing` and not in a pause: `space` (no room for another prepared file), `playback` (people who watch need the server), `turn`
     /// (another one first), or null when it is worked on.
     waiting_for: Option<&'static str>,
     /// How many tries failed so far.
@@ -358,6 +358,10 @@ pub async fn advance_download_row(
         }
     }
     if cur_state == "preparing" {
+        // Without room for it, the regular look at the list prepares it when there is.
+        if state.streaming.download_waits_for(cur_key.as_deref()) == Some("space") {
+            return Ok(());
+        }
         // Ensure a job is queued or running for this download.
         let has_job: bool = state.db.read()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM job WHERE kind = ?1 AND state IN ('queued', 'running')
@@ -1368,6 +1372,12 @@ async fn download_file(State(state): State<AppState>, Path(token): Path<String>,
         return StatusCode::CONFLICT.into_response();
     }
     let _guard = state.streaming.hold_offline_item(resolved.item_id);
+    // Its days count from the last time the device was here.
+    let day = now() - 86_400;
+    let _ = state.db.write().execute(
+        "UPDATE offline_download SET ready_at = ?1 WHERE token = ?2 AND state = 'ready' AND coalesce(ready_at, 0) < ?3",
+        params![now(), token, day],
+    );
     let path = match &resolved.prepared_key {
         Some(key) => state.streaming.offline_file_path(key),
         None => {
