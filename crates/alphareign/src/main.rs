@@ -1927,6 +1927,30 @@ async fn run(
             }
         }
     });
+    if let Err(error) = state.streaming.recover_versions() {
+        tracing::warn!(%error, "the kept versions could not be looked at");
+    }
+    tokio::spawn({
+        let streaming = state.streaming.clone();
+        async move {
+            let mut pause = 20;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                let s = streaming.clone();
+                if let Ok(Err(error)) = tokio::task::spawn_blocking(move || s.look_at_versions()).await {
+                    tracing::warn!(%error, "the kept versions could not be looked at");
+                }
+                pause = match streaming.make_next_version().await {
+                    Ok(true) => 1,
+                    Ok(false) => 20,
+                    Err(error) => {
+                        tracing::warn!(%error, "no version could be made");
+                        300
+                    }
+                };
+            }
+        }
+    });
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
     let announcer = if state.settings.get_bool("network.announce") {
         match ar_server::devices::server_id(&state) {

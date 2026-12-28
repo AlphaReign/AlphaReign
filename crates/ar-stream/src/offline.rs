@@ -376,7 +376,8 @@ impl Streaming {
     }
 
     /// Inspect an item's media file and decide whether the device can download it directly or
-    /// needs a prepared MP4 from the server.
+    /// needs a prepared MP4 from the server. `asked_file`: this file and no other (minus the id of a
+    /// kept version for that version); None: what is best for the device, which can be a version.
     pub async fn inspect_offline(
         &self,
         item_id: i64,
@@ -384,7 +385,10 @@ impl Streaming {
         quality: &str,
         profile: &Profile,
     ) -> Result<OfflineInspection> {
-        let media_file_id = self.pick_file(item_id, asked_file)?;
+        let media_file_id = match asked_file {
+            Some(_) => self.pick_file(item_id, asked_file)?,
+            None => self.version_to_download(self.pick_file(item_id, None)?, quality, profile).await?,
+        };
         let (path, owner_item) = self.locate(media_file_id).ok_or(Error::NotFound)?;
         if owner_item != item_id {
             return Err(Error::NotFound);
@@ -399,7 +403,9 @@ impl Streaming {
         let fonts: Vec<String> = facts.font_attachments().into_iter().map(|(_, name)| name).collect();
         let (chapters, marks) = chapters_and_marks(&facts);
 
-        if max_height.is_none() && direct_decision.method == Method::Direct {
+        // A kept version that was chosen is sent as it is, whatever quality was asked for.
+        let as_it_is = max_height.is_none() || media_file_id < 0;
+        if as_it_is && direct_decision.method == Method::Direct {
             let detected = plan::container_name(&facts);
             let container = if detected != "other" {
                 detected.to_string()

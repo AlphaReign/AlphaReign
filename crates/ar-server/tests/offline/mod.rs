@@ -548,3 +548,109 @@ async fn a_try_that_fails_says_nothing_about_another_quality_asked_for_meanwhile
     let download = home.list().await.remove(0);
     assert_eq!((&download["state"], &download["error"]), (&json!("ready"), &Value::Null), "{download}");
 }
+
+impl Home {
+    /// A made-up version of an episode's file, as if a profile had made it.
+    fn add_version(&self, item: i64) -> i64 {
+        let conn = self.server.db.write();
+        let (file, bytes): (i64, i64) = conn
+            .query_row("SELECT id, size_bytes FROM media_file WHERE item_id = ?1", [item], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let folder = format!(".alphareign-versions/{file}-1");
+        let film = self.root.join(&folder).join("film.mp4");
+        std::fs::create_dir_all(film.parent().unwrap()).unwrap();
+        std::fs::write(&film, "a small version").unwrap();
+        let styled = "[Script Info]\n[Events]\nFormat: Layer, Start, End, Style, Text\n";
+        std::fs::write(film.with_file_name("s2.ass"), styled).unwrap();
+        let stamp = ar_stream::facts::file_stamp(&film).unwrap();
+        let stored = ar_stream::facts::load(&self.server.db, file).unwrap().unwrap().facts.unwrap();
+        let mut facts = ar_stream::facts::MediaFacts { container: "mov,mp4".into(), ..stored };
+        facts.streams.push(ar_stream::facts::Stream {
+            index: 1002,
+            kind: "subtitle".into(),
+            codec: "ass".into(),
+            filename: Some("s2.ass".into()),
+            source_index: Some(2),
+            ..Default::default()
+        });
+        conn.execute(
+            "INSERT INTO media_version (media_file_id, item_id, library_id, profile_id, name, state, folder, source_bytes,
+                                        size_bytes, modified_at, facts, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, 'For iPhone, iPad and Mac', 'ready', ?4, ?5, ?6, ?7, ?8, 1, 1)",
+            ar_db::rusqlite::params![
+                file,
+                item,
+                self.library,
+                folder,
+                bytes,
+                stamp.0,
+                stamp.1,
+                serde_json::to_string(&facts).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+}
+
+#[tokio::test]
+async fn a_download_is_the_kept_version_when_the_device_plays_it_as_it_is() {
+    let home = Home::new(2).await;
+    home.ffmpeg(MAKES);
+    let (first, second) = (home.episodes[0], home.episodes[1]);
+    let version = home.add_version(first);
+    let both = json!({"scope": "season", "seasonNumber": 1});
+    home.want(both).await;
+    let list = home.list().await;
+    let of = |list: &[Value], item: i64| list.iter().find(|d| d["itemId"] == item).unwrap().clone();
+    let (a, b) = (of(&list, first), of(&list, second));
+    assert_eq!((&a["state"], &a["versionId"], &a["method"]), (&json!("ready"), &json!(version), &json!("direct")));
+    assert_eq!((&b["state"], &b["versionId"]), (&json!("preparing"), &json!(0)));
+
+    let fetch = async |path: &Value| {
+        let url = format!("{}{}", home.server.base, path.as_str().unwrap());
+        home.server.http.get(url).send().await.unwrap().text().await.unwrap()
+    };
+    assert_eq!(fetch(&a["urls"]["file"]).await, "a small version");
+    let styled = &a["urls"]["subtitles"][0];
+    assert_eq!((&styled["index"], &styled["format"]), (&json!(1002), &json!("ass")));
+
+    // The person chooses the original, and then the version again.
+    let choose = |version: i64| json!({"itemId": first, "versionId": version});
+    home.want(choose(0)).await;
+    let a = of(&home.list().await, first);
+    assert_eq!((&a["state"], &a["versionId"]), (&json!("preparing"), &json!(0)));
+    home.want(choose(version)).await;
+    assert_eq!(of(&home.list().await, first)["versionId"], version);
+
+    // It is removed: the download becomes something else, and does not lead nowhere.
+    let (status, _) = home.server.call(&home.admin, "DELETE", &format!("/versions/{version}"), json!({})).await;
+    assert_eq!(status, 200);
+    let a = of(&home.list().await, first);
+    assert_eq!((&a["state"], &a["versionId"]), (&json!("preparing"), &json!(0)));
+    assert!(home.root.join("Horizon/E1.mkv").is_file(), "the original stays");
+}
+
+#[tokio::test]
+async fn a_device_is_told_what_it_may_choose_from() {
+    let home = Home::new(1).await;
+    let item = home.episodes[0];
+    let version = home.add_version(item);
+    let (_, list) = home.ask("GET", &format!("/play/items/{item}/versions"), json!({})).await;
+    let list = list["versions"].as_array().unwrap();
+    let ids: Vec<_> = list.iter().map(|v| (v["versionId"].as_i64().unwrap(), v["name"].as_str())).collect();
+    assert_eq!(ids, [(0, None), (version, Some("For iPhone, iPad and Mac"))]);
+    let start = json!({"itemId": item, "profile": phone()});
+    let (status, started) = home.ask("POST", "/play/sessions", start.clone()).await;
+    assert_eq!(status, 200, "{started}");
+    assert_eq!((&started["versionId"], &started["method"]), (&json!(version), &json!("direct")));
+    assert_eq!(started["versions"].as_array().unwrap().len(), 2);
+    let (_, now) = home.server.call(&home.admin, "GET", "/play/sessions", json!({})).await;
+    assert_eq!(now["sessions"][0]["versionId"], version);
+    assert!(now["sessions"][0]["mediaFileId"].as_i64().unwrap() > 0);
+    // Not while somebody watches it.
+    let (status, why) = home.server.call(&home.admin, "DELETE", &format!("/versions/{version}"), json!({})).await;
+    assert_eq!(status, 400, "{why}");
+}

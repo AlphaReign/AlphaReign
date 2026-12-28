@@ -95,6 +95,8 @@ pub struct VersionRow {
     pub source_bytes: Option<i64>,
     pub height: Option<u32>,
     pub copied: bool,
+    /// A device could not play it, so it is not sent any more.
+    pub play_failed: bool,
     pub updated_at: i64,
 }
 
@@ -391,6 +393,29 @@ impl Streaming {
         least.map(|(file, _)| file)
     }
 
+    /// What a device downloads when the person did not choose: a version it plays as it is, in the
+    /// quality asked for, or the original.
+    pub(crate) async fn version_to_download(
+        &self,
+        original: i64,
+        quality: &str,
+        profile: &plan::Profile,
+    ) -> Result<i64> {
+        if self.ready_versions(original)?.is_empty() {
+            return Ok(original);
+        }
+        let mut files = self.all_versions(original).await?;
+        let lines = |c: &Candidate| c.facts.video().map_or(0, |v| v.width.unwrap_or(0).max(v.height.unwrap_or(0)));
+        let of_original = lines(&files[0]);
+        let max_height = crate::quality_height(Some(quality));
+        let profile = plan::Profile { max_bitrate: 0, ..profile.clone() };
+        let choice = Choice { max_height, ..Default::default() };
+        // The original quality is the whole picture of the original.
+        files.retain(|c| c.file == original || max_height.is_some() || lines(c) * 50 >= of_original * 49);
+        files.retain(|c| plan::decide(&c.facts, &profile, &choice).method == Method::Direct);
+        Ok(Self::best_version(&files, &profile, &choice).unwrap_or(original))
+    }
+
     /// The file whose track numbers a start speaks in: of the session it follows, or of the last one
     /// of the same person, item and device. None: the original's.
     pub(crate) fn numbered_by(&self, user_id: i64, request: &StartRequest) -> Option<i64> {
@@ -538,6 +563,11 @@ impl Streaming {
                   WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode') AND f.added_at >= e.since",
                 [now],
             )
+            .map_err(DbError::from)?;
+        // The files of a library that was removed stay where they are, as its films do.
+        self.db()
+            .write()
+            .execute("DELETE FROM media_version WHERE library_id NOT IN (SELECT id FROM library)", [])
             .map_err(DbError::from)?;
         let gone = "SELECT v.id, v.library_id, v.folder FROM media_version v
                       LEFT JOIN media_file f ON f.id = v.media_file_id AND f.item_id = v.item_id
@@ -766,10 +796,26 @@ impl Streaming {
         if state == "making" {
             return Err(Error::Invalid("It is being made now. Wait until it is done.".into()));
         }
+        let watched = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if watched.values().any(|s| s.media_file_id == -id) {
+            return Err(Error::Invalid("Somebody watches it now.".into()));
+        }
+        drop(watched);
         if !self.remove_folder(library, folder.as_deref()) {
             return Err(Error::Invalid("The folder of the library is not there now.".into()));
         }
         self.set_state(id, "left", Some("Removed by hand."))
+    }
+
+    /// Make one anew that failed or was left alone; use one again that a device could not play.
+    pub fn retry_version(&self, id: i64) -> Result<()> {
+        let conn = self.db().write();
+        let played = "UPDATE media_version SET play_failed_at = NULL WHERE id = ?1 AND state = 'ready'";
+        let made = "UPDATE media_version SET state = 'waiting', reason = NULL, updated_at = ?2
+                     WHERE id = ?1 AND state IN ('failed', 'left') AND profile_id IS NOT NULL";
+        let changed = conn.execute(played, [id]).map_err(DbError::from)?
+            + conn.execute(made, params![id, facts::now()]).map_err(DbError::from)?;
+        if changed == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
 
     fn set_state(&self, id: i64, state: &str, reason: Option<&str>) -> Result<()> {
@@ -794,7 +840,8 @@ impl Streaming {
             .prepare(
                 "SELECT v.id, v.item_id, t.id, t.name, coalesce(i.alt_season, i.season_number),
                         coalesce(i.alt_episode, i.episode_number), i.name, v.profile_id, v.name, v.state, v.reason,
-                        v.size_bytes, coalesce(v.source_bytes, f.size_bytes), v.copied, v.updated_at, v.facts
+                        v.size_bytes, coalesce(v.source_bytes, f.size_bytes), v.copied, v.updated_at, v.facts,
+                        v.play_failed_at IS NOT NULL
                    FROM media_version v LEFT JOIN item i ON i.id = v.item_id LEFT JOIN title t ON t.id = i.title_id
                    LEFT JOIN media_file f ON f.id = v.media_file_id
                   WHERE (?1 IS NULL OR t.id = ?1) AND (?2 IS NULL OR v.state = ?2)
@@ -823,6 +870,7 @@ impl Streaming {
                     source_bytes: r.get(12)?,
                     height: facts.and_then(|f| f.video().and_then(|v| v.height)),
                     copied: r.get(13)?,
+                    play_failed: r.get(16)?,
                     updated_at: r.get(14)?,
                 })
             })
@@ -871,7 +919,9 @@ impl Streaming {
             self.inner.versions_need_room.store(false, Ordering::Relaxed);
             return Ok(false);
         };
-        let Some(root) = self.library_root(row.library_id).filter(|r| r.is_dir()) else { return Ok(false) };
+        // An empty folder is a disk that is not there now.
+        let is_there = |root: &PathBuf| std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
+        let Some(root) = self.library_root(row.library_id).filter(is_there) else { return Ok(false) };
         self.set_state(row.id, "making", None)?;
         let working = root.join(FOLDER).join(format!(".making-{}", row.id));
         let _guard = MakingGuard(self);
@@ -886,6 +936,11 @@ impl Streaming {
             Ok(Outcome::Later) | Err(Error::NoRoom | Error::DiskFull) => {
                 self.set_state(row.id, "waiting", None)?;
                 return Ok(false);
+            }
+            // ffmpeg itself does not start: that says nothing about the film.
+            Err(e @ Error::Tool(_)) => {
+                self.set_state(row.id, "waiting", None)?;
+                return Err(e);
             }
             Err(e) => {
                 tracing::warn!(version = row.id, "a version could not be made: {e}");

@@ -28,6 +28,10 @@ pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
 /// that media servers leave it out. AlphaReign never looks inside it for new files.
 pub const REPLACED_FOLDER: &str = ".alphareign-replaced";
 
+/// Folders of a library whose name begins so are AlphaReign's own: `.alphareign-replaced`,
+/// `.alphareign-versions`.
+const HIDDEN_FOLDERS: &str = ".alphareign-";
+
 /// The reason a download is refused when it holds no video file.
 pub const NO_VIDEO_FILE: &str = "The download has no video file.";
 
@@ -1095,7 +1099,9 @@ fn walk(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         // Symbolic links are not followed: a download must not reach outside its folder.
         let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() && depth < 4 {
+        // Not into our own hidden folders: replaced files and kept versions are no new films.
+        let ours = entry.file_name().to_string_lossy().starts_with(HIDDEN_FOLDERS);
+        if kind.is_dir() && depth < 4 && !ours {
             walk(&path, depth + 1, out);
         } else if kind.is_file() {
             out.push(path);
@@ -2053,5 +2059,20 @@ mod tests {
             folder.len() <= MAX_NAME_BYTES && folder.starts_with("Ünïcode") && folder.ends_with(" (2001)"),
             "{folder}"
         );
+    }
+}
+
+#[cfg(test)]
+mod hidden_folder_tests {
+    #[test]
+    fn replaced_files_and_kept_versions_are_no_new_films() {
+        let root = std::env::temp_dir().join(format!("ar-import-hidden-{}", std::process::id()));
+        for name in ["Film (2020)/film.mkv", ".alphareign-versions/1-1/film.mp4", ".alphareign-replaced/a/film.mkv"] {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "a film").unwrap();
+        }
+        assert_eq!(super::video_files(&root, 1), [root.join("Film (2020)/film.mkv")]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

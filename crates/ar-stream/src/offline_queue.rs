@@ -55,7 +55,18 @@ impl Streaming {
     /// Look at the file of a download and store what comes of it: ready, or to be prepared.
     /// Returns whether it has to be prepared.
     pub async fn place_download(&self, id: i64, item_id: i64, quality: &str, profile: &Profile) -> Result<bool> {
-        let info = match self.inspect_offline(item_id, None, quality, profile).await {
+        let wanted: Option<i64> = {
+            let conn = self.inner.db.read()?;
+            let sql = "SELECT wanted_version FROM offline_download WHERE id = ?1";
+            conn.query_row(sql, [id], |r| r.get(0)).optional().map_err(DbError::from)?.flatten()
+        };
+        let asked = match wanted {
+            Some(0) => self.pick_file(item_id, None).ok(),
+            // One that is gone meanwhile: the server chooses.
+            Some(version) => self.pick_file(item_id, Some(-version)).ok(),
+            None => None,
+        };
+        let info = match self.inspect_offline(item_id, asked, quality, profile).await {
             Ok(info) => info,
             Err(e) => {
                 self.download_failed(id, None, &e)?;
@@ -69,19 +80,20 @@ impl Streaming {
             .execute(
                 "UPDATE offline_download
                     SET state = ?1, media_file_id = ?2, prepared_key = ?3, method = ?4, container = ?5,
-                        size_bytes = ?6, error = NULL, retry_at = NULL,
+                        size_bytes = ?6, version_id = ?9, error = NULL, retry_at = NULL,
                         ready_at = CASE WHEN ?1 = 'ready' THEN ?7 END,
                         attempts = CASE WHEN ?1 = 'ready' THEN 0 ELSE attempts END, updated_at = ?7
                   WHERE id = ?8",
                 params![
                     if ready { "ready" } else { "preparing" },
-                    info.media_file_id,
+                    self.original_of(info.media_file_id),
                     info.prepared_key,
                     info.method,
                     info.container,
                     info.size_bytes,
                     facts::now(),
-                    id
+                    id,
+                    (info.media_file_id < 0).then_some(-info.media_file_id)
                 ],
             )
             .map_err(DbError::from)?;
@@ -127,7 +139,7 @@ impl Streaming {
             .write()
             .execute(
                 "UPDATE offline_download
-                    SET state = 'waiting_for_server', prepared_key = NULL, size_bytes = NULL, error = NULL,
+                    SET state = 'waiting_for_server', prepared_key = NULL, version_id = NULL, size_bytes = NULL, error = NULL,
                         attempts = 0, retry_at = NULL, updated_at = ?1
                   WHERE id = ?2",
                 params![facts::now(), id],
@@ -166,7 +178,7 @@ impl Streaming {
                 .db
                 .read()?
                 .query_row(
-                    "SELECT item_id, media_file_id, quality, profile_json, user_id FROM offline_download
+                    "SELECT item_id, coalesce(-version_id, media_file_id), quality, profile_json, user_id FROM offline_download
                       WHERE id = ?1 AND state = 'preparing' AND coalesce(retry_at, 0) <= ?2",
                     params![id, facts::now()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -186,18 +198,19 @@ impl Streaming {
                         .write()
                         .execute(
                             "UPDATE offline_download
-                                SET state = 'ready', media_file_id = ?1, prepared_key = ?2, size_bytes = ?3, method = ?4,
+                                SET state = 'ready', media_file_id = ?1, version_id = ?9, prepared_key = ?2, size_bytes = ?3, method = ?4,
                                     container = ?5, error = NULL, attempts = 0, retry_at = NULL, ready_at = ?6, updated_at = ?6
                               WHERE state = 'preparing' AND ((id = ?7 AND quality = ?8) OR prepared_key = ?2)",
                             params![
-                                file.media_file_id,
+                                self.original_of(file.media_file_id),
                                 file.prepared_key,
                                 file.size_bytes,
                                 file.method,
                                 file.container,
                                 facts::now(),
                                 id,
-                                quality
+                                quality,
+                                (file.media_file_id < 0).then_some(-file.media_file_id)
                             ],
                         )
                         .map_err(DbError::from)?;

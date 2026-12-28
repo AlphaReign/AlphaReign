@@ -89,6 +89,9 @@ struct CreateDownloadBody {
     season_number: Option<i64>,
     keep_count: Option<i64>,
     quality: Option<String>,
+    /// A kept version by its id, or 0 for the original, when one film or episode is asked for. Absent:
+    /// the server chooses.
+    version_id: Option<i64>,
     profile: Profile,
 }
 
@@ -149,6 +152,8 @@ struct DownloadOut {
     server_progress: Option<f64>,
     method: String,
     container: String,
+    /// The kept version it is, or 0 for the original (or what is made from it).
+    version_id: i64,
     size_bytes: Option<i64>,
     duration: Option<f64>,
     video: Option<ar_stream::plan::StreamPlan>,
@@ -280,29 +285,35 @@ struct UpsertDownload<'a> {
     /// The person asks for it now, rather than a rule at one of its regular looks: what failed is
     /// tried anew.
     asked: bool,
+    /// The version the person chose, when they ask for it now.
+    version_id: Option<i64>,
 }
 
 /// Insert or refresh one `offline_download` row and advance it if the file is already on disk.
 async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResult<i64> {
     let ts = now();
-    let existing: Option<(i64, String, String, i64)> = state
+    let existing: Option<(i64, String, String, i64, Option<i64>)> = state
         .db
         .read()?
         .query_row(
-            "SELECT id, state, quality, attempts FROM offline_download
+            "SELECT id, state, quality, attempts, wanted_version FROM offline_download
               WHERE user_id = ?1 AND device_key = ?2 AND item_id = ?3",
             params![d.user_id, d.device_key, d.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
 
     let row_id = match existing {
-        Some((id, prev_state, prev_quality, attempts)) => {
-            if prev_quality != d.quality || (d.asked && (prev_state == "failed" || attempts > 0)) {
+        Some((id, prev_state, prev_quality, attempts, prev_version)) => {
+            let version = if d.asked { d.version_id } else { prev_version };
+            if prev_quality != d.quality
+                || version != prev_version
+                || (d.asked && (prev_state == "failed" || attempts > 0))
+            {
                 state.db.write().execute(
-                    "UPDATE offline_download SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3
-                      WHERE id = ?4",
-                    params![d.rule_id, d.quality, d.profile_json, id],
+                    "UPDATE offline_download SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3,
+                            wanted_version = ?5 WHERE id = ?4",
+                    params![d.rule_id, d.quality, d.profile_json, id, version],
                 )?;
                 state.streaming.reset_download(id)?;
             } else if d.rule_id.is_some() {
@@ -319,8 +330,8 @@ async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResu
             conn.execute(
                 "INSERT INTO offline_download (
                     token, user_id, device_id, device_key, rule_id, title_id, item_id,
-                    quality, profile_json, state, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10)",
+                    quality, profile_json, state, created_at, updated_at, wanted_version
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10, ?11)",
                 params![
                     token,
                     d.user_id,
@@ -331,7 +342,8 @@ async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResu
                     d.item_id,
                     d.quality,
                     d.profile_json,
-                    ts
+                    ts,
+                    d.version_id
                 ],
             )?;
             conn.last_insert_rowid()
@@ -355,7 +367,8 @@ pub async fn advance_download_row(
         .db
         .read()?
         .query_row(
-            "SELECT state, prepared_key, retry_at, updated_at, media_file_id FROM offline_download WHERE id = ?1",
+            "SELECT state, prepared_key, retry_at, updated_at, coalesce(-version_id, media_file_id)
+               FROM offline_download WHERE id = ?1",
             [download_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
@@ -383,11 +396,8 @@ pub async fn advance_download_row(
     if cur_state == "ready" && !evicted {
         // One that is sent as it is leads to this very file: when a better one took its place, to that.
         if cur_key.is_none() {
-            let has_live_file: bool = state.db.read()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM media_file WHERE id = ?1 AND item_id = ?2 AND deleted_at IS NULL)",
-                params![file_id, item_id],
-                |r| r.get(0),
-            )?;
+            let has_live_file =
+                file_id.and_then(|file| state.streaming.resolve_file(file)).is_some_and(|(_, item)| item == item_id);
             if has_live_file {
                 return Ok(());
             }
@@ -420,7 +430,7 @@ pub async fn advance_download_row(
     if !has_file {
         if cur_state != "waiting_for_server" {
             state.db.write().execute(
-                "UPDATE offline_download SET state = 'waiting_for_server', media_file_id = NULL,
+                "UPDATE offline_download SET state = 'waiting_for_server', media_file_id = NULL, version_id = NULL,
                         prepared_key = NULL, size_bytes = NULL, error = NULL, attempts = 0, retry_at = NULL,
                         updated_at = ?1 WHERE id = ?2",
                 params![now(), download_id],
@@ -529,6 +539,7 @@ async fn reconcile_and_build(
                     profile_json: &profile_json,
                     profile: &profile,
                     asked: false,
+                    version_id: None,
                 },
             )
             .await;
@@ -588,7 +599,8 @@ async fn reconcile_and_build(
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at,
+                    coalesce(-version_id, media_file_id), prepared_key, method, container, size_bytes, error,
+                    created_at, updated_at,
                     attempts, retry_at
                FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
         )?;
@@ -629,7 +641,8 @@ async fn reconcile_and_build(
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT id, token, rule_id, title_id, item_id, quality, profile_json, state,
-                    media_file_id, prepared_key, method, container, size_bytes, error, created_at, updated_at,
+                    coalesce(-version_id, media_file_id), prepared_key, method, container, size_bytes, error,
+                    created_at, updated_at,
                     attempts, retry_at
                FROM offline_download WHERE user_id = ?1 AND device_key = ?2 ORDER BY id",
         )?;
@@ -822,6 +835,7 @@ async fn reconcile_and_build(
             server_progress,
             method,
             container,
+            version_id: media_file_id.map_or(0, |file| (-file).max(0)),
             size_bytes,
             duration,
             video,
@@ -1033,6 +1047,7 @@ async fn create_download(
                 profile_json: &profile_json,
                 profile: &body.profile,
                 asked: true,
+                version_id: body.version_id.filter(|_| target_items.len() == 1),
             },
         )
         .await?;
@@ -1391,7 +1406,8 @@ fn lookup_token(state: &AppState, token: &str, headers: &HeaderMap) -> Result<Re
         .read()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .query_row(
-            "SELECT user_id, item_id, media_file_id, prepared_key, container, state FROM offline_download WHERE token = ?1",
+            "SELECT user_id, item_id, coalesce(-version_id, media_file_id), prepared_key, container, state
+               FROM offline_download WHERE token = ?1",
             [token],
             |r| {
                 let resolved = ResolvedOffline {

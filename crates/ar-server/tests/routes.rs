@@ -952,6 +952,70 @@ impl Server {
 }
 
 #[tokio::test]
+async fn conversion_profiles_are_made_changed_and_used_by_admins_and_nothing_starts_by_itself() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let sam = server.person("sam").await;
+    let list = server.get(&admin, "/conversion-profiles").await;
+    let names: Vec<_> = list["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["For iPhone, iPad and Mac", "Smaller library"]);
+    // A copy with other settings.
+    let mut copy = json!({"name": "For the train", "settings": list["profiles"][0]["settings"]});
+    copy["settings"]["maxHeight"] = json!(720);
+    let (status, made) = server.call(&admin, "POST", "/conversion-profiles", copy.clone()).await;
+    assert_eq!((status, &made["profile"]["settings"]["maxHeight"]), (200, &json!(720)), "{made}");
+    let id = made["profile"]["id"].as_i64().unwrap();
+    assert_eq!(server.call(&admin, "POST", "/conversion-profiles", copy.clone()).await.0, 400, "the name is taken");
+    copy["settings"]["quality"] = json!(17);
+    assert_eq!(server.call(&admin, "PUT", &format!("/conversion-profiles/{id}"), copy).await.0, 400);
+
+    let library = server.catalog.create_library("Films", "movie", "keep", 2).unwrap().id;
+    server.db.write().execute_batch(&format!(
+        "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', {library}, 'Film', 'film', 1);
+         INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 0);
+         INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, {library}, 'film.mkv', 6, 1);",
+    )).unwrap();
+    let of_library = format!("/libraries/{library}/versions");
+    server.put(&admin, &of_library, json!({"profileIds": [1, id]})).await;
+    assert_eq!(server.get(&admin, "/titles/1/versions").await["profileIds"], json!([1, id]));
+    let (status, why) = server.call(&admin, "DELETE", &format!("/conversion-profiles/{id}"), json!({})).await;
+    assert_eq!((status, why["error"]["message"].as_str().unwrap().contains("1 library")), (400, true), "{why}");
+    server.streaming.look_at_versions().unwrap();
+    assert_eq!(server.get(&admin, "/versions").await["waiting"], json!([]));
+    let estimate = server.get(&admin, &format!("{of_library}/estimate?profileId=1")).await;
+    assert_eq!((&estimate["estimate"]["files"], &estimate["estimate"]["unread"]), (&json!(1), &json!(1)));
+
+    let (_, begun) = server.call(&admin, "POST", &of_library, json!({"profileId": 1})).await;
+    assert_eq!(begun["files"], 1);
+    server.put(&admin, "/versions/paused", json!({"paused": true})).await;
+    let now = server.get(&admin, "/versions").await;
+    assert_eq!((&now["waitsFor"], &now["waiting"][0]["titleName"]), (&json!("paused"), &json!("Film")));
+    // The title does without: nothing waits any more. And back to what its library does.
+    server.put(&admin, "/titles/1/versions", json!({"profileIds": []})).await;
+    assert_eq!(server.get(&admin, "/versions").await["waiting"], json!([]));
+    server.put(&admin, "/titles/1/versions", json!({"profileIds": null})).await;
+    assert_eq!(server.get(&admin, "/titles/1/versions").await["own"], false);
+    server.put(&admin, &of_library, json!({"profileIds": []})).await;
+    assert_eq!(server.call(&admin, "DELETE", &format!("/conversion-profiles/{id}"), json!({})).await.0, 200);
+
+    for (method, path) in [
+        ("GET", "/versions"),
+        ("GET", "/conversion-profiles"),
+        ("PUT", of_library.as_str()),
+        ("POST", of_library.as_str()),
+        ("PUT", "/titles/1/versions"),
+        ("DELETE", "/versions/1"),
+    ] {
+        let body = json!({"profileIds": [], "profileId": 1});
+        assert_eq!(server.call(&sam, method, path, body).await.0, 403, "{method} {path}");
+    }
+    // The old way of converting is not switched on any more, for a library that did not have it.
+    let old =
+        json!({"convert": {"container": "mkv", "video": "h264", "audio": "aac", "maxHeight": 0, "quality": "high"}});
+    assert_eq!(server.call(&admin, "PUT", &format!("/libraries/{library}/convert"), old).await.0, 400);
+}
+
+#[tokio::test]
 async fn a_child_sees_only_what_is_for_it() {
     let server = Server::start().await;
     let admin = server.admin().await;

@@ -53,6 +53,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::notice_routes::routes())
         .merge(crate::stream_routes::routes())
         .merge(crate::offline_routes::routes())
+        .merge(crate::version_routes::routes())
         .merge(crate::library_list::routes())
         .merge(crate::play_history::routes())
         .merge(crate::avatars::routes())

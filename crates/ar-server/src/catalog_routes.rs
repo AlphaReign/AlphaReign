@@ -1288,6 +1288,10 @@ async fn set_conversion(
     Path(id): Path<i64>,
     Json(body): Json<ConversionBody>,
 ) -> ApiResult<Json<Value>> {
+    // Conversion profiles took its place: a library that has it keeps it, and may change it or switch it off.
+    if body.convert.is_some() && state.catalog.library(id)?.convert.is_none() {
+        return Err(ApiError::bad_request("This way of converting is not offered any more. Use a conversion profile."));
+    }
     let library = state.catalog.set_conversion(id, body.convert.as_ref())?;
     tracing::info!(library = %library.name, on = library.convert.is_some(), by = %admin.username, "conversion of a library changed");
     state.publish("libraries", json!({"id": id}));

@@ -25,6 +25,7 @@ mod request_routes;
 mod routes;
 pub mod stream_routes;
 mod user_routes;
+pub mod version_routes;
 mod web;
 
 use std::net::SocketAddr;
@@ -103,6 +104,10 @@ impl AppState {
             data_dir.clone(),
             file_resolver(db.clone(), catalog.clone()),
         );
+        streaming.set_library_root({
+            let catalog = catalog.clone();
+            Arc::new(move |id| catalog.library(id).ok().map(|library| catalog.library_path(&library)))
+        });
         let lifecycle =
             Lifecycle::new(db.clone(), settings.clone(), jobs.clone(), catalog.clone()).with_active_check({
                 let streaming = streaming.clone();
