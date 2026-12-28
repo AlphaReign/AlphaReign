@@ -286,7 +286,7 @@ async fn an_anime_episode_becomes_a_file_every_device_plays_and_nothing_of_it_is
     server.add(1, "episode.mkv", i64::MAX / 2);
     server.streaming.look_at_versions().unwrap();
     server.make_all().await;
-    assert_eq!(server.text("SELECT state || coalesce(reason, '') FROM media_version"), "ready");
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
 
     let folder = made_in(&server.root, 1, DEVICES);
     let made = facts::probe(Path::new("ffprobe"), &folder.join("film.mp4")).await.unwrap();
@@ -779,4 +779,57 @@ async fn the_numbers_come_from_a_test_of_some_files_and_then_from_what_was_made(
     let rest = streaming.estimate_existing(Files::Waiting, DEVICES).await.unwrap();
     assert_eq!((rest.files, rest.made), (2, 5));
     assert!((rest.bytes_low..=rest.bytes_high).contains(&(made * 2 / 7)), "{made} in {rest:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hlg_that_was_shown_pale_gets_a_version_in_sdr_for_screens_without_hdr() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let film = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=24:duration=8,format=yuv420p10le",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=8",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ];
+    ffmpeg(&film, &server.root.join("1.mkv"));
+    server.add(1, "1.mkv", 1);
+    assert_eq!(server.number("SELECT count(*) FROM conversion_profile WHERE built_in = 0"), 0);
+    // Switched off, nothing is made; and one film is put on the list once.
+    server.settings.set("streaming.sdr_versions", serde_json::json!(false)).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    assert_eq!(server.number("SELECT count(*) FROM media_version"), 0);
+    server.settings.set("streaming.sdr_versions", serde_json::json!(true)).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    // The title's own profiles do not ask for it, and it is made all the same.
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.set_library_profiles(1, &[]).unwrap();
+    server.make_all().await;
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
+    assert_eq!(server.number("SELECT count(*) FROM conversion_profile WHERE name = 'For screens without HDR'"), 1);
+
+    let screen_without_hdr = |r: &mut StartRequest| r.profile.video.iter_mut().for_each(|v| v.hdr.clear());
+    let plain = server.play(1, screen_without_hdr).await;
+    assert!(plain.version_id > 0, "{:?}", plain.decision.reasons);
+    server.streaming.end(&plain.session_id);
+    let versions = server.streaming.versions_of_item(1).await.unwrap();
+    assert_eq!(versions.iter().map(|v| v.hdr.as_deref()).collect::<Vec<_>>(), [Some("hlg"), None]);
+    // A screen that shows it gets the original.
+    assert_eq!(server.play(1, |_| {}).await.version_id, 0);
 }

@@ -603,7 +603,41 @@ done
 rm -r $D
 ```
 
-## 18. HLG to SDR on the reference NAS: to be measured
+## 18. HLG to SDR on the reference NAS (measured 2026-12-28)
+
+Result: the chip with stronger colours, live in 1080p. Measured with the commands below while the NAS was busy (load 6.5):
+
+| Way | Grey, off | U, off | V, off | 4K to 1080p |
+|---|---|---|---|---|
+| Right (A) | `17 28 39 56 68 79 84 96 107 118 135 152 169 186 197 214` | `128 120 120 102 118 147 176 152` | `128 144 188 158 78 77 107 157` | |
+| B, as it is; the chip asked for BT.709 is the same | 14.9 | 4.1 | 13.3 | |
+| C, `b=6:s=1.4` | 19.9 | 8.8 | 6.8 | 1.22 |
+| C, `b=0:c=0.95:s=1.4` | 9.4 | 7.4 | 7.5 | |
+| C, `b=0:c=0.9:s=1.5` | 5.2 | 7.8 | 7.4 | |
+| D, `b=35:c=0.6` | 11.0 | 7.0 | 14.1 | |
+| E | no Vulkan on that chip | | | |
+| `scale_vaapi` to nv12, then `procamp_vaapi` | as C | as C | as C | 2.06 (720p: 2.65) |
+
+Green stays weaker than it should be, by about 20 in V; turning the hue by 5 does not help. The start-up test looks for the three
+values by itself, with this film (`assets/hlg-colours.mp4`) and A as the goal, in at most 9 conversions of half a second. "Near" is grey
+within 12 and colours within 10: at 8, as first planned, the best of this chip (7.4 to 7.8) would pass or fail by chance.
+
+8 bits before the colours are changed: calculated for smooth areas (CIE94, a difference below about 2 is hard to see even side by side),
+the largest step between two neighbouring shades:
+
+| Area | As HLG in 8 bits | Colours changed in 8 bits | In 10 bits |
+|---|---|---|---|
+| Sky by day | 1.1 | 1.9 | 1.0 |
+| Evening sky | 1.2 | 2.4 | 1.2 |
+| Dark blue | 1.4 | 2.3 | 1.2 |
+| Dark grey | 0.6 | 0.6 | 0.6 |
+| Skin | 1.0 | 1.7 | 0.9 |
+
+The steps of brightness stay as they were, so dark scenes do not get worse. Those of colour can go up by two instead of one, which can just
+be seen in an even evening sky. So the test measures the way in 10 bits too, and it is used where it does 1.5 times the speed of
+playing; on this NAS (1.22) it is not.
+
+What was run to find this out:
 
 Every way in the start-up test fails for HLG on the Celeron J4125: Quick Sync leaves the colours as they are, `tonemap_vaapi`
 gives no picture, and `tonemapx` is too slow because every picture has to be copied out of the chip.

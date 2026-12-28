@@ -576,7 +576,8 @@ impl Streaming {
         tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
     }
 
-    /// What an HDR10 picture gets first where the chip makes SDR too dark. `metadata`: as in `tone_path`.
+    /// What an HDR10 picture gets first where the chip makes SDR too dark, and how much stronger the
+    /// colours of HLG become. `metadata`: as in `tone_path`.
     fn lift(
         &self,
         source: &facts::Stream,
@@ -585,13 +586,16 @@ impl Streaming {
         metadata: bool,
     ) -> Option<Lift> {
         let measured = tone_map == Some(ToneMap::Hardware) && source.hdr_base() == Some("hdr10");
+        if tone_map == Some(ToneMap::Colours) {
+            return self.capabilities()?.colours(hardware);
+        }
         self.capabilities().filter(|_| measured)?.lift(hardware, metadata)
     }
 
     /// Whether the startup HDR test found that software tone-mapping could not keep up at 1080p.
     fn software_tone_map_is_slow(&self) -> bool {
         self.capabilities().is_some_and(|c| {
-            let soft: Vec<_> = c.tone_maps.iter().filter(|t| t.method != ToneMap::Hardware).collect();
+            let soft: Vec<_> = c.tone_maps.iter().filter(|t| !t.method.on_the_chip()).collect();
             !soft.is_empty() && !soft.iter().any(|t| t.works)
         })
     }
@@ -1021,6 +1025,12 @@ impl Streaming {
                         (true, true) => (self.hardware_for(codec), Some(self.software_tone_map())),
                         (true, false) => {
                             let (hardware, how) = self.tone_path(source, codec, metadata);
+                            if how.is_none()
+                                && source.hdr_base() == Some("hlg")
+                                && let Err(e) = self.want_in_sdr(media_file_id)
+                            {
+                                tracing::warn!(error = %e, "a version in SDR could not be put on the list");
+                            }
                             (hardware, how)
                         }
                     };
@@ -1985,6 +1995,14 @@ mod tone_path_tests {
         // Pale, but it plays.
         assert_eq!(path(&only, &film("hdr10", None), false), (Hardware::Qsv, None));
         assert_eq!(path(&both, &film("hlg", None), true), (Hardware::Qsv, None));
+        // Its colours made stronger on the chip are near enough: HLG goes that way, and nothing else does.
+        let mut hlg = celeron(true);
+        let lift = Some(crate::command::Lift { contrast: 90, saturation: 150, ..crate::command::Lift::NONE });
+        let way = ToneMapTest { method: ToneMap::Colours, lift, works: true, error: None, ..hlg.tone_maps[9].clone() };
+        hlg.tone_maps.push(way);
+        assert_eq!(path(&hlg, &film("hlg", None), true), (Hardware::Vaapi, Some(ToneMap::Colours)));
+        assert_eq!((hlg.colours(Hardware::Vaapi), hlg.lift(Hardware::Vaapi, true)), (lift, None));
+        assert_eq!(path(&hlg, &film("hdr10", None), true), on_chip);
         // Dolby Vision alone: always try converting on the processor with the GPU encoder.
         let mut with_tonemapx = both;
         with_tonemapx.filters.push(("tonemapx".into(), true));
@@ -2361,7 +2379,7 @@ impl Streaming {
         if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video()) {
             let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
             let (hardware, how) = self.tone_path(source, codec, metadata);
-            if hardware != Hardware::None && how.is_some_and(|h| h != ToneMap::Hardware) {
+            if hardware != Hardware::None && how.is_some_and(|h| !h.on_the_chip()) {
                 units += (plan.height.unwrap_or(1080) as f64 / 1080.0).powi(2);
             }
         }

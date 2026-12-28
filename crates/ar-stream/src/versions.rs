@@ -500,7 +500,17 @@ impl Streaming {
         let max_height = crate::quality_height(Some(quality));
         let profile = plan::Profile { max_bitrate: 0, ..profile.clone() };
         let choice = Choice { max_height, ..Default::default() };
-        files.retain(|c| c.file < 0 && plan::decide(&c.facts, &profile, &choice).method == Method::Direct);
+        // A version made for screens without HDR is not for a device that shows the original's.
+        let hlg = |f: &MediaFacts| f.video().is_some_and(|v| v.hdr_base() == Some("hlg"));
+        let shows_hlg = files.iter().any(|c| {
+            let shown = |c: &Candidate| plan::decide(&c.facts, &profile, &choice).video.is_none_or(|v| !v.tone_map);
+            c.file >= 0 && hlg(&c.facts) && shown(c)
+        });
+        files.retain(|c| {
+            c.file < 0
+                && !(shows_hlg && !hlg(&c.facts))
+                && plan::decide(&c.facts, &profile, &choice).method == Method::Direct
+        });
         Ok(Self::best_version(&files, &profile, &choice).unwrap_or(original))
     }
 
@@ -752,9 +762,41 @@ impl Streaming {
         if made == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
 
+    /// HLG was sent as it is, pale, because this server has no quick way to make SDR of it: a version in SDR
+    /// is made ahead, once, when nobody watches. The next time it is there.
+    pub fn want_in_sdr(&self, media_file_id: i64) -> Result<()> {
+        if media_file_id <= 0 || !self.inner.settings.get_bool("streaming.sdr_versions") {
+            return Ok(());
+        }
+        let profile = match self.conversion_profiles()?.into_iter().find(|p| p.settings.sdr) {
+            Some(profile) => profile.id,
+            None => {
+                let name = "For screens without HDR".to_string();
+                let settings = conversion::Settings { sdr: true, ..Default::default() };
+                self.save_conversion_profile(None, &conversion::ProfileInput { name, settings })?.id
+            }
+        };
+        let made = self
+            .db()
+            .write()
+            .execute(
+                // 2: not a file rule, and yet not asked for by the title's profiles.
+                "INSERT OR IGNORE INTO media_version
+                        (media_file_id, item_id, library_id, profile_id, name, state, for_rule, created_at, updated_at)
+                 SELECT f.id, f.item_id, f.library_id, p.id, p.name, 'waiting', 2, ?3, ?3
+                   FROM media_file f JOIN conversion_profile p ON p.id = ?2 WHERE f.id = ?1 AND f.deleted_at IS NULL",
+                params![media_file_id, profile, facts::now()],
+            )
+            .map_err(DbError::from)?;
+        if made > 0 {
+            tracing::info!(file = media_file_id, "HLG is shown pale on this screen; a version in SDR will be made");
+        }
+        Ok(())
+    }
+
     /// The rule does not ask for it any more: what still waits is not made, what was made stays.
     pub fn drop_for_rule(&self, media_file_id: i64) -> Result<()> {
-        let sql = "UPDATE media_version SET for_rule = 0 WHERE media_file_id = ?1";
+        let sql = "UPDATE media_version SET for_rule = 0 WHERE media_file_id = ?1 AND for_rule = 1";
         self.db().write().execute(sql, [media_file_id]).map_err(DbError::from)?;
         self.drop_unwanted()
     }
@@ -1063,10 +1105,12 @@ impl Streaming {
     }
 
     /// The ways to make the picture of a film, the quickest first.
-    pub(crate) fn ways(&self, source: &Stream, picture: Picture, quality: u32) -> Ways {
+    pub(crate) fn ways(&self, source: &Stream, picture: Picture, quality: u32, sdr: bool) -> Ways {
         let Picture::Encode { height } = picture else { return vec![None] };
         // Dolby Vision without a base layer has no colours other devices show: it becomes SDR.
-        let tone_map = (source.hdr_base() == Some("dovi")).then(|| self.software_tone_map());
+        // So does everything a profile wants in SDR. On the processor, whose picture is the right one.
+        let becomes_sdr = source.hdr_base() == Some("dovi") || (sdr && source.hdr.is_some());
+        let tone_map = becomes_sdr.then(|| self.software_tone_map());
         let on_processor = VideoEncode {
             codec: VideoCodec::Hevc,
             max_height: height,
@@ -1105,12 +1149,12 @@ impl Streaming {
         };
         let source = facts.video().ok_or(Error::NotFound)?;
         std::fs::create_dir_all(working).map_err(io)?;
-        let mut ways = self.ways(source, picture, profile.settings.quality);
+        let mut ways = self.ways(source, picture, profile.settings.quality, profile.settings.sdr);
         let mut bytes = stamp.0 as f64;
         let mut lowered = None;
         if picture != Picture::Copy {
             self.ensure_capabilities().await;
-            ways = self.ways(source, picture, profile.settings.quality);
+            ways = self.ways(source, picture, profile.settings.quality, profile.settings.sdr);
             let sound = conversion::sound_bits(&facts, &audio) as f64;
             let most = most_bits(&profile.settings, stamp.0, facts.duration, sound);
             let sample = self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES, most).await?;
@@ -1132,7 +1176,7 @@ impl Streaming {
                     format!("It would become only {:.0} percent smaller.", (1.0 - part) * 100.0)
                 }));
             }
-            ways = self.ways(source, picture, sample.quality).split_off(sample.way);
+            ways = self.ways(source, picture, sample.quality, profile.settings.sdr).split_off(sample.way);
             lowered = (sample.held == Held::Lowered).then_some(sample.quality);
             if sample.held == Held::InVain && conversion::can_be_copied(&facts, &profile.settings) {
                 // Only its bitrate spoke against taking it over, and converting makes it no smaller.
@@ -1188,7 +1232,8 @@ impl Streaming {
 
         self.step(row.id, "check");
         let copied = picture == Picture::Copy;
-        let checked = self.check(row.id, (&path, &facts, &keys), &film, copied, audio.len()).await?;
+        let checked =
+            self.check(row.id, (&path, &facts, &keys), &film, copied, audio.len(), profile.settings.sdr).await?;
         // The original was replaced meanwhile: this is a version of something that is gone.
         let same = self
             .locate(row.media_file_id)
@@ -1525,6 +1570,7 @@ impl Streaming {
 
     /// Whether what was made is whole: as long as the original, every sound track in it, the right kind
     /// of HDR, the same picture, and (when that was made anew) readable to its end.
+    #[allow(clippy::too_many_arguments)]
     async fn check(
         &self,
         id: i64,
@@ -1532,6 +1578,7 @@ impl Streaming {
         film: &Path,
         copied: bool,
         sounds: usize,
+        sdr: bool,
     ) -> Result<Checked> {
         let made = facts::probe(&self.ffprobe(), film).await?;
         let wrong = |why: String| Err(Error::NotRight(format!("The version is not right, so it is not used: {why}.")));
@@ -1545,14 +1592,14 @@ impl Streaming {
         let (Some(video), Some(source)) = (made.video(), original.video()) else {
             return wrong("it has no picture".into());
         };
-        let wanted = source.hdr_base().filter(|b| !matches!(*b, "sdr" | "dovi"));
+        let wanted = source.hdr_base().filter(|b| !sdr && !matches!(*b, "sdr" | "dovi"));
         let dovi_only = source.hdr_base() == Some("dovi");
         if !(copied && dovi_only) && video.hdr_base().filter(|b| *b != "sdr") != wanted {
             return wrong(format!("its colours are {:?} and not {wanted:?}", video.hdr));
         }
         // The looks at the picture are about a tenth of this step.
         let looks = if copied { 1.0 } else { 0.1 };
-        let tone_map = (dovi_only && !copied).then(|| self.software_tone_map());
+        let tone_map = ((dovi_only || (sdr && source.hdr.is_some())) && !copied).then(|| self.software_tone_map());
         let original_film = look::Film { path, video: source, tone_map };
         let made_film = look::Film { path: film, video, tone_map: None };
         let length = made.duration.min(original.duration);

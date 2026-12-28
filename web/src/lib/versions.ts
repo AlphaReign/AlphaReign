@@ -7,7 +7,7 @@ const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`
 export function settingsWords(s: ConversionSettings): string {
   const size = s.maxHeight === 0 ? 'Picture size as it is' : s.maxHeight === 2160 ? 'Up to 4K' : `Up to ${s.maxHeight}p`
   const copy = s.copyPicture ? ` the original picture is kept when it fits${s.maxMbps ? ` (up to ${s.maxMbps} Mb/s)` : ''}` : ' always converted'
-  return [`${size},${copy}`, `quality ${s.quality}`, ...(s.onlySmaller ? ['only when much smaller'] : [])].join(' · ')
+  return [`${size},${copy}`, `quality ${s.quality}`, ...(s.sdr ? ['HDR becomes SDR'] : []), ...(s.onlySmaller ? ['only when much smaller'] : [])].join(' · ')
 }
 
 /** A number with two digits that count: 3, 14, 140. */

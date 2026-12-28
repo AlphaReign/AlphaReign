@@ -108,7 +108,12 @@ from the index), and it is the path most plays will take.
   curve on the processor. Dolby Vision without a base layer (profile 5) always takes the last one. HDR10
   without light data is tested by itself (`hdr10-plain`), as some tone mappers refuse it. When no
   right way is fast enough, HDR10 and HLG are converted without a tone curve and look pale, and
-  Dolby Vision 5 does not start: `not_playable` with a sentence that says why. The results are in
+  Dolby Vision 5 does not start: `not_playable` with a sentence that says why. HLG on an Intel chip that
+  has no way for it gets one more: only its colours are made stronger (`colours` in `toneMaps`). The test
+  looks for the brightness, contrast and strength whose picture of 16 grey steps and 7 colours is nearest to
+  the right one, and uses it when the steps are within 12 and the colours within 10 on average
+  (`measurements.md`, section 18). Where that fails too, the first person sees HLG pale, and a version in SDR
+  is made ahead while nobody watches (setting `streaming.sdr_versions`). The results are in
   `GET /play/capabilities` under `toneMaps`.
 - Tone mapping: hardware where tested good (VideoToolbox measured 13x at 0.3 cores for 4K to 1080p),
   else software, else (weak CPU, no working hardware) the decision offers the HDR original to clients

@@ -1555,6 +1555,8 @@ export interface ConversionSettings {
   onlySmaller: boolean
   surround: boolean
   atmosFirst: boolean
+  /** HDR becomes SDR. */
+  sdr?: boolean
 }
 
 export interface ConversionProfile {
