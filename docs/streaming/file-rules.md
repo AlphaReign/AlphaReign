@@ -1,6 +1,7 @@
 # Conversion profiles, kept versions and file rules
 
-Plan for the release after 0.2.0-pre.10; nothing is built. The owner converts for two reasons: files that play
+Plan for the releases after 0.2.0-pre.10. **Built: steps 0 and 1** of the order below (what differs from the plan is
+under "Built"); deleting originals, rules and the rest are not. The owner converts for two reasons: files that play
 **natively** on every device, above all those downloaded to an iPhone, iPad or Mac; and **smaller libraries**.
 
 - A **profile** says what a converted file looks like. Several can be made; a library uses one or more; a title can choose
@@ -143,6 +144,19 @@ search goes on with new releases, at most three downloads. The nine files there 
 | 3. Apps: version shown and chosen, mobile data | Control on the device |
 | 4. Rules: mark, version after 7 days, the Dolby Vision 5 search and replacement | Wrong downloads replace themselves |
 | 5. *Most support*, own rules, burning in | The rest |
+
+## Built
+
+- `crates/ar-stream`: `conversion.rs` (profiles, and what is done with a file), `versions.rs` (queue, sample, making,
+  checks, choice). Routes in `ar-server/src/version_routes.rs`, contract in api.md.
+- A version is `.alphareign-versions/<file>-<profile>/film.mp4` in its library, with its styled and picture subtitles
+  (`s<track>.ass`, `.sup`) and fonts beside it. The library scan passes over that folder.
+- In the engine a version has the negative number of its row where a media file is asked for.
+- Nothing here writes to or deletes an original. When an original is gone for a day, its versions go; when it was
+  replaced, its version is made again.
+- Not as planned: pictures at several places are not compared yet (lengths, tracks and a whole decode are). AC-3 is converted;
+  only AAC and E-AC-3 are copied. Changing a profile does not remake what it made. A version a player could not open
+  or decode is not chosen by itself any more, until "Use it again".
 
 ## Tests and risks
 

@@ -78,6 +78,22 @@ limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
 
+`versionId`, optional: which file of the film is played. A film can have **versions**: files the server
+made from the original and keeps beside it (file-rules.md). **Built.**
+
+- Left out: the server chooses. A client that knows nothing of versions gets the right file by itself.
+  It takes a file that needs no conversion before one that does, then the most lines the screen shows,
+  then HDR, then sound that is not converted. When every file must be converted, the one that costs the
+  server least.
+- `0`: the original. Another number: that version, from `versions` of an earlier answer or of
+  `GET /api/v1/play/items/{id}/versions` (`{"versions": [...]}`, for a list before playing; the user must
+  be allowed to see the title). A version that is gone meanwhile: the server chooses.
+- `mediaFileId` stays the original's number in every answer.
+- Track numbers: send those of the last answer. When the server goes from the original to a version or
+  back, it translates the numbers this device was given last for the film.
+- A subtitle that must be drawn into the picture is only in the original, so choosing one gives the
+  original.
+
 `previous`, optional: this start takes the place of a session that did not play. **Built.**
 
 ```json
@@ -87,7 +103,8 @@ user's own limit, else the setting (8 Mb/s by default). Track numbers are the fi
 - `failed`: `open` (it never began), `decode`, `stalled` (it stops again and again) or `network`.
 - The server ends that session and picks what to do: after `open` or `decode` the next way for the
   same file (as it is, repackaged, converted, converted to H.264 on the processor), then the item's
-  other files; after `stalled` a smaller picture; after `network` the same way again. The answer has
+  other files, versions among them; after `stalled` a version with a lower bitrate when there is one, else
+  a smaller picture; after `network` the same way again. The answer has
   the reason `previous_failed` when the way changed.
 - Always name the last session, not the first: the server remembers what failed before it (for some
   hours; after a restart of the server it begins again).
@@ -101,6 +118,11 @@ Answer:
 {
   "contract": 1,
   "sessionId": "8f2c...",
+  "versionId": 0,
+  "versions": [
+    { "versionId": 0, "name": null, "width": 3840, "height": 2160, "codec": "hevc", "hdr": "hdr10", "sizeBytes": 61000000000, "bitrate": 62000000 },
+    { "versionId": 7, "name": "For iPhone, iPad and Mac", "width": 1920, "height": 1080, "codec": "hevc", "hdr": "hdr10", "sizeBytes": 6100000000, "bitrate": 6200000 }
+  ],
   "method": "remux",
   "reasons": ["container_not_supported", "audio_codec_not_supported"],
   "video": { "action": "copy", "index": 0, "codec": "h264" },
@@ -118,6 +140,10 @@ Answer:
 }
 ```
 
+- `versionId`: what is played, 0 for the original. `versions`: what the person may choose from, the
+  original first with `name` null (write "Original"); `name` is the profile's, as the admin wrote it.
+  `hdr` is null for an ordinary picture; `bitrate` is in bits per second and may be null. With only the
+  original in it, a client shows no choice.
 - `method`: `direct` (play `urls.file`), `remux` or `transcode` (play `urls.hls`).
 - `reasons` (fixed codes): `container_not_supported`, `video_codec_not_supported`,
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
@@ -189,7 +215,7 @@ Stops ffmpeg and removes the session's pieces.
 
 ### Now playing: `GET /api/v1/play/sessions` **built**
 
-An admin sees every session, a user their own: `sessionId`, `userId`, `itemId`, `mediaFileId`,
+An admin sees every session, a user their own: `sessionId`, `userId`, `itemId`, `mediaFileId`, `versionId`,
 `method`, `reasons`, `position`, `duration`, `seconds`, `counters` (`ffmpegRuns`, `segmentsMade`).
 The event stream sends `playback` events when sessions start and end.
 
@@ -350,7 +376,8 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   `{"itemId": 123, "titleId": 45, "scope": "movie" | "episode" | "season" | "all" | "unwatched", "seasonNumber": 2, "keepCount": 5, "quality": "original" | "1080p" | "720p" | "480p", "profile": {...}}`.
   - When any requested movie or episode is not on the server yet, the server automatically requests and downloads all missing aired items (bypassing the 3-episode just-in-time `keep_ahead` cap) and holds the files from just-in-time deletion until the device finishes transferring them (`POST .../complete`). In a child's profile, only items already on disk in allowed libraries may be downloaded (missing items return 403 `child_profile`).
   - When `quality` is `"original"` and the device's `profile` plays the source container, video and audio directly, the item becomes `ready` immediately. Otherwise the server prepares an `.mp4` (`-movflags +faststart`) in the background (`state`: `preparing` -> `ready`), keeping subtitle and font URLs alongside it.
-- `GET /api/v1/play/downloads`: `{"contract": 1, "rules": [...], "downloads": [...]}` for this device. Each download reports `state` (`waiting_for_server`, `preparing`, `ready`, `downloaded`, `failed`), `serverState` and `serverProgress` (0..1 while the server fetches from Usenet/torrents), `sizeBytes`, `method`, `container`, `duration`, `tracks`, `chapters`, `marks`, `urls` (`file`, `subtitles`, `fonts`), and `removeFromDevice` (`true` when an `unwatched` smart rule has moved past a watched episode).
+  - `versionId`, only with one movie or episode: `0` for the original, another number for that version. Left out, the server chooses: a version the device plays as it is, is ready at once and nothing is prepared.
+- `GET /api/v1/play/downloads`: `{"contract": 1, "rules": [...], "downloads": [...]}` for this device. Each download reports `versionId` (0: the original, or prepared from it), `state` (`waiting_for_server`, `preparing`, `ready`, `downloaded`, `failed`), `serverState` and `serverProgress` (0..1 while the server fetches from Usenet/torrents), `sizeBytes`, `method`, `container`, `duration`, `tracks`, `chapters`, `marks`, `urls` (`file`, `subtitles`, `fonts`), and `removeFromDevice` (`true` when an `unwatched` smart rule has moved past a watched episode).
   - When preparing fails, the server tries again by itself: 4 tries, with pauses of 5 minutes, 30 minutes and 2 hours. In a pause `state` stays `preparing`, with `attempts` (how many failed), `retryAt` (unix seconds) and `error` (why, a sentence to show). After the last try, or when one try took longer than the server allows (6 times the running time, at most 4 hours), `state` is `failed` with `error`, and stays so: listing does not start it again. A new file of the item does, and so does the person: `POST /play/downloads` for it once more, or
   - Preparing gives way to people who watch: one file at a time, at the lowest priority, and it stands still while what is converted for viewers needs the room in the server's budget. `waitingFor` says so while `state` is `preparing`: `space` (see below), `playback`, `turn` (another download first), or null (worked on, or in a pause after a failed try). Clients ignore values they do not know. A stream is never refused because of a download.
   - Prepared files take at most `streaming.offline_gb` (30 GB; a single larger one is made when nothing else is there) and never leave less free than `storage.min_free_gb`; past that the next ones wait (`waitingFor`: `space`). A prepared file goes when every device that wanted it has confirmed it (`.../complete`) or no longer wants it, and when nobody fetched it for `streaming.offline_days` (7) days: then the next `GET /play/downloads` of the device has it prepared again (`ready` -> `preparing`).
@@ -367,6 +394,23 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   second, filters, the hardware chosen). `POST` tests again.
 - `GET /api/v1/play/files/{id}/facts`: what was read from a file. `POST` reads it now (`?packets=true`
   reads every packet when the file has no index).
+
+- Conversion profiles and versions (file-rules.md), under `/api/v1`:
+
+| Call | What |
+|---|---|
+| `GET`, `POST /conversion-profiles`; `PUT`, `DELETE /conversion-profiles/{id}` | The profiles: `{"name", "settings"}` |
+| `POST /conversion-profiles/{id}/go-on` | The first five were looked at: make the rest |
+| `DELETE /conversion-profiles/{id}/waiting` | Do not make the existing files that wait |
+| `GET`, `PUT /libraries/{id}/versions` | `{"profileIds": [1]}`: what new files of the library get |
+| `GET`, `PUT /titles/{id}/versions` | The same for a title: `profileIds` null is as the library, `[]` none. `GET` also lists its versions |
+| `GET .../versions/estimate?profileId=1` (library or title) | Files, seconds of work and bytes for what is there already. Starts nothing |
+| `POST .../versions` with `{"profileId"}` (library or title) | Convert what is there already |
+| `GET /versions` | What is made, waits, is ready, was left alone or failed, and `waitsFor` |
+| `PUT /versions/paused` with `{"paused"}` | Pause and resume |
+| `DELETE /versions/{id}`, `POST /versions/{id}/retry` | Remove one version (never the original), or try or use it again |
+
+  The event stream sends `versions` when something of it changed.
 
 ## Media: `/stream/{token}/...` **built**
 

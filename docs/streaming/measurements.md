@@ -503,3 +503,71 @@ echo "== 720, encoded by the processor"
 timeout 240 $FF -hide_banner -benchmark -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "$IN,scale=w=-2:h=720,$TM" \
   -c:v libx264 -preset veryfast -crf 23 -f null - 2>&1 | grep -E "speed=|rror" | tail -2
 ```
+
+## 17. HDR to SDR on the graphics chip: brightness
+
+The chip's own tone mapping (`tonemap_vaapi`) gave pictures that were too dark on the reference NAS. Mean brightness
+of the same five pictures, 0 to 255, December 2026:
+
+| | 1 | 2 | 3 | 4 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| Reference (`tonemapx`, on the processor) | 88 | 66 | 52 | 122 | 165 |
+| The chip, before | 52 | 35 | 29 | 83 | 137 |
+
+That is 17 to 47 % too dark. The start-up test now sends 16 grey steps through the chip, compares them with the reference
+below and, when they are too dark, chooses the brightness and contrast (`procamp_vaapi` before the tone mapping) that come nearest. The start log
+says what was chosen (`lift`) and how far it still is (`brightness_off`).
+
+- Right values, in 8-bit video levels: 16 23 31 40 51 63 78 96 118 142 166 188 207 222 232 235.
+- The development Mac's chip (`scale_vt`) is 2.9 of 255 off on average and needs no lift.
+- **Not measured yet:** the reference NAS with the lift. A made-up dark chip in a test comes out less than half as far off.
+
+The commands for the NAS, in the container, while nobody watches. The first line of numbers is the
+reference, the second the chip as it was, then every lift the server tries: the nearest one to the reference with black
+at 16 to 18 is right.
+
+```sh
+FF=/usr/lib/jellyfin-ffmpeg/ffmpeg; D=/tmp/ar-steps; mkdir -p $D
+VA="-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_output_format vaapi"
+G="color=black:size=640x360:rate=24:duration=0.5,format=yuv420p10le,geq=lum='64+43.8*floor(X/40)':cb=512:cr=512"
+HDR="hdr10=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)"
+$FF -v error -y -f lavfi -i "$G" -c:v libx265 -x265-params "log-level=error:crf=4:$HDR""L(10000000,1):max-cll=1000,400" $D/1000.mkv
+$FF -v error -y -f lavfi -i "$G" -c:v libx265 -x265-params "log-level=error:crf=4:$HDR""L(40000000,1):max-cll=4000,1000" $D/4000.mkv
+SMALL="format=yuv420p,scale=16:2:flags=area"
+TM="tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709"
+steps() { head -c16 | od -An -tu1 | tr -s ' \n' ' '; echo; }
+for N in 1000 4000; do
+  echo "== $N nits"; printf 'reference  '
+  $FF -v error -i $D/$N.mkv -vf "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p,$SMALL" -frames:v 1 -f rawvideo - | steps
+  printf 'chip       '
+  $FF -v error $VA -i $D/$N.mkv -vf "scale_vaapi=format=p010,$TM,hwdownload,format=nv12,$SMALL" -frames:v 1 -f rawvideo - | steps
+  for C in 1 1.1 1.2 1.3; do for B in 0 6 12 18 24; do
+    printf 'b=%-2s c=%-3s ' $B $C
+    $FF -v error $VA -i $D/$N.mkv -vf "scale_vaapi=format=p010,procamp_vaapi=b=$B:c=$C,$TM,hwdownload,format=nv12,$SMALL" -frames:v 1 -f rawvideo - | steps
+  done; done
+done
+```
+
+Speed with the lift, with `F` a 4K HDR10 film, and `B` and `C` the ones found:
+
+```sh
+for L in "" "procamp_vaapi=b=$B:c=$C,"; do
+  echo "== ${L:-without}"
+  timeout 240 $FF -hide_banner $VA -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "scale_vaapi=w=-2:h=1080:format=p010,$L$TM" \
+    -c:v h264_vaapi -b:v 8M -maxrate 8M -bufsize 16M -f null - 2>&1 | grep -E "speed=|rror" | tail -1
+done
+```
+
+Whether live H.264 gains from `-compression_level 7`, with `F` an ordinary 1080p film (HEVC has it already). The one
+with the higher SSIM at the same size is the better picture:
+
+```sh
+for L in "" "-compression_level 7"; do
+  echo "== ${L:-as it is}"
+  timeout 240 $FF -hide_banner -y $VA -ss 600 -t 60 -i "$F" -map 0:v:0 -vf "scale_vaapi=w=-2:h=720:format=nv12" \
+    -c:v h264_vaapi $L -b:v 4M -maxrate 4M -bufsize 8M $D/a.mkv 2>&1 | grep -E "speed=|rror" | tail -1
+  ls -l $D/a.mkv | awk '{print $5, "bytes"}'
+  $FF -hide_banner -i $D/a.mkv -ss 600 -t 60 -i "$F" -lavfi "[1:v:0]scale=-2:720,format=yuv420p[r];[0:v:0]format=yuv420p[a];[a][r]ssim" -f null - 2>&1 | grep -o "All:.*"
+done
+rm -r $D
+```
