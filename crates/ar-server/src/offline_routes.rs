@@ -951,6 +951,8 @@ async fn create_download(
         }
     });
 
+    let is_there =
+        |id: &i64| title.items.iter().any(|i| i.id == *id && matches!(i.state.as_str(), "on_disk" | "watched"));
     let mut rule_id: Option<i64> = None;
     let target_items: Vec<i64> = match scope {
         "movie" => title.items.iter().filter(|i| i.kind == "movie").map(|i| i.id).collect(),
@@ -971,21 +973,9 @@ async fn create_download(
             let keep_num = (scope == "unwatched").then(|| body.keep_count.unwrap_or(3).clamp(1, 50));
             // Asked for anew: also what was taken off the device before.
             let items = items_for_rule(&state, user.id, &title, scope, season_num, keep_num, &HashSet::new())?;
-            if user.child.is_some() {
-                let any_missing = items.iter().any(|id| {
-                    !title
-                        .items
-                        .iter()
-                        .find(|i| i.id == *id)
-                        .is_some_and(|i| matches!(i.state.as_str(), "on_disk" | "watched"))
-                });
-                if any_missing {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "child_profile",
-                        "This is not possible in a child's profile.",
-                    ));
-                }
+            // Before a rule is kept: with nothing there, nothing is asked for.
+            if user.child.is_some() && !items.iter().any(is_there) {
+                return Err(not_for_a_child());
             }
             let ts = now();
             let original = body.version_id.filter(|v| *v == 0);
@@ -1043,16 +1033,12 @@ async fn create_download(
         return Err(ApiError::bad_request("There are no aired items matching that choice."));
     }
 
+    // A child asks the server for nothing: it gets what is there, and is told what is not.
+    let (target_items, left_out): (Vec<i64>, Vec<i64>) =
+        target_items.into_iter().partition(|id| user.child.is_none() || is_there(id));
     if user.child.is_some() {
-        let any_missing = target_items.iter().any(|id| {
-            !title.items.iter().find(|i| i.id == *id).is_some_and(|i| matches!(i.state.as_str(), "on_disk" | "watched"))
-        });
-        if any_missing {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "child_profile",
-                "This is not possible in a child's profile.",
-            ));
+        if target_items.is_empty() {
+            return Err(not_for_a_child());
         }
     } else if !target_items.is_empty() {
         state.lifecycle.ensure_items_for_offline(user.id, user.is_admin(), title_id, &target_items).map_err(
@@ -1093,7 +1079,26 @@ async fn create_download(
 
     state.publish("offline_downloads", json!({"titleId": title_id}));
     state.publish("titles", json!({"id": title_id}));
-    Ok(Json(reconcile_and_build(&state, &user, device_id, &device_key).await?))
+    let mut answer = reconcile_and_build(&state, &user, device_id, &device_key).await?;
+    answer["leftOut"] = title
+        .items
+        .iter()
+        .filter(|i| left_out.contains(&i.id))
+        .map(|i| {
+            json!({
+                "itemId": i.id,
+                "itemName": i.name,
+                "seasonNumber": i.season_number,
+                "episodeNumber": i.episode_number,
+                "reason": "not_on_server",
+            })
+        })
+        .collect();
+    Ok(Json(answer))
+}
+
+fn not_for_a_child() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "child_profile", "This is not possible in a child's profile.")
 }
 
 async fn complete_download(

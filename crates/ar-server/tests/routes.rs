@@ -1464,3 +1464,67 @@ async fn offline_downloads_fetch_missing_episodes_serve_ranges_and_sync_offline_
     assert!(after_dls.iter().any(|d| d["itemId"] == eps[2]), "episode 3 rotated into next-2-unwatched");
     assert_eq!(ask("GET", &format!("/play/positions/{}", eps[1]), json!({})).await.1["position"]["position"], 420.0);
 }
+
+#[tokio::test]
+async fn a_child_downloads_the_episodes_that_are_there_and_is_told_which_are_not() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    server.put(&admin, "/settings/streaming.enabled", json!({"value": true})).await;
+    let (cookie, _) = server.child("sam").await;
+    server
+        .db
+        .write()
+        .execute_batch(
+            "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES
+               (5, 'series', 1, 'Small Show', 'small show', 1), (6, 'series', 1, 'Scary Show', 'scary show', 1);
+             INSERT INTO title_details (title_id, age, fetched_at) VALUES (5, 6, 1), (6, 16, 1);
+             INSERT INTO item (id, title_id, kind, season_number, episode_number, name, air_date, state, state_changed_at)
+               SELECT t.id * 10 + e.value, t.id, 'episode', 1 + e.value / 4, 1 + (e.value - 1) % 3, 'Part ' || e.value,
+                      '2024-01-01', iif(e.value IN (1, 3), 'on_disk', 'not_on_disk'), 1
+                 FROM title t JOIN json_each('[1,2,3,4]') e WHERE t.id IN (5, 6);
+             INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+               SELECT id, 1, 'x' || id, 1, strftime('%s', 'now') FROM item WHERE title_id IN (5, 6) AND state = 'on_disk';",
+        )
+        .unwrap();
+    let ask = |body: Value| server.call(&cookie, "POST", "/play/downloads", body);
+    let numbers = |list: &Value| -> Vec<i64> {
+        let mut ids: Vec<i64> = list.as_array().unwrap().iter().map(|d| d["itemId"].as_i64().unwrap()).collect();
+        ids.sort();
+        ids
+    };
+    let requests = || -> i64 {
+        let sql = "SELECT count(*) FROM item WHERE state IN ('wanted', 'downloading')";
+        server.db.read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+
+    let (status, got) = ask(json!({"titleId": 5, "scope": "season", "seasonNumber": 1, "profile": {}})).await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!((numbers(&got["downloads"]), numbers(&got["leftOut"])), (vec![51, 53], vec![52]));
+    let left =
+        json!({"itemId": 52, "itemName": "Part 2", "seasonNumber": 1, "episodeNumber": 2, "reason": "not_on_server"});
+    assert_eq!(got["leftOut"][0], left);
+    let (_, got) = ask(json!({"titleId": 5, "scope": "all", "profile": {}})).await;
+    assert_eq!((numbers(&got["downloads"]), numbers(&got["leftOut"])), (vec![51, 53], vec![52, 54]));
+    let (_, got) = ask(json!({"itemIds": [51, 52], "profile": {}})).await;
+    assert_eq!(numbers(&got["leftOut"]), [52]);
+
+    // Nothing of it is there: refused as before, and no rule is kept for it.
+    let rules = "SELECT count(*) FROM offline_rule WHERE season_number = 2 OR title_id = 6";
+    for nothing in [json!({"titleId": 5, "scope": "season", "seasonNumber": 2}), json!({"itemId": 52})] {
+        let mut body = nothing;
+        body["profile"] = json!({});
+        let (status, why) = ask(body).await;
+        assert_eq!((status, &why["error"]["code"]), (403, &json!("child_profile")));
+    }
+    // What the age limit does not allow is not there for it, also when all of it is on the server.
+    server.db.write().execute("UPDATE item SET state = 'on_disk' WHERE title_id = 6", []).unwrap();
+    for body in [json!({"titleId": 6, "scope": "all", "profile": {}}), json!({"itemIds": [61, 51], "profile": {}})] {
+        let (status, answer) = ask(body).await;
+        assert_eq!(status, 404, "{answer}");
+    }
+    // Named with a title that is allowed, it is of no title.
+    let (status, answer) = ask(json!({"titleId": 5, "itemIds": [61], "profile": {}})).await;
+    assert!(status >= 400, "{answer}");
+    let count: i64 = server.db.read().unwrap().query_row(rules, [], |r| r.get(0)).unwrap();
+    assert_eq!((count, requests()), (0, 0), "a child asks the server for nothing");
+}
