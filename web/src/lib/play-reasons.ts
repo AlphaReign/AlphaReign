@@ -7,6 +7,7 @@ export const PLAY_REASONS: Record<string, string> = {
   video_resolution_not_supported: 'the picture is larger than this browser plays',
   audio_codec_not_supported: 'this browser cannot play the sound',
   audio_channels_not_supported: 'this browser cannot play that many sound channels',
+  audio_track_chosen: 'this browser plays only the first sound track of the file',
   bitrate_over_limit: 'the file is above the limit for this connection',
   quality_chosen: 'a lower quality was chosen',
   subtitle_burn_in: 'the subtitles are drawn into the picture',

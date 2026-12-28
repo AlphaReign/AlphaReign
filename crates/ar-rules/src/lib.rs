@@ -740,6 +740,10 @@ impl FileRules {
                     )));
                 }
             }
+            if let Some(code) = self.missing_sound(old, &facts)? {
+                let name = ar_parser::language::language_name(&code);
+                return Ok(Verdict::Refuse(format!("It has no sound in {name}, which the file there has.")));
+            }
             match (rank(new.quality.as_deref()), rank(old.quality.as_deref())) {
                 (Some(is), Some(was)) if is > was => {
                     return Ok(Verdict::Refuse(format!(
@@ -762,6 +766,33 @@ impl FileRules {
             }
         }
         Ok(Verdict::Take { keep_replaced: true })
+    }
+
+    /// A language that would be lost with the file that is there: the one it begins with, or another that is
+    /// the title's own or one of the setting "Languages of releases". A new file with a track that does not
+    /// say its language is not refused for it.
+    fn missing_sound(&self, old: &Media, new: &MediaFacts) -> RuleResult<Option<String>> {
+        let Some(before) = &old.facts else { return Ok(None) };
+        let has: Vec<Option<String>> = new.audio().map(|a| a.spoken()).collect();
+        if has.contains(&None) {
+            return Ok(None);
+        }
+        let (setting, made_in): (Option<String>, Option<String>) = self.db.read()?.query_row(
+            "SELECT (SELECT value FROM setting WHERE key = 'releases.languages'), original_language FROM title WHERE id = ?1",
+            [old.title_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let setting = setting.and_then(|s| serde_json::from_str::<String>(&s).ok()).unwrap_or_else(|| "en".into());
+        let mut wanted: Vec<String> = setting.split(',').filter_map(ar_parser::language::track_language).collect();
+        wanted.extend(made_in.as_deref().and_then(ar_parser::language::track_language));
+        // What was heard first before an earlier replacement counts, not what this file happens to begin with.
+        let first = match self.streaming.begins_in(old.id)? {
+            Some(code) => Some(code),
+            None => before.first_sound().and_then(|a| a.spoken()),
+        };
+        let others = before.audio().filter_map(|a| a.spoken()).filter(|code| wanted.contains(code));
+        let kept = |code: &String| before.audio().any(|a| a.spoken().as_ref() == Some(code));
+        Ok(first.filter(kept).into_iter().chain(others).find(|code| !has.contains(&Some(code.clone()))))
     }
 
     /// What reading the new file at `path` to its end said, for the case of a file: empty when nothing was

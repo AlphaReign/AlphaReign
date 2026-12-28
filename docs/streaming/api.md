@@ -73,7 +73,8 @@ Remote use is through the owner's own reverse proxy or VPN; there is no relay se
 
 `mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
 server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
-as Atmos (`"atmos": true` on that codec), else the file's default. `quality` is `auto` (the best the
+as Atmos (`"atmos": true` on that codec), else the file's default. When a file rule replaced the file, only tracks in the
+language the file before began with count, if there are any: play the track in `audio.index`, not the one marked `default`. `quality` is `auto` (the best the
 limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
@@ -150,7 +151,8 @@ Answer:
 - `method`: `direct` (play `urls.file`), `remux` or `transcode` (play `urls.hls`).
 - `reasons` (fixed codes): `container_not_supported`, `video_codec_not_supported`,
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
-  `audio_codec_not_supported`, `audio_channels_not_supported`, `bitrate_over_limit`., `quality_chosen`,
+  `audio_codec_not_supported`, `audio_channels_not_supported`, `audio_track_chosen` (the chosen sound is not the
+  one the file starts with, and the client names no `mkv`), `bitrate_over_limit`, `quality_chosen`,
   `subtitle_burn_in`, `keyframes_not_read`. New codes may be added; a client shows an unknown code as
   it is.
 - `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the

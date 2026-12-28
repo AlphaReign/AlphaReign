@@ -237,10 +237,14 @@ pub fn worked_on_as(source: &Stream, plan: &StreamPlan, op: &VideoOp) -> Stream 
 }
 
 /// The audio track to play when the person did not pick one: an Atmos track the client plays as
-/// Atmos first, then the file's default, then the first.
+/// Atmos first, then the file's default, then the first. When the file took the place of another, only
+/// tracks in the language that one began with, if there are any.
 pub fn pick_audio(facts: &MediaFacts, profile: &Profile) -> Option<u32> {
-    let atmos = facts.audio().find(|a| a.atmos && profile.audio.iter().any(|s| s.atmos && s.codec == a.codec));
-    atmos.or_else(|| facts.audio().find(|a| a.default)).or_else(|| facts.audio().next()).map(|a| a.index)
+    let wanted = |a: &&Stream| facts.begin_in.is_some() && a.spoken() == facts.begin_in;
+    let any = facts.audio().any(|a| wanted(&a));
+    let sounds = || facts.audio().filter(|a| !any || wanted(a));
+    let atmos = sounds().find(|a| a.atmos && profile.audio.iter().any(|s| s.atmos && s.codec == a.codec));
+    atmos.or_else(|| sounds().find(|a| a.default)).or_else(|| sounds().next()).map(|a| a.index)
 }
 
 /// Picture heights a conversion makes, largest first.
@@ -348,6 +352,10 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
     let audio_direct = audio.is_none_or(|a| profile.audio.iter().any(|s| s.codec == a.codec))
         && audio_plan.as_ref().is_none_or(|p| p.action == "copy");
     let container_ok = profile.containers.iter().any(|c| c == container_name(facts));
+    // A browser given the file as it is plays the track the file starts with. A client that opens Matroska
+    // files has a player of its own, which takes the track it is told.
+    let right_sound = audio.is_none_or(|a| facts.first_sound().is_some_and(|first| first.index == a.index))
+        || profile.containers.iter().any(|c| c == "mkv");
 
     let video_plan = video.map(|v| {
         if !transcode {
@@ -393,12 +401,15 @@ pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decisio
     } else if !choice.no_direct
         && container_ok
         && audio_direct
+        && right_sound
         && subtitle.as_ref().is_none_or(|s| s.action == "client")
     {
         Method::Direct
     } else {
         if !container_ok {
             reasons.insert(0, "container_not_supported");
+        } else if !right_sound {
+            reasons.push("audio_track_chosen");
         }
         Method::Remux
     };

@@ -325,6 +325,25 @@ fn film(w: &World, name: &str, size: &str, word: &str) -> PathBuf {
     out
 }
 
+/// The same film with a sound track for each of these languages, the first one the default.
+fn spoken(film: &Path, languages: &[&str]) -> PathBuf {
+    use std::io::{Seek, SeekFrom, Write};
+    let out = film.with_extension(format!("{}.mp4", languages.join("-")));
+    let mut run = Command::new("ffmpeg");
+    run.args(["-v", "error", "-y", "-i"]).arg(film).args(["-map", "0:v"]);
+    for (n, language) in languages.iter().enumerate() {
+        run.args(["-map", "0:a", &format!("-metadata:s:a:{n}"), &format!("language={language}")]);
+        run.args([format!("-disposition:a:{n}").as_str(), if n == 0 { "default" } else { "0" }]);
+    }
+    let run = run.args(["-c", "copy", "-movflags", "+faststart"]).arg(&out).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let mut file = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+    let end = file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(&[&60_000_000u32.to_be_bytes()[..], b"free"].concat()).unwrap();
+    file.set_len(end + 60_000_000).unwrap();
+    out
+}
+
 /// The same film with a piece of its picture overwritten: it opens like any other.
 fn broken(whole: &Path) -> PathBuf {
     use std::io::{Seek, SeekFrom, Write};
@@ -443,6 +462,52 @@ async fn the_old_file_stays_until_another_one_is_as_good_and_was_read_to_its_end
     assert_eq!(case.state, "solved");
     assert!(case.note.unwrap().contains("kept for 30 days"));
     assert!(w.search().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_release_keeps_the_languages_and_what_is_heard_first() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    w.db().write().execute("UPDATE title SET original_language = 'ja' WHERE id = 1", []).unwrap();
+    let plain = film(&w, "plain", "1920x1080", "x");
+    w.first(&spoken(&film(&w, "vision", "1920x1080", VISION_5), &["jpn", "eng", "fre"])).await;
+
+    // One without the language that is heard first, one without another that is wanted.
+    for (group, languages, lacks) in [("A", &["ger", "eng"][..], "Japanese"), ("B", &["jpn", "ger"], "English")] {
+        w.has(&[&format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{group}")]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, &spoken(&plain, languages));
+        let why = w.import(download).await.unwrap_err();
+        assert_eq!(why, format!("It has no sound in {lacks}, which the file there has."));
+    }
+
+    // Both are in it, and German goes first in the file: French is nobody's, so it may be missing.
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-C"]);
+    let (download, _) = w.search().await.unwrap();
+    w.arrived(download, &spoken(&plain, &["ger", "eng", "jpn"]));
+    w.import(download).await.unwrap();
+    assert_eq!(w.case().unwrap().state, "solved");
+
+    // A browser would play the first track of the file as it is, so it does not get that.
+    let start = async |containers: Value, audio: Value| {
+        let request = json!({"itemId": 1, "audioTrack": audio, "profile": {"containers": containers,
+            "video": [{"codec": "h264"}], "audio": [{"codec": "aac"}], "subtitles": {"text": ["webvtt"]}}});
+        let started = w.state.streaming.start(1, serde_json::from_value(request).unwrap(), 0).await.unwrap();
+        let started = serde_json::to_value(started).unwrap();
+        (started["method"].as_str().unwrap().to_string(), started["audio"]["index"].as_u64().unwrap())
+    };
+    assert_eq!(start(json!(["mp4"]), json!(null)).await, ("remux".into(), 3));
+    assert_eq!(start(json!(["mp4", "mkv"]), json!(null)).await, ("direct".into(), 3));
+    assert_eq!(start(json!(["mp4"]), json!(1)).await, ("direct".into(), 1), "a person may choose German");
+
+    // The file a person took by hand begins as it says itself.
+    let by_hand = "INSERT INTO download (item_id, protocol, name, state, created_at, by_hand)
+                   SELECT item_id, 'usenet', release_name, 'imported', 1, 1 FROM media_file WHERE deleted_at IS NULL";
+    w.db().write().execute(by_hand, []).unwrap();
+    assert_eq!(start(json!(["mp4"]), json!(null)).await, ("direct".into(), 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]

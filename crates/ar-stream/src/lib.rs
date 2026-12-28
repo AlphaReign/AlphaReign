@@ -670,8 +670,10 @@ impl Streaming {
 
     /// Stored facts, read now when missing or out of date.
     async fn facts_for(&self, media_file_id: i64, path: &Path) -> Result<(MediaFacts, Vec<f64>, (i64, i64))> {
+        let begin_in = self.begins_in(media_file_id)?;
         if media_file_id < 0 {
-            return self.version_facts(-media_file_id, path);
+            let (facts, keyframes, stamp) = self.version_facts(-media_file_id, path)?;
+            return Ok((MediaFacts { begin_in, ..facts }, keyframes, stamp));
         }
         let stamp = facts::file_stamp(path).map_err(|e| Error::Unreadable(e.to_string()))?;
         let stored = match facts::load(&self.inner.db, media_file_id)? {
@@ -679,7 +681,34 @@ impl Streaming {
             _ => self.read_facts(media_file_id, false).await?,
         };
         let facts = stored.facts.ok_or_else(|| Error::Unreadable(stored.error.unwrap_or_else(|| "unknown".into())))?;
-        Ok((facts, stored.keyframes, stamp))
+        Ok((MediaFacts { begin_in, ..facts }, stored.keyframes, stamp))
+    }
+
+    /// The language a file begins with when nobody chose one, if it is not for the file itself to say: a
+    /// file rule put it in the place of another one, and what was heard first there is heard first here.
+    /// When that file did not say its language, it is the one the title was made in. None after a person
+    /// chose a release by hand.
+    pub fn begins_in(&self, file: i64) -> Result<Option<String>> {
+        let file = if file < 0 { self.original_of(file).unwrap_or(0) } else { file };
+        let conn = self.inner.db.read()?;
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT x.facts, t.original_language FROM media_file f
+                   JOIN file_case c ON c.item_id = f.item_id AND c.state = 'solved' AND c.media_file_id != f.id
+                   JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
+                   LEFT JOIN media_facts x ON x.media_file_id = c.media_file_id
+                  WHERE f.id = ?1 AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = f.item_id AND d.by_hand = 1
+                                                     AND d.state = 'imported' AND d.name = f.release_name)
+                  ORDER BY c.id LIMIT 1",
+                [file],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(ar_db::DbError::from)?;
+        let Some((before, made_in)) = row else { return Ok(None) };
+        let before = before.and_then(|f| serde_json::from_str::<MediaFacts>(&f).ok());
+        let heard = before.as_ref().and_then(|f| f.first_sound()).and_then(|a| a.spoken());
+        Ok(heard.or_else(|| made_in.as_deref().and_then(ar_parser::language::track_language)))
     }
 
     /// The media file to play for an item: the one asked for, else the newest.
@@ -2046,6 +2075,7 @@ mod trouble_tests {
             bit_rate: Some(20_000_000),
             streams: vec![video],
             chapters: vec![],
+            begin_in: None,
         };
         let conn = db.write();
         conn.execute_batch(

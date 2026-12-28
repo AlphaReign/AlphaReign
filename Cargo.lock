@@ -301,6 +301,7 @@ dependencies = [
  "ar-indexers",
  "ar-jobs",
  "ar-lifecycle",
+ "ar-parser",
  "ar-stream",
  "axum",
  "serde",
@@ -377,6 +378,7 @@ name = "ar-stream"
 version = "0.2.0-pre.12"
 dependencies = [
  "ar-db",
+ "ar-parser",
  "fs4",
  "hex",
  "libc",

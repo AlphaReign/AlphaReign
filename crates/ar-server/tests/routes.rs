@@ -1390,6 +1390,7 @@ async fn offline_downloads_fetch_missing_episodes_serve_ranges_and_sync_offline_
                 },
             ],
             chapters: vec![],
+            begin_in: None,
         };
         conn.execute(
             "INSERT INTO media_facts (media_file_id, size_bytes, modified_at, read_at, facts, keyframes_from)

@@ -194,7 +194,13 @@ search goes on with new releases, at most three downloads. The nine files there 
   daily, after 30 days weekly. Two are downloaded at a time, and at most three for a file; "Try three more" goes on.
 - **The new file takes the place only when** its picture is at least as large, its place in the quality profile at least as high, it is not
   more than 5 % shorter than the old one, fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
-  blocked too and the old file is not touched. Then the old file goes to `.alphareign-replaced` for 30 days. If a move fails, it is put back.
+  blocked too and the old file is not touched. A 1080p file may so be replaced by another in 1080p, a 4K file only by 4K.
+- **Languages:** the new file must have sound in the language the old one begins with, and in every other one the old file has that is
+  the title's own or named in "Languages of releases". A track without a language is not held against it. When the new file begins in
+  another language, such as German before English and Japanese, AlphaReign still starts with the language that was heard first
+  before, in the browser, the apps and downloads. The file itself is not changed, so Plex and Jellyfin go by its own mark. A
+  release chosen by hand begins as it says itself. Subtitles are not compared.
+- The old file then goes to `.alphareign-replaced` for 30 days. If a move fails, it is put back.
 - **A season pack may serve an episode** when no release of the episode alone fits. Packs of its season alone are taken, once the season has wholly aired; how
   many episodes are wanted does not matter here (for ordinary searches that threshold stays). It is downloaded once for all episodes of the season whose
   cases wait and have no release of their own, and is one try for each. Only those episodes are taken from it. Every other one stays as it is, also when the
