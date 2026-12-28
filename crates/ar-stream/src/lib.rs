@@ -467,12 +467,20 @@ impl Streaming {
 
     /// The hardware and the way to turn this picture into SDR: the first that passed the test for
     /// its kind of HDR. `metadata`: whether the file has HDR10's light data, which some tone
-    /// mappers need. Dolby Vision without a base layer goes to the processor, where the filter reads
-    /// the Dolby Vision data. No tone map: every right way is too slow to watch here, and the picture
-    /// stays pale (or, for that Dolby Vision, cannot be made: see `start`).
+    /// mappers need. Dolby Vision without a base layer always reshapes and tone-maps on the
+    /// processor (paired with a working hardware encoder when available) so its IPTPQc2 colours
+    /// are converted properly rather than refused or shown green.
     fn tone_path(&self, source: &facts::Stream, codec: VideoCodec, metadata: bool) -> (Hardware, Option<ToneMap>) {
         let Some(caps) = self.capabilities() else { return (Hardware::None, Some(ToneMap::Basic)) };
         tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
+    }
+
+    /// Whether the startup HDR test found that software tone-mapping could not keep up at 1080p.
+    fn software_tone_map_is_slow(&self) -> bool {
+        self.capabilities().is_some_and(|c| {
+            let soft: Vec<_> = c.tone_maps.iter().filter(|t| t.method != ToneMap::Hardware).collect();
+            !soft.is_empty() && !soft.iter().any(|t| t.works)
+        })
     }
 
     /// Whether a file's pictures carry HDR10's light data; asked once for each file, and only where
@@ -673,17 +681,19 @@ impl Streaming {
         } else {
             true
         };
-        // Dolby Vision without a base layer comes out green when its own data is not read, and only
-        // the processor reads it.
-        if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video())
-            && source.hdr_base() == Some("dovi")
+        // Dolby Vision without a base layer must be reshaped and tone-mapped on the processor.
+        // Always convert it rather than refusing; when quality was left on auto and the startup
+        // test measured 1080p processor tone-mapping below real-time headroom (such as on a small
+        // NAS CPU), scaling to 720p first more than halves the per-pixel filter work so it streams
+        // smoothly in real time.
+        if decision.video.as_ref().is_some_and(|v| v.tone_map && v.height.is_some_and(|h| h > 720))
+            && facts.video().is_some_and(|s| s.hdr_base() == Some("dovi"))
+            && choice.max_height.is_none()
+            && self.software_tone_map_is_slow()
         {
-            let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
-            if self.tone_path(source, codec, metadata).1.is_none() {
-                return Err(Error::NotPlayable(
-                    "This film is in Dolby Vision only, and this server is not fast enough to convert it. It plays on a device that shows Dolby Vision, or get a version in HDR10 or SDR.",
-                ));
-            }
+            choice.max_height = Some(720);
+            decision = plan::decide(&facts, &request.profile, &choice);
+            decision.reasons.retain(|r| *r != "quality_chosen");
         }
         // Admission: a conversion must fit in what the machine keeps up with. A quality left to
         // the server steps down to 720p first; past that the server says it is busy.
@@ -1516,6 +1526,18 @@ fn tone_path_on(
     metadata: bool,
 ) -> (Hardware, Option<ToneMap>) {
     let base = source.hdr_base().unwrap_or("hdr10");
+    if base == "dovi" {
+        let enc_hw = if hardware != Hardware::None && caps.encoder_works(codec.encoder(hardware)) {
+            hardware
+        } else {
+            caps.tone_maps
+                .iter()
+                .map(|t| Hardware::from_name(&t.hardware))
+                .find(|hw| *hw != Hardware::None && caps.encoder_works(codec.encoder(*hw)))
+                .unwrap_or(Hardware::None)
+        };
+        return (enc_hw, Some(caps.software_tone_map()));
+    }
     let tested = match base {
         "hlg" => "hlg",
         "hdr10" if !metadata => "hdr10-plain",
@@ -1530,12 +1552,17 @@ fn tone_path_on(
         .filter(|t| t.works && t.source == tested)
         .map(|t| (Hardware::from_name(&t.hardware), t.method))
         .filter(|(hw, _)| caps.encoder_works(codec.encoder(*hw)))
-        .find(|(_, method)| *method != ToneMap::Hardware || base != "dovi")
         .map(|(hw, method)| (hw, Some(method)))
+        .next()
         .unwrap_or(if too_slow && hardware != Hardware::None {
             (hardware, None)
         } else {
-            (Hardware::None, Some(caps.software_tone_map()))
+            let enc_hw = if hardware != Hardware::None && caps.encoder_works(codec.encoder(hardware)) {
+                hardware
+            } else {
+                Hardware::None
+            };
+            (enc_hw, Some(caps.software_tone_map()))
         })
 }
 
@@ -1585,13 +1612,19 @@ mod tone_path_tests {
         let on_chip = (Hardware::Vaapi, Some(ToneMap::Hardware));
         assert_eq!(path(&both, &film("hdr10", None), true), on_chip);
         assert_eq!(path(&both, &film("hdr10", None), false), on_chip);
-        assert_eq!(path(&both, &film("dovi", Some(8)), true).1, None, "no word of its base layer");
+        assert_eq!(
+            path(&both, &film("dovi", Some(8)), true),
+            (Hardware::Qsv, Some(ToneMap::Basic)),
+            "no word of its base layer: reshape on processor, encode on GPU"
+        );
         assert_eq!(path(&both, &film("dovi", Some(7)), true), on_chip);
         // Pale, but it plays.
         assert_eq!(path(&only, &film("hdr10", None), false), (Hardware::Qsv, None));
         assert_eq!(path(&both, &film("hlg", None), true), (Hardware::Qsv, None));
-        // Dolby Vision alone: the start says no.
-        assert_eq!(path(&both, &film("dovi", Some(5)), true).1, None);
+        // Dolby Vision alone: always try converting on the processor with the GPU encoder.
+        let mut with_tonemapx = both;
+        with_tonemapx.filters.push(("tonemapx".into(), true));
+        assert_eq!(path(&with_tonemapx, &film("dovi", Some(5)), true), (Hardware::Qsv, Some(ToneMap::Tonemapx)));
     }
 }
 

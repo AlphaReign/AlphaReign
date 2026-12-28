@@ -265,12 +265,15 @@ pub fn args(job: &Job) -> Vec<String> {
         VideoOp::Copy => None,
     });
     // A burned-in subtitle needs the frames in memory: the hardware then only encodes. So does tone
-    // mapping on the processor with Quick Sync, whose decoder drops the HDR data; the others decode
-    // and make the picture smaller first.
+    // mapping on the processor for Quick Sync (whose hardware decoder drops HDR data) and for Dolby
+    // Vision without a base layer (whose RPU reshaping data only software decoding preserves, and
+    // whose tonemapx path requires yuv420p10le rather than GPU p010le).
+    let soft_tonemap = encode.is_some_and(|e| e.tone_map.is_some_and(|t| t != ToneMap::Hardware));
+    let dovi_only = video.is_some_and(|(_, _, s)| s.hdr_base() == Some("dovi"));
     let hw_frames = encode.is_some_and(|e| {
         e.hardware != Hardware::None
             && e.burn.is_none()
-            && !(e.hardware == Hardware::Qsv && e.tone_map.is_some_and(|t| t != ToneMap::Hardware))
+            && !(soft_tonemap && (dovi_only || e.hardware == Hardware::Qsv))
     });
 
     // Input options.
@@ -319,6 +322,12 @@ pub fn args(job: &Job) -> Vec<String> {
                 a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
                 // The playlist says hvc1 (what Apple players need); ffmpeg writes hev1 unless told.
                 if source.codec == "hevc" {
+                    if mp4_out {
+                        // Some Matroska releases store VPS/SPS/PPS in-band with an empty 23-byte
+                        // hvcC record; routing through Annex-B makes ffmpeg's MP4 muxer populate
+                        // hvcC in init.mp4 (required by Apple's hvc1 and dvh1 decoders).
+                        a.extend(["-bsf:v".into(), "hevc_mp4toannexb".into()]);
+                    }
                     // With Dolby Vision, ffmpeg writes its record only when told that unofficial
                     // things are fine. Profile 5 has no other name than dvh1.
                     let dolby = source.dovi_profile.filter(|_| source.hdr.as_deref() == Some("dovi") && mp4_out);
@@ -838,5 +847,61 @@ mod tests {
         assert!(a.contains("-map 0:t? -c:t copy -f matroska -y out.mkv"), "{a}");
         assert!(!a.contains("-copyts"), "{a}");
         assert!(a.contains("-map 0:0 -c:v copy -tag:v hvc1"), "{a}");
+    }
+
+    #[test]
+    fn dolby_vision_copy_to_mp4_populates_hvcc_and_profile_5_converts_via_cpu_decode() {
+        let mut dovi5 = hdr_4k();
+        dovi5.width = Some(1920);
+        dovi5.height = Some(1080);
+        dovi5.hdr = Some("dovi".into());
+        dovi5.dovi_profile = Some(5);
+        dovi5.dovi_compat = Some(0);
+        dovi5.color_transfer = None;
+
+        let copy_job = Job {
+            input: PathBuf::from("ep04.mkv"),
+            start: None,
+            maps: vec![Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(dovi5.clone()) }],
+            output: Output::Stream { offset: 10.0 },
+        };
+        let copy_args = joined(&copy_job);
+        assert!(
+            copy_args.contains("-map 0:0 -c:v copy -bsf:v hevc_mp4toannexb -tag:v dvh1 -strict unofficial"),
+            "{copy_args}"
+        );
+
+        let encode_job = Job {
+            input: PathBuf::from("ep04.mkv"),
+            start: None,
+            maps: vec![Map::Video {
+                index: 0,
+                op: VideoOp::Encode(Box::new(VideoEncode {
+                    codec: VideoCodec::H264,
+                    hardware: Hardware::Vaapi,
+                    max_height: Some(720),
+                    bitrate: Some(4_000_000),
+                    quality: None,
+                    tone_map: Some(ToneMap::Tonemapx),
+                    ten_bit: false,
+                    keyframes_at: vec![0.0, 1.0],
+                    burn: None,
+                    slow: false,
+                    inline_headers: false,
+                })),
+                source: Box::new(dovi5),
+            }],
+            output: Output::Stream { offset: 10.0 },
+        };
+        let enc_args = joined(&encode_job);
+        assert!(
+            !enc_args.contains("-hwaccel vaapi"),
+            "DoVi 5 must decode on CPU to keep RPU and yuv420p10le: {enc_args}"
+        );
+        assert!(
+            enc_args.contains("-vf scale=w=-2:h=720,tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p,format=nv12,hwupload"),
+            "{enc_args}"
+        );
+        assert!(enc_args.contains("-c:v h264_vaapi"), "{enc_args}");
     }
 }

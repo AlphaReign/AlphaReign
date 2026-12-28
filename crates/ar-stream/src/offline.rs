@@ -254,13 +254,7 @@ impl Streaming {
             } else {
                 let codec = if vplan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
                 let (hardware, tone_map) = if vplan.tone_map {
-                    let (hw, how) = self.tone_path(source, codec, metadata);
-                    if source.hdr_base() == Some("dovi") && how.is_none() {
-                        return Err(Error::NotPlayable(
-                            "This film is in Dolby Vision only, and this server cannot convert it to SDR.",
-                        ));
-                    }
-                    (hw, how)
+                    self.tone_path(source, codec, metadata)
                 } else {
                     (self.hardware_for(codec), None)
                 };
