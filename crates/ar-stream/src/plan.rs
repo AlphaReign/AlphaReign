@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::VideoOp;
 use crate::facts::{MediaFacts, Stream};
 
 /// What a client says it can play (contract draft 1, `docs/streaming/api.md`).
@@ -224,6 +225,15 @@ pub fn shown_as(source: &Stream, plan: &StreamPlan) -> Stream {
         (out.dovi_profile, out.dovi_compat) = (None, None);
     }
     out
+}
+
+/// The video stream as ffmpeg has to know it. A conversion that changes HDR to SDR needs the film as it
+/// is: Dolby Vision without a base layer is decoded and mapped in its own way, and `shown_as` hides it.
+pub fn worked_on_as(source: &Stream, plan: &StreamPlan, op: &VideoOp) -> Stream {
+    match op {
+        VideoOp::Encode(e) if e.tone_map.is_some() => source.clone(),
+        _ => shown_as(source, plan),
+    }
 }
 
 /// The audio track to play when the person did not pick one: an Atmos track the client plays as

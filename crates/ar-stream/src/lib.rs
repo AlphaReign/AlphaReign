@@ -936,7 +936,7 @@ impl Streaming {
                         inline_headers: false,
                     }))
                 };
-                let shown = plan::shown_as(source, plan);
+                let shown = plan::worked_on_as(source, plan, &op);
                 let map = Map::Video { index: source.index, op: op.clone(), source: Box::new(shown.clone()) };
                 let fallback = match &op {
                     VideoOp::Encode(e) if e.hardware != Hardware::None => {

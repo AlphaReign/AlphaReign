@@ -860,6 +860,46 @@ mod tests {
         assert!(a.contains("-map 0:0 -c:v copy -tag:v hvc1"), "{a}");
     }
 
+    /// From the facts of the film to the command, the way a play and a download go: what the client is
+    /// told of the picture must not reach the conversion.
+    #[test]
+    fn dolby_vision_5_keeps_its_name_all_the_way_to_the_command() {
+        let mut film = hdr_4k();
+        film.hdr = Some("dovi".into());
+        (film.dovi_profile, film.dovi_compat) = (Some(5), Some(0));
+        (film.color_space, film.color_transfer) = (Some("ipt-c2".into()), Some("smpte2084".into()));
+        let facts = crate::facts::MediaFacts { duration: 60.0, streams: vec![film.clone()], ..Default::default() };
+        let plan =
+            crate::plan::decide(&facts, &crate::plan::devices::most_support(), &Default::default()).video.unwrap();
+        assert!(plan.tone_map, "{plan:?}");
+        for hardware in [Hardware::None, Hardware::VideoToolbox, Hardware::Vaapi, Hardware::Qsv, Hardware::Nvenc] {
+            let op = VideoOp::Encode(Box::new(VideoEncode {
+                codec: VideoCodec::H264,
+                hardware,
+                max_height: Some(720),
+                bitrate: Some(4_000_000),
+                quality: None,
+                tone_map: Some(ToneMap::Tonemapx),
+                ten_bit: false,
+                keyframes_at: vec![0.0],
+                burn: None,
+                slow: false,
+                inline_headers: false,
+            }));
+            let source = Box::new(crate::plan::worked_on_as(&film, &plan, &op));
+            let a = joined(&Job {
+                input: PathBuf::from("film.mkv"),
+                start: None,
+                maps: vec![Map::Video { index: 0, op, source }],
+                output: Output::Stream { offset: 10.0 },
+            });
+            assert!(a.contains("-vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,scale=w=-2:h=720,format=yuv420p10le,tonemapx="), "{hardware:?}: {a}");
+            assert!(!a.contains("-hwaccel "), "{hardware:?}: {a}");
+        }
+        // A copy still says only what the client can show.
+        assert_eq!(crate::plan::worked_on_as(&film, &plan, &VideoOp::Copy).hdr, None);
+    }
+
     #[test]
     fn dolby_vision_copy_to_mp4_populates_hvcc_and_profile_5_converts_via_cpu_decode() {
         let mut dovi5 = hdr_4k();

@@ -426,7 +426,6 @@ impl Streaming {
         let mut maps = Vec::new();
         let mut fallback_video: Option<Map> = None;
         if let (Some(source), Some(vplan)) = (facts.video(), decision.video.as_ref()) {
-            let shown = plan::shown_as(source, vplan);
             let op = if vplan.action == "copy" {
                 VideoOp::Copy
             } else {
@@ -455,14 +454,13 @@ impl Streaming {
                     if sw.tone_map.is_some() {
                         sw.tone_map = Some(self.software_tone_map());
                     }
-                    fallback_video = Some(Map::Video {
-                        index: source.index,
-                        op: VideoOp::Encode(Box::new(sw)),
-                        source: Box::new(shown.clone()),
-                    });
+                    let op = VideoOp::Encode(Box::new(sw));
+                    let shown = plan::worked_on_as(source, vplan, &op);
+                    fallback_video = Some(Map::Video { index: source.index, op, source: Box::new(shown) });
                 }
                 VideoOp::Encode(Box::new(encode))
             };
+            let shown = plan::worked_on_as(source, vplan, &op);
             maps.push(Map::Video { index: source.index, op, source: Box::new(shown) });
         }
 
