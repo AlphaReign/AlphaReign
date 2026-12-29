@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -63,7 +63,10 @@ impl Install {
 
     /// Start it and wait until it answers on `port`.
     fn start(&self, port: u16, args: &[&str], env: &[(&str, &str)]) -> Running {
-        let child = self.command(args, env).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let said = self.cwd.join("said.txt");
+        let out = std::fs::File::create(&said).unwrap();
+        let err = out.try_clone().unwrap();
+        let child = self.command(args, env).stdout(out).stderr(err).spawn().unwrap();
         let mut running = Running { child, port };
         let started = Instant::now();
         loop {
@@ -72,7 +75,8 @@ impl Install {
                 return running;
             }
             if let Some(status) = running.child.try_wait().unwrap() {
-                panic!("AlphaReign stopped at once with {status}");
+                let said = std::fs::read_to_string(&said).unwrap_or_default();
+                panic!("AlphaReign stopped at once with {status}: {said}");
             }
             assert!(started.elapsed() < Duration::from_secs(60), "AlphaReign did not answer on port {port}");
             std::thread::sleep(Duration::from_millis(100));
@@ -119,9 +123,18 @@ impl Drop for Running {
     }
 }
 
-/// A port nothing listens on now.
+/// A port nothing listens on now, below those the system gives out by itself, so that no connection of another
+/// program takes it between two starts of one test. It is not tried by listening on it: on a Mac a program that
+/// another test starts at that moment can inherit the listener, and then keeps the port.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = u64::from(std::process::id()) * 37 + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 12_000 + (n % 20_000) as u16;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 /// The answer to a GET, or `None` when nothing listens there.
