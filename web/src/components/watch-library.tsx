@@ -75,6 +75,7 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
   const top = useRef<HTMLDivElement>(null)
   const goTo = (at: number) => {
     setJump({ query, from: at })
+    // Just under the top bar (48 px), which hides the row of filters 12 px above.
     top.current?.scrollIntoView({ block: 'start' })
   }
   const alphabet = byName && total > 0 && (letters.data?.letters.length ?? 0) > 1 ? (letters.data?.letters ?? []) : []
@@ -194,7 +195,7 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
           {alphabet.map((l) => letterButton(l, false))}
         </div>
       )}
-      <div ref={top} className="mb-5 flex scroll-mt-20 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+      <div ref={top} className="mb-5 flex scroll-mt-15 flex-wrap items-center gap-2 text-sm text-muted-foreground">
         {chips.map((chip) => (
           <Button key={chip.words} size="sm" variant="secondary" aria-label={`Without ${chip.words}`} onClick={() => change(chip.without)}>
             {chip.words} <XIcon />
