@@ -590,8 +590,9 @@ impl Streaming {
         }
     }
 
-    /// Media files with no facts, or facts about an older version of the file: up to `limit`.
-    pub fn files_to_read(&self, limit: i64) -> Result<Vec<i64>> {
+    /// Media files with no facts, or facts about an older version of the file: up to `limit` of those that are
+    /// there now, so that a disk that is off does not keep the others waiting.
+    pub fn files_to_read(&self, limit: usize) -> Result<Vec<i64>> {
         let conn = self.inner.db.read()?;
         let mut stmt = conn
             .prepare(
@@ -599,15 +600,18 @@ impl Streaming {
                   LEFT JOIN media_facts f ON f.media_file_id = mf.id
                  WHERE mf.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
                    AND (f.media_file_id IS NULL OR f.size_bytes != mf.size_bytes)
-                 ORDER BY mf.id DESC LIMIT ?1",
+                 ORDER BY mf.id DESC",
             )
             .map_err(ar_db::DbError::from)?;
         let ids = stmt
-            .query_map([limit], |r| r.get(0))
+            .query_map([], |r| r.get(0))
             .map_err(ar_db::DbError::from)?
             .collect::<std::result::Result<Vec<i64>, _>>()
             .map_err(ar_db::DbError::from)?;
-        Ok(ids)
+        drop(stmt);
+        drop(conn);
+        let there = |id: &i64| self.locate(*id).is_some_and(|(path, _)| path.is_file());
+        Ok(ids.into_iter().filter(there).take(limit).collect())
     }
 
     /// Read and store one file's facts and keyframes. `scan_packets` allows reading the whole

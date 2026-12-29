@@ -1273,7 +1273,13 @@ impl JobHandler for ReadFacts {
     async fn run(&self, payload: Value) -> Result<Value, String> {
         let files = match payload["mediaFileId"].as_i64() {
             Some(id) => vec![id],
-            None => self.0.files_to_read(50).map_err(|e| e.to_string())?,
+            None => {
+                let streaming = self.0.clone();
+                tokio::task::spawn_blocking(move || streaming.files_to_read(50))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?
+            }
         };
         let mut read = 0;
         let mut failed = Vec::new();

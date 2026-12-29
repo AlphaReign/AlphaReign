@@ -349,6 +349,13 @@ fn what_is_watched_and_new_comes_first() {
     .unwrap();
     drop(conn);
     assert_eq!(server.streaming.files_to_picture(20).unwrap(), [9, 6, 3, 2, 5, 4, 8, 7, 1]);
+
+    // Facts come first: files on a disk that is off do not keep the others waiting.
+    server.db.write().execute_batch("DELETE FROM media_facts").unwrap();
+    std::fs::write(server.root.join("2"), "x").unwrap();
+    std::fs::write(server.root.join("1"), "x").unwrap();
+    assert_eq!(server.streaming.files_to_read(1).unwrap(), [2]);
+    assert_eq!(server.streaming.files_to_read(5).unwrap(), [2, 1]);
 }
 
 /// How long the pictures of a film take, and their size: AR_FILMS=/a.mkv:/b.mkv, with --release --ignored --nocapture.
