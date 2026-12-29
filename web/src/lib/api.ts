@@ -2,6 +2,7 @@
 
 import { serverBase } from './server'
 import type { WatchView } from './library-view'
+import type { Previews } from './player-bar'
 import type { Mark, SkipChoices } from './skipping'
 
 export class ApiError extends Error {
@@ -1019,6 +1020,8 @@ export interface PlaySession {
   tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
   chapters: { start: number; end: number; title: string | null }[]
   marks: Mark[]
+  /** Small pictures for seeking; null while there are none. */
+  previews?: Previews | null
   /** What the person wants for each kind of mark. */
   skip: SkipChoices
   /** Set when this start takes the place of one that failed. */

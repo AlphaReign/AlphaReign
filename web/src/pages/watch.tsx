@@ -3,10 +3,11 @@
 
 import { useQueryClient } from '@tanstack/react-query'
 import Hls from 'hls.js'
-import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, MaximizeIcon, MinimizeIcon, SettingsIcon } from 'lucide-react'
+import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, SettingsIcon } from 'lucide-react'
 import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
+import { PlayerBar, type PlayerBarHandle } from '@/components/player-bar'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -127,6 +128,7 @@ function WatchPlayer({
   const [skipper] = useState(() => new Skipper())
   const video = useRef<HTMLVideoElement>(null)
   const hls = useRef<Hls | null>(null)
+  const bar = useRef<PlayerBarHandle | null>(null)
   const autoForcedChecked = useRef(false)
   const [session, setSession] = useState<PlaySession | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -165,10 +167,54 @@ function WatchPlayer({
   const revealControls = useCallback(() => {
     setControlsShown(true)
     if (hideControlsTimer.current !== null) window.clearTimeout(hideControlsTimer.current)
-    hideControlsTimer.current = window.setTimeout(() => {
-      if (video.current && !video.current.paused) setControlsShown(false)
-    }, 3000)
+    const hide = () => {
+      // Not while it is used: a menu is open, or somebody drags along the bar.
+      if (document.querySelector('[role="menu"], [data-hold]')) hideControlsTimer.current = window.setTimeout(hide, 1000)
+      else if (video.current && !video.current.paused) setControlsShown(false)
+    }
+    hideControlsTimer.current = window.setTimeout(hide, 3000)
   }, [])
+  /** What touched the picture last, and whether the bar was shown then. */
+  const touched = useRef({ byFinger: false, shown: true })
+  const tapPicture = () => {
+    const element = video.current
+    if (touched.current.byFinger) {
+      if (touched.current.shown && element && !element.paused) setControlsShown(false)
+    } else if (element?.paused) void element.play().catch(() => {})
+    else element?.pause()
+  }
+
+  // Lines of a subtitle the browser draws stand above the bar while it is there.
+  useEffect(() => {
+    const tracks = video.current?.textTracks
+    if (!tracks) return
+    const lifted = new Set<VTTCue>()
+    const lift = () => {
+      for (const track of tracks) {
+        for (const cue of track.activeCues ?? []) {
+          if (controlsShown && cue instanceof VTTCue && cue.line === 'auto') {
+            cue.line = -4
+            lifted.add(cue)
+          }
+        }
+      }
+    }
+    const heard = new Set<TextTrack>()
+    const listen = () => {
+      for (const track of tracks) {
+        if (!heard.has(track)) track.addEventListener('cuechange', lift)
+        heard.add(track)
+      }
+      lift()
+    }
+    listen()
+    tracks.addEventListener('addtrack', listen)
+    return () => {
+      tracks.removeEventListener('addtrack', listen)
+      for (const track of heard) track.removeEventListener('cuechange', lift)
+      for (const cue of lifted) cue.line = 'auto'
+    }
+  }, [controlsShown])
 
   useEffect(() => {
     const onFs = () => setFullscreenRoot((document.fullscreenElement as HTMLElement | null) ?? null)
@@ -437,7 +483,7 @@ function WatchPlayer({
     }
   }, [container])
 
-  // Keys: space or K, arrows, F, M. Ignore modified keys and interactive/editable controls.
+  // Keys: space or K, left and right to seek, up and down for the sound, F, M. Ignore modified keys and interactive/editable controls.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const element = video.current
@@ -445,7 +491,7 @@ function WatchPlayer({
       const target = event.target as HTMLElement | null
       if (
         target &&
-        (target instanceof HTMLInputElement ||
+        ((target instanceof HTMLInputElement && !target.dataset.player) ||
           target instanceof HTMLTextAreaElement ||
           target instanceof HTMLSelectElement ||
           target.isContentEditable ||
@@ -453,6 +499,9 @@ function WatchPlayer({
       ) {
         return
       }
+      // The bar's own sliders have done what an arrow means there.
+      if (event.defaultPrevented || (target instanceof HTMLInputElement && event.key.startsWith('Arrow'))) return
+      revealControls()
       const key = event.key.toLowerCase()
       if (event.key === ' ' || key === 'k') {
         if (target instanceof HTMLButtonElement && event.key === ' ') return
@@ -461,10 +510,13 @@ function WatchPlayer({
         else element.pause()
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
-        element.currentTime = Math.min(element.duration || Infinity, element.currentTime + 10)
+        bar.current?.step(10)
       } else if (event.key === 'ArrowLeft') {
         event.preventDefault()
-        element.currentTime = Math.max(0, element.currentTime - 10)
+        bar.current?.step(-10)
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        bar.current?.louder(event.key === 'ArrowUp' ? 0.05 : -0.05)
       } else if (key === 'f') {
         event.preventDefault()
         toggleFullscreen()
@@ -475,7 +527,7 @@ function WatchPlayer({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [toggleFullscreen])
+  }, [toggleFullscreen, revealControls])
 
   // A subtitle the page draws itself (ASS, PGS), or a converted one shown from the stream.
   useEffect(() => {
@@ -645,9 +697,15 @@ function WatchPlayer({
   const upNext = next !== null && (creditsRun || (remaining !== null && remaining < 30))
 
   return (
-    <div onMouseMove={revealControls} onTouchStart={revealControls} className="absolute inset-0 flex flex-col">
+    <div
+      // A finger's tap comes as a move of a mouse too, which would show the bar it has just hidden.
+      onPointerMove={(e) => e.pointerType === 'mouse' && revealControls()}
+      onTouchStart={revealControls}
+      className={`absolute inset-0 flex flex-col ${controlsShown ? '' : 'cursor-none'}`}
+    >
       <div
-        className={`${fullscreen ? 'absolute inset-x-0 top-0 z-10' : ''} flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
+        onFocus={revealControls}
+        className={`${fullscreen ? 'absolute inset-x-0 top-0 z-20' : ''} flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
           controlsShown ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
@@ -746,23 +804,18 @@ function WatchPlayer({
         >
           <InfoIcon />
         </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="text-white hover:bg-white/10"
-          aria-label={fullscreen ? 'Exit full screen' : 'Full screen'}
-          onClick={toggleFullscreen}
-        >
-          {fullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
-        </Button>
       </div>
       <div className="relative flex min-h-0 flex-1 items-center justify-center">
         <video
           ref={video}
           className="max-h-full max-w-full"
-          controls
           playsInline
           autoPlay
+          onPointerDown={(e) => {
+            touched.current = { byFinger: e.pointerType !== 'mouse', shown: controlsShown }
+          }}
+          onClick={tapPicture}
+          onDoubleClick={() => !touched.current.byFinger && toggleFullscreen()}
           onPlay={() => {
             revealControls()
             void report('playing', false)
@@ -811,7 +864,7 @@ function WatchPlayer({
           </div>
         )}
         {skipped && !loading && !error && (
-          <div role="status" className="absolute bottom-20 left-4 flex items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+          <div role="status" className="absolute bottom-28 left-4 z-10 flex items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <p>{skippedWords(skipped.kinds)}</p>
             <Button size="sm" variant="secondary" onClick={() => goBack(skipped)}>
               Go back
@@ -819,12 +872,12 @@ function WatchPlayer({
           </div>
         )}
         {offer && !error && !upNext && (
-          <Button className="absolute right-4 bottom-20" onClick={() => skip(offer, false)}>
+          <Button className="absolute right-4 bottom-28 z-10" onClick={() => skip(offer, false)}>
             Skip {offer.kind}
           </Button>
         )}
         {next && upNext && !error && (
-          <div className="absolute right-4 bottom-20 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+          <div className="absolute right-4 bottom-28 z-10 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <div className="min-w-0">
               <p className="text-white/70">Up next</p>
               <p className="truncate font-medium">
@@ -837,6 +890,19 @@ function WatchPlayer({
             </Button>
           </div>
         )}
+        <PlayerBar
+          ref={bar}
+          videoRef={video}
+          duration={session?.duration ?? 0}
+          chapters={session?.chapters ?? []}
+          marks={session?.marks ?? []}
+          previews={session?.previews ?? null}
+          shown={controlsShown}
+          fullscreen={fullscreen}
+          onFullscreen={toggleFullscreen}
+          onActivity={revealControls}
+          portalContainer={portalContainer}
+        />
         {info && session && (
           <div className="absolute top-3 right-3 max-w-sm space-y-1 rounded-lg bg-black/80 p-4 text-sm">
             <p>{describe(session)}</p>
