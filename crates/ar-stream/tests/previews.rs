@@ -107,8 +107,12 @@ fn bif(folder: &Path, step: usize, out: &Path) {
     std::fs::create_dir_all(&parts).unwrap();
     // Brighter by forty, to tell these from the film's own.
     let film = BRIGHTER.replace("20+T", "60+T");
-    ffmpeg(&["-f", "lavfi", "-i", &film, "-vf", &rate, "-fps_mode", "passthrough", "-start_number", "0"], &parts.join("%d.jpg"));
-    let pictures: Vec<Vec<u8>> = (0..150 / step).map(|n| std::fs::read(parts.join(format!("{n}.jpg"))).unwrap()).collect();
+    ffmpeg(
+        &["-f", "lavfi", "-i", &film, "-vf", &rate, "-fps_mode", "passthrough", "-start_number", "0"],
+        &parts.join("%d.jpg"),
+    );
+    let pictures: Vec<Vec<u8>> =
+        (0..150 / step).map(|n| std::fs::read(parts.join(format!("{n}.jpg"))).unwrap()).collect();
     let mut head = vec![0x89, b'B', b'I', b'F', 13, 10, 26, 10];
     for n in [0, pictures.len() as u32, step as u32 * 1000] {
         head.extend(n.to_le_bytes());
@@ -148,15 +152,26 @@ async fn a_film_gets_its_pictures_whatever_it_is() {
     ffmpeg(&of(&X264), &film("g.mkv"));
     std::fs::create_dir_all(film("g.trickplay/320 - 4x3")).unwrap();
     let sheets = format!("{},select='not(mod(n,50))',tile=4x3,format=yuvj420p", BRIGHTER.replace("20+T", "60+T"));
-    ffmpeg(&["-f", "lavfi", "-i", &sheets, "-fps_mode", "passthrough", "-start_number", "0"], &film("g.trickplay/320 - 4x3/%d.jpg"));
+    ffmpeg(
+        &["-f", "lavfi", "-i", &sheets, "-fps_mode", "passthrough", "-start_number", "0"],
+        &film("g.trickplay/320 - 4x3/%d.jpg"),
+    );
     // Those of another film: too short.
     ffmpeg(&of(&X264), &film("h.mkv"));
     let short = std::fs::read(film("f.bif")).unwrap();
     std::fs::write(film("h.bif"), &short[..short.len() / 2]).unwrap();
     // HDR.
     ffmpeg(
-        &of(&["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-x265-params",
-            "log-level=none:keyint=10:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:hdr10=1"]),
+        &of(&[
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "log-level=none:keyint=10:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:hdr10=1",
+        ]),
         &film("i.mkv"),
     );
     let names = ["a.mkv", "b.mp4", "c.avi", "d.ts", "e.mkv", "f.mkv", "g.mkv", "h.mkv", "i.mkv"];
@@ -232,7 +247,10 @@ async fn players_get_them_and_a_library_can_go_without() {
     let token = hls.urls.hls.clone().unwrap().split('/').nth(2).unwrap().to_string();
     let master = streaming.by_token(&token).unwrap().master.clone();
     let line = master.lines().find(|l| l.starts_with("#EXT-X-I-FRAME-STREAM-INF:")).unwrap();
-    assert!(line.contains("CODECS=\"avc1.") && line.contains("RESOLUTION=320x180,URI=\"previews/index.m3u8\""), "{line}");
+    assert!(
+        line.contains("CODECS=\"avc1.") && line.contains("RESOLUTION=320x180,URI=\"previews/index.m3u8\""),
+        "{line}"
+    );
     streaming.end(&direct.session_id);
     streaming.end(&hls.session_id);
 
@@ -256,7 +274,11 @@ async fn players_get_them_and_a_library_can_go_without() {
 
     // The sheet, and none after the last.
     let sheet = streaming.preview_sheet(1, 0).await.unwrap();
-    let size = Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"]).arg(&sheet).output().unwrap();
+    let size = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+        .arg(&sheet)
+        .output()
+        .unwrap();
     assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), "3200,1800");
     assert!(streaming.preview_sheet(1, 1).await.is_err());
 
@@ -327,4 +349,32 @@ fn what_is_watched_and_new_comes_first() {
     .unwrap();
     drop(conn);
     assert_eq!(server.streaming.files_to_picture(20).unwrap(), [9, 6, 3, 2, 5, 4, 8, 7, 1]);
+}
+
+/// How long the pictures of a film take, and their size: AR_FILMS=/a.mkv:/b.mkv, with --release --ignored --nocapture.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn how_long_a_film_takes() {
+    let server = Server::new();
+    for (n, film) in std::env::var("AR_FILMS").unwrap().split(':').enumerate() {
+        let id = n as i64 + 1;
+        std::os::unix::fs::symlink(film, server.root.join(format!("{id}.mkv"))).unwrap();
+        server.add(id, &format!("{id}.mkv")).await;
+        server.streaming.detect_capabilities().await;
+        let at = std::time::Instant::now();
+        assert!(server.streaming.picture_now().await.unwrap());
+        let took = at.elapsed();
+        let told = server.streaming.previews(id, "", false).unwrap();
+        let bytes = std::fs::metadata(server.streaming.preview_film(id).unwrap()).unwrap().len();
+        let at = std::time::Instant::now();
+        let sheet = server.streaming.preview_sheet(id, 0).await.unwrap();
+        println!(
+            "film {id}: {} pictures in {took:.1?}, {} KB; the sheets in {:.1?}, one is {} KB; {}",
+            told.count,
+            bytes / 1000,
+            at.elapsed(),
+            std::fs::metadata(sheet).unwrap().len() / 1000,
+            server.text("SELECT coalesce(source, error) FROM preview ORDER BY media_file_id DESC LIMIT 1")
+        );
+    }
 }

@@ -238,6 +238,44 @@ async fn what_is_skipped_is_chosen_by_each_person_for_each_part() {
 }
 
 #[tokio::test]
+async fn sort_and_filters_are_remembered_for_each_library_and_person() {
+    let server = Server::start().await;
+    let (admin, other) = (server.admin().await, server.person("someone").await);
+    let films = server.catalog.create_library("Films", "movie", "keep", 1).unwrap().id.to_string();
+    let views = |saved: Value| saved["preferences"]["libraryViews"].clone();
+
+    let one = json!({"sort": "added", "genre": "Comedy|Drama", "year": "1990-1999", "rating": "7", "watched": "no"});
+    server.put(&admin, "/auth/preferences", json!({"libraryViews": {&films: &one}})).await;
+    let saved = server.put(&admin, "/auth/preferences", json!({"libraryViews": {"all": {"sort": "year"}}})).await;
+    assert_eq!(views(saved), json!({&films: &one, "all": {"sort": "year"}}), "the others stay");
+    // The new view of a library takes the place of the old one as a whole; null forgets it.
+    let saved = server.put(&admin, "/auth/preferences", json!({"libraryViews": {&films: {"order": "desc"}}})).await;
+    assert_eq!(views(saved)[&films], json!({"order": "desc"}));
+    server.put(&admin, "/auth/preferences", json!({"theme": "dark"})).await;
+    let saved = server.put(&admin, "/auth/preferences", json!({"libraryViews": {&films: null}})).await;
+    assert_eq!(views(saved), json!({"all": {"sort": "year"}}));
+    assert_eq!(views(server.get(&other, "/auth/preferences").await), Value::Null);
+
+    for (wrong, status) in [
+        (json!({"all": {"sort": "size"}}), 400),
+        (json!({"all": {"colour": "red"}}), 400),
+        (json!({"all": {"rating": "12"}}), 400),
+        (json!({"some": {"sort": "name"}}), 400),
+        (json!({"999": {"sort": "name"}}), 404),
+    ] {
+        let answer = server.call(&admin, "PUT", "/auth/preferences", json!({"libraryViews": wrong})).await;
+        assert_eq!(answer.0, status, "{wrong}");
+    }
+    for (path, status) in [("year=19x", 400), ("rating=-1", 400), ("year=1990-&rating=6.5&genre=A%7CB", 200)] {
+        for list in ["", "/letters"] {
+            let answer = server.call(&admin, "GET", &format!("/play/library{list}?{path}"), json!({})).await;
+            assert_eq!(answer.0, status, "{list} {path}: {}", answer.1);
+        }
+    }
+    assert_eq!(server.get(&admin, "/play/library/filters").await["decades"], json!([]));
+}
+
+#[tokio::test]
 async fn an_add_from_anidb_goes_to_the_anime_library_asked_for_and_never_to_another_kind() {
     let server = Server::start().await;
     let admin = server.admin().await;
@@ -956,7 +994,16 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
     let me = server.get(&sam, "/auth/me").await;
     assert_eq!(
         me["capabilities"],
-        json!(["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks"])
+        json!([
+            "request_items",
+            "avatars",
+            "profiles",
+            "offline_downloads",
+            "play_retry",
+            "skip_marks",
+            "previews",
+            "library_views"
+        ])
     );
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
 
@@ -1167,6 +1214,17 @@ async fn a_child_sees_only_what_is_for_it() {
         assert_eq!(server.call(&cookie, "POST", "/play/sessions", start).await.0, 404, "{title}");
     }
     assert_eq!(server.call(&cookie, "GET", "/play/library?library=2", json!({})).await.0, 404);
+
+    // Letters and what it may filter by come from its own titles alone, and it keeps its own view.
+    let letters = server.get(&cookie, "/play/library/letters?show=all").await;
+    let all: i64 = letters["letters"].as_array().unwrap().iter().map(|l| l["count"].as_i64().unwrap()).sum();
+    assert_eq!(all, 1, "{letters}");
+    assert_eq!(server.call(&cookie, "GET", "/play/library/letters?library=2", json!({})).await.0, 404);
+    let view = json!({"libraryViews": {"all": {"sort": "added", "watched": "no"}}});
+    assert_eq!(server.put(&cookie, "/auth/preferences", view.clone()).await["preferences"]["libraryViews"], view["libraryViews"]);
+    assert!(server.get(&admin, "/auth/preferences").await["preferences"]["libraryViews"].is_null());
+    let other = json!({"libraryViews": {"2": {"sort": "added"}}});
+    assert_eq!(server.call(&cookie, "PUT", "/auth/preferences", other).await.0, 404, "a library it cannot see");
 
     // Its own place in a film, not the grown-up's.
     let place = json!({"position": 50.0, "duration": 100.0});
@@ -1602,7 +1660,9 @@ async fn pictures_while_seeking_reach_players_devices_and_the_admin() {
     let play = json!({"itemId": 1, "profile": profile});
     let (_, before) = server.call(&person, "POST", "/play/sessions", play.clone()).await;
     assert_eq!(before["previews"], Value::Null, "{before}");
-    server.call(&person, "DELETE", &format!("/play/sessions/{}", before["sessionId"].as_str().unwrap()), json!({})).await;
+    server
+        .call(&person, "DELETE", &format!("/play/sessions/{}", before["sessionId"].as_str().unwrap()), json!({}))
+        .await;
     let told = server.get(&admin, "/previews").await;
     assert_eq!((&told["files"], &told["done"]), (&json!(1), &json!(0)), "{told}");
     assert!(server.streaming.picture_now().await.unwrap());

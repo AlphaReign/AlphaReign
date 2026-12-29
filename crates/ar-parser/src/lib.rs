@@ -604,7 +604,8 @@ pub fn normalize_title(title: &str) -> String {
     words[skip_leading..].concat()
 }
 
-fn fold_accents(word: &str) -> String {
+/// Letters with accents as the ones without; for a word in small letters.
+pub fn fold_accents(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
     for c in word.chars() {
         match c {

@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { EyeOffIcon, ListChecksIcon, LibraryIcon, SearchIcon } from 'lucide-react'
-import { useState } from 'react'
+import { EyeOffIcon, ListChecksIcon, LibraryIcon, PlayIcon, SearchIcon } from 'lucide-react'
+import { useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { LibraryBulkBar } from '@/components/library-bulk'
 import { LibrarySelector } from '@/components/library-selector'
@@ -10,6 +10,8 @@ import { EmptyState, PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { WatchLibrary } from '@/components/watch-library'
+import { useStreaming } from '@/hooks/use-streaming'
 import { api, type Library, type TitleSummary } from '@/lib/api'
 import { libraryViewParams, readLibraryView, type LibraryFilter, type LibraryView } from '@/lib/library-view'
 
@@ -63,7 +65,77 @@ function Titles({ titles, selection }: { titles: TitleSummary[]; selection: Sele
   )
 }
 
+// Which of the two views the page opens with. Kept for the next visit.
+const MODE_KEY = 'alphareign.library.mode'
+
+function readMode(): 'watch' | 'catalogue' {
+  try {
+    return localStorage.getItem(MODE_KEY) === 'catalogue' ? 'catalogue' : 'watch'
+  } catch {
+    return 'watch'
+  }
+}
+
+/**
+ * One page with two views: what is here to watch, sorted and filtered, and the whole catalogue with the state of each title, where
+ * several can be selected. Music, and a server that does not stream, have only the second.
+ */
 export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
+  const streaming = useStreaming()
+  const { libraries, chosen: remembered, choose } = useChosenLibrary()
+  const [params, setParams] = useSearchParams()
+  const [mode, setMode] = useState(readMode)
+  const named = params.get('library')
+  const chosen = named ? (libraries.find((library) => library.folder === named) ?? null) : remembered
+  const possible = streaming && chosen?.kind !== 'music' && libraries.some((library) => library.kind !== 'music')
+  const asked = params.get('view')
+  const watching = possible && (asked ? asked !== 'catalogue' : !params.has('show') && mode === 'watch')
+  const go = (next: 'watch' | 'catalogue') => {
+    setMode(next)
+    try {
+      localStorage.setItem(MODE_KEY, next)
+    } catch {
+      // Without browser storage the choice holds for this visit.
+    }
+    const address = new URLSearchParams()
+    for (const name of ['library', 'q']) {
+      const value = params.get(name)
+      if (value) address.set(name, value)
+    }
+    address.set('view', next)
+    setParams(address, { replace: true })
+  }
+  const views = possible && (
+    <div role="group" aria-label="What the page shows" className="flex gap-1 rounded-xl bg-muted/60 p-1">
+      <Button size="sm" variant={watching ? 'default' : 'ghost'} aria-pressed={watching} onClick={() => go('watch')}>
+        <PlayIcon /> To watch
+      </Button>
+      <Button size="sm" variant={watching ? 'ghost' : 'default'} aria-pressed={!watching} onClick={() => go('catalogue')}>
+        <LibraryIcon /> Catalogue
+      </Button>
+    </div>
+  )
+  if (!watching) return <Catalogue isAdmin={isAdmin} views={views} />
+  return (
+    <>
+      <PageHeader title="Library" description={chosen ? `What there is to watch in ${chosen.name}.` : 'What there is to watch.'} actions={views} />
+      <WatchLibrary
+        libraries={libraries}
+        chosen={chosen}
+        choose={(id) => {
+          // Another library has its own sort and filters. Choosing one is a step of its own: Back goes to the one before.
+          const address = new URLSearchParams()
+          const folder = libraries.find((library) => library.id === id)?.folder
+          if (folder) address.set('library', folder)
+          setParams(address)
+          choose(id)
+        }}
+      />
+    </>
+  )
+}
+
+function Catalogue({ isAdmin, views }: { isAdmin: boolean; views: ReactNode }) {
   // Selecting several titles to do one thing with all of them. Off: a card opens its title.
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState<Set<number>>(new Set())
@@ -93,7 +165,11 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
   const [params, setParams] = useSearchParams()
   const view = readLibraryView(params)
   const { filter, words } = view
-  const show = (change: Partial<LibraryView>, keepHistory = false) => setParams(libraryViewParams({ ...view, ...change }), { replace: !keepHistory })
+  const show = (change: Partial<LibraryView>, keepHistory = false) => {
+    const next = libraryViewParams({ ...view, ...change })
+    next.set('view', 'catalogue')
+    setParams(next, { replace: !keepHistory })
+  }
   const setFilter = (next: Filter) => show({ filter: next })
   const setWords = (next: string) => show({ words: next })
   // Choosing a library is a step of its own: Back goes to the one before.
@@ -153,8 +229,11 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
         title="Library"
         description={chosen ? `Every title in ${chosen.name}, on disk or not.` : 'Every title in the catalogue, on disk or not.'}
         actions={
-          all.length > 0 && (
+          all.length === 0 ? (
+            views
+          ) : (
             <div className="flex flex-wrap items-center gap-2">
+              {views}
               <Button
                 size="sm"
                 variant={selecting ? 'default' : 'outline'}

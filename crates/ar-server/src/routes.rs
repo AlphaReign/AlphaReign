@@ -154,7 +154,8 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "user": person,
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks"],
+        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks",
+            "previews", "library_views"],
     })))
 }
 
@@ -185,6 +186,8 @@ struct PreferencesBody {
     /// For intro, recap, credits and preview: `never`, `ask` or `always` skip it. Only the kinds named
     /// change.
     skip: Option<std::collections::BTreeMap<String, String>>,
+    /// Sort and filters of a library, by its id or `all`; null forgets them. Only the libraries named change.
+    library_views: Option<std::collections::BTreeMap<String, Option<serde_json::Map<String, Value>>>>,
 }
 
 async fn set_preferences(
@@ -210,6 +213,18 @@ async fn set_preferences(
             return Err(ApiError::bad_request("Skipping is never, ask or always."));
         }
     }
+    for (library, view) in body.library_views.iter().flatten() {
+        if library != "all" {
+            let id = library.parse::<i64>().ok().filter(|id| *id > 0);
+            let id = id.ok_or_else(|| ApiError::bad_request("A library is named by its id, or all."))?;
+            // One that is gone, or not theirs any more, can still be forgotten.
+            if view.is_some() {
+                crate::access::ensure_library(&state.db, &user, id)?;
+                state.catalog.library(id)?;
+            }
+        }
+        view.as_ref().map_or(Ok(()), crate::library_list::check_view)?;
+    }
     let raw: String =
         state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
     let mut saved: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
@@ -231,6 +246,19 @@ async fn set_preferences(
         }
         for (kind, choice) in skip {
             saved["skip"][kind] = json!(choice);
+        }
+    }
+    if let Some(views) = body.library_views {
+        if !saved["libraryViews"].is_object() {
+            saved["libraryViews"] = json!({});
+        }
+        for (library, view) in views {
+            match view.filter(|v| !v.is_empty()) {
+                Some(view) => saved["libraryViews"][library] = Value::Object(view),
+                None => {
+                    saved["libraryViews"].as_object_mut().and_then(|all| all.remove(&library));
+                }
+            }
         }
     }
     if let Some(home) = body.home {

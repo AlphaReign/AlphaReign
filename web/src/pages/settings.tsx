@@ -10,6 +10,7 @@ import { NotificationsCard } from '@/components/notifications-card'
 import { UsersCard } from '@/components/users-card'
 import { LibraryOrderCard } from '@/components/library-order-card'
 import { ConversionProfilesCard } from '@/components/conversion-profiles-card'
+import { PreviewsCard } from '@/components/previews-card'
 import { FileRulesCard } from '@/components/file-rules'
 import { ProfilesCard } from '@/components/profiles-card'
 import { LibrariesCard } from '@/components/libraries-card'
@@ -383,6 +384,7 @@ export function SettingsPage({ user }: { user: User }) {
               </p>
             )}
             <ConversionProfilesCard />
+            <PreviewsCard />
             <FileRulesCard />
           </>
         )}

@@ -16,19 +16,26 @@ use crate::error::{ApiError, ApiResult};
 use crate::home::{Tile, Viewer};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/play/library", get(list)).route("/play/library/filters", get(filters))
+    Router::new()
+        .route("/play/library", get(list))
+        .route("/play/library/filters", get(filters))
+        .route("/play/library/letters", get(letters))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListQuery {
     library: Option<i64>,
     q: Option<String>,
     sort: Option<String>,
     order: Option<String>,
+    /// One, or several with `|` between: all of them.
     genre: Option<String>,
     /// A TMDB person id, or a part of a name.
     person: Option<String>,
-    year: Option<i64>,
+    /// `1999`, or a range: `1990-1999`, `2020-`, `-1950`.
+    year: Option<String>,
+    /// At least so much, from 0 to 10.
+    rating: Option<String>,
     watched: Option<String>,
     /// `all`: titles without a file too. `missing`: only those.
     show: Option<String>,
@@ -36,29 +43,147 @@ pub struct ListQuery {
     limit: Option<i64>,
 }
 
-/// Everything the list needs of a title, worked out for the viewer (?1), the share that counts as
-/// watched (?2) and today (?3). Of a series only episodes that were shown count, and no specials.
+/// Whether a view a person wants kept for a library is one the list takes: its choices, each as text.
+pub fn check_view(view: &serde_json::Map<String, Value>) -> ApiResult<()> {
+    let mut q = ListQuery::default();
+    for (name, value) in view {
+        let Some(text) = value.as_str().filter(|t| t.len() <= 300) else {
+            return Err(ApiError::bad_request("What is chosen for a library is kept as text."));
+        };
+        let text = Some(text.to_string());
+        match name.as_str() {
+            "sort" => q.sort = text,
+            "order" => q.order = text,
+            "genre" => q.genre = text,
+            "year" => q.year = text,
+            "rating" => q.rating = text,
+            "watched" => q.watched = text,
+            _ => return Err(ApiError::bad_request("A library keeps sort, order, genre, year, rating and watched.")),
+        }
+    }
+    Chosen::of(&q).map(|_| ())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    Added,
+    Year,
+    Rating,
+    Played,
+}
+
+/// What was asked for, looked at once.
+#[derive(Debug, Clone, PartialEq)]
+struct Chosen {
+    sort: Sort,
+    down: bool,
+    genres: Vec<String>,
+    years: (Option<i64>, Option<i64>),
+    rating: Option<f64>,
+    watched: Option<&'static str>,
+}
+
+fn given(s: &Option<String>) -> Option<&str> {
+    s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl Chosen {
+    fn of(q: &ListQuery) -> ApiResult<Self> {
+        let (sort, down) = match given(&q.sort).unwrap_or("name") {
+            "name" => (Sort::Name, false),
+            "added" => (Sort::Added, true),
+            "year" => (Sort::Year, true),
+            "rating" => (Sort::Rating, true),
+            "played" => (Sort::Played, true),
+            _ => return Err(ApiError::bad_request("sort is name, added, year, rating or played.")),
+        };
+        let down = match given(&q.order) {
+            None => down,
+            Some("asc") => false,
+            Some("desc") => true,
+            Some(_) => return Err(ApiError::bad_request("order is asc or desc.")),
+        };
+        let genres: Vec<String> = given(&q.genre)
+            .into_iter()
+            .flat_map(|g| g.split('|'))
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if genres.len() > 10 {
+            return Err(ApiError::bad_request("At most ten genres at once."));
+        }
+        let years = match given(&q.year) {
+            None => (None, None),
+            Some(text) => {
+                let year = |t: &str| match t.trim() {
+                    "" => Some(None),
+                    t => t.parse::<i64>().ok().filter(|y| (0..=9999).contains(y)).map(Some),
+                };
+                let range = match text.split_once('-') {
+                    Some((from, to)) => year(from).zip(year(to)).filter(|r| *r != (None, None)),
+                    None => year(text).map(|y| (y, y)),
+                };
+                range.ok_or_else(|| ApiError::bad_request("year is one, or a range as 1990-1999, 2020- or -1950."))?
+            }
+        };
+        let rating = match given(&q.rating) {
+            None => None,
+            Some(text) => Some(
+                text.parse::<f64>()
+                    .ok()
+                    .filter(|r| (0.0..=10.0).contains(r))
+                    .ok_or_else(|| ApiError::bad_request("rating is a number from 0 to 10."))?,
+            ),
+        };
+        let watched = match given(&q.watched) {
+            None => None,
+            Some("yes") => Some("t.id IN (SELECT id FROM counted WHERE items > 0 AND seen >= items)"),
+            Some("started") => Some("t.id IN (SELECT id FROM counted WHERE seen < items AND (seen > 0 OR begun = 1))"),
+            Some("no") => Some("t.id NOT IN (SELECT id FROM counted WHERE seen > 0 OR begun = 1)"),
+            Some(_) => return Err(ApiError::bad_request("watched is yes, no or started.")),
+        };
+        Ok(Self { sort, down, genres, years, rating, watched })
+    }
+}
+
+/// The items of a title that count for how much of it was watched: of a series only episodes that were shown
+/// or are here, and no specials. ?3 is today.
+const COUNTS: &str = "(i.kind = 'movie' OR (i.kind = 'episode' AND i.season_number > 0
+    AND (i.air_date <= ?3 OR EXISTS (SELECT 1 FROM media_file x WHERE x.item_id = i.id AND x.deleted_at IS NULL))))";
+
+/// How much of each title the viewer (?1) watched, only for those they touched. ?2 is the share that counts as
+/// watched.
+fn counted() -> String {
+    format!(
+        "WITH touched AS (SELECT DISTINCT title_id AS id FROM item WHERE id IN
+                (SELECT item_id FROM watch_state WHERE user_id = ?1 UNION SELECT item_id FROM play_position WHERE user_id = ?1)),
+              counted AS (SELECT i.title_id AS id, count(*) AS items,
+                sum(w.item_id IS NOT NULL OR coalesce(p.duration > 0 AND p.position >= p.duration * ?2, 0)) AS seen,
+                max(coalesce(p.position >= 1, 0)) AS begun,
+                max(max(coalesce(w.played_at, 0), coalesce(p.updated_at, 0))) AS played
+               FROM touched JOIN item i ON i.title_id = touched.id
+               LEFT JOIN watch_state w ON w.item_id = i.id AND w.user_id = ?1
+               LEFT JOIN play_position p ON p.item_id = i.id AND p.user_id = ?1
+              WHERE {COUNTS} GROUP BY i.title_id) "
+    )
+}
+
+/// What a tile needs, worked out for the few titles of a page.
 const FACTS: &str = "
-  SELECT t.id, t.kind, t.name, t.sort_name, t.year, t.poster_path, t.backdrop_path, t.library_id, d.rating,
+  SELECT t.id, t.kind, t.name, t.year, t.poster_path, t.backdrop_path,
          min(CASE WHEN f.item_id IS NOT NULL THEN i.id END) AS file_item,
-         coalesce(max(f.added_at), t.added_at) AS added,
          count(DISTINCT i.id) AS items,
          count(DISTINCT CASE WHEN w.item_id IS NOT NULL OR (p.duration > 0 AND p.position >= p.duration * ?2)
                         THEN i.id END) AS seen,
-         max(CASE WHEN p.position >= 1 THEN 1 ELSE 0 END) AS begun,
-         max(max(coalesce(w.played_at, 0), coalesce(p.updated_at, 0))) AS played,
          max(CASE WHEN i.kind = 'movie' THEN p.position END) AS position,
-         max(CASE WHEN i.kind = 'movie' THEN p.duration END) AS duration,
-         count(DISTINCT f.item_id) AS files
+         max(CASE WHEN i.kind = 'movie' THEN p.duration END) AS duration
     FROM title t
-    LEFT JOIN item i ON i.title_id = t.id
-     AND (i.kind = 'movie' OR (i.kind = 'episode' AND i.season_number > 0
-          AND (i.air_date <= ?3 OR EXISTS (SELECT 1 FROM media_file x WHERE x.item_id = i.id AND x.deleted_at IS NULL))))
+    LEFT JOIN item i ON i.title_id = t.id AND {COUNTS}
     LEFT JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
     LEFT JOIN watch_state w ON w.item_id = i.id AND w.user_id = ?1
     LEFT JOIN play_position p ON p.item_id = i.id AND p.user_id = ?1
-    LEFT JOIN title_details d ON d.title_id = t.id
-   WHERE t.kind IN ('movie', 'series')";
+   WHERE t.id IN ({IDS}) GROUP BY t.id";
 
 pub fn like(text: &str) -> String {
     format!("%{}%", text.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
@@ -83,89 +208,103 @@ pub struct Page {
     pub next: Option<String>,
 }
 
-pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
-    let mut sql = format!("{FACTS} AND {}", visible(conn, v)?);
+/// The titles that were asked for, as the end of a statement from FROM on, and the values it needs.
+struct Titles {
+    with: String,
+    from: String,
+    binds: Vec<Bind>,
+}
+
+fn titles(conn: &Connection, v: &Viewer, q: &ListQuery, chosen: &Chosen) -> ApiResult<Titles> {
     let mut binds: Vec<Bind> = vec![v.user_id.into(), v.watched_share.into(), v.today.clone().into()];
     let mut bind = |value: Bind| {
         binds.push(value);
         format!("?{}", binds.len())
     };
-    let given = |s: &Option<String>| s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut from = "FROM title t".to_string();
+    if chosen.sort == Sort::Rating || chosen.rating.is_some() {
+        from.push_str(" LEFT JOIN title_details d ON d.title_id = t.id");
+    }
+    if chosen.sort == Sort::Played {
+        from.push_str(" LEFT JOIN counted c ON c.id = t.id");
+    }
+    // The values all statements share are named even where none is needed.
+    from.push_str(&format!(
+        " WHERE t.kind IN ('movie', 'series') AND {} AND ?1 IS NOT NULL AND ?2 IS NOT NULL AND ?3 IS NOT NULL",
+        visible(conn, v)?
+    ));
+    match given(&q.show) {
+        None => from.push_str(" AND t.newest_file IS NOT NULL"),
+        Some("missing") => from.push_str(" AND t.newest_file IS NULL"),
+        Some("all") => {}
+        Some(_) => return Err(ApiError::bad_request("show is all or missing.")),
+    }
     if let Some(text) = given(&q.q) {
-        let b = bind(like(&text).into());
-        sql.push_str(&format!(
+        let b = bind(like(text).into());
+        from.push_str(&format!(
             " AND (t.name LIKE {b} ESCAPE '\\' OR t.original_name LIKE {b} ESCAPE '\\'
-               OR EXISTS (SELECT 1 FROM title_alias a WHERE a.title_id = t.id AND a.name LIKE {b} ESCAPE '\\'))"
+               OR t.id IN (SELECT a.title_id FROM title_alias a WHERE a.name LIKE {b} ESCAPE '\\'))"
         ));
     }
-    if let Some(genre) = given(&q.genre) {
-        let b = bind(genre.into());
-        sql.push_str(&format!(" AND EXISTS (SELECT 1 FROM title_genre g WHERE g.title_id = t.id AND g.name = {b})"));
+    for genre in &chosen.genres {
+        let b = bind(genre.clone().into());
+        from.push_str(&format!(" AND t.id IN (SELECT g.title_id FROM title_genre g WHERE g.name = {b})"));
     }
     if let Some(person) = given(&q.person) {
         let (b, how) = match person.parse::<i64>() {
             Ok(id) => (bind(id.into()), "h.person_id = "),
-            Err(_) => (bind(like(&person).into()), "h.name LIKE "),
+            Err(_) => (bind(like(person).into()), "h.name LIKE "),
         };
         let escape = if how.ends_with("LIKE ") { " ESCAPE '\\'" } else { "" };
-        sql.push_str(&format!(
-            " AND EXISTS (SELECT 1 FROM title_person h WHERE h.title_id = t.id AND {how}{b}{escape})"
-        ));
+        from.push_str(&format!(" AND t.id IN (SELECT h.title_id FROM title_person h WHERE {how}{b}{escape})"));
     }
-    if let Some(year) = q.year {
-        let b = bind(year.into());
-        sql.push_str(&format!(" AND t.year = {b}"));
-    }
-    sql.push_str(" GROUP BY t.id");
-    let mut keep = Vec::new();
-    let show = given(&q.show);
-    match show.as_deref() {
-        None => keep.push("files > 0"),
-        Some("missing") => keep.push("files = 0"),
-        Some("all") => {}
-        Some(_) => return Err(ApiError::bad_request("show is all or missing.")),
-    }
-    match given(&q.watched).as_deref() {
-        None => {}
-        Some("yes") => keep.push("items > 0 AND seen >= items"),
-        Some("started") => keep.push("seen < items AND (seen > 0 OR begun = 1)"),
-        Some("no") => keep.push("seen = 0 AND begun = 0"),
-        Some(_) => return Err(ApiError::bad_request("watched is yes, no or started.")),
-    }
-    let keep = if keep.is_empty() { "1".to_string() } else { keep.join(" AND ") };
-    let (column, down) = match given(&q.sort).as_deref().unwrap_or("name") {
-        "name" => ("sort_name COLLATE NOCASE", false),
-        "added" => ("added", true),
-        "year" => ("year", true),
-        "rating" => ("rating", true),
-        "played" => ("nullif(played, 0)", true),
-        _ => return Err(ApiError::bad_request("sort is name, added, year, rating or played.")),
-    };
-    let down = match given(&q.order).as_deref() {
-        None => down,
-        Some("asc") => false,
-        Some("desc") => true,
-        Some(_) => return Err(ApiError::bad_request("order is asc or desc.")),
-    };
-    let from: i64 = match given(&q.cursor) {
-        None => 0,
-        Some(c) => {
-            c.parse().ok().filter(|n| *n >= 0).ok_or_else(|| ApiError::bad_request("That cursor is not one."))?
+    for (year, how) in [(chosen.years.0, ">="), (chosen.years.1, "<=")] {
+        if let Some(year) = year {
+            from.push_str(&format!(" AND t.year {how} {}", bind(year.into())));
         }
+    }
+    if let Some(rating) = chosen.rating {
+        from.push_str(&format!(" AND d.rating >= {}", bind(rating.into())));
+    }
+    if let Some(watched) = chosen.watched {
+        from.push_str(&format!(" AND {watched}"));
+    }
+    let with = if chosen.sort == Sort::Played || chosen.watched.is_some() { counted() } else { String::new() };
+    Ok(Titles { with, from, binds })
+}
+
+pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
+    let chosen = Chosen::of(q)?;
+    let Titles { with, from: titles, binds } = titles(conn, v, q, &chosen)?;
+    let from: usize = match given(&q.cursor) {
+        None => 0,
+        Some(c) => c.parse().map_err(|_| ApiError::bad_request("That cursor is not one."))?,
     };
-    let limit = q.limit.unwrap_or(60).clamp(1, 200);
-    let direction = if down { "DESC" } else { "ASC" };
-    let total: i64 = conn
-        .prepare_cached(&format!("SELECT count(*) FROM ({sql}) WHERE {keep}"))?
-        .query_row(params_from_iter(binds.iter()), |r| r.get(0))?;
-    // What is not known comes last whichever way the list goes.
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT * FROM ({sql}) WHERE {keep}
-          ORDER BY {column} IS NULL, {column} {direction}, sort_name COLLATE NOCASE, id LIMIT {limit} OFFSET {from}"
-    ))?;
+    let limit = q.limit.unwrap_or(60).clamp(1, 200) as usize;
+    let column = match chosen.sort {
+        Sort::Name => "t.sort_name COLLATE NOCASE",
+        Sort::Added => "coalesce(t.newest_file, t.added_at)",
+        Sort::Year => "t.year",
+        Sort::Rating => "d.rating",
+        Sort::Played => "nullif(c.played, 0)",
+    };
+    let direction = if chosen.down { "DESC" } else { "ASC" };
+    // First which titles, and in what order: on the titles alone. What is not known comes last whichever way
+    // the list goes.
+    let ids: Vec<i64> = conn
+        .prepare_cached(&format!(
+            "{with} SELECT t.id {titles} ORDER BY {column} IS NULL, {column} {direction}, t.sort_name COLLATE NOCASE, t.id"
+        ))?
+        .query_map(params_from_iter(binds.iter()), |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let total = ids.len();
+    let ids = &ids[from.min(total)..(from + limit).min(total)];
+    // Then what the tiles of this page show.
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut stmt = conn.prepare(&FACTS.replace("{COUNTS}", COUNTS).replace("{IDS}", &list))?;
     let share = v.watched_share;
     let mut tiles = stmt
-        .query_map(params_from_iter(binds.iter()), |r| {
+        .query_map(ar_db::rusqlite::params![v.user_id, v.watched_share, v.today], |r| {
             let movie = r.get::<_, String>("kind")? == "movie";
             let (items, seen): (i64, i64) = (r.get("items")?, r.get("seen")?);
             let file_item: Option<i64> = r.get("file_item")?;
@@ -199,13 +338,45 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if show.is_some() {
+    tiles.sort_by_key(|tile| ids.iter().position(|id| *id == tile.title_id));
+    if given(&q.show).is_some() {
         for tile in &mut tiles {
             how_far(conn, tile, &v.today)?;
         }
     }
-    let after = from + tiles.len() as i64;
-    Ok(Page { next: (!tiles.is_empty() && after < total).then(|| after.to_string()), tiles, total })
+    let after = from + tiles.len();
+    Ok(Page { next: (!tiles.is_empty() && after < total).then(|| after.to_string()), tiles, total: total as i64 })
+}
+
+/// What a name counts as in the bar with the letters: `#` for digits and signs, `…` for other scripts. The
+/// names to sort by are in small letters and without accents (`ar_catalog::sort_name`).
+fn letter(sort_name: &str) -> char {
+    match sort_name.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+        Some(c) if c < 'a' => '#',
+        None => '#',
+        Some(_) => '…',
+    }
+}
+
+/// Where each letter begins in the list by name, and how many titles it has.
+pub fn letters_of(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Vec<(char, usize, usize)>> {
+    let chosen = Chosen { sort: Sort::Name, down: false, ..Chosen::of(q)? };
+    let Titles { with, from, binds } = titles(conn, v, q, &chosen)?;
+    let mut stmt =
+        conn.prepare_cached(&format!("{with} SELECT t.sort_name {from} ORDER BY t.sort_name COLLATE NOCASE, t.id"))?;
+    let mut rows = stmt.query(params_from_iter(binds.iter()))?;
+    let mut out: Vec<(char, usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(row) = rows.next()? {
+        let letter = letter(row.get_ref(0)?.as_str().unwrap_or_default());
+        match out.last_mut().filter(|l| l.0 == letter) {
+            Some(last) => last.2 += 1,
+            None => out.push((letter, at, 1)),
+        }
+        at += 1;
+    }
+    Ok(out)
 }
 
 /// What a list with titles that are not here says about each: where it stands, when it comes, and
@@ -274,6 +445,17 @@ async fn list(State(state): State<AppState>, user: User, Query(q): Query<ListQue
     Ok(Json(json!({"tiles": page.tiles, "total": page.total, "nextCursor": page.next})))
 }
 
+async fn letters(State(state): State<AppState>, user: User, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let v = viewer_of(&state, &user, q.library)?;
+    let conn = state.db.read()?;
+    let letters = letters_of(&conn, &v, &q)?;
+    let letters: Vec<Value> = letters
+        .into_iter()
+        .map(|(letter, at, count)| json!({"letter": letter, "at": at.to_string(), "count": count}))
+        .collect();
+    Ok(Json(json!({"letters": letters})))
+}
+
 #[derive(Deserialize)]
 struct FilterQuery {
     library: Option<i64>,
@@ -283,11 +465,11 @@ struct FilterQuery {
 async fn filters(State(state): State<AppState>, user: User, Query(q): Query<FilterQuery>) -> ApiResult<Json<Value>> {
     let v = viewer_of(&state, &user, q.library)?;
     let conn = state.db.read()?;
-    let here = format!(
-        "t.kind IN ('movie', 'series') AND {} AND EXISTS (SELECT 1 FROM item i JOIN media_file f ON f.item_id = i.id
-           AND f.deleted_at IS NULL WHERE i.title_id = t.id)",
-        visible(&conn, &v)?
-    );
+    Ok(Json(filters_of(&conn, &v)?))
+}
+
+fn filters_of(conn: &Connection, v: &Viewer) -> ApiResult<Value> {
+    let here = format!("t.kind IN ('movie', 'series') AND {} AND t.newest_file IS NOT NULL", visible(conn, v)?);
     let genres = conn
         .prepare(&format!(
             "SELECT g.name, count(*) FROM title t JOIN title_genre g ON g.title_id = t.id WHERE {here}
@@ -299,11 +481,19 @@ async fn filters(State(state): State<AppState>, user: User, Query(q): Query<Filt
         conn.query_row(&format!("SELECT min(t.year), max(t.year) FROM title t WHERE {here}"), [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    Ok(Json(json!({
+    let decades = conn
+        .prepare(&format!(
+            "SELECT t.year / 10 * 10 AS decade, count(*) FROM title t WHERE {here} AND t.year IS NOT NULL
+              GROUP BY decade ORDER BY decade DESC"
+        ))?
+        .query_map([], |r| Ok(json!({"from": r.get::<_, i64>(0)?, "count": r.get::<_, i64>(1)?})))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!({
         "genres": genres,
+        "decades": decades,
         "years": years.0.zip(years.1).map(|(a, b)| [a, b]),
         "sorts": ["name", "added", "year", "rating", "played"],
-    })))
+    }))
 }
 
 #[cfg(test)]
@@ -389,6 +579,106 @@ mod tests {
         assert_eq!(ids(&db, &v, ListQuery { watched: some("started"), ..Default::default() }), [3, 4]);
         assert_eq!(ids(&db, &v, ListQuery { watched: some("no"), ..Default::default() }), [2]);
         assert_eq!(ids(&db, &v, ListQuery { show: some("all"), ..Default::default() }), [1, 2, 3, 4, 5]);
+        let by = |change: fn(&mut ListQuery)| {
+            let mut q = ListQuery::default();
+            change(&mut q);
+            ids(&db, &v, q)
+        };
+        assert_eq!(by(|q| q.year = some("2001")), [1]);
+        assert_eq!(by(|q| q.year = some("1990-2001")), [1, 2]);
+        assert_eq!(by(|q| q.year = some("2002-")), [4]);
+        assert_eq!(by(|q| q.year = some("-2000")), [2]);
+        assert_eq!(by(|q| q.rating = some("5")), [1, 2]);
+        assert_eq!(by(|q| q.rating = some("7.5")), [2]);
+        assert_eq!(by(|q| q.genre = some("Comedy|Drama")), Vec::<i64>::new());
+        db.write().execute("INSERT INTO title_genre VALUES (1, 'Drama')", []).unwrap();
+        assert_eq!(by(|q| q.genre = some("Comedy|Drama")), [1]);
+        assert_eq!(by(|q| (q.genre, q.watched) = (some("Drama"), some("started"))), [3]);
+        assert_eq!(by(|q| (q.sort, q.watched) = (some("played"), some("no"))), [2]);
+    }
+
+    #[test]
+    fn what_a_library_keeps_is_what_the_list_takes() {
+        let check = |view: Value| check_view(view.as_object().unwrap()).is_ok();
+        assert!(check(json!({})));
+        assert!(check(
+            json!({"sort": "added", "order": "asc", "genre": "Comedy|Drama", "year": "2020-", "rating": "6.5", "watched": "no"})
+        ));
+        for wrong in [
+            json!({"sort": "size"}),
+            json!({"order": "up"}),
+            json!({"year": "-"}),
+            json!({"year": "1990-19x"}),
+            json!({"rating": "11"}),
+            json!({"rating": 7}),
+            json!({"watched": "maybe"}),
+            json!({"q": "x"}),
+            json!({"genre": "a|b|c|d|e|f|g|h|i|j|k"}),
+        ] {
+            assert!(!check(wrong.clone()), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn letters_lead_into_the_list_by_name() {
+        let (db, v) = (fixture(), viewer(None));
+        {
+            let conn = db.write();
+            for (id, name) in
+                [(11, "Émile"), (12, "12 Rooms"), (13, "...and so"), (14, "Eaten"), (15, "Жук"), (16, "Über all")]
+            {
+                conn.execute(
+                    "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (?1, 'movie', 1, ?2, ?3, 0)",
+                    ar_db::rusqlite::params![id, name, ar_catalog::sort_name(name)],
+                )
+                .unwrap();
+                conn.execute_batch(&format!(
+                    "INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES ({id}, {id}, 'movie', 'on_disk', 0);
+                     INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES ({id}, 1, '{id}', 1, 1);"
+                ))
+                .unwrap();
+            }
+        }
+        let conn = db.read().unwrap();
+        let of = |q: &ListQuery| letters_of(&conn, &v, q).unwrap_or_else(|_| panic!("letters"));
+        let all = of(&ListQuery::default());
+        let told: String = all.iter().map(|(l, at, count)| format!("{l}{at}:{count} ")).collect();
+        assert_eq!(told, "#0:2 A2:1 B3:1 C4:1 D5:1 E6:2 U8:1 …9:1 ");
+        // Each leads to its own first title.
+        for (l, at, _) in all {
+            let q = ListQuery { cursor: Some(at.to_string()), limit: Some(1), ..Default::default() };
+            let first = page(&conn, &v, &q).unwrap_or_else(|_| panic!("a page")).tiles.remove(0).title_name;
+            assert_eq!(letter(&ar_catalog::sort_name(&first)), l, "{first}");
+        }
+        assert_eq!(
+            of(&ListQuery { watched: some("started"), sort: some("year"), ..Default::default() }),
+            [('C', 0, 1), ('D', 1, 1)]
+        );
+    }
+
+    #[test]
+    fn the_newest_file_of_a_title_is_kept_whatever_happens_to_its_files() {
+        let db = fixture();
+        let newest = |title: i64| -> Option<i64> {
+            let sql = "SELECT newest_file FROM title WHERE id = ?1";
+            db.read().unwrap().query_row(sql, [title], |r| r.get(0)).unwrap()
+        };
+        let run = |sql: &str| db.write().execute_batch(sql).unwrap();
+        assert_eq!((newest(4), newest(5)), (Some(40), None));
+        run("UPDATE media_file SET deleted_at = 1 WHERE item_id = 42");
+        assert_eq!(newest(4), Some(5));
+        run(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (40, 2, 'special', 1, 90)",
+        );
+        assert_eq!(newest(4), Some(5), "a special does not count");
+        run("UPDATE item SET season_number = 2 WHERE id = 40");
+        assert_eq!(newest(4), Some(90));
+        run("DELETE FROM media_file WHERE item_id = 40");
+        assert_eq!(newest(4), Some(5));
+        run("UPDATE media_file SET item_id = 43 WHERE item_id = 41; DELETE FROM item WHERE id = 43");
+        assert_eq!(newest(4), None);
+        run("UPDATE item SET title_id = 5 WHERE id = 1");
+        assert_eq!((newest(1), newest(5)), (None, Some(30)));
     }
 
     #[test]
@@ -445,5 +735,94 @@ mod tests {
         // Without asking for them they stay out, and an empty series was not watched.
         assert_eq!(ids(&db, &v, ListQuery::default()), [1, 2, 3, 4]);
         assert_eq!(ids(&db, &v, ListQuery { watched: some("yes"), show: some("all"), ..Default::default() }), [1]);
+    }
+
+    /// How long the list takes with 10,000 films and 50,000 episodes. Run by hand, with --release --ignored.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_large_library_takes() {
+        let db = ar_db::Db::open_temp().unwrap();
+        db.write()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO user (id, username, role, created_at) VALUES (10, 'viewer', 'user', 0);
+                 INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+                   SELECT 1, 'Films', 'movie', 'films', id, 0 FROM quality_profile LIMIT 1;
+                 INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+                   SELECT 2, 'Shows', 'series', 'shows', id, 0 FROM quality_profile LIMIT 1;
+                 CREATE TEMP TABLE n AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50000) SELECT x FROM c;
+                 INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+                   SELECT x, 'movie', 1, 'Film ' || char(65 + (x * 7919) % 26) || x, lower(char(65 + (x * 7919) % 26)) || ' film ' || x,
+                          1950 + (x * 31) % 76, x FROM n WHERE x <= 10000;
+                 INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+                   SELECT 20000 + x, 'series', 2, 'Show ' || x, char(97 + (x * 7919) % 26) || ' show ' || x, 1980 + x % 46, x FROM n WHERE x <= 1000;
+                 INSERT INTO item (id, title_id, kind, state, state_changed_at) SELECT x, x, 'movie', 'on_disk', 0 FROM n WHERE x <= 10000;
+                 INSERT INTO item (id, title_id, kind, season_number, episode_number, air_date, state, state_changed_at)
+                   SELECT 100000 + x, 20001 + (x - 1) / 50, 'episode', 1 + ((x - 1) % 50) / 10, 1 + (x - 1) % 10, '2010-01-01', 'on_disk', 0 FROM n;
+                 INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+                   SELECT id, CASE kind WHEN 'movie' THEN 1 ELSE 2 END, 'f' || id, 1, 1000 + (id * 7919) % 100000 FROM item;
+                 INSERT INTO title_details (title_id, rating, fetched_at) SELECT id, (id * 37 % 100) / 10.0, 1 FROM title;
+                 INSERT INTO title_genre SELECT t.id, g.name FROM title t JOIN (SELECT 0 AS n, 'Comedy' AS name UNION ALL SELECT 1, 'Drama'
+                   UNION ALL SELECT 2, 'Crime' UNION ALL SELECT 3, 'Family' UNION ALL SELECT 4, 'Horror' UNION ALL SELECT 5, 'Music') g
+                   ON (t.id + g.n) % 3 = 0;
+                 INSERT INTO title_person SELECT t.id, (t.id * 13 + x * 101) % 20000, 'Person ' || ((t.id * 13 + x * 101) % 20000), 'cast', x
+                   FROM title t JOIN n ON x <= 15;
+                 INSERT INTO watch_state (user_id, item_id, played_at) SELECT 10, id, id FROM item WHERE kind = 'movie' AND id % 5 = 0;
+                 INSERT INTO watch_state (user_id, item_id, played_at) SELECT 10, id, id FROM item WHERE kind = 'episode' AND title_id % 5 = 0;
+                 INSERT INTO play_position (user_id, item_id, position, duration, updated_at) SELECT 10, id, 500, 3000, id FROM item WHERE id % 97 = 0;
+                 ANALYZE;",
+            )
+            .unwrap();
+        let (v, conn) = (viewer(None), db.read().unwrap());
+        let ways: &[(&str, fn(&mut ListQuery))] = &[
+            ("by name", |_| {}),
+            ("page 50", |q| q.cursor = some("3000")),
+            ("by date added", |q| q.sort = some("added")),
+            ("by rating", |q| q.sort = some("rating")),
+            ("last played", |q| q.sort = some("played")),
+            ("genre", |q| q.genre = some("Comedy")),
+            ("person", |q| q.person = some("77")),
+            ("a word", |q| q.q = some("film a77")),
+            ("not watched", |q| q.watched = some("no")),
+            ("begun", |q| q.watched = some("started")),
+        ];
+        let median = |run: &dyn Fn()| {
+            let mut times: Vec<f64> = (0..9)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    run();
+                    at.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[4]
+        };
+        for (name, change) in ways {
+            let mut q = ListQuery::default();
+            change(&mut q);
+            let took = median(&|| {
+                page(&conn, &v, &q).unwrap_or_else(|_| panic!("a page"));
+            });
+            println!("{name}: {took:.1} ms");
+        }
+        // A plain loop, to compare machines with.
+        let loops = median(&|| {
+            let mut n = 1u64;
+            (0..20_000_000u64)
+                .for_each(|k| n = std::hint::black_box(n.wrapping_mul(6364136223846793005).wrapping_add(k)));
+        });
+        println!("a plain loop: {loops:.1} ms");
+        println!(
+            "letters: {:.1} ms",
+            median(&|| {
+                letters_of(&conn, &v, &ListQuery::default()).unwrap_or_else(|_| panic!("letters"));
+            })
+        );
+        println!(
+            "filters: {:.1} ms",
+            median(&|| {
+                filters_of(&conn, &v).unwrap_or_else(|_| panic!("filters"));
+            })
+        );
     }
 }

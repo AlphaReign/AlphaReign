@@ -110,6 +110,8 @@ export function waitWords(waitsFor: VersionActivity['waitsFor']): string | null 
       return 'Somebody is watching. It goes on when nobody does.'
     case 'download':
       return 'A download for a device is prepared first.'
+    case 'night':
+      return 'The short work of the night comes first: openings, and pictures for the bar.'
     case 'space':
       return 'There is too little free space for the next one. It goes on when there is more.'
     default:

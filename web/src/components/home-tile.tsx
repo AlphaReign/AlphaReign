@@ -97,14 +97,15 @@ function TileMenu({ tile }: { tile: HomeTile }) {
  * (play from the start, go to the series or movie, mark watched, remove from Continue watching).
  * Nothing needs hovering: the play mark and the button are always shown, for touch screens.
  */
-export function HomeTileCard({ tile }: { tile: HomeTile }) {
+/** `wide`: as wide as its place in a grid. */
+export function HomeTileCard({ tile, wide }: { tile: HomeTile; wide?: boolean }) {
   const label = episodeLabel(tile)
   const waiting = notHereYet(tile)
   const second = label ? `${label}${tile.itemName ? ` · ${tile.itemName}` : ''}` : (tile.note ?? (tile.year ? String(tile.year) : null))
   const plays = tile.playable && tile.itemId !== null
   const action = plays ? (tile.position > 0 ? `Resume ${tile.titleName}` : `Play ${tile.titleName}`) : `Open ${tile.titleName}`
   return (
-    <li className="w-36 shrink-0">
+    <li className={wide ? 'min-w-0' : 'w-36 shrink-0'}>
       <div className="group relative">
         <Link to={tileLink(tile)} className="block rounded-xl outline-none ring-ring focus-visible:ring-2" aria-label={`${action}${label ? ` ${label}` : ''}`}>
           <Poster path={tile.posterPath} name={tile.titleName} className={waiting ? 'opacity-60' : undefined} />

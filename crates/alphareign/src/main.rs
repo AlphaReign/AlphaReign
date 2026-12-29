@@ -2045,6 +2045,11 @@ async fn run(
             }
         }
     });
+    match ar_catalog::renew_sort_names(&state.db) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "names to sort by are without accents now"),
+        Err(error) => tracing::warn!(%error, "the names to sort by could not be renewed"),
+    }
     if let Err(error) = state.streaming.recover_versions() {
         tracing::warn!(%error, "the kept versions could not be looked at");
     }

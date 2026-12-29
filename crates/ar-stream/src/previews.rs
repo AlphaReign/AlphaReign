@@ -247,15 +247,44 @@ fn arguments(way: &Way, film: &Path, source: &Stream, tone: Option<&str>, count:
         Way::Whole => {
             // The order of H.264 goes wrong when it sees nothing but keyframes of open groups.
             let skip = if source.codec == "h264" { "noref" } else { "nokey" };
-            a.extend(text(&["-skip_frame", skip, "-i", &film.to_string_lossy(), "-map", &format!("0:{}", source.index)]));
+            a.extend(text(&[
+                "-skip_frame",
+                skip,
+                "-i",
+                &film.to_string_lossy(),
+                "-map",
+                &format!("0:{}", source.index),
+            ]));
         }
         Way::Bif(_) => {
             let rate = format!("1/{INTERVAL}");
-            a.extend(text(&["-f", "image2pipe", "-c:v", "mjpeg", "-framerate", &rate, "-i", "pipe:0", "-map", "0:v:0"]));
+            a.extend(text(&[
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "-framerate",
+                &rate,
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+            ]));
         }
         Way::Trickplay(s) => {
             let rate = format!("1000/{}", (s.interval * 1000.0) as u64 * u64::from(s.columns * s.rows));
-            a.extend(text(&["-f", "image2pipe", "-c:v", "mjpeg", "-framerate", &rate, "-i", "pipe:0", "-map", "0:v:0"]));
+            a.extend(text(&[
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "-framerate",
+                &rate,
+                "-i",
+                "pipe:0",
+                "-map",
+                "0:v:0",
+            ]));
             filters.push(format!("untile={}x{}", s.columns, s.rows));
         }
     }
@@ -552,7 +581,8 @@ impl Streaming {
             let stem = film.with_extension("");
             for end in [".bif", "-320-10.bif"] {
                 let beside = PathBuf::from(format!("{}{end}", stem.to_string_lossy()));
-                let index = std::fs::File::open(&beside).ok().and_then(|f| bif_index(&mut io::BufReader::new(f)).ok()?);
+                let index =
+                    std::fs::File::open(&beside).ok().and_then(|f| bif_index(&mut io::BufReader::new(f)).ok()?);
                 if index.is_some_and(|i| fits(&i.iter().map(|p| p.0).collect::<Vec<_>>(), duration)) {
                     ways.push(Way::Bif(beside));
                 }
@@ -645,7 +675,10 @@ impl Streaming {
             None => {
                 let sql = "SELECT size_bytes, modified_at FROM media_facts WHERE media_file_id = ?1";
                 let conn = self.db().read()?;
-                conn.query_row(sql, [file], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(DbError::from)?.unwrap_or_default()
+                conn.query_row(sql, [file], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()
+                    .map_err(DbError::from)?
+                    .unwrap_or_default()
             }
         };
         let (state, stored, source, error) = match made {
@@ -753,7 +786,8 @@ impl Streaming {
                 return Err(Error::NotFound);
             }
             if !on {
-                let sql = "DELETE FROM preview WHERE media_file_id IN (SELECT id FROM media_file WHERE library_id = ?1)";
+                let sql =
+                    "DELETE FROM preview WHERE media_file_id IN (SELECT id FROM media_file WHERE library_id = ?1)";
                 conn.execute(sql, [library]).map_err(DbError::from)?;
             }
         }

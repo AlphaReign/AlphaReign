@@ -253,7 +253,9 @@ pub(crate) mod mkv {
                 match id {
                     CLUSTER_TIME => {
                         began = Some(read_uint(r, len)?);
-                        if let Some(inside) = point.inside.map(|i| data.saturating_add(i)).filter(|i| *i > at && *i < end) {
+                        if let Some(inside) =
+                            point.inside.map(|i| data.saturating_add(i)).filter(|i| *i > at && *i < end)
+                        {
                             r.seek(SeekFrom::Start(inside))?;
                             continue;
                         }

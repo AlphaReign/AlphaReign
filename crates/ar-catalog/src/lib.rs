@@ -1858,13 +1858,30 @@ pub fn folder_name(name: &str) -> String {
 
 /// The name used for sorting: lower case, without a leading article.
 pub fn sort_name(name: &str) -> String {
-    let lower = name.trim().to_lowercase();
+    let lower = ar_parser::fold_accents(&name.trim().to_lowercase());
     for article in ["the ", "a ", "an "] {
         if let Some(rest) = lower.strip_prefix(article) {
             return rest.to_string();
         }
     }
     lower
+}
+
+/// Names to sort by from before accents were left out. Looks at those alone that are not plain letters.
+pub fn renew_sort_names(db: &Db) -> Result<usize, DbError> {
+    let old: Vec<(i64, String, String)> = db
+        .read()?
+        .prepare("SELECT id, name, sort_name FROM title WHERE sort_name GLOB '*[^ -~]*'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut changed = 0;
+    for (id, name, old) in old {
+        let new = sort_name(&name);
+        if new != old {
+            changed += db.write().execute("UPDATE title SET sort_name = ?1 WHERE id = ?2", params![new, id])?;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -1883,6 +1900,7 @@ mod tests {
         assert_eq!(sort_name("The Matrix"), "matrix");
         assert_eq!(sort_name("A Quiet Place"), "quiet place");
         assert_eq!(sort_name("Them"), "them");
+        assert_eq!(sort_name("L'Été à Łódź"), "l'ete a lodz");
         assert_eq!(folder_name("  Movies: 4K / HDR  "), "Movies 4K HDR");
         assert_eq!(folder_name("../../etc"), "etc");
     }

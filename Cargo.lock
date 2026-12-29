@@ -173,6 +173,7 @@ name = "ar-catalog"
 version = "0.2.0-pre.14"
 dependencies = [
  "ar-db",
+ "ar-parser",
  "axum",
  "reqwest",
  "serde",

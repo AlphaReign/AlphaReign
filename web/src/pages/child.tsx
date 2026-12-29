@@ -1,50 +1,26 @@
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeftIcon, LibraryIcon, PlayIcon } from 'lucide-react'
-import { useDeferredValue, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 
-import { HomeTileCard } from '@/components/home-tile'
 import { Poster } from '@/components/media'
 import { EmptyState, PageHeader } from '@/components/page'
 import { FilmMoreButtons, FilmPlayButton, SeriesPlayButton } from '@/components/series-play'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { WatchLibrary } from '@/components/watch-library'
+import { useChosenLibrary } from '@/hooks/use-chosen-library'
 import { api } from '@/lib/api'
 
 // The pages of a child's profile: what is here to watch, and nothing to manage or to ask for. The
 // server decides what they get (crates/ar-server/src/profiles.rs).
 
-/** Everything the child may watch, with a search. */
+/** Everything the child may watch. */
 export function ChildLibraryPage() {
-  const [words, setWords] = useState('')
-  const q = useDeferredValue(words.trim())
-  const list = useQuery({ queryKey: ['watch-home', 'library', q], queryFn: () => api.playLibrary(q), placeholderData: (old) => old })
-  const tiles = list.data?.tiles ?? []
+  const { libraries, chosen, choose } = useChosenLibrary({ videoOnly: true })
   return (
     <>
       <PageHeader title="Library" />
-      <Input
-        type="search"
-        aria-label="Search the library"
-        placeholder="Search"
-        className="mb-6 h-10 max-w-sm"
-        value={words}
-        onChange={(event) => setWords(event.target.value)}
-      />
-      {list.isPending ? (
-        <Skeleton className="h-64 w-full" />
-      ) : tiles.length === 0 ? (
-        <EmptyState icon={LibraryIcon} title={q ? 'Nothing with that name' : 'Nothing here yet'}>
-          {q ? 'Try another word.' : 'A grown-up can choose more libraries or another age for this profile.'}
-        </EmptyState>
-      ) : (
-        <ul className="flex flex-wrap gap-x-4 gap-y-6">
-          {tiles.map((tile) => (
-            <HomeTileCard key={tile.titleId} tile={tile} />
-          ))}
-        </ul>
-      )}
+      <WatchLibrary libraries={libraries} chosen={chosen} choose={choose} />
     </>
   )
 }

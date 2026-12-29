@@ -1,6 +1,7 @@
 // Typed client for the AlphaReign API. Every error has the shape {error: {code, message}}.
 
 import { serverBase } from './server'
+import type { WatchView } from './library-view'
 import type { Mark, SkipChoices } from './skipping'
 
 export class ApiError extends Error {
@@ -176,6 +177,8 @@ export interface Preferences {
   library?: number
   /** Whether each part of an episode is skipped; a part left out: ask. */
   skip?: SkipChoices
+  /** Sort and filters of each library, by its id or `all`. Null, only when saving: forget them. */
+  libraryViews?: Record<string, WatchView | null>
   /** Their own order of the libraries (ids); absent: the server's order. */
   libraryOrder?: number[]
 }
@@ -1079,6 +1082,16 @@ export interface HomeTile {
   progress: number | null
 }
 
+/** The small pictures shown while seeking: how many films have them, and the space they take. */
+export interface PreviewStatus {
+  files: number
+  done: number
+  failed: number
+  bytes: number
+  libraries: { libraryId: number; on: boolean; files: number; done: number; failed: number; bytes: number }[]
+  waitsFor: 'playback' | 'download' | 'space' | 'night' | null
+}
+
 export interface HomeRow {
   id: string
   heading: string
@@ -1315,7 +1328,18 @@ export const api = {
   removeProfile: (id: number) => request<ProfileList>('DELETE', `/profiles/${id}`),
   enterProfile: (id: number, pin?: string) => request<ProfileList>('POST', `/profiles/${id}/enter`, { pin }),
   setProfilePin: (pin: string, proof: { current?: string; password?: string }) => request<{ ok: boolean }>('PUT', '/profiles/pin', { pin, ...proof }),
-  playLibrary: (q: string) => request<{ tiles: HomeTile[]; total: number }>('GET', `/play/library?limit=200&q=${encodeURIComponent(q)}`),
+  /** A stretch of the library, by the parameters of `listQuery`. */
+  playLibrary: (query: string, from: number, limit: number) =>
+    request<{ tiles: HomeTile[]; total: number }>('GET', `/play/library?${query}&limit=${limit}&cursor=${from}`),
+  /** Where each letter begins in the list by name. */
+  playLibraryLetters: (query: string) => request<{ letters: { letter: string; at: string; count: number }[] }>('GET', `/play/library/letters?${query}`),
+  playLibraryFilters: (library: number | null) =>
+    request<{ genres: { name: string; count: number }[]; decades: { from: number; count: number }[] }>(
+      'GET',
+      `/play/library/filters${library === null ? '' : `?library=${library}`}`,
+    ),
+  previews: () => request<PreviewStatus>('GET', '/previews'),
+  setLibraryPreviews: (library: number, on: boolean) => request<{ on: boolean }>('PUT', `/libraries/${library}/previews`, { on }),
   readyAvatars: () => request<{ avatars: PersonPicture[] }>('GET', '/avatars/ready'),
   uploadAvatar: (picture: Blob) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', picture),
   setReadyAvatar: (ready: string) => request<{ avatar: PersonPicture | null }>('PUT', '/auth/avatar', { ready }),
@@ -1627,7 +1651,7 @@ export interface VersionEstimate {
 
 export interface VersionActivity {
   paused: boolean
-  waitsFor: 'paused' | 'playback' | 'download' | 'space' | null
+  waitsFor: 'paused' | 'playback' | 'download' | 'night' | 'space' | null
   making: VersionRow | null
   progress: { id: number; step: 'sample' | 'convert' | 'check'; progress: number; speed: number | null; secondsLeft: number | null } | null
   waiting: VersionRow[]

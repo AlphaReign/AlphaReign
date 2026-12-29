@@ -146,13 +146,16 @@ impl Picker {
             Kind::Mp4(index) => index.places(&mut self.file, &chosen)?.unwrap_or_default(),
             Kind::Mkv(_) => Vec::new(),
         };
-        let ebml = [number(&[0x42, 0x86], 1), number(&[0x42, 0xF7], 1), number(&[0x42, 0xF2], 4), number(&[0x42, 0xF3], 8)]
-            .concat();
-        let ebml = [ebml, element(&[0x42, 0x82], b"matroska"), number(&[0x42, 0x87], 4), number(&[0x42, 0x85], 2)].concat();
+        let ebml =
+            [number(&[0x42, 0x86], 1), number(&[0x42, 0xF7], 1), number(&[0x42, 0xF2], 4), number(&[0x42, 0xF3], 8)]
+                .concat();
+        let ebml =
+            [ebml, element(&[0x42, 0x82], b"matroska"), number(&[0x42, 0x87], 4), number(&[0x42, 0x85], 2)].concat();
         out.write_all(&element(&[0x1A, 0x45, 0xDF, 0xA3], &ebml))?;
         // A segment that ends with the stream.
         out.write_all(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])?;
-        let info = [number(&[0x2A, 0xD7, 0xB1], 1_000_000), element(&[0x4D, 0x80], b"ar"), element(&[0x57, 0x41], b"ar")];
+        let info =
+            [number(&[0x2A, 0xD7, 0xB1], 1_000_000), element(&[0x4D, 0x80], b"ar"), element(&[0x57, 0x41], b"ar")];
         out.write_all(&element(&[0x15, 0x49, 0xA9, 0x66], &info.concat()))?;
         out.write_all(&element(&[0x16, 0x54, 0xAE, 0x6B], &self.head))?;
         let mut last: (usize, Vec<u8>) = (usize::MAX, Vec::new());
@@ -238,14 +241,54 @@ mod tests {
             ("a.mp4", &["-c:v", "libx264", "-g", "50", "-bf", "3"]),
             ("open.mkv", &["-c:v", "libx264", "-g", "50", "-bf", "3", "-flags", "-cgop", "-x264-params", "open-gop=1"]),
             ("open.mp4", &["-c:v", "libx264", "-g", "50", "-bf", "3", "-flags", "-cgop", "-x264-params", "open-gop=1"]),
-            ("lines.mkv", &["-c:v", "libx264", "-g", "50", "-flags", "+ildct+ilme-cgop", "-x264-params", "open-gop=1:slices=4"]),
-            ("plain.mkv", &["-c:v", "libx264", "-g", "50", "-flags", "-cgop", "-x264-params", "open-gop=1:cabac=0:8x8dct=0"]),
-            ("blu.mkv", &["-c:v", "libx264", "-g", "24", "-flags", "-cgop", "-x264-params", "open-gop=1:bluray-compat=1:slices=4:aud=1:repeat-headers=1:nal-hrd=vbr:vbv-maxrate=40000:vbv-bufsize=30000"]),
-            ("ten.mkv", &["-c:v", "libx264", "-g", "50", "-flags", "-cgop", "-x264-params", "open-gop=1", "-pix_fmt", "yuv420p10le"]),
+            (
+                "lines.mkv",
+                &["-c:v", "libx264", "-g", "50", "-flags", "+ildct+ilme-cgop", "-x264-params", "open-gop=1:slices=4"],
+            ),
+            (
+                "plain.mkv",
+                &["-c:v", "libx264", "-g", "50", "-flags", "-cgop", "-x264-params", "open-gop=1:cabac=0:8x8dct=0"],
+            ),
+            (
+                "blu.mkv",
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "24",
+                    "-flags",
+                    "-cgop",
+                    "-x264-params",
+                    "open-gop=1:bluray-compat=1:slices=4:aud=1:repeat-headers=1:nal-hrd=vbr:vbv-maxrate=40000:vbv-bufsize=30000",
+                ],
+            ),
+            (
+                "ten.mkv",
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    "50",
+                    "-flags",
+                    "-cgop",
+                    "-x264-params",
+                    "open-gop=1",
+                    "-pix_fmt",
+                    "yuv420p10le",
+                ],
+            ),
             ("b.mkv", &["-c:v", "libx265", "-x265-params", x265, "-pix_fmt", "yuv420p10le"]),
             ("b.mp4", &["-c:v", "libx265", "-x265-params", x265, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]),
             // The number that tells the order is the same for every keyframe.
-            ("same.mkv", &["-c:v", "libx265", "-x265-params", "keyint=48:min-keyint=48:scenecut=0:open-gop=1:log2-max-poc-lsb=4:log-level=none"]),
+            (
+                "same.mkv",
+                &[
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "keyint=48:min-keyint=48:scenecut=0:open-gop=1:log2-max-poc-lsb=4:log-level=none",
+                ],
+            ),
             // One keyframe in half a minute.
             ("few.mkv", &["-c:v", "libx264", "-g", "300", "-keyint_min", "300", "-sc_threshold", "0"]),
             ("c.webm", &["-c:v", "libvpx-vp9", "-g", "50", "-deadline", "realtime", "-cpu-used", "8"]),
@@ -271,7 +314,9 @@ mod tests {
             assert!(picked.windows(2).all(|w| w[0].0 < w[1].0), "{name}: {picked:?}");
             for n in 0..12 {
                 let wanted = n as f64 * 5.0;
-                let Some((_, sum)) = picked.iter().rfind(|(at, _)| *at < wanted + 0.002) else { panic!("{name}: {picked:?}") };
+                let Some((_, sum)) = picked.iter().rfind(|(at, _)| *at < wanted + 0.002) else {
+                    panic!("{name}: {picked:?}")
+                };
                 // Exactly as it is in the film, and as near as the keyframes are.
                 let far = if *name == "few.mkv" { 30.1 } else { 3.1 };
                 let same: Vec<f64> = all.iter().filter(|(_, s)| s == sum).map(|(t, _)| *t).collect();
