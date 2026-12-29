@@ -753,3 +753,30 @@ minutes and an episode of 45 minutes under half a minute; the disk of the NAS ma
 
 Again: `cargo test --release -p ar-server --lib how_long_a_large_library_takes -- --ignored --nocapture`, and
 `cargo test --release -p ar-stream --test previews how_long_a_film_takes -- --ignored --nocapture`.
+
+## 20. Reading a film to its end, and versions in pieces (2026-12-28)
+
+On the development Mac; **nothing of this is measured on the NAS**.
+
+**The time.** One hour of made 4K HEVC, 10 bits, 50 Mb/s (22.7 GB), picture and sound: **5.8 minutes** on the graphics chip, **9.4 minutes** on the
+processor with all its cores. A small NAS has a slow processor and a chip made for this, so the distance should be larger there.
+Again: `AR_FILMS=/a.mkv AR_CHIP=1 cargo test --release -p ar-stream --test versions how_long_reading -- --ignored --nocapture`.
+
+**What is found.** A minute of made 1080p (noisy, open groups), damaged at one place, 20 tries for each; how often ffmpeg complained:
+
+| Damage | HEVC, processor | HEVC, chip of the Mac | H.264, processor | H.264, chip of the Mac |
+|---|---|---|---|---|
+| 1 bit | 0 | 20 | 5 | 20 |
+| 16 bytes | 2 | 20 | 6 | 20 |
+| 4 KB of zeros | 1 | 20 | 14 | 20 |
+| 64 KB of zeros | 15 | 20 | not measured | not measured |
+| 700 KB of zeros | 20 | 20 | not measured | not measured |
+| 64 KB left out | 20 | 20 | not measured | not measured |
+
+- The Mac's chip finds everything the processor finds, and more. What only the chip says does not refuse a file, as the processor has the last word: small
+  damage that the processor passes over is let through, as before.
+- What the chips of Intel and AMD report under Linux is not measured. The structure of the file, missing parts and the length are read by ffmpeg itself
+  in either case.
+
+**A stop in the middle of a version.** 25 minutes of 4K, made into 1080p on the Mac's chip, the server told to stop twice, with 2 and with 4 pieces done:
+it ended within 0.1 s, went on by itself with the third and the fifth piece, and the film had all its 36,000 pictures.
