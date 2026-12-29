@@ -81,5 +81,7 @@ bitrate ladders. Seek-bar pictures come in 0.2.x.
    libraries switched off for All libraries, a library selector on both homes and the Library page.
    Left: Quick Sync measured on the reference NAS (with permission; pre.3 measures a budget of 3
    there); HDR kept as HDR checked on an HDR screen.
+   **In 0.2.0-pre.14:** going on by itself when playing fails, and skipping intro, recap and credits (`engine.md`, `api.md`), both
+   **built**. Planned for 0.2.0-pre.15, one page each: `plan-preview-pictures.md` and `plan-library.md`.
 7. **First client:** `apple` (iPhone, iPad, Mac, Apple TV); its release is 1.0.0. Then the others in
    the order in `clients.md`.

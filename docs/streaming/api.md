@@ -116,7 +116,7 @@ made from the original and keeps beside it (file-rules.md). **Built.**
   a client counts those itself.
 - Send `start` with the position to go on from.
 
-**Going on by itself when playing fails: agreed for 0.2.0-pre.14, not built yet.** With `play_retry` in `capabilities` the server
+**Going on by itself when playing fails: built (0.2.0-pre.14).** With `play_retry` in `capabilities` the server
 knows every way, and the client has no ladder of its own. Without it, a client keeps what it does today.
 
 - When playing fails, the client asks at once for the next way: the same start with the same `profile` and the same choices, `start`
@@ -124,11 +124,12 @@ knows every way, and the client has no ladder of its own. Without it, a client k
   old session. Every failure is told so, also the first, and never by sending a smaller `profile`.
 - What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start; `decode` when the player gave up
   later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
-  within a minute while the server answers; `network` when the server cannot be reached.
+  within a minute, or once for 45 s, while the server answers (not after a jump); `network` when the server cannot be reached.
 - The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
   converted on the processor, and after `stalled` each smaller size once. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
-  person, such as "This film does not play on this device. The server tried 4 ways." It offers "Try again", which is a new start without
+  person, such as "This film does not play on this device. The server tried 4 ways.", or after
+  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." It offers "Try again", which is a new start without
   `previous`. After `network` the client tries after 1, 3 and 10 seconds; when it did not play for 30 s in between, it shows its own
   sentence. As a guard, no client starts more than 12 times for one play without 60 s of playing in between.
 - `retry` in the answer: `{"attempt": 2, "message": "The file did not play as it is, so the server converts it."}`, or null for a first
@@ -167,7 +168,9 @@ Answer:
     "subtitles": [{ "index": 2, "language": "eng", "title": null, "codec": "subrip", "default": false, "forced": false, "plan": null }]
   },
   "chapters": [{ "start": 0.0, "end": 92.5, "title": "Intro" }],
-  "marks": [{ "kind": "intro", "start": 0.0, "end": 92.5 }]
+  "marks": [{ "kind": "intro", "start": 0.0, "end": 92.5, "to": 92.5, "source": "chapters" }],
+  "skip": { "recap": "ask", "intro": "ask", "credits": "ask", "preview": "ask" },
+  "retry": null
 }
 ```
 
@@ -180,7 +183,7 @@ Answer:
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
   `audio_codec_not_supported`, `audio_channels_not_supported`, `audio_track_chosen` (the chosen sound is not the
   one the file starts with, and the client names no `mkv`), `bitrate_over_limit`, `quality_chosen`,
-  `subtitle_burn_in`, `keyframes_not_read`. New codes may be added; a client shows an unknown code as
+  `subtitle_burn_in`, `keyframes_not_read`, `previous_failed`, `failed_before`. New codes may be added; a client shows an unknown code as
   it is.
 - `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the
   client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
@@ -191,9 +194,8 @@ Answer:
 - `tracks.audio[].plan`: what the server does with that track when it is chosen, in the shape of
   `audio`; null for direct play. For a client that changes sound inside the stream.
 - `chapters`: seconds on the player's timeline, `title` may be null; empty when the file has none.
-- `marks`: parts to offer to skip, `kind` one of `intro`, `recap`, `credits`, `preview`. For now only
-  from chapters whose names say so; more kinds and sources may come. When there is a `credits` mark,
-  Up next begins there, else 30 s before the end. How they are skipped: see "Skipping" below.
+- `marks`: parts to offer to skip, `kind` one of `intro`, `recap`, `credits`, `preview`. More kinds and
+  sources may come. How they are skipped: see "Skipping" below.
 - `next`: the next episode with a file (`itemId`, `name`, `seasonNumber`, `episodeNumber`), or null.
   A client shows Up next near the end and starts it when the episode ends.
 - `reasons` may also hold `server_busy`: the server lowered the quality to fit what it can convert.
@@ -219,7 +221,7 @@ Answer:
   converting as much as it can; try a lower quality or later), `no_way_left` (409, see `previous`),
   `too_slow` (409, only for pieces of a stream).
 
-### Skipping intro, recap and credits (agreed for 0.2.0-pre.14, not built yet)
+### Skipping intro, recap and credits: **built** (0.2.0-pre.14)
 
 With `skip_marks` in `capabilities`. `marks` stays as it is and gets two more fields, here and in the device downloads; `skip` is new in
 the answer to a start:
@@ -258,7 +260,8 @@ the answer to a start:
   for a value other than `never`, `ask` and `always`, or a kind other than these four.
 - `skip` in the answer to a start holds all four, so a player needs no second call. Offline a client uses the last it knows.
 
-Settings, page My settings: one line for each of intro, recap, credits and preview, with Never, Ask and Always.
+In the web app the choice is on My settings, one line for each kind, and in the player's menu, where a child's profile finds it too. How the
+server finds the marks: `engine.md`, "Openings and credits".
 
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
@@ -366,7 +369,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync. From 0.2.0-pre.14 on also `play_retry` and `skip_marks` |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`) |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |

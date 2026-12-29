@@ -158,6 +158,32 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 - Measured sizes: 1080p at 8 Mb/s is 3.6 GB per hour; a remux of a 4K film costs its own size.
   A remux cache is therefore kept only around the play position (5 minutes behind, read-ahead in front).
 
+## When playing fails (built, 0.2.0-pre.14)
+
+`recovery.rs`. A session remembers what was tried in its play. A start with `previous` ends the failed session and takes the next way: for the
+same file as it is, repackaged, converted, converted on the processor; between them the item's finished versions and its other files; after
+`stalled` each smaller size once. A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
+of playing, the way that played is kept for this device and this file (`way_that_played`), with the size and date of the file, the app's
+version and the server's; when one of them is another, it is forgotten. The log has one line for each failure, `play failed`, with
+what was taken instead.
+
+## Openings and credits (built, 0.2.0-pre.14)
+
+`skips.rs` and `alike.rs`. For each kind of mark the surest source that has it: the names of the chapters, the sound, a service.
+
+- **Sound.** From 1 to 5 at night (`streaming.night_from_hour`, `streaming.night_to_hour`), while nobody watches and nothing is prepared, one
+  episode at a time: ffmpeg on one thread at the lowest priority reads the first 10 and the last 6 minutes (at most 40 % of the episode each) as
+  5.5 kHz mono, and stands still when somebody begins to watch. That becomes 8 numbers of 32 bits a second. The longest stretch that is the
+  same in the four nearest episodes, and at least 15 s long, is the opening (at most 200 s) or the credits. The numbers of the last three
+  episodes of a season stay in the cache, so a new one next week needs only itself. Off with `streaming.skip_by_sound`.
+- **What it costs.** On the development Mac 130 ms for the numbers of 20 minutes and 20 ms for a comparison, beside ffmpeg. The brake
+  is the disk: ffmpeg reads those 16 minutes with the picture, about 1 GB for an episode of 8 Mb/s. **Not yet measured on the NAS**, and not
+  tried with real episodes, only with made ones.
+- **A service** (TheIntroDB, `streaming.skip_service`, off by itself). Asked only for what neither chapters nor sound say, one question every
+  3 seconds, and again after a month when it knew nothing. It learns the TMDB number, season, episode and length, and the address
+  of the connection. Switched off again, its answers are not used.
+- A file that changed is looked at anew.
+
 ## Pre-warm
 
 When a title page opens with a Play button for a file not yet in the cache, the server may decide the
