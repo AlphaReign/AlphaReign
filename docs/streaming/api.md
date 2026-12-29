@@ -125,6 +125,7 @@ knows every way, and the client has no ladder of its own. Without it, a client k
 - What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start; `decode` when the player gave up
   later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
   within a minute, or once for 45 s, while the server answers (not after a jump); `network` when the server cannot be reached.
+  A piece answered 500 or 409 will not come right by asking again: go on at once, without the player's own retries.
 - The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
   converted on the processor, and after `stalled` each smaller size once. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
@@ -252,6 +253,8 @@ the answer to a start:
 - Two marks may touch: after a jump the next one counts at once, so recap and intro can go in one.
 - A client that goes to the next episode from the credits sends a last report with `"state": "ended"` and the position. In or after a `credits` mark
   this counts as watched, also before the "Watched after" setting. Without that report, leaving in the credits counts by the setting only.
+  It must arrive before the session is ended. The way back into the credits starts a little after the beginning of the mark, else `always` skips
+  them again.
 
 **The person's choice** is in their preferences, the same on every device; a child's profile has its own:
 
