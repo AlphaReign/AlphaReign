@@ -5,14 +5,30 @@ import { useQueryClient } from '@tanstack/react-query'
 import Hls from 'hls.js'
 import { ArrowLeftIcon, AudioLinesIcon, CaptionsIcon, InfoIcon, Loader2Icon, MaximizeIcon, MinimizeIcon, SettingsIcon } from 'lucide-react'
 import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { Button } from '@/components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { useSavePreferences } from '@/hooks/use-preferences'
 import { ApiError, api, type PlayFailure, type PlaySession, type PlayTrack } from '@/lib/api'
+import { type Failed, failedPiece, GoingOn } from '@/lib/going-on'
 import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverBase, serverUrl } from '@/lib/server'
+import { type Mark, SKIP_CHOICES, SKIP_KINDS, type SkipChoice, type SkipChoices, type SkipKind, Skipper, skippedWords } from '@/lib/skipping'
 import { drawSubtitles } from '@/lib/subtitle-renderers'
 
 const QUALITIES = [
@@ -62,6 +78,17 @@ function switchNativeAudioTrack(el: HTMLVideoElement | null, indexInList: number
   return true
 }
 
+/** The server itself did not answer: no line, or only what stands before it did. */
+function unreachable(e: unknown): boolean {
+  return e instanceof ApiError ? e.code === 'unknown' && e.status >= 502 && e.status <= 504 : e instanceof TypeError
+}
+
+/** What was skipped by itself, with the way back: a place in this item, or the page of the one before. */
+interface Skipped {
+  kinds: SkipKind[]
+  back: number | string
+}
+
 export function WatchPage() {
   const { itemId } = useParams()
   const [search] = useSearchParams()
@@ -92,13 +119,28 @@ function WatchPlayer({
   container: RefObject<HTMLDivElement | null>
 }) {
   const navigate = useNavigate()
+  const location = useLocation()
   const queryClient = useQueryClient()
+  const still = useRef<HTMLCanvasElement>(null)
+  /** Counts what failed in this play, and where playing is among the parts to skip. */
+  const [goingOn] = useState(() => new GoingOn())
+  const [skipper] = useState(() => new Skipper())
   const video = useRef<HTMLVideoElement>(null)
   const hls = useRef<Hls | null>(null)
   const autoForcedChecked = useRef(false)
   const [session, setSession] = useState<PlaySession | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** Another stream is on its way; the last picture stays until it plays. */
+  const [loading, setLoading] = useState(true)
+  const [said, setSaid] = useState<string | null>(null)
+  const [offer, setOffer] = useState<Mark | null>(null)
+  const [creditsRun, setCreditsRun] = useState(false)
+  const [skipped, setSkipped] = useState<Skipped | null>(() => (location.state as { skipped?: Skipped } | null)?.skipped ?? null)
+  const [skipNow, setSkipNow] = useState<SkipChoices>({})
+  const savePreferences = useSavePreferences()
+  const heldPaused = useRef(false)
+  const leaving = useRef(false)
   const [fullscreenRoot, setFullscreenRoot] = useState<HTMLElement | null>(() => (document.fullscreenElement as HTMLElement | null) ?? null)
   const fullscreen = fullscreenRoot !== null
   const [controlsShown, setControlsShown] = useState(true)
@@ -137,14 +179,54 @@ function WatchPlayer({
     }
   }, [])
 
+  /** Keeps the picture that shows now while another stream takes over. */
+  const keepPicture = useCallback(() => {
+    const [from, to] = [video.current, still.current]
+    if (from && to && from.videoWidth > 0 && from.readyState >= 2) {
+      to.width = from.videoWidth
+      to.height = from.videoHeight
+      try {
+        to.getContext('2d')?.drawImage(from, 0, 0)
+      } catch {
+        // Then it is black for a moment.
+      }
+    }
+    setLoading(true)
+  }, [])
+
+  const showsPicture = () => {
+    if (live.current) setLoading(false)
+  }
+
   // Start (and start again when a choice needs another stream).
   useEffect(() => {
     let alive = true
     let current: PlaySession | null = null
     let endedSent = false
     let onMediaError: (() => void) | null = null
+    let again: number | undefined
+    let looks: number | undefined
     const element = video.current
     if (!element || !Number.isFinite(id)) return
+    // It did not play: once more from here, or the end with one sentence.
+    const goOn = (failed: Failed, previous: PlayFailure | undefined) => {
+      const next = goingOn.after(failed)
+      if ('end' in next) {
+        element.pause()
+        setLoading(false)
+        setError(next.end)
+        return
+      }
+      if (element.readyState < 3) setLoading(true)
+      again = window.setTimeout(() => {
+        heldPaused.current = goingOn.begun && element.paused
+        // The server ends the one that failed when it gets the next start.
+        endedSent = current !== null
+        keepPicture()
+        setChoice((c) => ({ ...c, start: element.currentTime || current?.start || c.start, previous }))
+      }, next.wait)
+    }
+    goingOn.starts()
     ;(async () => {
       try {
         const profile = await playbackProfile()
@@ -166,6 +248,7 @@ function WatchPlayer({
         setError(null)
         setBusy(false)
         setSession(started)
+        setSaid(started.retry?.message ?? null)
         setActiveAudioIndex(choice.audio ?? started.audio?.index ?? started.tracks.audio[0]?.index ?? null)
         setActiveSubIndex(choice.subtitle === null ? null : (started.subtitle?.index ?? choice.subtitle ?? null))
 
@@ -177,24 +260,28 @@ function WatchPlayer({
           // file that plays as it is into a conversion nobody asked for.
           const forced = started.tracks.subtitles.find((s) => s.forced && sameLang(s.language, audioLang) && !mustBeBurned(s.codec))
           if (forced) {
-            setChoice((c) => ({ ...c, subtitle: forced.index, start: started.start }))
+            setChoice((c) => ({ ...c, subtitle: forced.index, start: started.start, previous: undefined }))
             return
           }
         }
         autoForcedChecked.current = true
 
-        // Playing failed: say so to the server, which picks another way, and go on from here. A lost
-        // connection gets one more try the same way; the server ends the rest when none is left.
-        const fail = (failed: PlayFailure['failed'], detail: string) => {
+        // Playing failed: say so to the server, which picks another way, and go on from here.
+        const fail = (failed: Failed, detail: string) => {
           if (!alive || live.current !== started.sessionId) return
-          const again = choice.previous?.failed === 'network' && failed === 'network' && element.currentTime - (choice.start ?? 0) < 30
-          if (again) {
-            setError(`The stream stopped: ${detail}.`)
-            return
-          }
           live.current = null
-          setChoice((c) => ({ ...c, start: element.currentTime || started.start, previous: { sessionId: started.sessionId, failed, detail } }))
+          window.clearInterval(looks)
+          goOn(failed, { sessionId: started.sessionId, failed, detail })
         }
+        const didNotPlay = () => (goingOn.begun ? 'decode' : 'open')
+        looks = window.setInterval(() => {
+          const failed = goingOn.look({
+            position: element.currentTime,
+            still: element.paused || element.ended || (goingOn.begun && element.seeking),
+            picture: element.readyState >= 2,
+          })
+          if (failed) fail(failed, failed === 'open' ? 'no picture for 45 seconds' : 'the picture stood still')
+        }, 1000)
         if (started.urls.hls && Hls.isSupported()) {
           const player = new Hls({ startPosition: started.start, maxBufferLength: 60 })
           hls.current = player
@@ -202,6 +289,12 @@ function WatchPlayer({
           player.attachMedia(element)
           let repaired = false
           player.on(Hls.Events.ERROR, (_e, data) => {
+            // The server said no to a piece of the film: it will say so again, so nothing is gained by asking.
+            const answer = data.frag?.type === 'subtitle' ? undefined : data.response?.code
+            if (answer === 409 || answer === 500) {
+              fail(failedPiece(answer), `${data.details} ${answer}`)
+              return
+            }
             if (!data.fatal) return
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !repaired) {
               // hls.js's own repair first: it is quicker than a new stream.
@@ -209,9 +302,7 @@ function WatchPlayer({
               player.recoverMediaError()
               return
             }
-            // 409: the server gave up on this size (it cannot make it fast enough), so a smaller one.
-            if (data.response?.code === 409) fail('stalled', data.details)
-            else fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'decode', data.details)
+            fail(data.type === Hls.ErrorTypes.NETWORK_ERROR ? failedPiece(data.response?.code) : didNotPlay(), data.details)
           })
         } else {
           const mediaUrl = serverUrl((started.urls.hls ?? started.urls.file) as string)
@@ -227,16 +318,24 @@ function WatchPlayer({
           element.addEventListener('loadedmetadata', applySeek, { once: true })
           onMediaError = () => {
             const code = element.error?.code
-            const kind = code === MediaError.MEDIA_ERR_NETWORK ? 'network' : code === MediaError.MEDIA_ERR_DECODE ? 'decode' : 'open'
+            const kind = code === MediaError.MEDIA_ERR_NETWORK ? 'network' : didNotPlay()
             fail(kind, element.error?.message || kind)
           }
           element.addEventListener('error', onMediaError)
           element.src = mediaUrl
           if (element.readyState >= 1) applySeek()
         }
-        await element.play().catch(() => {})
+        // Who had paused it finds it paused.
+        element.autoplay = !heldPaused.current
+        if (!heldPaused.current) await element.play().catch(() => {})
+        heldPaused.current = false
       } catch (e) {
         if (!alive) return
+        if (unreachable(e)) {
+          goOn('network', choice.previous)
+          return
+        }
+        setLoading(false)
         setError(e instanceof Error ? e.message : String(e))
         setBusy(e instanceof ApiError && e.code === 'server_busy')
       }
@@ -252,7 +351,7 @@ function WatchPlayer({
     }
     // The browser may show this page again as it was left; its session has ended by then.
     const cameBack = (event: PageTransitionEvent) => {
-      if (event.persisted) setChoice((c) => ({ ...c, start: element.currentTime || c.start }))
+      if (event.persisted) setChoice((c) => ({ ...c, start: element.currentTime || c.start, previous: undefined }))
     }
     window.addEventListener('pageshow', cameBack)
     window.addEventListener('pagehide', flushOnLeave)
@@ -260,6 +359,8 @@ function WatchPlayer({
     return () => {
       alive = false
       live.current = null
+      window.clearTimeout(again)
+      window.clearInterval(looks)
       window.removeEventListener('pagehide', flushOnLeave)
       window.removeEventListener('pageshow', cameBack)
       const position = element.currentTime
@@ -274,14 +375,14 @@ function WatchPlayer({
           .catch(() => {})
       }
     }
-  }, [id, choice, invalidatePlaybackQueries])
+  }, [id, choice, invalidatePlaybackQueries, goingOn, keepPicture])
 
   // Progress every 10 seconds while playing, and a 45-second heartbeat while paused.
   const report = useCallback(
-    (state: string, paused?: boolean) => {
+    async (state: string, paused?: boolean) => {
       const element = video.current
       if (!session || !element || live.current !== session.sessionId) return
-      void api
+      await api
         .playProgress(session.sessionId, {
           position: element.currentTime,
           state,
@@ -297,7 +398,7 @@ function WatchPlayer({
           if (state === 'playing' && live.current === session.sessionId && e instanceof ApiError && e.status === 404) {
             live.current = null
             setError(null)
-            setChoice((c) => ({ ...c, start: element.currentTime }))
+            setChoice((c) => ({ ...c, start: element.currentTime, previous: undefined }))
           }
         })
     },
@@ -437,20 +538,68 @@ function WatchPlayer({
     }
   }, [session, choice.subtitle])
 
-  // Up next: the card shows in the last 30 seconds of an episode; at the end the next one plays.
+  // Up next: the card shows while the credits run, or in the last 30 seconds of an episode; at the end the
+  // next one plays.
   const [remaining, setRemaining] = useState<number | null>(null)
   const next = session?.next ?? null
   const series = title.split(' · ')[0]
-  const playNext = useCallback(() => {
-    if (!next) return
+  const playNext = async (credits?: Mark) => {
+    if (!next || leaving.current) return
+    leaving.current = true
+    const position = video.current?.currentTime ?? 0
+    // In the credits this counts as watched, so it goes out before the session ends; it does not hold anybody up.
+    await Promise.race([report('ended', false), new Promise((done) => window.setTimeout(done, 1000))])
+    // Half a second on, so that the way back leads into the credits and not to their beginning.
+    const back = `/watch/${id}?name=${encodeURIComponent(title)}&t=${(position + 0.5).toFixed(1)}`
+    const state = credits ? { skipped: { kinds: [credits.kind], back } satisfies Skipped } : undefined
     const label = `S${String(next.seasonNumber ?? 0).padStart(2, '0')}E${String(next.episodeNumber ?? 0).padStart(2, '0')}${next.name ? ` · ${next.name}` : ''}`
-    navigate(`/watch/${next.itemId}?name=${encodeURIComponent(`${series} · ${label}`)}`, { replace: true })
-  }, [next, series, navigate])
+    navigate(`/watch/${next.itemId}?name=${encodeURIComponent(`${series} · ${label}`)}`, { replace: true, state })
+  }
+
+  const skipChoices: SkipChoices = { ...session?.skip, ...skipNow }
+  const skip = (mark: Mark, byItself: boolean) => {
+    const element = video.current
+    if (!element) return
+    setOffer(null)
+    if (mark.to === null) {
+      void playNext(byItself ? mark : undefined)
+      return
+    }
+    skipper.moved(mark.to)
+    element.currentTime = mark.to
+    // One that follows at once is told with the one before, and the way back leads before both.
+    if (byItself) setSkipped((s) => (typeof s?.back === 'number' ? { kinds: [...s.kinds, mark.kind], back: s.back } : { kinds: [mark.kind], back: mark.start }))
+  }
+  const lookAtMarks = (element: HTMLVideoElement) => {
+    // Not before it plays: Safari is at 0 for a moment also when it begins later.
+    if (!session || live.current !== session.sessionId || element.seeking || element.played.length === 0) return
+    const { jump, offer, upNext } = skipper.look(element.currentTime, session.marks, skipChoices, next !== null)
+    setOffer(offer)
+    setCreditsRun(upNext)
+    if (jump) skip(jump, true)
+  }
+  const goBack = ({ back }: Skipped) => {
+    setSkipped(null)
+    if (typeof back === 'string') navigate(back, { replace: true })
+    else if (video.current) video.current.currentTime = back
+  }
+  useEffect(() => {
+    if (!skipped || loading) return
+    const timer = window.setTimeout(() => setSkipped(null), 5000)
+    return () => window.clearTimeout(timer)
+  }, [skipped, loading])
+  useEffect(() => {
+    if (!said) return
+    const timer = window.setTimeout(() => setSaid(null), 6000)
+    return () => window.clearTimeout(timer)
+  }, [said])
 
   const restartWith = (change: Partial<typeof choice>) => {
     setError(null)
     setBusy(false)
-    setChoice((c) => ({ ...c, ...change, start: video.current?.currentTime ?? c.start }))
+    goingOn.anew()
+    keepPicture()
+    setChoice((c) => ({ ...c, ...change, start: video.current?.currentTime || c.start, previous: undefined }))
   }
 
   const pickAudio = (track: PlayTrack) => {
@@ -493,6 +642,7 @@ function WatchPlayer({
   }
 
   const portalContainer = fullscreenRoot ?? undefined
+  const upNext = next !== null && (creditsRun || (remaining !== null && remaining < 30))
 
   return (
     <div onMouseMove={revealControls} onTouchStart={revealControls} className="absolute inset-0 flex flex-col">
@@ -557,6 +707,33 @@ function WatchPlayer({
                 </DropdownMenuItem>
               ))}
             </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Skipping</DropdownMenuLabel>
+              {SKIP_KINDS.map(({ kind, name }) => (
+                <DropdownMenuSub key={kind}>
+                  <DropdownMenuSubTrigger>
+                    {name}
+                    <span className="flex-1 pl-4 text-right text-muted-foreground">{SKIP_CHOICES.find((c) => c.value === skipChoices[kind])?.name ?? 'Ask'}</span>
+                  </DropdownMenuSubTrigger>
+                  <DropdownMenuSubContent container={portalContainer}>
+                    <DropdownMenuRadioGroup
+                      value={skipChoices[kind] ?? 'ask'}
+                      onValueChange={(value: SkipChoice) => {
+                        setSkipNow((s) => ({ ...s, [kind]: value }))
+                        savePreferences.mutate({ skip: { [kind]: value } })
+                      }}
+                    >
+                      {SKIP_CHOICES.map((c) => (
+                        <DropdownMenuRadioItem key={c.value} value={c.value}>
+                          {c.name}
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuSubContent>
+                </DropdownMenuSub>
+              ))}
+            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
         <Button
@@ -588,25 +765,28 @@ function WatchPlayer({
           autoPlay
           onPlay={() => {
             revealControls()
-            report('playing', false)
+            void report('playing', false)
           }}
           onPause={(e) => {
             setControlsShown(true)
-            if (!e.currentTarget.ended) report('paused', true)
+            if (!e.currentTarget.ended) void report('paused', true)
           }}
+          onCanPlay={showsPicture}
           onTimeUpdate={(e) => {
             const v = e.currentTarget
             if (v.duration > 0) setRemaining(v.duration - v.currentTime)
+            lookAtMarks(v)
           }}
           onEnded={() => {
-            report('ended', false)
-            if (next) playNext()
+            if (next) void playNext()
+            else void report('ended', false)
           }}
           onWaiting={() => {
             stalls.current.count += 1
             stalls.current.since = performance.now()
           }}
           onPlaying={() => {
+            showsPicture()
             if (stalls.current.since) stalls.current.ms += performance.now() - stalls.current.since
             stalls.current.since = 0
           }}
@@ -615,26 +795,35 @@ function WatchPlayer({
             <track kind="subtitles" src={serverUrl(session.urls.subtitle)} default />
           )}
         </video>
-        {!session && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" />}
+        <canvas ref={still} aria-hidden className={`pointer-events-none absolute max-h-full max-w-full ${session && loading ? '' : 'invisible'}`} />
+        {loading && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" aria-label="Loading" />}
+        {said && !error && (
+          <p role="status" className="pointer-events-none absolute top-4 max-w-md rounded-lg bg-black/80 px-4 py-2 text-center text-sm">
+            {said}
+          </p>
+        )}
         {error && (
           <div className="absolute flex max-w-md flex-col items-center gap-3 rounded-lg bg-black/80 p-4 text-center text-sm">
             <p>{busy ? 'The server is converting as many streams as it can. Try again when someone stops watching.' : error}</p>
-            {busy && (
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setError(null)
-                  setBusy(false)
-                  setChoice((c) => ({ ...c }))
-                }}
-              >
-                Try again
-              </Button>
-            )}
+            <Button size="sm" variant="secondary" onClick={() => restartWith({})}>
+              Try again
+            </Button>
           </div>
         )}
-        {next && remaining !== null && remaining < 30 && (
+        {skipped && !loading && !error && (
+          <div role="status" className="absolute bottom-20 left-4 flex items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+            <p>{skippedWords(skipped.kinds)}</p>
+            <Button size="sm" variant="secondary" onClick={() => goBack(skipped)}>
+              Go back
+            </Button>
+          </div>
+        )}
+        {offer && !error && !upNext && (
+          <Button className="absolute right-4 bottom-20" onClick={() => skip(offer, false)}>
+            Skip {offer.kind}
+          </Button>
+        )}
+        {next && upNext && !error && (
           <div className="absolute right-4 bottom-20 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <div className="min-w-0">
               <p className="text-white/70">Up next</p>
@@ -643,7 +832,7 @@ function WatchPlayer({
                 {next.name ? ` · ${next.name}` : ''}
               </p>
             </div>
-            <Button size="sm" onClick={playNext}>
+            <Button size="sm" onClick={() => void playNext()}>
               Play now
             </Button>
           </div>

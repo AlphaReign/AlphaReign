@@ -1,6 +1,7 @@
 // Typed client for the AlphaReign API. Every error has the shape {error: {code, message}}.
 
 import { serverBase } from './server'
+import type { Mark, SkipChoices } from './skipping'
 
 export class ApiError extends Error {
   status: number
@@ -173,6 +174,8 @@ export interface Preferences {
   home?: 'watch' | 'server'
   /** The library chosen on Home and the Library page (absent: all libraries). Kept for the person. */
   library?: number
+  /** Whether each part of an episode is skipped; a part left out: ask. */
+  skip?: SkipChoices
   /** Their own order of the libraries (ids); absent: the server's order. */
   libraryOrder?: number[]
 }
@@ -1012,7 +1015,11 @@ export interface PlaySession {
   urls: { hls: string | null; file: string | null; subtitle: string | null; fonts?: string[] }
   tracks: { audio: PlayTrack[]; subtitles: PlayTrack[] }
   chapters: { start: number; end: number; title: string | null }[]
-  marks: { kind: 'intro' | 'recap' | 'credits' | 'preview'; start: number; end: number }[]
+  marks: Mark[]
+  /** What the person wants for each kind of mark. */
+  skip: SkipChoices
+  /** Set when this start takes the place of one that failed. */
+  retry: { attempt: number; message: string } | null
   /** The next episode, for Up next. */
   next: { itemId: number; name: string | null; seasonNumber: number | null; episodeNumber: number | null } | null
 }
