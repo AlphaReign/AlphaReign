@@ -1221,7 +1221,10 @@ async fn a_child_sees_only_what_is_for_it() {
     assert_eq!(all, 1, "{letters}");
     assert_eq!(server.call(&cookie, "GET", "/play/library/letters?library=2", json!({})).await.0, 404);
     let view = json!({"libraryViews": {"all": {"sort": "added", "watched": "no"}}});
-    assert_eq!(server.put(&cookie, "/auth/preferences", view.clone()).await["preferences"]["libraryViews"], view["libraryViews"]);
+    assert_eq!(
+        server.put(&cookie, "/auth/preferences", view.clone()).await["preferences"]["libraryViews"],
+        view["libraryViews"]
+    );
     assert!(server.get(&admin, "/auth/preferences").await["preferences"]["libraryViews"].is_null());
     let other = json!({"libraryViews": {"2": {"sort": "added"}}});
     assert_eq!(server.call(&cookie, "PUT", "/auth/preferences", other).await.0, 404, "a library it cannot see");

@@ -774,7 +774,8 @@ mod tests {
             )
             .unwrap();
         let (v, conn) = (viewer(None), db.read().unwrap());
-        let ways: &[(&str, fn(&mut ListQuery))] = &[
+        type Way = (&'static str, fn(&mut ListQuery));
+        let ways: &[Way] = &[
             ("by name", |_| {}),
             ("page 50", |q| q.cursor = some("3000")),
             ("by date added", |q| q.sort = some("added")),

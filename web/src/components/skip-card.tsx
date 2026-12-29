@@ -27,14 +27,14 @@ export function SkipCard() {
       </CardHeader>
       <CardContent className="grid gap-4">
         {SKIP_KINDS.map(({ kind, name, help }) => (
-          <div key={kind} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <div>
+          <div key={kind} className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
               <Label htmlFor={`${id}-${kind}`}>{name}</Label>
               <p className="text-xs text-muted-foreground">{help}</p>
             </div>
             <select
               id={`${id}-${kind}`}
-              className={`${selectClass} w-32`}
+              className={`${selectClass} w-32 shrink-0`}
               value={preferences.data?.preferences.skip?.[kind] ?? 'ask'}
               disabled={save.isPending || !preferences.data}
               onChange={(e) => save.mutate({ skip: { [kind]: e.target.value as SkipChoice } })}

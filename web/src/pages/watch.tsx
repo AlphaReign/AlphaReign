@@ -697,7 +697,7 @@ function WatchPlayer({
           <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Quality" />}>
             <SettingsIcon />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" container={portalContainer}>
+          <DropdownMenuContent align="end" className="w-60" container={portalContainer}>
             <DropdownMenuGroup>
               <DropdownMenuLabel>Quality</DropdownMenuLabel>
               {QUALITIES.map((q) => (
