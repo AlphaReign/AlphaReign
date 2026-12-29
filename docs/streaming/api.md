@@ -260,6 +260,31 @@ the answer to a start:
 
 Settings, page My settings: one line for each of intro, recap, credits and preview, with Never, Ask and Always.
 
+### Small pictures while seeking (agreed for 0.2.0-pre.15, not built yet)
+
+With `previews` in `capabilities`. The answer to a start has `previews`, null when there are none (yet: they are made at night):
+
+```json
+"previews": {
+  "url": "/stream/{t}/previews/{n}.jpg", "interval": 10.0, "count": 540,
+  "width": 320, "height": 180, "columns": 10, "rows": 10,
+  "playlist": "/stream/{t}/previews/index.m3u8"
+}
+```
+
+- For an app that draws its own bar: `url` is a sheet of `columns` by `rows` pictures, `{n}` to be replaced by its number from 0. The picture for
+  second `s` is number `p = min(floor(s / interval), count - 1)`: on sheet `floor(p / (columns * rows))`, column `p % columns`, row
+  `floor(p / columns) % rows`. The last sheet may be black after the last picture. `{t}` is filled in already, only `{n}` is left.
+- Take `interval`, `count` and the sizes from the answer: they differ when pictures of another program are used. The picture itself may be
+  from a few seconds before or after, as only keyframes are shown.
+- For AVPlayer: `master.m3u8` has `EXT-X-I-FRAME-STREAM-INF` when there are pictures, so the system's own player shows them by itself. For a
+  file played as it is there is no master playlist; `playlist` is the I-frame playlist alone, for an app that wants to use it.
+- A sheet may take a second when nobody asked for it before. Fetch the one around the finger first. 404: show none.
+- **Device downloads** have the same object once the pictures are there, `url` under `/stream/offline/{token}/previews/{n}.jpg` and `playlist` null.
+  A device that wants them offline fetches `ceil(count / (columns * rows))` sheets (about 700 KB each) with the file. They may come later than the
+  file: a night after, at the next `GET /play/downloads`.
+- In a child's profile the same. Only added fields: `contract` stays 1.
+
 ### Change: `PATCH /api/v1/play/sessions/{id}` (not built yet: a client starts a new session at its position meanwhile)
 
 Body: any of `audioTrack`, `subtitleTrack`, `quality`. Same answer as Start. In draft 1 every audio
@@ -331,6 +356,19 @@ The event stream sends `playback` events when sessions start and end.
 - `GET /api/v1/play/library/filters[?library=N]`: `{"genres": [{"name", "count"}], "years": [1937, 2026],
   "sorts": [...]}`, from titles with a file. `years` is null when there are none. After an update the
   server fetches genres, ratings and people over some hours; until then titles lack them.
+- **The library's sort and filters (agreed for 0.2.0-pre.15, not built yet).** With `library_views` in `capabilities`:
+  - `GET /play/library` also takes `year=1990-1999` (a range, either end may be left out: `2020-`), `rating=7` (at least so much, 0 to 10; titles
+    without a rating are left out) and `genre` more than once in one parameter, with `|` between (`Comedy|Drama`: both). `year=1999` stays.
+  - `GET /play/library/letters`, with the same parameters as the list (without `sort`, `cursor`, `limit`): `{"letters": [{"letter": "A", "at": "0",
+    "count": 41}, ...]}` for the list by name from A to Z. `at` is a `cursor` for the list: the first title of that letter. Only letters that
+    have titles. `#` is for what begins with a digit or a sign, in front; letters with accents count as the letter without, and a name in
+    another script is under `…` at the end. "The" is left out, as in the order.
+  - `GET /play/library/filters` also has `"decades": [{"from": 1990, "count": 120}, ...]`, the newest first.
+  - **Remembered** for each person and library, the same on every device; a child's profile has its own: `libraryViews` in
+    `GET /auth/preferences`: `{"libraryViews": {"3": {"sort": "added", "order": "desc", "genre": "Comedy", "watched": "no"}, "all": {...}}}`. The key is
+    the library's id, or `all`. A value holds any of `sort`, `order`, `genre`, `year`, `rating`, `watched`, each as the list takes it, as text.
+    `PUT /auth/preferences` with `{"libraryViews": {"3": {...}}}` takes the place of the view of that library and leaves the others; null
+    forgets it. 400 for a name or a value the list does not take.
 - `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
   `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 
@@ -487,6 +525,8 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 - `GET /api/v1/play/files/{id}/facts`: what was read from a file. `POST` reads it now (`?packets=true`
   reads every packet when the file has no index).
 
+- Small pictures while seeking (agreed for 0.2.0-pre.15): `GET /previews`: `{"files", "done", "failed", "bytes", "libraries": [{"libraryId", "on",
+  "files", "done", "bytes"}], "waitsFor"}`; `PUT /libraries/{id}/previews` with `{"on": false}` removes the library's pictures.
 - Conversion profiles and versions (file-rules.md), under `/api/v1`:
 
 | Call | What |
@@ -541,7 +581,7 @@ cookies or headers. These responses are never compressed and never logged as slo
 | `/stream/{t}/s/{track}.vtt`, `.ass`, `.sup` | Whole subtitle file for clients that draw it |
 | `/stream/{t}/s/{track}/index.m3u8` (and `{track}.hls.vtt`) | WebVTT rendition in the master playlist, for players that show only HLS subtitles |
 | `/stream/{t}/fonts/{file}` | Font attachment extracted from an MKV container, for client ASS subtitle renderers |
-| `/stream/{t}/trickplay/...` | Seek-bar pictures (0.2.x) |
+| `/stream/{t}/previews/{n}.jpg`, `/stream/{t}/previews/index.m3u8` | Pictures while seeking: a sheet, and the I-frame playlist (0.2.0-pre.15) |
 
 The master playlist names its tracks for players that choose by it: every name in a group is
 different (title or language, then channels and codec, then a number), `LANGUAGE` is a BCP 47 tag
