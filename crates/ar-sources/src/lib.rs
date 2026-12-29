@@ -10,6 +10,7 @@
 
 pub mod anidb_series;
 pub mod apps;
+pub mod theintrodb;
 
 use ar_catalog::{Catalog, CatalogError, Library};
 use ar_db::rusqlite::{self, OptionalExtension, params};

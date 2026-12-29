@@ -169,7 +169,7 @@ struct DownloadOut {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     chapters: Vec<ar_stream::facts::Chapter>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    marks: Vec<ar_stream::labels::Mark>,
+    marks: Vec<ar_stream::skips::Mark>,
     urls: UrlsOut,
     /// True when a smart `unwatched` rule has moved past a watched episode that the device still holds.
     remove_from_device: bool,

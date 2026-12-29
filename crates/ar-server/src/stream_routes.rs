@@ -170,7 +170,7 @@ async fn end(
 ) -> ApiResult<StatusCode> {
     let session = owned(&state, &user, &id)?;
     if let Some(position) = at.position.filter(|p| p.is_finite() && *p >= 0.0) {
-        note_progress(&state, &session, position, true)?;
+        note_progress(&state, &session, position, true, false)?;
     }
     state.streaming.end(&id);
     state.publish("playback", json!({"sessionId": id, "state": "ended"}));
@@ -184,8 +184,9 @@ fn note_progress(
     session: &ar_stream::session::Session,
     position: f64,
     paused: bool,
+    ended: bool,
 ) -> ApiResult<bool> {
-    let watched = state.streaming.progress(session, position, paused)?;
+    let watched = state.streaming.progress(session, position, paused, ended)?;
     if watched {
         if let Err(e) = state.lifecycle.record_watched(session.user_id, session.item_id, ar_db::now(), None) {
             tracing::warn!(error = %e, item = session.item_id, "could not mark an item watched after playing it");
@@ -245,7 +246,8 @@ async fn progress(
         return Ok(Json(json!({"watched": false})));
     }
     let paused = body.paused.unwrap_or_else(|| body.state.as_deref() == Some("paused"));
-    let watched = note_progress(&state, &session, body.position, paused)?;
+    let ended = body.state.as_deref() == Some("ended");
+    let watched = note_progress(&state, &session, body.position, paused, ended)?;
     if body.stalls.unwrap_or(0) > 0 {
         tracing::debug!(session = %id, stalls = body.stalls, stall_ms = body.stall_ms, state = ?body.state, "playback stalled");
     }

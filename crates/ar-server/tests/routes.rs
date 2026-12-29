@@ -207,6 +207,37 @@ async fn the_choice_to_show_owned_titles_is_kept_for_each_person() {
 }
 
 #[tokio::test]
+async fn what_is_skipped_is_chosen_by_each_person_for_each_part() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let other = server.person("someone").await;
+
+    server.put(&admin, "/auth/preferences", json!({"skip": {"intro": "always", "credits": "never"}})).await;
+    // Only what is named changes.
+    let saved = server.put(&admin, "/auth/preferences", json!({"skip": {"credits": "ask"}})).await;
+    assert_eq!(saved["preferences"]["skip"], json!({"intro": "always", "credits": "ask"}));
+    server.put(&admin, "/auth/preferences", json!({"theme": "dark"})).await;
+    let saved = server.get(&admin, "/auth/preferences").await;
+    assert_eq!(saved["preferences"]["skip"], json!({"intro": "always", "credits": "ask"}));
+    assert!(server.get(&other, "/auth/preferences").await["preferences"]["skip"].is_null());
+
+    // A part or a choice that is not known changes nothing at all.
+    for wrong in [json!({"intro": "never", "advert": "always"}), json!({"recap": "always", "intro": "maybe"})] {
+        let answer = server
+            .http
+            .put(format!("{}/api/v1/auth/preferences", server.base))
+            .header("cookie", &admin)
+            .json(&json!({"skip": wrong}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 400, "{wrong}");
+    }
+    let saved = server.get(&admin, "/auth/preferences").await;
+    assert_eq!(saved["preferences"]["skip"], json!({"intro": "always", "credits": "ask"}));
+}
+
+#[tokio::test]
 async fn an_add_from_anidb_goes_to_the_anime_library_asked_for_and_never_to_another_kind() {
     let server = Server::start().await;
     let admin = server.admin().await;
@@ -923,7 +954,10 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
         }
     };
     let me = server.get(&sam, "/auth/me").await;
-    assert_eq!(me["capabilities"], json!(["request_items", "avatars", "profiles", "offline_downloads"]));
+    assert_eq!(
+        me["capabilities"],
+        json!(["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks"])
+    );
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;
 
     let (status, answer) = post(sam.clone(), "/requests", json!({"titleId": 1, "itemIds": [12]})).await;

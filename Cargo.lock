@@ -380,6 +380,7 @@ version = "0.2.0-pre.13"
 dependencies = [
  "ar-db",
  "ar-parser",
+ "chrono",
  "fs4",
  "hex",
  "libc",

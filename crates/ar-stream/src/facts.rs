@@ -388,7 +388,10 @@ pub fn save(db: &Db, media_file_id: i64, stored: &Stored) -> Result<()> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(media_file_id) DO UPDATE SET read_at = excluded.read_at, size_bytes = excluded.size_bytes,
                modified_at = excluded.modified_at, facts = excluded.facts, keyframes = excluded.keyframes,
-               keyframes_from = excluded.keyframes_from, error = excluded.error",
+               keyframes_from = excluded.keyframes_from, error = excluded.error,
+               sound_marks = iif(size_bytes = excluded.size_bytes AND modified_at = excluded.modified_at, sound_marks, NULL),
+               service_marks = iif(size_bytes = excluded.size_bytes AND modified_at = excluded.modified_at, service_marks, NULL),
+               service_at = iif(size_bytes = excluded.size_bytes AND modified_at = excluded.modified_at, service_at, NULL)",
             params![media_file_id, now(), stored.size_bytes, stored.modified_at, facts, keyframes, stored.keyframes_from, stored.error],
         )
         .map_err(ar_db::DbError::from)?;

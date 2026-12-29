@@ -833,6 +833,7 @@ pub struct Session {
     pub failure_logged: std::sync::atomic::AtomicBool,
     /// It played for a minute, and what that says about the device was noted.
     pub settled: std::sync::atomic::AtomicBool,
+    pub marks: Vec<crate::skips::Mark>,
 }
 
 impl Session {

@@ -7,6 +7,7 @@
 //! `Streaming::capabilities` and `Streaming::hardware_for`), and `command` (the one ffmpeg command
 //! builder, with file output).
 
+mod alike;
 pub mod caps;
 pub mod command;
 pub mod conversion;
@@ -23,6 +24,7 @@ pub mod plan;
 pub mod plays;
 mod recovery;
 pub mod session;
+pub mod skips;
 pub mod tools;
 pub mod versions;
 
@@ -272,8 +274,10 @@ pub struct Started {
     pub next: Option<NextItem>,
     /// The file's chapters, on the player's timeline; empty when it has none.
     pub chapters: Vec<facts::Chapter>,
-    /// Parts a player can offer to skip, from the names of the chapters.
-    pub marks: Vec<labels::Mark>,
+    /// Parts a player can offer to skip (see `skips`).
+    pub marks: Vec<skips::Mark>,
+    /// What the person wants for each kind of mark.
+    pub skip: skips::Skip,
     /// After a failure: which way of the play this is, and a sentence for the person.
     pub retry: Option<Retry>,
 }
@@ -1078,6 +1082,7 @@ impl Streaming {
                 at: Instant::now(),
             },
         );
+        let (chapters, marks) = self.chapters_and_marks(media_file_id, &facts);
         let master = self.master(&facts, &decision, &audio, &audio_plans);
         let session = Arc::new(Session {
             id: id.clone(),
@@ -1107,6 +1112,7 @@ impl Streaming {
             record: Mutex::default(),
             failure_logged: Default::default(),
             settled: Default::default(),
+            marks: marks.clone(),
         });
         self.log_start(&session);
         {
@@ -1123,14 +1129,6 @@ impl Streaming {
             self.try_large(&session).await?;
         }
         let next = self.next_item(item_id)?;
-        let at = |t: f64| (t - facts.start_time).clamp(0.0, facts.duration.max(0.0));
-        let chapters: Vec<facts::Chapter> = facts
-            .chapters
-            .iter()
-            .map(|c| facts::Chapter { start: at(c.start), end: at(c.end), title: c.title.clone() })
-            .filter(|c| c.end > c.start)
-            .collect();
-        let marks = labels::marks(&chapters, facts.duration);
         Ok(Started {
             chapters,
             marks,
@@ -1145,6 +1143,7 @@ impl Streaming {
             tracks,
             next,
             retry: None,
+            skip: self.skip_of(user_id),
         })
     }
 
@@ -1691,13 +1690,15 @@ impl Streaming {
 
     /// A progress report: keeps the session alive and stores the resume point. Returns true the
     /// first time the position passes the "watched" mark.
-    pub fn progress(&self, session: &Session, position: f64, paused: bool) -> Result<bool> {
+    pub fn progress(&self, session: &Session, position: f64, paused: bool, ended: bool) -> Result<bool> {
         session.set_paused(paused);
         session.touch();
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
         self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
         let percent = self.inner.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;
         let finished = session.duration > 0.0 && position >= session.duration * percent;
+        // Who goes on from the credits has seen it, however long they are.
+        let finished = finished || (ended && skips::in_the_credits(&session.marks, position));
         let recorded = self.record_play(session, position, paused, finished);
         if let Err(e) = recorded.and_then(|played| self.it_plays(session, played)) {
             tracing::warn!(error = %e, item = session.item_id, "a play could not be recorded");
