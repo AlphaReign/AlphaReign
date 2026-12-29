@@ -29,6 +29,8 @@ pub fn routes() -> Router<AppState> {
         .route("/versions/paused", put(pause))
         .route("/versions/{id}", delete(remove))
         .route("/versions/{id}/retry", post(retry))
+        .route("/previews", get(previews))
+        .route("/libraries/{id}/previews", put(set_previews))
         .route("/play/items/{id}/versions", get(to_choose_from))
 }
 
@@ -293,6 +295,40 @@ async fn activity(State(state): State<AppState>, _admin: Admin) -> ApiResult<Jso
         "counts": counts,
         "toLookAt": to_look_at,
     })))
+}
+
+/// The small pictures for the bar while seeking: how many films have them, and the space they take.
+async fn previews(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
+    let streaming = state.streaming.clone();
+    let libraries = streaming.preview_counts()?;
+    let sum = |of: fn(&ar_stream::previews::LibraryPreviews) -> i64| libraries.iter().map(of).sum::<i64>();
+    let (files, done, failed) = (sum(|l| if l.on { l.files } else { 0 }), sum(|l| l.done), sum(|l| l.failed));
+    let waits_for = (done + failed < files).then(|| streaming.previews_wait_for()).flatten();
+    Ok(Json(json!({
+        "files": files, "done": done, "failed": failed, "bytes": sum(|l| l.bytes), "libraries": libraries,
+        "waitsFor": waits_for,
+    })))
+}
+
+#[derive(Deserialize)]
+struct On {
+    on: bool,
+}
+
+/// Off: none are made for this library any more, and those it has are removed.
+async fn set_previews(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+    Json(body): Json<On>,
+) -> ApiResult<Json<Value>> {
+    let streaming = state.streaming.clone();
+    tokio::task::spawn_blocking(move || streaming.set_library_previews(id, body.on))
+        .await
+        .map_err(|e| ar_stream::Error::Io(e.to_string()))??;
+    tracing::info!(library = id, on = body.on, by = %admin.username, "pictures while seeking");
+    changed(&state);
+    Ok(Json(json!({"on": body.on})))
 }
 
 #[derive(Deserialize)]

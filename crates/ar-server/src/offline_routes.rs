@@ -46,6 +46,7 @@ pub fn media() -> Router<AppState> {
         .route("/stream/offline/{token}/file", get(download_file))
         .route("/stream/offline/{token}/s/{file}", get(download_subtitle))
         .route("/stream/offline/{token}/fonts/{file}", get(download_font))
+        .route("/stream/offline/{token}/previews/{file}", get(download_preview))
 }
 
 fn device_identity(state: &AppState, user: &User, headers: &HeaderMap) -> ApiResult<(Option<i64>, String, String)> {
@@ -170,6 +171,8 @@ struct DownloadOut {
     chapters: Vec<ar_stream::facts::Chapter>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     marks: Vec<ar_stream::skips::Mark>,
+    /// Small pictures for the bar; null while there are none, which may change a night later.
+    previews: Option<ar_stream::previews::Previews>,
     urls: UrlsOut,
     /// True when a smart `unwatched` rule has moved past a watched episode that the device still holds.
     remove_from_device: bool,
@@ -878,6 +881,8 @@ async fn reconcile_and_build(
             tracks,
             chapters,
             marks,
+            previews: media_file_id
+                .and_then(|file| state.streaming.previews(file, &format!("/stream/offline/{token}"), false)),
             urls: UrlsOut { file: file_url, subtitles: subtitles_urls, fonts: fonts_urls },
             remove_from_device: obsolete_items.contains(&item_id),
             error,
@@ -1638,6 +1643,22 @@ async fn download_subtitle(
     let Ok(index) = stem.parse::<u32>() else { return StatusCode::NOT_FOUND.into_response() };
     match state.streaming.subtitle_for_file(media_file_id, index, format).await {
         Ok(path) => send_static_file(path, mime, &headers).await,
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+async fn download_preview(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let resolved = match lookup_token(&state, &token, &headers) {
+        Ok(r) => r,
+        Err(code) => return code.into_response(),
+    };
+    let Some(media_file_id) = resolved.media_file_id else { return StatusCode::NOT_FOUND.into_response() };
+    match crate::stream_routes::sheet(&state.streaming, media_file_id, &file).await {
+        Ok(path) => send_static_file(path, "image/jpeg", &headers).await,
         Err(e) => ApiError::from(e).into_response(),
     }
 }

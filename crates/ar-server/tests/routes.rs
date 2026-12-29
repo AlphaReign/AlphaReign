@@ -1563,3 +1563,96 @@ async fn a_child_downloads_the_episodes_that_are_there_and_is_told_which_are_not
     let count: i64 = server.db.read().unwrap().query_row(rules, [], |r| r.get(0)).unwrap();
     assert_eq!((count, requests()), (0, 0), "a child asks the server for nothing");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_while_seeking_reach_players_devices_and_the_admin() {
+    if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let person = server.person("sam").await;
+    server.put(&admin, "/settings/streaming.enabled", json!({"value": true})).await;
+    server.put(&admin, "/settings/streaming.hardware", json!({"value": "none"})).await;
+    let films = server.catalog.create_library("Films", "movie", "keep", 2).unwrap();
+    let folder = server.catalog.library_path(&films);
+    std::fs::create_dir_all(&folder).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=5:duration=60"])
+        .args(["-f", "lavfi", "-i", "sine=duration=60", "-c:v", "libx264", "-g", "10", "-c:a", "aac"])
+        .arg(folder.join("film.mkv"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let size = std::fs::metadata(folder.join("film.mkv")).unwrap().len();
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', {lib}, 'Made Up Film', 'made up film', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 1);
+             INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, {lib}, 'film.mkv', {size}, 1);",
+            lib = films.id
+        ))
+        .unwrap();
+    server.streaming.read_facts(1, false).await.unwrap();
+
+    let profile = json!({"containers": ["mkv"], "video": [{"codec": "h264"}], "audio": [{"codec": "aac"}]});
+    let play = json!({"itemId": 1, "profile": profile});
+    let (_, before) = server.call(&person, "POST", "/play/sessions", play.clone()).await;
+    assert_eq!(before["previews"], Value::Null, "{before}");
+    server.call(&person, "DELETE", &format!("/play/sessions/{}", before["sessionId"].as_str().unwrap()), json!({})).await;
+    let told = server.get(&admin, "/previews").await;
+    assert_eq!((&told["files"], &told["done"]), (&json!(1), &json!(0)), "{told}");
+    assert!(server.streaming.picture_now().await.unwrap());
+
+    let (_, started) = server.call(&person, "POST", "/play/sessions", play).await;
+    let pictures = &started["previews"];
+    assert_eq!((&pictures["count"], &pictures["interval"]), (&json!(6), &json!(10.0)), "{started}");
+    let fetch = |url: &str| {
+        let request = server.http.get(format!("{}{url}", server.base)).header("cookie", &person);
+        async move {
+            let answer = request.send().await.unwrap();
+            let kind = answer.headers().get("content-type").map(|v| v.to_str().unwrap().to_string());
+            (answer.status().as_u16(), kind.unwrap_or_default(), answer.bytes().await.unwrap())
+        }
+    };
+    let sheet = fetch(&pictures["url"].as_str().unwrap().replace("{n}", "0")).await;
+    assert_eq!((sheet.0, sheet.1.as_str(), &sheet.2[..2]), (200, "image/jpeg", &[0xFF, 0xD8][..]));
+    for wrong in ["1", "x", ".."] {
+        assert_eq!(fetch(&pictures["url"].as_str().unwrap().replace("{n}", wrong)).await.0, 404, "{wrong}");
+    }
+    let list = pictures["playlist"].as_str().unwrap();
+    let text = String::from_utf8(fetch(list).await.2.to_vec()).unwrap();
+    assert!(text.contains("#EXT-X-I-FRAMES-ONLY") && text.matches("#EXTINF:10.000,").count() == 6, "{text}");
+    let film = fetch(&list.replace("index.m3u8", "pictures.mp4")).await;
+    assert_eq!((film.0, film.1.as_str()), (200, "video/mp4"));
+
+    // For a device that takes the film along.
+    let sign_in = json!({"username": "sam", "password": "another made-up password", "name": "A phone"});
+    let token = server.call("", "POST", "/auth/devices", sign_in).await.1["token"].as_str().unwrap().to_string();
+    let request = server.http.post(format!("{}/api/v1/play/downloads", server.base)).bearer_auth(&token);
+    let body = json!({"itemId": 1, "scope": "movie", "quality": "original", "profile": profile});
+    let answer: Value = request.json(&body).send().await.unwrap().json().await.unwrap();
+    let of = &answer["downloads"][0]["previews"];
+    assert_eq!((&of["count"], &of["playlist"]), (&json!(6), &Value::Null), "{answer}");
+    let url = of["url"].as_str().unwrap();
+    assert!(url.starts_with("/stream/offline/") && url.ends_with("/previews/{n}.jpg"), "{url}");
+    let answer = server.http.get(format!("{}{}", server.base, url.replace("{n}", "0"))).bearer_auth(&token);
+    assert_eq!(answer.send().await.unwrap().bytes().await.unwrap(), sheet.2);
+
+    // The admin sees the space, and switches a library off; nobody else does.
+    let told = server.get(&admin, "/previews").await;
+    assert_eq!((&told["done"], &told["waitsFor"]), (&json!(1), &Value::Null), "{told}");
+    assert!(told["bytes"].as_i64().unwrap() > 0);
+    assert_eq!(told["libraries"][0]["on"], true);
+    let switch = format!("/libraries/{}/previews", films.id);
+    assert_eq!(server.call(&person, "GET", "/previews", json!({})).await.0, 403);
+    assert_eq!(server.call(&person, "PUT", &switch, json!({"on": false})).await.0, 403);
+    assert_eq!(server.call(&admin, "PUT", "/libraries/999/previews", json!({"on": false})).await.0, 404);
+    server.put(&admin, &switch, json!({"on": false})).await;
+    let told = server.get(&admin, "/previews").await;
+    assert_eq!((&told["files"], &told["done"], &told["bytes"]), (&json!(0), &json!(0), &json!(0)), "{told}");
+    assert_eq!(fetch(list).await.0, 404);
+}

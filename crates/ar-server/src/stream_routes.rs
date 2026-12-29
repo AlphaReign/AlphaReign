@@ -72,6 +72,7 @@ pub fn media() -> Router<AppState> {
         .route("/stream/{token}/s/{track}/index.m3u8", get(subtitle_playlist))
         .route("/stream/{token}/s/{file}", get(subtitle_file))
         .route("/stream/{token}/fonts/{file}", get(font_file))
+        .route("/stream/{token}/previews/{file}", get(preview_file))
 }
 
 async fn start(
@@ -545,6 +546,43 @@ async fn subtitle_file(
         Ok(path) => send_file(path, kind, &asked).await,
         Err(e) => failed(e),
     }
+}
+
+/// Small pictures for the bar: a sheet, the I-frame playlist, or the small film it points into.
+async fn preview_file(
+    State(state): State<AppState>,
+    Path((token, file)): Path<(String, String)>,
+    asked: HeaderMap,
+) -> Response {
+    let s = match session(&state, &token) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    let (streaming, id) = (&state.streaming, s.media_file_id);
+    match file.as_str() {
+        "index.m3u8" => match streaming.preview_playlist(id) {
+            Ok(text) => playlist(text),
+            Err(e) => failed(e),
+        },
+        "pictures.mp4" => match streaming.preview_film(id) {
+            Some(path) => send_file(path, "video/mp4", &asked).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        _ => match sheet(streaming, id, &file).await {
+            Ok(path) => send_file(path, "image/jpeg", &asked).await,
+            Err(e) => failed(e),
+        },
+    }
+}
+
+/// A sheet by its name, `0.jpg`.
+pub async fn sheet(
+    streaming: &ar_stream::Streaming,
+    file: i64,
+    name: &str,
+) -> Result<std::path::PathBuf, ar_stream::Error> {
+    let number = name.strip_suffix(".jpg").and_then(|n| n.parse().ok()).ok_or(ar_stream::Error::NotFound)?;
+    streaming.preview_sheet(file, number).await
 }
 
 /// An embedded MKV font attachment extracted on demand for JASSUB.

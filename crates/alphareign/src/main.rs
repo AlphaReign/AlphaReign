@@ -2073,12 +2073,13 @@ async fn run(
         let streaming = state.streaming.clone();
         async move {
             loop {
-                // By night, one episode after another; else a look now and then whether it is night.
-                let pause = match streaming.listen_to_next().await {
+                // By night, one file after another, listened to and given its pictures in turn; else a look now
+                // and then whether it is night.
+                let pause = match streaming.night_work().await {
                     Ok(true) => 1,
                     Ok(false) => 60,
                     Err(error) => {
-                        tracing::warn!(%error, "no episode could be listened to for its opening and credits");
+                        tracing::warn!(%error, "the work of the night stopped for a while");
                         900
                     }
                 };
