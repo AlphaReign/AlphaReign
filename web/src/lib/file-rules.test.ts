@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import type { FileCase, FileRule, FileRuleFound } from './api.ts'
-import { CONDITIONS, caseWords, conditionWords, firstValue, leftWords, startWords, stateWords } from './file-rules.ts'
+import { CONDITIONS, caseWords, conditionWords, firstValue, leftWords, startWords, stateWords, takeWords } from './file-rules.ts'
 
 const rule: FileRule = {
   id: 1,
@@ -34,6 +34,7 @@ const row: FileCase = {
   tries: 0,
   release: null,
   pack: false,
+  offer: null,
   versionState: null,
   versionReason: null,
 }
@@ -62,4 +63,14 @@ test('a case says what it is, what happened and what comes', () => {
   assert.equal(stateWords({ ...row, state: 'converting', versionState: 'ready' }), 'Version ready')
   assert.equal(stateWords({ ...row, state: 'converting', versionState: 'failed' }), 'Not converted')
   assert.equal(caseWords({ ...row, state: 'kept' }), 'You keep this file, whatever the rules say.')
+})
+
+test('a shorter release is offered once, with its days and what the button takes', () => {
+  const until = Date.now() / 1000 + 6 * 86_400 + 60
+  const offer = { release: 'A.Show.S01-PACK', why: 'It has 23:05 minutes, the file there has 25:10.', pack: true, whole: false, episodes: 7, until }
+  const words = caseWords({ ...row, note: `${offer.release}: ${offer.why}`, offer })
+  assert.equal(words, `It is Dolby Vision 5. A shorter one is here: ${offer.release}. ${offer.why} You can take it for 6 more days. The rest of the pack is downloaded then.`)
+  assert.match(caseWords({ ...row, note: 'B.Release: It has no sound in German.', offer }), /no sound in German\. A shorter one is here/)
+  assert.equal(takeWords(offer), 'Take the shorter ones (7 episodes)')
+  assert.equal(takeWords({ ...offer, episodes: 1 }), 'Take the shorter one')
 })

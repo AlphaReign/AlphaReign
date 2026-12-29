@@ -10,7 +10,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { api, fileRulesApi, versionsApi, type FileCase, type FileRule, type FileRuleFound, type FileRuleInput } from '@/lib/api'
-import { ACTIONS, CONDITIONS, caseWords, conditionWords, convertingHelps, firstValue, leftWords, startWords, stateWords } from '@/lib/file-rules'
+import { ACTIONS, CONDITIONS, caseWords, conditionWords, convertingHelps, firstValue, leftWords, startWords, stateWords, takeWords } from '@/lib/file-rules'
 import { formatBytes, formatRelative } from '@/lib/format'
 import { selectClass } from '@/lib/styles'
 
@@ -279,6 +279,7 @@ function CaseRow({ row, withTitle }: { row: FileCase; withTitle: boolean }) {
   const keep = useMutation({ mutationFn: () => fileRulesApi.keep(row.mediaFileId), ...act })
   const again = useMutation({ mutationFn: () => fileRulesApi.doNotKeep(row.mediaFileId), ...act })
   const search = useMutation({ mutationFn: () => fileRulesApi.searchAgain(row.mediaFileId), ...act })
+  const take = useMutation({ mutationFn: () => fileRulesApi.takeShorter(row.mediaFileId), ...act })
   const ready = row.state === 'converting' && row.versionState === 'ready'
   const next =
     row.state === 'searching' && row.nextSearchAt !== null && row.nextSearchAt > row.updatedAt ? ` Next search ${formatRelative(row.nextSearchAt)}.` : ''
@@ -303,6 +304,11 @@ function CaseRow({ row, withTitle }: { row: FileCase; withTitle: boolean }) {
           {caseWords(row)}
           {next}
         </p>
+        {row.offer && (
+          <Button variant="outline" size="sm" className="mt-2" disabled={take.isPending} onClick={() => take.mutate()}>
+            {takeWords(row.offer)}
+          </Button>
+        )}
       </div>
       {(row.state === 'searching' || row.state === 'given_up') && (
         <Button variant="ghost" size="sm" disabled={search.isPending} onClick={() => search.mutate()}>

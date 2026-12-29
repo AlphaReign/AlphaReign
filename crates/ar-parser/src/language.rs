@@ -122,6 +122,61 @@ pub fn language_code(code: &str) -> String {
     }
 }
 
+/// The three-letter codes video files carry, and the code used here.
+const FILE_CODES: &[(&str, &str)] = &[
+    ("eng", "en"),
+    ("fre", "fr"),
+    ("fra", "fr"),
+    ("ger", "de"),
+    ("deu", "de"),
+    ("ita", "it"),
+    ("spa", "es"),
+    ("por", "pt"),
+    ("dut", "nl"),
+    ("nld", "nl"),
+    ("rus", "ru"),
+    ("pol", "pl"),
+    ("swe", "sv"),
+    ("dan", "da"),
+    ("nor", "no"),
+    ("nob", "no"),
+    ("nno", "no"),
+    ("fin", "fi"),
+    ("tur", "tr"),
+    ("hun", "hu"),
+    ("cze", "cs"),
+    ("ces", "cs"),
+    ("gre", "el"),
+    ("ell", "el"),
+    ("heb", "he"),
+    ("ara", "ar"),
+    ("hin", "hi"),
+    ("tam", "ta"),
+    ("tel", "te"),
+    ("kor", "ko"),
+    ("chi", "zh"),
+    ("zho", "zh"),
+    ("cmn", "zh"),
+    ("yue", "zh"),
+    ("jpn", "ja"),
+    ("tha", "th"),
+    ("vie", "vi"),
+    ("ukr", "uk"),
+    ("rum", "ro"),
+    ("ron", "ro"),
+    ("bul", "bg"),
+];
+
+/// The language a track of a file is marked with, as [`language_code`] writes it. None when the mark says
+/// nothing (`und`).
+pub fn track_language(mark: &str) -> Option<String> {
+    let code = language_code(mark);
+    if matches!(code.as_str(), "" | "und" | "mul" | "mis" | "zxx" | "qaa") {
+        return None;
+    }
+    Some(FILE_CODES.iter().find(|(long, _)| *long == code).map_or(code, |(_, short)| short.to_string()))
+}
+
 fn code_of(word: &str) -> Option<&'static str> {
     WORDS.iter().find(|(w, _)| *w == word).map(|(_, code)| *code)
 }
@@ -229,6 +284,15 @@ mod tests {
         assert_eq!(codes("Show.S01E05.GERMAN.1080p.WEB.h264-GRP", "Show"), ["de"]);
         assert_eq!(codes("[Group] Show - 01 (English Dub) [1080p]", "Show"), ["en"]);
         assert_eq!(codes("Night.Of.The.Living.Dead.1968.720p.BluRay.x264-GRP", night), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn the_marks_of_tracks_are_one_code_a_language() {
+        for (mark, code) in [("jpn", "ja"), ("ja", "ja"), ("ger", "de"), ("deu", "de"), ("en-US", "en"), ("fil", "fil")]
+        {
+            assert_eq!(track_language(mark).as_deref(), Some(code), "{mark}");
+        }
+        assert_eq!((track_language("und"), track_language(" ")), (None, None));
     }
 
     #[test]

@@ -180,6 +180,60 @@ impl AppState {
         }
     }
 
+    /// Season packs the file rules take as torrents are judged by one episode before the rest is fetched.
+    pub fn judge_packs_early(&self, importer: ar_import::Importer) {
+        use ar_import::Verdict;
+        use ar_torrent::Look;
+        let chooser = importer.clone();
+        self.torrents.look_first(ar_torrent::FirstLook {
+            choose: Box::new(move |id, videos| match chooser.wanted_of_pack(id, videos) {
+                Ok(wanted) => wanted.map(|files| {
+                    let place = |path: &PathBuf| videos.iter().position(|(video, _)| video == path);
+                    files.iter().filter_map(|(path, _)| place(path)).collect()
+                }),
+                Err(error) => {
+                    tracing::warn!(download = id, %error, "the first episode of a season pack could not be chosen");
+                    Some(Vec::new())
+                }
+            }),
+            judge: Box::new(move |id, folder, videos, place| {
+                let importer = importer.clone();
+                Box::pin(async move {
+                    let path = &videos[place].0;
+                    let items = match importer.wanted_of_pack(id, &videos) {
+                        Ok(files) => files.unwrap_or_default().into_iter().find(|(video, _)| video == path),
+                        Err(_) => None,
+                    };
+                    let Some((_, items)) = items else { return Look::Fetch };
+                    let look = match importer.judge_early(id, folder.join(path), items).await {
+                        Ok(Verdict::Refuse(why)) if why.starts_with(ar_import::VIDEO_UNREADABLE) => {
+                            Look::Doubt { why, offer: false }
+                        }
+                        Ok(Verdict::Refuse(why)) => Look::Refuse(why),
+                        Ok(Verdict::Shorter { why, offer }) => Look::Doubt { why, offer },
+                        // Right so far, not wanted any more, or not to be told: the import has the last word.
+                        Ok(Verdict::Take { .. } | Verdict::NotProven | Verdict::NotWanted) | Err(_) => Look::Fetch,
+                    };
+                    tracing::info!(download = id, file = %path.display(), ?look, "a season pack is judged by its first episode");
+                    look
+                })
+            }),
+        });
+    }
+
+    /// The files of releases nobody can take any more go. A torrent that seeds is left to the usual clean-up.
+    pub async fn let_offers_go(&self) -> Result<usize, ar_rules::RuleError> {
+        let gone = self.file_rules.offers_over()?;
+        for one in &gone {
+            if !one.torrent {
+                self.usenet.remove_folder(one.download_id);
+            } else if !one.seeding {
+                self.torrents.remove(one.download_id).await;
+            }
+        }
+        Ok(gone.len())
+    }
+
     /// `usenet` or `torrent`: which downloader a download belongs to.
     pub fn protocol_of(&self, download_id: i64) -> Result<String, ar_db::DbError> {
         use ar_db::rusqlite::OptionalExtension;

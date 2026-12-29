@@ -4,7 +4,7 @@
 //! The BitTorrent work itself is done by librqbit. This crate ties it to AlphaReign's `download`
 //! table, in the same shape as the Usenet engine: `run` takes a queued download to its end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +46,12 @@ pub enum Outcome {
     Failed {
         reason: String,
     },
+    /// A season pack that was judged by its first files, and why the rest was not fetched. `offer`: a person may
+    /// still want it, so what is there stays.
+    Stopped {
+        reason: String,
+        offer: bool,
+    },
     Cancelled,
     /// The torrent downloader could not start, for a cause that is not this torrent's. The
     /// download stays queued, with the cause as its note, and is tried again later.
@@ -67,6 +73,34 @@ pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
 /// Asked, once the file list is known and before the data is fetched, whether the download should
 /// stop: given the download's id and the names of its videos, the reason to stop, or `None`.
 pub type FilesCheck = Arc<dyn Fn(i64, &[String]) -> Option<String> + Send + Sync>;
+
+/// What the first files of a season pack say about all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Look {
+    /// The rest may come.
+    Fetch,
+    /// It is not wanted, and why: the rest is not fetched.
+    Refuse(String),
+    /// Something is wrong that can be this episode's alone, such as its length, so a second one is looked at. When
+    /// that one is not right either, the rest is not fetched. `offer`: a person may still want it.
+    Doubt { why: String, offer: bool },
+}
+
+/// The videos of a torrent: name in the torrent, and size.
+pub type Videos = Vec<(PathBuf, u64)>;
+pub type Judging = std::pin::Pin<Box<dyn Future<Output = Look> + Send>>;
+
+type ChooseFirst = Box<dyn Fn(i64, &Videos) -> Option<Vec<usize>> + Send + Sync>;
+type JudgeFirst = Box<dyn Fn(i64, PathBuf, Videos, usize) -> Judging + Send + Sync>;
+
+/// Asks for one or two files of a torrent before all the others, to judge it by them.
+pub struct FirstLook {
+    /// Given the download's id and its videos (name in the torrent, size): the places in that list of those to look at,
+    /// in order. Empty: all of it may come. None: not a torrent this is for.
+    pub choose: ChooseFirst,
+    /// Given the download's id, its folder, its videos and the place of the one that is there.
+    pub judge: JudgeFirst,
+}
 
 /// Whether a file name is a video, by its extension.
 pub fn is_video_name(name: &str) -> bool {
@@ -97,6 +131,7 @@ pub struct Torrents {
     events: broadcast::Sender<Value>,
     files_known: Option<FilesKnown>,
     files_check: Option<FilesCheck>,
+    first_look: Arc<std::sync::OnceLock<FirstLook>>,
 }
 
 /// The announce addresses in the setting: one on each line; empty lines and lines that are
@@ -149,6 +184,7 @@ impl Torrents {
             session_uploaded: Arc::default(),
             files_known: None,
             files_check: None,
+            first_look: Arc::default(),
             events,
         }
     }
@@ -158,6 +194,11 @@ impl Torrents {
     pub fn with_files_known(mut self, told: FilesKnown) -> Self {
         self.files_known = Some(told);
         self
+    }
+
+    /// Judge a season pack by its first files. It is given once, when what judges them exists.
+    pub fn look_first(&self, look: FirstLook) {
+        let _ = self.first_look.set(look);
     }
 
     pub fn with_files_check(mut self, check: FilesCheck) -> Self {
@@ -351,7 +392,6 @@ impl Torrents {
         Ok(hash.flatten())
     }
 
-    /// Take the torrent of a download out of the downloader and delete its files.
     /// Take a torrent out of the downloader and keep its files, to go on later.
     async fn set_aside(&self, id: i64) {
         if let (Ok(Some(hash)), Some(session)) = (self.info_hash_of(id), self.session.get())
@@ -362,6 +402,7 @@ impl Torrents {
         }
     }
 
+    /// Take the torrent of a download out of the downloader and delete its files.
     pub async fn remove(&self, id: i64) {
         if let (Ok(Some(hash)), Some(session)) = (self.info_hash_of(id), self.session.get())
             && let Ok(key) = TorrentIdOrHash::parse(&hash)
@@ -463,6 +504,16 @@ impl Torrents {
                 self.set_state(id, "failed", Some(&reason))?;
                 Ok(Outcome::Failed { reason })
             }
+            Ok(Outcome::Stopped { reason, offer }) => {
+                // What is there stays while a person may still want it: then it goes on from here.
+                if offer {
+                    self.set_aside(id).await;
+                } else {
+                    self.remove(id).await;
+                }
+                self.set_state(id, "failed", Some(&reason))?;
+                Ok(Outcome::Stopped { reason, offer })
+            }
             Ok(Outcome::Waiting { reason }) => {
                 // It waits outside the downloader with what it has; it is added again when tried again.
                 self.set_aside(id).await;
@@ -504,7 +555,13 @@ impl Torrents {
         // A magnet link has to find peers before anything is known about the torrent.
         let wait_for_peers =
             Duration::from_secs(self.settings.get_int("torrents.stall_minutes").clamp(1, 1440) as u64 * 60);
+        // A pack of the file rules begins only when it is chosen what comes first: on a fast line all of it would
+        // be here before that.
+        let for_rule = "SELECT for_rule = 2 FROM download WHERE id = ?1";
+        let mut held_back =
+            self.first_look.get().is_some() && self.db.read()?.query_row(for_rule, [id], |r| r.get::<_, bool>(0))?;
         let options = AddTorrentOptions {
+            paused: held_back,
             output_folder: Some(folder.to_string_lossy().into_owned()),
             overwrite: true,
             // The announce addresses the admin wants on every torrent, beside the torrent's own.
@@ -570,6 +627,28 @@ impl Torrents {
             }
         }
 
+        // A season pack for a file rule: one of its episodes comes first, and the pack is judged by it.
+        let (all_files, all_bytes, listed): (HashSet<usize>, u64, Vec<(usize, PathBuf, u64)>) = handle
+            .with_metadata(|meta| {
+                let files = meta.file_infos.iter().enumerate();
+                (
+                    (0..meta.file_infos.len()).collect(),
+                    meta.file_infos.iter().map(|file| file.len).sum(),
+                    files
+                        .map(|(n, file)| (n, file.relative_filename.clone(), file.len))
+                        .filter(|(_, name, len)| *len >= 15 * 1024 * 1024 && is_video_name(&name.to_string_lossy()))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        let videos: Videos = listed.iter().map(|(_, name, len)| (name.clone(), *len)).collect();
+        let look = self.first_look.get();
+        let mut to_look: Option<VecDeque<usize>> =
+            look.and_then(|look| (look.choose)(id, &videos)).map(|chosen| chosen.into_iter().take(2).collect());
+        // The one that is on its way; None while nothing is chosen in the downloader yet.
+        let mut looking: Option<Option<usize>> = None;
+        let mut doubt: Option<(String, bool)> = None;
+
         // Room for the torrent and the reserve the admin asked for.
         let reserve = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
         let mut last_done = 0u64;
@@ -586,7 +665,12 @@ impl Torrents {
             // The pause switch stops the torrent where it is; time spent paused is not time without peers.
             let pause = self.settings.get_bool("downloads.paused");
             if pause != paused {
-                let changed = if pause { session.pause(&handle).await } else { session.unpause(&handle).await };
+                // One that is held back did not begin yet, and begins by itself below.
+                let changed = match (held_back, pause) {
+                    (true, _) => Ok(()),
+                    (false, true) => session.pause(&handle).await,
+                    (false, false) => session.unpause(&handle).await,
+                };
                 if let Err(error) = changed {
                     tracing::warn!(download = id, %error, "the torrent could not be paused or started again");
                 }
@@ -597,9 +681,75 @@ impl Torrents {
                 self.speeds.lock().unwrap_or_else(|p| p.into_inner()).insert(id, 0);
                 continue;
             }
-            let stats = handle.stats();
+            let mut stats = handle.stats();
             if let Some(error) = &stats.error {
                 return Ok(Outcome::Failed { reason: format!("the torrent stopped with an error: {error}") });
+            }
+            // Only after the files that are there were checked can some be chosen.
+            if (held_back || to_look.is_some())
+                && matches!(stats.state, librqbit::TorrentStatsState::Initializing { .. })
+            {
+                last_progress_at = now();
+                continue;
+            }
+            // One of the last run may have been limited to its first episode, so all files are chosen where nothing is
+            // to be looked at.
+            if let (Some(look), Some(waiting)) = (look, &mut to_look) {
+                let mut judged = false;
+                if let Some(Some(place)) = looking
+                    && stats.finished
+                {
+                    match (look.judge)(id, folder.clone(), videos.clone(), place).await {
+                        Look::Fetch => {
+                            waiting.clear();
+                            doubt = None;
+                        }
+                        Look::Refuse(reason) => return Ok(Outcome::Stopped { reason, offer: false }),
+                        Look::Doubt { why, offer } => {
+                            // Of two reasons, one a person may set aside counts more.
+                            if doubt.as_ref().is_none_or(|(_, before)| offer && !before) {
+                                doubt = Some((why, offer));
+                            }
+                        }
+                    }
+                    if waiting.is_empty()
+                        && let Some((reason, offer)) = doubt.take()
+                    {
+                        return Ok(Outcome::Stopped { reason, offer });
+                    }
+                    judged = true;
+                }
+                if looking.is_none() || judged {
+                    let next = waiting.pop_front();
+                    let chosen = match next {
+                        Some(place) => HashSet::from([listed[place].0]),
+                        None => all_files.clone(),
+                    };
+                    if let Err(error) = session.update_only_files(&handle, &chosen).await {
+                        tracing::warn!(download = id, error = %format!("{error:#}"), "the files of a torrent could not be chosen");
+                    }
+                    looking = Some(next);
+                    (last_progress_at, checked_space) = (now(), false);
+                    if next.is_none() {
+                        to_look = None;
+                    }
+                    if !held_back {
+                        continue;
+                    }
+                }
+                // It is not at its end when its first episode is, and it is as large as all of it.
+                (stats.finished, stats.total_bytes) = (false, all_bytes);
+            }
+            if held_back {
+                held_back = false;
+                // After a restart it may be running already.
+                if matches!(stats.state, librqbit::TorrentStatsState::Paused)
+                    && let Err(error) = session.unpause(&handle).await
+                {
+                    return Ok(Outcome::Failed { reason: format!("the torrent could not be started: {error:#}") });
+                }
+                last_progress_at = now();
+                continue;
             }
             if !checked_space && stats.total_bytes > 0 {
                 checked_space = true;
@@ -661,17 +811,19 @@ impl Torrents {
         let ratio_percent = self.settings.get_int("torrents.seed_ratio_percent").max(0) as u64;
         let seed_seconds = self.settings.get_int("torrents.seed_hours").max(0) * 3600;
         // An indexer can have its own rule: a private site often asks for more than the others.
-        type Row = (i64, Option<String>, i64, i64, i64, Option<i64>, Option<i64>);
+        type Row = (i64, Option<String>, i64, i64, i64, Option<i64>, Option<i64>, bool);
         let seeding: Vec<Row> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT d.id, d.info_hash, d.total_bytes, d.uploaded_bytes, coalesce(d.finished_at, d.started_at, d.created_at),
-                        i.seed_ratio_percent, i.seed_hours
+                        i.seed_ratio_percent, i.seed_hours, d.held
                  FROM download d LEFT JOIN release r ON r.id = d.release_id LEFT JOIN indexer i ON i.id = r.indexer_id
                  WHERE d.protocol = 'torrent' AND d.seeding = 1",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
         if seeding.is_empty() {
             return Ok(0);
@@ -679,7 +831,7 @@ impl Torrents {
         // Torrents from before a restart are loaded when the downloader starts.
         let session = self.session().await?;
         let mut stopped = 0;
-        for (id, hash, total, stored_uploaded, since, own_ratio, own_hours) in seeding {
+        for (id, hash, total, stored_uploaded, since, own_ratio, own_hours, held) in seeding {
             let ratio_percent = own_ratio.map_or(ratio_percent, |percent| percent.max(0) as u64);
             let seed_seconds = own_hours.map_or(seed_seconds, |hours| hours.max(0) * 3600);
             let handle = hash.as_deref().and_then(|h| TorrentIdOrHash::parse(h).ok()).and_then(|key| session.get(key));
@@ -700,7 +852,12 @@ impl Torrents {
             let long_enough = now() - since >= seed_seconds;
             // A torrent the downloader no longer knows cannot seed: its folder is only taking space.
             if handle.is_none() || given_back || long_enough {
-                self.remove(id).await;
+                // What a person may still take stays, without seeding.
+                if held {
+                    self.set_aside(id).await;
+                } else {
+                    self.remove(id).await;
+                }
                 self.session_uploaded.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                 self.db.write().execute("UPDATE download SET seeding = 0 WHERE id = ?1", [id])?;
                 tracing::info!(download = id, uploaded, given_back, long_enough, "stopped seeding");

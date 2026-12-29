@@ -1,6 +1,9 @@
 //! Rules for files that are not wanted, with invented films, an invented indexer and the real ffmpeg.
 #![cfg(unix)]
 
+#[path = "../../ar-torrent/tests/seeder/mod.rs"]
+mod seeder;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -153,11 +156,17 @@ impl World {
 
     /// What the server does with a download that is whole, up to its end.
     async fn import(&self, download: i64) -> Result<String, String> {
-        let folder = self.state.usenet.folder_of(download).unwrap().unwrap();
+        let folder = match self.state.torrents.folder_of(download).unwrap() {
+            Some(folder) if folder.is_dir() => folder,
+            _ => self.state.usenet.folder_of(download).unwrap().unwrap(),
+        };
         for _ in 0..3 {
             match self.importer.import_download(download, &folder).await {
                 Ok(imported) => {
                     self.state.file_rules.refused(download, &imported.refused).unwrap();
+                    if !self.state.file_rules.is_held(download).unwrap() {
+                        self.state.usenet.remove_folder(download);
+                    }
                     self.state.file_rules.work().await.unwrap();
                     return Ok(imported.path);
                 }
@@ -165,10 +174,12 @@ impl World {
                     self.state.file_rules.prove(download, &files, None).await.unwrap();
                 }
                 Err(ImportError::Unwanted(items)) => {
-                    let why = items[0].1.clone();
-                    self.state.usenet.remove_folder(download);
+                    let why = items[0].why.clone();
                     self.state.usenet.mark(download, "failed", Some(&why)).unwrap();
                     self.state.file_rules.refused(download, &items).unwrap();
+                    if !self.state.file_rules.is_held(download).unwrap() {
+                        self.state.usenet.remove_folder(download);
+                    }
                     return Err(why);
                 }
                 Err(ImportError::NotWanted) => return Err("not wanted".into()),
@@ -305,12 +316,16 @@ impl World {
 
 /// An invented film of six seconds, large enough to be taken for one: the rest of it is empty.
 fn film(w: &World, name: &str, size: &str, word: &str) -> PathBuf {
+    film_of(w, name, size, word, "6")
+}
+
+fn film_of(w: &World, name: &str, size: &str, word: &str, seconds: &str) -> PathBuf {
     use std::io::{Seek, SeekFrom, Write};
     let out = w.data.join(format!("{name}.mp4"));
     if !out.exists() {
         let run = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=10")])
-            .args(["-f", "lavfi", "-i", "sine=frequency=300", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=300", "-t", seconds, "-c:v", "libx264", "-preset", "ultrafast"])
             .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"])
             .args(["-metadata", &format!("comment={word}")])
             .arg(&out)
@@ -322,6 +337,25 @@ fn film(w: &World, name: &str, size: &str, word: &str) -> PathBuf {
         file.write_all(&[&60_000_000u32.to_be_bytes()[..], b"free"].concat()).unwrap();
         file.set_len(end + 60_000_000).unwrap();
     }
+    out
+}
+
+/// The same film with a sound track for each of these languages, the first one the default.
+fn spoken(film: &Path, languages: &[&str]) -> PathBuf {
+    use std::io::{Seek, SeekFrom, Write};
+    let out = film.with_extension(format!("{}.mp4", languages.join("-")));
+    let mut run = Command::new("ffmpeg");
+    run.args(["-v", "error", "-y", "-i"]).arg(film).args(["-map", "0:v"]);
+    for (n, language) in languages.iter().enumerate() {
+        run.args(["-map", "0:a", &format!("-metadata:s:a:{n}"), &format!("language={language}")]);
+        run.args([format!("-disposition:a:{n}").as_str(), if n == 0 { "default" } else { "0" }]);
+    }
+    let run = run.args(["-c", "copy", "-movflags", "+faststart"]).arg(&out).output().unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let mut file = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+    let end = file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(&[&60_000_000u32.to_be_bytes()[..], b"free"].concat()).unwrap();
+    file.set_len(end + 60_000_000).unwrap();
     out
 }
 
@@ -443,6 +477,52 @@ async fn the_old_file_stays_until_another_one_is_as_good_and_was_read_to_its_end
     assert_eq!(case.state, "solved");
     assert!(case.note.unwrap().contains("kept for 30 days"));
     assert!(w.search().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_release_keeps_the_languages_and_what_is_heard_first() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    w.db().write().execute("UPDATE title SET original_language = 'ja' WHERE id = 1", []).unwrap();
+    let plain = film(&w, "plain", "1920x1080", "x");
+    w.first(&spoken(&film(&w, "vision", "1920x1080", VISION_5), &["jpn", "eng", "fre"])).await;
+
+    // One without the language that is heard first, one without another that is wanted.
+    for (group, languages, lacks) in [("A", &["ger", "eng"][..], "Japanese"), ("B", &["jpn", "ger"], "English")] {
+        w.has(&[&format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{group}")]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, &spoken(&plain, languages));
+        let why = w.import(download).await.unwrap_err();
+        assert_eq!(why, format!("It has no sound in {lacks}, which the file there has."));
+    }
+
+    // Both are in it, and German goes first in the file: French is nobody's, so it may be missing.
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-C"]);
+    let (download, _) = w.search().await.unwrap();
+    w.arrived(download, &spoken(&plain, &["ger", "eng", "jpn"]));
+    w.import(download).await.unwrap();
+    assert_eq!(w.case().unwrap().state, "solved");
+
+    // A browser would play the first track of the file as it is, so it does not get that.
+    let start = async |containers: Value, audio: Value| {
+        let request = json!({"itemId": 1, "audioTrack": audio, "profile": {"containers": containers,
+            "video": [{"codec": "h264"}], "audio": [{"codec": "aac"}], "subtitles": {"text": ["webvtt"]}}});
+        let started = w.state.streaming.start(1, serde_json::from_value(request).unwrap(), 0).await.unwrap();
+        let started = serde_json::to_value(started).unwrap();
+        (started["method"].as_str().unwrap().to_string(), started["audio"]["index"].as_u64().unwrap())
+    };
+    assert_eq!(start(json!(["mp4"]), json!(null)).await, ("remux".into(), 3));
+    assert_eq!(start(json!(["mp4", "mkv"]), json!(null)).await, ("direct".into(), 3));
+    assert_eq!(start(json!(["mp4"]), json!(1)).await, ("direct".into(), 1), "a person may choose German");
+
+    // The file a person took by hand begins as it says itself.
+    let by_hand = "INSERT INTO download (item_id, protocol, name, state, created_at, by_hand)
+                   SELECT item_id, 'usenet', release_name, 'imported', 1, 1 FROM media_file WHERE deleted_at IS NULL";
+    w.db().write().execute(by_hand, []).unwrap();
+    assert_eq!(start(json!(["mp4"]), json!(null)).await, ("direct".into(), 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -620,6 +700,8 @@ async fn own_rules_mark_or_convert_and_only_admins_see_them() {
     assert_eq!(found["found"].as_array().unwrap().iter().find(|f| f["ruleId"] == id).unwrap()["files"], 1);
     assert_eq!(call(0, "POST", &format!("/file-rules/{id}/existing"), json!({})).await.1["started"], 1);
     let file = w.number("SELECT max(id) FROM media_file");
+    let take = format!("/media-files/{file}/take-shorter");
+    assert_eq!((call(1, "POST", &take, json!({})).await.0, call(0, "POST", &take, json!({})).await.0), (403, 404));
     assert_eq!(call(0, "POST", &format!("/media-files/{file}/keep"), json!({})).await.0, 200);
     assert_eq!(call(0, "GET", "/file-rules/cases", json!({})).await.1["cases"][0]["state"], "kept");
     assert_eq!(call(0, "DELETE", &format!("/file-rules/{id}"), json!({})).await.0, 200);
@@ -781,4 +863,249 @@ async fn a_pack_that_lacks_the_episode_is_a_try_and_changes_nothing() {
     w.state.usenet.mark(other, "failed", Some("lacks it")).unwrap();
     assert!(w.state.file_rules.pack_held_none(other).unwrap());
     assert_eq!((w.of(2).1, w.of(3).1), (2, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_is_a_little_shorter_waits_for_a_person() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "1920x1080", VISION_5);
+    let file = w.first(&vision).await;
+    let (short, part) = (film_of(&w, "short", "1920x1080", "x", "5.5"), film_of(&w, "part", "1920x1080", "x", "5"));
+    let short_vision = film_of(&w, "short-vision", "1920x1080", VISION_5, "5.5");
+    let rules = &w.state.file_rules;
+    let next = async |group: &str, film: &Path| {
+        w.has(&[&format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{group}")]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, film);
+        (download, w.import(download).await.unwrap_err(), w.state.usenet.folder_of(download).unwrap().unwrap())
+    };
+
+    // A sixth is missing: it is refused, and its files go. So does one that has another fault as well.
+    let (_, why, folder) = next("PART", &part).await;
+    assert_eq!(why, "It has 0:05 minutes, the file there has 0:06.");
+    assert!(!folder.exists() && w.case().unwrap().offer.is_none());
+    assert!(rules.take_shorter(file).is_err());
+    let (_, why, folder) = next("BAD", &short_vision).await;
+    assert!(why.starts_with("Dolby Vision 5: ") && !folder.exists(), "{why}");
+    w.db().write().execute("UPDATE file_case SET tries = 0", []).unwrap();
+
+    // A twelfth is missing: nothing is replaced, the files stay, and the search goes on.
+    let (offered, why, folder) = next("SHORT", &short).await;
+    let case = w.case().unwrap();
+    let offer = case.offer.unwrap();
+    assert_eq!((case.state.as_str(), case.tries, offer.why == why), ("searching", 1, true));
+    assert_eq!(
+        (offer.release.as_str(), offer.whole, offer.pack, offer.episodes),
+        ("Made.Up.Film.2020.2160p.WEB-DL.H.265-SHORT", true, false, 1)
+    );
+    assert!(offer.until > now() + 6 * 86_400);
+    assert!(folder.exists() && rules.is_held(offered).unwrap() && w.films().1.is_empty());
+    // The next one of the kind is not kept as well.
+    let (later, _, other) = next("SHORT2", &short).await;
+    assert!(!other.exists() && !rules.is_held(later).unwrap());
+    assert_eq!(w.state.let_offers_go().await.unwrap(), 0);
+
+    // While another is on its way it cannot be taken; after that it can, and it is checked like any other.
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-NEXT"]);
+    let (on_its_way, _) = w.search().await.unwrap();
+    assert!(
+        rules.take_shorter(file).unwrap_err().to_string().contains("on its way") && w.case().unwrap().offer.is_none()
+    );
+    w.arrived(on_its_way, &part);
+    w.import(on_its_way).await.unwrap_err();
+    assert_eq!(w.case().unwrap().state, "given_up", "three were not right");
+    assert_eq!(rules.take_shorter(file).unwrap(), 1);
+    assert_eq!((w.case().unwrap().state.as_str(), w.case().unwrap().offer.is_none()), ("downloading", true));
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'import_download'"), 1);
+    assert_eq!(w.state.let_offers_go().await.unwrap(), 0);
+    w.import(offered).await.unwrap();
+    let (films, kept) = w.films();
+    assert!(std::fs::read(&films[0]).unwrap() == std::fs::read(&short).unwrap());
+    assert!(std::fs::read(&kept[0]).unwrap() == std::fs::read(&vision).unwrap());
+    assert_eq!(w.case().unwrap().state, "solved");
+    let blocked = "SELECT count(*) FROM blocklist WHERE release_title LIKE '%-SHORT'";
+    assert_eq!(w.number(blocked), 0);
+    w.state.let_offers_go().await.unwrap();
+    assert!(!folder.exists() && w.number("SELECT count(*) FROM file_offer") == 0);
+    assert_eq!(w.number("SELECT count(*) FROM download WHERE held = 1"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_files_of_an_offer_go_when_nobody_can_take_it_any_more() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let file = w.first(&film(&w, "vision", "1920x1080", VISION_5)).await;
+    let short = film_of(&w, "short", "1920x1080", "x", "5.5");
+    let offer = async |group: &str| {
+        w.has(&[&format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{group}")]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, &short);
+        w.import(download).await.unwrap_err();
+        let folder = w.state.usenet.folder_of(download).unwrap().unwrap();
+        assert!(folder.exists() && w.case().unwrap().offer.is_some());
+        folder
+    };
+
+    // After seven days.
+    let folder = offer("A").await;
+    w.db().write().execute("UPDATE file_offer SET created_at = created_at - 7 * 86400 + 60", []).unwrap();
+    assert_eq!(w.state.let_offers_go().await.unwrap(), 0);
+    w.db().write().execute("UPDATE file_offer SET created_at = created_at - 60", []).unwrap();
+    assert_eq!(w.state.let_offers_go().await.unwrap(), 1);
+    assert!(!folder.exists() && w.case().unwrap().offer.is_none());
+
+    // When the file is kept. A torrent that seeds is left to the usual clean-up.
+    let folder = offer("B").await;
+    w.state.file_rules.keep(file).unwrap();
+    let torrent = "UPDATE download SET protocol = 'torrent', seeding = 1 WHERE held = 1";
+    w.db().write().execute(torrent, []).unwrap();
+    let gone = w.state.file_rules.offers_over().unwrap();
+    assert!(gone.len() == 1 && gone[0].torrent && gone[0].seeding && folder.exists());
+    assert!(w.state.file_rules.offers_over().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn torrents_refused_for_some_minutes_before_the_update_can_be_taken() {
+    let w = World::new().await;
+    let conn = w.db().write();
+    conn.execute_batch(
+        "DROP TABLE file_offer; ALTER TABLE download DROP COLUMN held;
+         INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (2, 'series', 1, 'Made Up Show', 'm', 1);
+         INSERT INTO item (id, title_id, kind, season_number, episode_number, state, state_changed_at)
+           SELECT 10 + value, 2, 'episode', 1, value, 'on_disk', 1 FROM json_each('[1,2,3,4,5]');
+         INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at)
+           SELECT id, id, 1, 'x' || id, 1, 1 FROM item WHERE title_id = 2;
+         INSERT INTO download (id, item_id, protocol, name, state, seeding, for_rule, created_at) VALUES
+           (50, 11, 'torrent', 'The.Pack', 'failed', 1, 2, 1), (51, 14, 'usenet', 'Gone', 'failed', 0, 1, 1);
+         INSERT INTO file_case (id, media_file_id, item_id, rule_name, found, state, note, since, updated_at) VALUES
+           (1, 11, 11, 'x', 'x', 'searching', 'The.Pack: It has 23 minutes, the file there has 25.', 1, 1),
+           (2, 12, 12, 'x', 'x', 'given_up', 'The.Pack: It has 27 minutes, the file there has 28.', 1, 1),
+           (3, 13, 13, 'x', 'x', 'searching', 'The.Pack: It has 20 minutes, the file there has 28.', 1, 1),
+           (4, 14, 14, 'x', 'x', 'searching', 'Gone: It has 23 minutes, the file there has 25.', 1, 1),
+           (5, 15, 15, 'x', 'x', 'searching', 'The.Pack: The season pack holds no file for it.', 1, 1);",
+    )
+    .unwrap();
+    conn.execute_batch(include_str!("../../ar-db/migrations/0067_shorter_releases.sql")).unwrap();
+    drop(conn);
+    assert_eq!(w.number("SELECT count(*) FROM file_offer"), 2);
+    assert_eq!(
+        w.number("SELECT count(*) FROM file_offer WHERE case_id IN (1, 2) AND download_id = 50 AND whole = 1"),
+        2
+    );
+    assert_eq!(w.number("SELECT held FROM download WHERE id = 50"), 1);
+    let cases = w.state.file_rules.cases(Some(2), 10).unwrap();
+    let offer = cases.iter().find(|c| c.item_id == 11).unwrap().offer.clone().unwrap();
+    assert_eq!((offer.why.as_str(), offer.episodes), ("It has 23 minutes, the file there has 25.", 2));
+    assert_eq!(w.state.let_offers_go().await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_whose_name_lacks_a_language_of_the_file_is_not_fetched() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = spoken(&film(&w, "vision", "1920x1080", VISION_5), &["jpn", "eng"]);
+    w.series(&[&vision, &vision, &film(&w, "plain", "1920x1080", "x")]).await;
+    w.has(&[
+        "Made.Up.Show.S01.ENGLISH.2160p.BluRay.H.265-PACK",
+        "Made.Up.Show.S01E01.ENGLISH.2160p.WEB-DL.H.265-ONE",
+        "Made.Up.Show.S01E02.English.German.2160p.WEB-DL.H.265-TWO",
+    ]);
+    w.search().await;
+    assert_eq!((w.of(1).0.as_str(), w.of(2).0.as_str()), ("searching", "searching"));
+    assert_eq!(w.number("SELECT count(*) FROM download WHERE for_rule > 0"), 0);
+
+    // Both named, or only that there are several.
+    w.has(&["Made.Up.Show.S01E01.Japanese.English.2160p.WEB-DL.H.265-A", "Made.Up.Show.S01.DUAL.2160p.BluRay.H.265-B"]);
+    w.search().await;
+    assert_eq!((w.of(1).0.as_str(), w.of(2).0.as_str()), ("downloading", "downloading"));
+    let names = "SELECT count(*) FROM download WHERE for_rule > 0 AND (name LIKE '%-A' OR name LIKE '%-B')";
+    assert_eq!(w.number(names), 2);
+}
+
+/// All of it at once: the list of files and the length by the import's own judge, a real torrent on this machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_is_judged_by_its_first_episodes_and_goes_on_when_a_person_takes_it() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let port = 48_000 + (std::process::id() % 1000) as i64;
+    for (key, value) in [("torrents.listen_port", json!(port)), ("torrents.upnp", json!(false))] {
+        w.state.settings.set(key, value).unwrap();
+    }
+    w.state.settings.set("torrents.trackers", json!("")).unwrap();
+    w.state.judge_packs_early(w.importer.clone());
+    w.switch(RULE, true, "replace").await;
+    let (vision, plain) = (film(&w, "vision", "1920x1080", VISION_5), film(&w, "plain", "1920x1080", "x"));
+    w.series(&[&plain, &vision, &vision, &vision]).await;
+    let seeded = async |name: &str, film: &Path| {
+        let folder = w.data.join("seeded").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 1..=5 {
+            std::fs::copy(film, folder.join(format!("Made.Up.Show.S01E0{n}.2160p.BluRay.H.265-{name}.mp4"))).unwrap();
+        }
+        seeder::Seeder::new(&folder).await
+    };
+    let as_torrent = |torrent: &[u8]| {
+        let id = w.number("SELECT max(id) FROM download");
+        let conn = w.db().write();
+        conn.execute(
+            "UPDATE release SET torrent = ?1 WHERE id = (SELECT release_id FROM download WHERE id = ?2)",
+            params![torrent, id],
+        )
+        .unwrap();
+        conn.execute("UPDATE download SET protocol = 'torrent' WHERE id = ?1", [id]).unwrap();
+        id
+    };
+    let one = std::fs::metadata(&plain).unwrap().len() as f64;
+
+    // Dolby Vision 5 again: one episode says it for all of them.
+    let seeder = seeded("AGAIN", &vision).await;
+    w.has(&["Made.Up.Show.S01.2160p.BluRay.H.265-AGAIN"]);
+    w.search().await;
+    let id = as_torrent(&seeder.torrent);
+    let ar_torrent::Outcome::Stopped { reason, offer: false } = w.state.torrents.run(id).await.unwrap() else {
+        panic!()
+    };
+    assert!(reason.starts_with("Dolby Vision 5: "), "{reason}");
+    assert!((seeder.given() as f64) < one * 1.5, "one episode of five was fetched");
+    assert!(w.state.file_rules.pack_stopped(id, &reason, false).unwrap());
+    for episode in [2, 3, 4] {
+        assert_eq!((w.of(episode).0.as_str(), w.of(episode).1), ("searching", 1));
+    }
+
+    // Each is a little shorter: two were fetched, and it is offered for the three.
+    let short = film_of(&w, "short", "3840x2160", "x", "5.5");
+    let seeder = seeded("SHORT", &short).await;
+    w.has(&["Made.Up.Show.S01.2160p.BluRay.H.265-AGAIN", "Made.Up.Show.S01.2160p.BluRay.H.265-SHORT"]);
+    w.search().await;
+    let id = as_torrent(&seeder.torrent);
+    let outcome = w.state.torrents.run(id).await.unwrap();
+    let ar_torrent::Outcome::Stopped { reason, offer: true } = outcome else { panic!("{outcome:?}") };
+    assert!((seeder.given() as f64) < one * 2.5, "two episodes of five were fetched");
+    w.state.file_rules.pack_stopped(id, &reason, true).unwrap();
+    let cases = w.state.file_rules.cases(Some(2), 10).unwrap();
+    assert!(cases.iter().all(|c| c.offer.as_ref().is_some_and(|o| o.pack && !o.whole && o.episodes == 3)), "{cases:?}");
+
+    // Taken, the rest comes, and the three are replaced.
+    let file = w.number("SELECT id FROM media_file WHERE item_id = 13 AND deleted_at IS NULL");
+    assert_eq!(w.state.file_rules.take_shorter(file).unwrap(), 3);
+    assert_eq!(w.number("SELECT count(*) FROM job WHERE kind = 'torrent_download'"), 1);
+    let outcome = w.state.torrents.run(id).await.unwrap();
+    assert!(matches!(outcome, ar_torrent::Outcome::Ready { .. }), "{outcome:?}");
+    w.state.torrents.mark(id, "importing", None).unwrap();
+    w.import(id).await.unwrap();
+    let new = std::fs::read(&short).unwrap();
+    assert!([2, 3, 4].into_iter().all(|n| w.file_of(n) == new) && w.file_of(1) == std::fs::read(&plain).unwrap());
+    assert!([2, 3, 4].into_iter().all(|n| w.of(n).0 == "solved"));
 }

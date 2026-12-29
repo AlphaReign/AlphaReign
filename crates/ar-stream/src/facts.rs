@@ -24,6 +24,10 @@ pub struct MediaFacts {
     pub bit_rate: Option<u64>,
     pub streams: Vec<Stream>,
     pub chapters: Vec<Chapter>,
+    /// The language to begin with when nobody chose a track: that of the file this one replaced. Not a
+    /// fact of the file, so it is not stored with them.
+    #[serde(skip)]
+    pub begin_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -81,6 +85,11 @@ pub struct Chapter {
 }
 
 impl Stream {
+    /// The language the track is marked with, such as `ja` for `jpn`; None when the file does not say.
+    pub fn spoken(&self) -> Option<String> {
+        ar_parser::language::track_language(self.language.as_deref()?)
+    }
+
     /// What a screen without Dolby Vision gets from the picture: hdr10, hlg or sdr, or dovi when
     /// there is no such base layer (profile 5, whose colours only Dolby Vision explains). None for
     /// an SDR picture.
@@ -112,6 +121,11 @@ impl MediaFacts {
 
     pub fn audio(&self) -> impl Iterator<Item = &Stream> {
         self.streams.iter().filter(|s| s.kind == "audio")
+    }
+
+    /// The sound a plain player starts with: the default track, else the first.
+    pub fn first_sound(&self) -> Option<&Stream> {
+        self.audio().find(|a| a.default).or_else(|| self.audio().next())
     }
 
     pub fn subtitles(&self) -> impl Iterator<Item = &Stream> {

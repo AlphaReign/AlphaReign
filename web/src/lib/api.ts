@@ -1719,6 +1719,8 @@ export interface FileCase {
   release: string | null
   /** The release is a season pack: only the episodes a rule met are taken from it. */
   pack: boolean
+  /** Another release that is right but some minutes shorter. It waits for a person until `until`. */
+  offer: { release: string; why: string; pack: boolean; whole: boolean; episodes: number; until: number } | null
   versionState: VersionRow['state'] | null
   versionReason: string | null
 }
@@ -1736,4 +1738,5 @@ export const fileRulesApi = {
   keep: (mediaFileId: number) => request<{ ok: boolean }>('POST', `/media-files/${mediaFileId}/keep`),
   doNotKeep: (mediaFileId: number) => request<{ ok: boolean }>('DELETE', `/media-files/${mediaFileId}/keep`),
   searchAgain: (mediaFileId: number) => request<{ ok: boolean }>('POST', `/media-files/${mediaFileId}/search-another`),
+  takeShorter: (mediaFileId: number) => request<{ files: number }>('POST', `/media-files/${mediaFileId}/take-shorter`),
 }

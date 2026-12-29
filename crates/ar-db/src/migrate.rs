@@ -76,6 +76,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (64, include_str!("../migrations/0064_proven_versions.sql")),
     (65, include_str!("../migrations/0065_downloads_told.sql")),
     (66, include_str!("../migrations/0066_file_rules.sql")),
+    (67, include_str!("../migrations/0067_shorter_releases.sql")),
 ];
 
 pub fn latest_version() -> i64 {

@@ -110,6 +110,7 @@ impl Home {
                 },
             ],
             chapters: vec![],
+            begin_in: None,
         };
         let conn = self.server.db.write();
         conn.execute(

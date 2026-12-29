@@ -73,7 +73,8 @@ Remote use is through the owner's own reverse proxy or VPN; there is no relay se
 
 `mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
 server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
-as Atmos (`"atmos": true` on that codec), else the file's default. `quality` is `auto` (the best the
+as Atmos (`"atmos": true` on that codec), else the file's default. When a file rule replaced the file, only tracks in the
+language the file before began with count, if there are any: play the track in `audio.index`, not the one marked `default`. `quality` is `auto` (the best the
 limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
@@ -177,7 +178,8 @@ Answer:
 - `method`: `direct` (play `urls.file`), `remux` or `transcode` (play `urls.hls`).
 - `reasons` (fixed codes): `container_not_supported`, `video_codec_not_supported`,
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
-  `audio_codec_not_supported`, `audio_channels_not_supported`, `bitrate_over_limit`., `quality_chosen`,
+  `audio_codec_not_supported`, `audio_channels_not_supported`, `audio_track_chosen` (the chosen sound is not the
+  one the file starts with, and the client names no `mkv`), `bitrate_over_limit`, `quality_chosen`,
   `subtitle_burn_in`, `keyframes_not_read`. New codes may be added; a client shows an unknown code as
   it is.
 - `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the
@@ -510,9 +512,10 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `GET`, `POST /file-rules`; `PUT`, `DELETE /file-rules/{id}` | The rules: `{"name", "condition", "value", "action": "mark" \| "convert" \| "replace", "profileId", "libraryIds", "enabled"}`. A ready-made one cannot be deleted |
 | `GET /file-rules/found` | For each rule, also one that is off, the files that are there and fit. Changes nothing |
 | `POST /file-rules/{id}/existing` | Start with those files. Only for a rule that is on |
-| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken |
+| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken. `offer`: another release that is right but some minutes shorter, or null: `{"release", "why", "pack", "whole", "episodes", "until"}`. `whole` false: the rest of the pack is fetched when it is taken; `episodes`: for how many files it would be taken |
 | `POST`, `DELETE /media-files/{id}/keep` | Keep this file whatever the rules say, or apply them again |
 | `POST /media-files/{id}/search-another` | Search now; after three downloads, allow three more |
+| `POST /media-files/{id}/take-shorter` | Take the `offer`: `{"files"}` says for how many. 400 while another release is on its way, 404 when there is none |
 | `GET`, `PUT /titles/{id}/file-rules` | `{"on"}`: whether the rules hold for the title. `GET` also lists its cases |
 
   The event stream sends `file_rules` when something of it changed. Apps need nothing of this.

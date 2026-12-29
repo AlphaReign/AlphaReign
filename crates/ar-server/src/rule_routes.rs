@@ -21,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/file-rules/{id}/existing", post(start_existing))
         .route("/media-files/{id}/keep", post(keep).delete(do_not_keep))
         .route("/media-files/{id}/search-another", post(search_again))
+        .route("/media-files/{id}/take-shorter", post(take_shorter))
         .route("/titles/{id}/file-rules", get(title).put(set_title))
 }
 
@@ -145,6 +146,17 @@ async fn do_not_keep(
     tracing::info!(file = id, by = %admin.username, "the rules hold for a file again");
     changed(&state);
     Ok(Json(json!({"ok": true})))
+}
+
+async fn take_shorter(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let episodes = state.file_rules.take_shorter(id)?;
+    tracing::info!(file = id, episodes, by = %admin.username, "a shorter release is taken by hand");
+    changed(&state);
+    Ok(Json(json!({"files": episodes})))
 }
 
 async fn search_again(
