@@ -30,7 +30,7 @@ Files without such an index (TS, AVI) are read whole, only up to a size.
    for good. In the answer to a start, null when not made:
    `"previews": {"url": "/stream/{t}/trickplay/{n}.jpg", "interval": 10, "width": 320, "height": 180, "columns": 10, "rows": 10}` in `urls`.
 5. **Web player:** the bar is the browser's own today, which cannot show pictures. It needs a bar of our own (play, time, volume, full
-   screen, keys, touch). This is the largest part, and useful for skipping and Up next too.
+   screen, keys, touch). This is the largest part, and useful for skipping and Up next too. **Built in 0.2.0-pre.16** (`web/src/components/player-bar.tsx`).
 6. **What is there already:** Jellyfin's `.trickplay` folders and `.bif` files beside a film are used when their times fit, so a library
    that has them costs nothing.
 7. Setting (on, off, per library), space used in Settings, pictures removed with the file, device downloads get the small video too.

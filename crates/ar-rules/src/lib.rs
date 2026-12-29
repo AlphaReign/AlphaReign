@@ -16,7 +16,7 @@
 pub mod condition;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
@@ -27,6 +27,7 @@ use ar_jobs::Jobs;
 use ar_lifecycle::{Lifecycle, LifecycleError};
 use ar_stream::Streaming;
 use ar_stream::facts::MediaFacts;
+use ar_stream::reading::{ReadTo, Reading};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -160,6 +161,8 @@ pub struct Case {
     pub release: Option<String>,
     /// It is a season pack, of which only the episodes with a case are taken.
     pub pack: bool,
+    /// Its file is here and is read to its end before it takes the place of the old one.
+    pub check: Option<Reading>,
     /// A release that is right but shorter than the file, for a person to take.
     pub offer: Option<Offer>,
     /// The version a rule asked for: waiting, making, ready, left or failed, and why.
@@ -929,11 +932,11 @@ impl FileRules {
             }
             let error = match given_up {
                 Some(why) => Some(why.to_string()),
-                None => self.streaming.read_to_end(path).await?,
+                None => self.read_on(path, &items).await?,
             };
             wrong += usize::from(error.is_some());
             self.db.write().execute(
-                "UPDATE file_case SET proven_path = ?1, proven_error = ?2
+                "UPDATE file_case SET proven_path = ?1, proven_error = ?2, proving = NULL
                   WHERE item_id IN (SELECT value FROM json_each(?3)) AND state IN ('searching', 'downloading', 'given_up')",
                 params![path_text, error.as_deref().unwrap_or(""), items],
             )?;
@@ -947,6 +950,42 @@ impl FileRules {
             self.jobs.enqueue(ar_import::JOB_IMPORT, json!({"downloadId": download_id}), 15)?;
         }
         Ok(wrong)
+    }
+
+    /// Read a new file to its end, from where an earlier try came to; how far it is stays with the cases of
+    /// `items` (a JSON list).
+    async fn read_on(&self, path: &Path, items: &str) -> RuleResult<Option<String>> {
+        #[derive(Serialize, Deserialize)]
+        struct Proving {
+            path: PathBuf,
+            #[serde(default)]
+            read: ReadTo,
+        }
+        let kept: Option<String> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT proving FROM file_case WHERE proving IS NOT NULL AND item_id IN (SELECT value FROM json_each(?1)) LIMIT 1",
+                [items],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let before = kept.and_then(|k| serde_json::from_str::<Proving>(&k).ok()).filter(|p| p.path == path);
+        let before = before.map(|p| p.read);
+        let keep = |read: &ReadTo| {
+            let proving = Proving { path: path.to_path_buf(), read: read.clone() };
+            let noted = self.db.write().execute(
+                "UPDATE file_case SET proving = ?1
+                  WHERE item_id IN (SELECT value FROM json_each(?2)) AND state IN ('searching', 'downloading', 'given_up')",
+                params![serde_json::to_string(&proving).unwrap_or_default(), items],
+            );
+            if let Err(error) = noted {
+                tracing::warn!(%error, "how far a new file was read could not be noted");
+            }
+        };
+        // So that the page finds it from the beginning on.
+        keep(before.as_ref().unwrap_or(&ReadTo::default()));
+        Ok(self.streaming.read_to_end(path, before, &keep).await?)
     }
 
     /// The importer did not take a download for these items because of the rules, each with the reason: its
@@ -980,7 +1019,7 @@ impl FileRules {
             self.indexers.refused_by_rule(download_id, *item_id, &reason)?;
             if let Some((id, _)) = case {
                 self.db.write().execute(
-                    "UPDATE file_case SET tries = tries + 1, download_id = NULL, proven_path = NULL, proven_error = NULL,
+                    "UPDATE file_case SET tries = tries + 1, download_id = NULL, proven_path = NULL, proven_error = NULL, proving = NULL,
                             state = iif(tries + 1 >= ?1, 'given_up', 'searching'),
                             next_at = iif(tries + 1 >= ?1, NULL, ?2),
                             note = (SELECT name FROM download WHERE id = ?3) || ': ' || ?4, updated_at = ?2
@@ -1478,6 +1517,7 @@ impl FileRules {
 
     /// The cases, of a title or all: the open ones first, then what was kept and solved, the newest first.
     pub fn cases(&self, title_id: Option<i64>, limit: i64) -> RuleResult<Vec<Case>> {
+        let reading = self.streaming.reading();
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT c.media_file_id, c.item_id, t.id, t.name, coalesce(i.alt_season, i.season_number),
@@ -1486,7 +1526,8 @@ impl FileRules {
                     coalesce((SELECT d.for_rule = 2 FROM download d WHERE d.id = c.download_id), 0),
                     v.state, v.reason, o.why, o.whole, o.created_at, od.name, od.for_rule = 2,
                     (SELECT count(*) FROM file_offer p JOIN file_case q ON q.id = p.case_id
-                      WHERE p.download_id = o.download_id AND q.state IN ('searching', 'given_up'))
+                      WHERE p.download_id = o.download_id AND q.state IN ('searching', 'given_up')),
+                    c.proving ->> 'path'
                FROM file_case c JOIN item i ON i.id = c.item_id JOIN title t ON t.id = i.title_id
                LEFT JOIN file_offer o ON o.case_id = c.id AND o.taken = 0 AND c.state IN ('searching', 'given_up')
                LEFT JOIN download od ON od.id = o.download_id
@@ -1506,7 +1547,10 @@ impl FileRules {
                 }),
                 None => None,
             };
+            let proving: Option<String> = r.get(25)?;
+            let is_it = |r: &&Reading| proving.as_deref().is_some_and(|path| Path::new(path) == r.path);
             Ok(Case {
+                check: reading.as_ref().filter(is_it).cloned(),
                 offer,
                 media_file_id: r.get(0)?,
                 item_id: r.get(1)?,

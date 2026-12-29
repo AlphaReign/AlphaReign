@@ -480,6 +480,34 @@ async fn the_old_file_stays_until_another_one_is_as_good_and_was_read_to_its_end
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_check_of_a_new_file_goes_on_where_it_was_when_the_server_stopped() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    w.first(&film(&w, "vision", "3840x2160", VISION_5)).await;
+    let bad = broken(&film(&w, "plain", "3840x2160", "x"));
+    // What is noted is about this very file, or it is read from its beginning.
+    for (name, other_size) in [("SEVEN", 1), ("EIGHT", 0)] {
+        w.has(&[&format!("Made.Up.Film.2020.2160p.WEB-DL.H.265-{name}")]);
+        let (download, _) = w.search().await.unwrap();
+        w.arrived(download, &bad);
+        let path = w.state.usenet.folder_of(download).unwrap().unwrap().join("film.mp4");
+        let (size, modified) = ar_stream::facts::file_stamp(&path).unwrap();
+        let read = json!({"size": size + other_size, "modified": modified, "to": 6.5});
+        let note = json!({"path": path, "read": read}).to_string();
+        w.db().write().execute("UPDATE file_case SET proving = ?1", [note]).unwrap();
+        let done = w.import(download).await;
+        // The broken place is in the part that was read before the stop, so only the first one finds it.
+        assert_eq!(done.is_err(), other_size == 1, "{done:?}");
+        let left: Option<String> =
+            w.db().read().unwrap().query_row("SELECT proving FROM file_case", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn another_release_keeps_the_languages_and_what_is_heard_first() {
     if !have_tools() {
         return;

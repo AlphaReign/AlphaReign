@@ -496,7 +496,8 @@ async fn it_stands_still_while_somebody_watches_and_survives_a_stop_at_any_time(
         assert!(server.root.join(FOLDER).join(".making-1").exists());
         server.restart();
         assert_eq!(server.text("SELECT state FROM media_version"), "waiting");
-        assert!(!server.root.join(FOLDER).join(".making-1").exists());
+        // What is done stays: see a_version_is_made_in_pieces_and_a_stop_costs_only_one.
+        assert!(server.root.join(FOLDER).join(".making-1").exists());
         assert_eq!(server.play(1, |_| {}).await.version_id, 0);
         server.streaming.end_all();
     }
@@ -930,4 +931,164 @@ async fn what_a_device_could_not_play_is_remembered_until_something_changes() {
     assert_eq!((slow.decision.method, slow.decision.video.as_ref().unwrap().height), (Method::Transcode, Some(480)));
     minute(&server, &slow);
     assert_eq!(rows(&server), 0);
+}
+
+/// Half a minute that is not easy to cut: keyframes that later pictures reach across, at uneven places, and a
+/// picture that begins after the sound.
+fn hard_to_cut(film: &Path, encoder: &[&str], pixels: &str, seconds: u32) {
+    let picture = format!("testsrc2=size=320x180:rate=24000/1001:duration={seconds}");
+    let sound = format!("sine=frequency=500:duration={seconds}");
+    let text = film.with_extension("srt");
+    std::fs::write(&text, "1\n00:00:12,000 --> 00:00:14,000\nA line\n").unwrap();
+    ffmpeg(
+        &[
+            &["-itsoffset", "0.3", "-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound][..],
+            &["-i", text.to_str().unwrap(), "-map", "0", "-map", "1", "-map", "2", "-pix_fmt", pixels],
+            encoder,
+            &["-c:a", "ac3", "-c:s", "srt"],
+        ]
+        .concat(),
+        film,
+    );
+    std::fs::remove_file(text).unwrap();
+}
+
+const OPEN_H264: [&str; 6] =
+    ["-c:v", "libx264", "-preset", "veryfast", "-x264-params", "open-gop=1:keyint=61:bframes=3"];
+const OPEN_HEVC: [&str; 6] =
+    ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:open-gop=1:keyint=61:bframes=3"];
+
+/// When each picture or piece of sound of a file is shown, in thousandths of a second.
+fn times(film: &Path, stream: &str) -> Vec<i64> {
+    let args = ["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0"];
+    let run = Command::new("ffprobe").args(args).arg(film).output().unwrap();
+    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    let time = |l: &str| l.trim_end_matches(',').parse::<f64>().ok().map(|t| (t * 1000.0).round() as i64);
+    let mut all: Vec<i64> = text.lines().filter_map(time).collect();
+    all.sort_unstable();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_is_made_in_pieces_and_a_stop_costs_only_one() {
+    if !have_tools() {
+        return;
+    }
+    let mut server = Server::new();
+    hard_to_cut(&server.root.join("1.mkv"), &OPEN_H264, "yuv420p10le", 40);
+    server.add(1, "1.mkv", 1);
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.make_existing(Files::Title(1), DEVICES).unwrap();
+    server.make_all().await;
+    let film = made_in(&server.root, 1, DEVICES).join("film.mp4");
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
+    let whole = (times(&film, "v:0"), times(&film, "a:0"), times(&film, "s:0"));
+    assert!(whole.0.len() > 950 && !whole.2.is_empty(), "{} pictures", whole.0.len());
+
+    // The same in pieces of ten seconds, stopped twice.
+    std::fs::remove_dir_all(film.parent().unwrap()).unwrap();
+    server.db.write().execute_batch("UPDATE media_version SET state = 'waiting', folder = NULL").unwrap();
+    let working = server.root.join(FOLDER).join(".making-1");
+    let piece = |n: usize| working.join(format!(".piece-{n:03}.mp4"));
+    let mut first = None;
+    for wanted in [0, 2] {
+        server.streaming.work_in_pieces_of(10.0);
+        let making = tokio::spawn({
+            let streaming = server.streaming.clone();
+            async move { streaming.make_next_version().await }
+        });
+        let since = Instant::now();
+        while !piece(wanted).exists() {
+            assert!(since.elapsed() < Duration::from_secs(120) && !making.is_finished(), "no piece {wanted}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        making.abort();
+        let _ = making.await;
+        server.restart();
+        let written = std::fs::metadata(piece(0)).unwrap().modified().unwrap();
+        assert_eq!(*first.get_or_insert(written), written, "the first piece was made again");
+    }
+    server.streaming.work_in_pieces_of(10.0);
+    server.make_all().await;
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
+    let now = (times(&film, "v:0"), times(&film, "a:0"), times(&film, "s:0"));
+    // A thousandth for rounding.
+    let same = |a: &[i64], b: &[i64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1);
+    let moved = now.0.iter().zip(&whole.0).position(|(a, b)| (a - b).abs() > 1);
+    assert!(same(&now.0, &whole.0), "{} pictures and not {}, from {moved:?}", now.0.len(), whole.0.len());
+    assert!(same(&now.1, &whole.1) && same(&now.2, &whole.2), "sound or text moved");
+    let left: Vec<_> = std::fs::read_dir(film.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(left, ["film.mp4"]);
+    assert!(!working.exists());
+    // Half-made pieces of a version nobody wants any more go.
+    std::fs::create_dir_all(server.root.join(FOLDER).join(".making-1")).unwrap();
+    server.restart();
+    assert!(!working.exists());
+}
+
+/// How long it takes to read films to their end: AR_FILMS=/a.mkv:/b.mkv, AR_CHIP=1, with --release --ignored --nocapture.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn how_long_reading_a_film_takes() {
+    let server = Server::new();
+    if std::env::var("AR_CHIP").is_ok() {
+        server.settings.set("streaming.hardware", serde_json::json!("auto")).unwrap();
+    }
+    server.streaming.detect_capabilities().await;
+    for film in std::env::var("AR_FILMS").unwrap().split(':') {
+        let at = std::time::Instant::now();
+        let on_chip = std::sync::atomic::AtomicBool::new(false);
+        let keep = |_: &ar_stream::reading::ReadTo| {
+            let now = server.streaming.reading().is_some_and(|r| r.on_chip);
+            on_chip.store(now, std::sync::atomic::Ordering::Relaxed);
+        };
+        let wrong = server.streaming.read_to_end(Path::new(film), None, &keep).await.unwrap();
+        println!("{film}: {:.1?}, on the chip: {on_chip:?}, wrong: {wrong:?}", at.elapsed());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_file_is_read_to_its_end_in_pieces_and_goes_on_after_a_stop() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    server.streaming.work_in_pieces_of(8.0);
+    let read = async |film: &Path, before: Option<ar_stream::reading::ReadTo>| {
+        let told = std::sync::Mutex::new(Vec::new());
+        let keep = |r: &ar_stream::reading::ReadTo| told.lock().unwrap().push(r.clone());
+        let wrong = server.streaming.read_to_end(film, before, &keep).await.unwrap();
+        (wrong, told.into_inner().unwrap())
+    };
+    for (name, encoder) in [("h264.mkv", OPEN_H264), ("hevc.mkv", OPEN_HEVC)] {
+        let film = server.root.join(name);
+        hard_to_cut(&film, &encoder, "yuv420p", 40);
+        let (wrong, told) = read(&film, None).await;
+        assert_eq!(wrong, None, "{name}");
+        assert_eq!(told.iter().map(|r| r.to as i64).collect::<Vec<_>>()[..4], [8, 16, 24, 32], "{name}");
+        let (wrong, rest) = read(&film, Some(told[2].clone())).await;
+        assert_eq!((wrong, rest), (None, told[3..].to_vec()), "{name}: it goes on where it was");
+
+        // A hole in the last third, and the end missing.
+        let bytes = std::fs::read(&film).unwrap();
+        let mut broken = bytes.clone();
+        let at = bytes.len() * 7 / 10;
+        broken[at..at + 40_000].fill(0);
+        std::fs::write(server.root.join("broken.mkv"), &broken).unwrap();
+        let (wrong, told) = read(&server.root.join("broken.mkv"), None).await;
+        assert!(
+            wrong.as_ref().is_some_and(|w| w.starts_with("reading it to its end gave an error")),
+            "{name}: {wrong:?}"
+        );
+        assert!(told.last().is_some_and(|r| (16.0..32.0).contains(&r.to)), "{name}: {told:?}");
+        std::fs::write(server.root.join("short.mkv"), &bytes[..bytes.len() / 2]).unwrap();
+        let (wrong, _) = read(&server.root.join("short.mkv"), None).await;
+        assert!(wrong.is_some(), "{name}");
+    }
+    // A kind of file without an index.
+    let stream = server.root.join("film.ts");
+    let film = server.root.join("h264.mkv");
+    ffmpeg(&["-i", film.to_str().unwrap(), "-map", "0:v", "-map", "0:a", "-c", "copy"], &stream);
+    assert_eq!(read(&stream, None).await.0, None);
+    assert!(server.streaming.reading().is_none());
 }

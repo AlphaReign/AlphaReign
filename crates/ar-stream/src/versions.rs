@@ -12,19 +12,25 @@ use std::time::{Duration, Instant};
 
 use ar_db::DbError;
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::command::{self, Container, Hardware, Job, Map, Output, SubtitleFormat, VideoCodec, VideoEncode, VideoOp};
 use crate::conversion::{self, Picture, Work};
 use crate::facts::{self, MediaFacts, Stream};
 use crate::look::{self, Seen};
+use crate::pieces::{self, Original, Plan};
 use crate::plan::{self, Choice, Decision, Method};
+use crate::reading::{Pace, ReadTo};
 use crate::recovery::{Next, Way};
 use crate::{Error, Result, StartRequest, Streaming, keyframes, offline, offline_queue, plain};
 
 /// The folder inside a library that holds the versions: hidden, so that Plex and Jellyfin pass it over.
 pub const FOLDER: &str = ".alphareign-versions";
 const FILM: &str = "film.mp4";
+/// The folder of a half-made version, before its id.
+const MAKING: &str = ".making-";
+/// The subtitles that lie beside a film are read.
+const SUBTITLES_READ: &str = ".subtitles-read";
 /// What lies beside the film (styled and picture subtitles, fonts) is numbered from here on, in the
 /// original's order.
 pub const SIDE: u32 = 1000;
@@ -73,6 +79,9 @@ pub struct Making {
     /// Of all steps, without the time it stood still.
     #[serde(skip)]
     worked: Duration,
+    /// Seconds of film that this step has after the run of now.
+    #[serde(skip)]
+    after: f64,
 }
 
 /// What a client may choose from: the original (id 0) and its versions.
@@ -181,6 +190,7 @@ enum Outcome {
 /// One way to make the picture, from the quickest to the surest.
 type Ways = Vec<Option<VideoEncode>>;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Sampled {
     way: usize,
     quality: u32,
@@ -192,7 +202,7 @@ pub(crate) struct Sampled {
     held: Held,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Held {
     No,
     Lowered,
@@ -267,7 +277,15 @@ impl Streaming {
 
     fn step(&self, id: i64, step: &'static str) {
         let worked = self.making().filter(|m| m.id == id).map_or(Duration::ZERO, |m| m.worked);
-        *self.making_now() = Some(Making { id, step, progress: 0.0, speed: None, seconds_left: None, worked });
+        *self.making_now() =
+            Some(Making { id, step, progress: 0.0, speed: None, seconds_left: None, worked, after: 0.0 });
+    }
+
+    /// So many seconds of film are left in this step after the next run.
+    pub(crate) fn still_to_make(&self, seconds: f64) {
+        if let Some(m) = self.making_now().as_mut() {
+            m.after = seconds;
+        }
     }
 
     /// What making versions waits for now: `paused` (by the owner), `playback` (somebody watches),
@@ -638,7 +656,8 @@ impl Streaming {
 
     // ----- the list of what is to be made ------------------------------------------------------
 
-    /// After a start of the server: what was being made begins anew, and its half-made files go.
+    /// After a start of the server: what was being made goes on with the pieces that are done. Half-made files
+    /// of what is not made any more go.
     pub fn recover_versions(&self) -> Result<()> {
         let libraries: Vec<i64> = {
             let conn = self.db().write();
@@ -653,12 +672,8 @@ impl Streaming {
         };
         for root in libraries.into_iter().filter_map(|id| self.library_root(id)) {
             ar_db::hide_folder(&root.join(FOLDER));
-            for entry in std::fs::read_dir(root.join(FOLDER)).into_iter().flatten().flatten() {
-                if entry.file_name().to_string_lossy().starts_with(".making-") {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
         }
+        self.sweep_half_made()?;
         // Stopped between taking the older one away and putting the new one there.
         let ready = "SELECT id, library_id, folder FROM media_version WHERE state = 'ready' AND again = 1 AND ?1 = 0";
         for (id, library, folder) in self.folders(ready, 0)? {
@@ -667,6 +682,32 @@ impl Streaming {
                 && !root.join(folder).exists()
             {
                 self.set_state(id, "waiting", None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove what is half made of versions that do not wait any more.
+    fn sweep_half_made(&self) -> Result<()> {
+        let (libraries, waiting): (Vec<i64>, Vec<i64>) = {
+            let conn = self.db().read()?;
+            let ids = |sql: &str| -> Result<Vec<i64>> {
+                let mut stmt = conn.prepare(sql).map_err(DbError::from)?;
+                let rows = stmt.query_map([], |r| r.get(0)).map_err(DbError::from)?;
+                Ok(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?)
+            };
+            (
+                ids("SELECT id FROM library")?,
+                ids("SELECT id FROM media_version WHERE state IN ('waiting', 'making') OR again > 0")?,
+            )
+        };
+        for root in libraries.into_iter().filter_map(|id| self.library_root(id)) {
+            for entry in std::fs::read_dir(root.join(FOLDER)).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(id) = name.strip_prefix(MAKING) else { continue };
+                if !id.parse().is_ok_and(|id: i64| waiting.contains(&id)) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
             }
         }
         Ok(())
@@ -711,7 +752,7 @@ impl Streaming {
                 self.set_state(id, "waiting", None)?;
             }
         }
-        Ok(())
+        self.sweep_half_made()
     }
 
     fn folders(&self, sql: &str, at: i64) -> Result<Vec<(i64, i64, Option<String>)>> {
@@ -809,51 +850,6 @@ impl Streaming {
         let sql = "UPDATE media_version SET for_rule = 0 WHERE media_file_id = ?1 AND for_rule = 1";
         self.db().write().execute(sql, [media_file_id]).map_err(DbError::from)?;
         self.drop_unwanted()
-    }
-
-    /// Read the picture and the sound of a file to its end: None when that gave no error and it is as
-    /// long as it says, else what is wrong. It stands still while somebody watches, and can take as long
-    /// as half the film on a small server.
-    pub async fn read_to_end(&self, path: &Path) -> Result<Option<String>> {
-        let facts = match facts::probe(&self.ffprobe(), path).await {
-            Ok(facts) => facts,
-            Err(e @ Error::Tool(_)) => return Err(e),
-            Err(e) => return Ok(Some(e.to_string())),
-        };
-        if facts.video().is_none() {
-            return Ok(Some("it has no picture".into()));
-        }
-        self.ensure_capabilities().await;
-        let mut ways = vec![self.hevc_hardware()];
-        if ways[0] != Hardware::None {
-            // A complaint of the chip may be about the chip: the processor has the last word.
-            ways.push(Hardware::None);
-        }
-        let mut why = String::new();
-        for hardware in ways {
-            let mut left = Duration::from_secs_f64((facts.duration * 30.0).clamp(3600.0, 36.0 * 3600.0));
-            let done = Arc::new(AtomicU64::new(0));
-            let args = command::read_through_args(path, hardware);
-            let still = || self.stands_still(false);
-            match offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &still, &done).await {
-                Ok(errors) => {
-                    // About the times nothing is written with here, not about the film.
-                    let first =
-                        errors.lines().find(|l| !l.trim().is_empty() && !l.contains("monotonically increasing dts"));
-                    let read = done.load(Ordering::Relaxed) as f64 / 1e6;
-                    if let Some(first) = first {
-                        why = format!("reading it to its end gave an error ({})", first.trim());
-                    } else if read < facts.duration - (facts.duration * 0.002).max(2.0) {
-                        why = format!("it ends after {read:.0} of {:.0} seconds", facts.duration);
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                Err(e @ Error::Tool(_)) => return Err(e),
-                Err(e) => why = format!("it could not be read to its end ({})", offline_queue::reason(&e)),
-            }
-        }
-        Ok(Some(why))
     }
 
     /// What is in a file that is in no library yet.
@@ -1046,11 +1042,14 @@ impl Streaming {
         let is_there = |root: &PathBuf| std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
         let Some(root) = self.library_root(row.library_id).filter(is_there) else { return Ok(false) };
         self.begin(&row, true)?;
-        let working = root.join(FOLDER).join(format!(".making-{}", row.id));
+        let working = root.join(FOLDER).join(format!("{MAKING}{}", row.id));
         let _guard = MakingGuard(self);
         self.step(row.id, "sample");
         let made = self.make_version(&row, &root, &working).await;
-        let _ = std::fs::remove_dir_all(&working);
+        // Told to stop, or no ffmpeg now: what is done stays for the next time.
+        if !matches!(made, Err(Error::Stopped | Error::Tool(_))) {
+            let _ = std::fs::remove_dir_all(&working);
+        }
         // Not before: a library that cannot be written to is told of by the making itself.
         ar_db::hide_folder(&root.join(FOLDER));
         let no_room = matches!(made, Err(Error::NoRoom | Error::DiskFull));
@@ -1058,7 +1057,7 @@ impl Streaming {
         match made {
             Ok(Outcome::Ready) => {}
             Ok(Outcome::Left(why)) => self.not_made(&row, "left", &why)?,
-            Ok(Outcome::Later) | Err(Error::NoRoom | Error::DiskFull) => {
+            Ok(Outcome::Later) | Err(Error::NoRoom | Error::DiskFull | Error::Stopped) => {
                 self.begin(&row, false)?;
                 return Ok(false);
             }
@@ -1158,16 +1157,23 @@ impl Streaming {
             Work::Make { picture, audio } => (picture, audio),
         };
         let source = facts.video().ok_or(Error::NotFound)?;
-        std::fs::create_dir_all(working).map_err(io)?;
+        if picture != Picture::Copy {
+            self.ensure_capabilities().await;
+        }
+        let tools = self.capabilities().map(|c| format!("{:?} {:?}", c.ffmpeg, c.hardware)).unwrap_or_default();
+        let mut plan = Plan::open(working, stamp, &made_with, &tools).map_err(io)?;
         let mut ways = self.ways(source, picture, profile.settings.quality, profile.settings.sdr);
         let mut bytes = stamp.0 as f64;
         let mut lowered = None;
         if picture != Picture::Copy {
-            self.ensure_capabilities().await;
-            ways = self.ways(source, picture, profile.settings.quality, profile.settings.sdr);
             let sound = conversion::sound_bits(&facts, &audio) as f64;
             let most = most_bits(&profile.settings, stamp.0, facts.duration, sound);
-            let sample = self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES, most).await?;
+            let sample = match plan.sample.clone() {
+                Some(sample) => sample,
+                None => self.sample(Some(row.id), &path, &facts, source, &ways, working, PIECES, most).await?,
+            };
+            plan.sample = Some(sample.clone());
+            plan.save(working).map_err(io)?;
             if let Picture::Encode { height } = picture {
                 let file = (row.media_file_id, row.library_id, stamp.0);
                 let measured = (sample.bits, sample.speed);
@@ -1195,9 +1201,13 @@ impl Streaming {
         }
         let reserve = self.reserve();
         let free = || fs4::available_space(root).unwrap_or(u64::MAX);
-        if free().saturating_sub(bytes as u64) < reserve {
+        // What is there already needs no room any more; the pieces and the film they become need it twice.
+        let there = pieces::size_of_pieces(working) + std::fs::metadata(working.join(FILM)).map_or(0, |m| m.len());
+        let room = free().saturating_add(there).saturating_sub(reserve);
+        if room < bytes as u64 {
             return Err(Error::NoRoom);
         }
+        let in_pieces = room / 2 >= bytes as u64;
 
         self.step(row.id, "convert");
         let begun = Instant::now();
@@ -1216,8 +1226,25 @@ impl Streaming {
             }
         };
         let work = async {
+            if plan.made && film.exists() {
+                return Ok(());
+            }
             let mut result = Err(Error::Ffmpeg("there was nothing to make".into()));
             for way in &ways {
+                if let Some(encode) = way.as_ref().filter(|_| in_pieces) {
+                    let op = VideoOp::Encode(Box::new(encode.clone()));
+                    let original = Original { path: &path, facts: &facts, picture: shown(source, &op), keys: &keys };
+                    match self.make_in_pieces(&original, encode, &maps, working, &film, &mut plan).await {
+                        Ok(false) => {}
+                        Ok(true) => return Ok(()),
+                        Err(e @ (Error::Tool(_) | Error::TooLong(_) | Error::Stopped)) => return Err(e),
+                        Err(e) => {
+                            tracing::info!(version = row.id, "one way to make a version failed: {e}");
+                            result = Err(e);
+                            continue;
+                        }
+                    }
+                }
                 let op = way.clone().map_or(VideoOp::Copy, |e| VideoOp::Encode(Box::new(e)));
                 let video = Map::Video { index: source.index, source: Box::new(shown(source, &op)), op };
                 let job = Job {
@@ -1227,23 +1254,28 @@ impl Streaming {
                     maps: std::iter::once(video).chain(maps.iter().cloned()).collect(),
                     output: Output::File { path: film.clone(), container: Container::Mp4 },
                 };
-                result = self.run_step(true, &command::args(&job), facts.duration, (0.0, 1.0)).await;
+                self.still_to_make(0.0);
+                let made = self.run_step(true, &command::args(&job), facts.duration, (0.0, 1.0)).await;
+                result = made.map(|(worked, _)| plan.worked = worked.as_secs_f64());
                 match &result {
-                    Ok(_) | Err(Error::Tool(_) | Error::TooLong(_)) => break,
+                    Ok(()) | Err(Error::Tool(_) | Error::TooLong(_) | Error::Stopped) => break,
                     Err(e) => tracing::info!(version = row.id, "one way to make a version failed: {e}"),
                 }
             }
             result
         };
-        let worked = tokio::select! {
-            worked = work => worked?.0,
+        tokio::select! {
+            made = work => made?,
             () = disk_is_full => return Err(Error::DiskFull),
         };
+        plan.made = true;
+        plan.save(working).map_err(io)?;
+        let worked = Duration::from_secs_f64(plan.worked);
 
         self.step(row.id, "check");
         let copied = picture == Picture::Copy;
         let checked =
-            self.check(row.id, (&path, &facts, &keys), &film, copied, audio.len(), profile.settings.sdr).await?;
+            self.check(row.id, (&path, &facts, &keys), &film, copied, audio.len(), profile.settings.sdr, plan).await?;
         // The original was replaced meanwhile: this is a version of something that is gone.
         let same = self
             .locate(row.media_file_id)
@@ -1252,11 +1284,7 @@ impl Streaming {
         if !same {
             return Ok(Outcome::Later);
         }
-        for entry in std::fs::read_dir(working).map_err(io)?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".plain-") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+        pieces::tidy(working).map_err(io)?;
         let made = with_what_lies_beside(checked.facts, &facts, &audio, beside);
         let film_stamp = facts::file_stamp(&film).map_err(io)?;
         let keys = {
@@ -1342,7 +1370,7 @@ impl Streaming {
     /// Run ffmpeg for a version, or (`making` false) for a test before; it stands still while somebody
     /// watches. `length`: seconds of film in it;
     /// `part`: where in the step it begins, and how much of the step it is. Returns the time it worked, and what ffmpeg complained about.
-    async fn run_step(
+    pub(crate) async fn run_step(
         &self,
         making: bool,
         args: &[String],
@@ -1368,7 +1396,7 @@ impl Streaming {
                 m.progress = part.0 + part.1 * (made / length.max(0.1)).clamp(0.0, 1.0);
                 let speed = made / worked.1.as_secs_f64().max(0.1);
                 m.speed = (made > 0.0 && worked.1.as_secs() >= 2).then_some(speed);
-                m.seconds_left = m.speed.map(|s| ((length - made).max(0.0) / s.max(0.001)) as i64);
+                m.seconds_left = m.speed.map(|s| (((length - made).max(0.0) + m.after) / s.max(0.001)) as i64);
             }
             still
         };
@@ -1518,20 +1546,28 @@ impl Streaming {
         // All in one reading of the film; one by one when that fails, to leave out only the broken one.
         let out = |(s, format, name): &(&Stream, SubtitleFormat, String)| (s.index, *format, working.join(name));
         let all: Vec<_> = wanted.iter().map(out).collect();
+        let read_before = working.join(SUBTITLES_READ).exists();
         let mut together = !all.is_empty();
         if together
+            && !read_before
             && let Err(e) = self.run_step(true, &command::subtitles_args(path, &all), facts.duration, (0.0, 0.0)).await
         {
-            if matches!(e, Error::Tool(_)) {
+            if matches!(e, Error::Tool(_) | Error::Stopped) {
                 return Err(e);
             }
             together = false;
+        }
+        if together {
+            std::fs::write(working.join(SUBTITLES_READ), "").map_err(io)?;
         }
         for one in wanted {
             if !together {
                 let read =
                     self.run_step(true, &command::subtitles_args(path, &[out(&one)]), facts.duration, (0.0, 0.0)).await;
                 if let Err(e) = read {
+                    if matches!(e, Error::Stopped) {
+                        return Err(e);
+                    }
                     let _ = std::fs::remove_file(working.join(&one.2));
                     tracing::warn!(file, index = one.0.index, "a subtitle could not be kept beside a version: {e}");
                     notes.push(format!("Subtitle {} could not be read and is only in the original.", one.0.index));
@@ -1589,6 +1625,7 @@ impl Streaming {
         copied: bool,
         sounds: usize,
         sdr: bool,
+        mut plan: Plan,
     ) -> Result<Checked> {
         let made = facts::probe(&self.ffprobe(), film).await?;
         let wrong = |why: String| Err(Error::NotRight(format!("The version is not right, so it is not used: {why}.")));
@@ -1619,23 +1656,33 @@ impl Streaming {
         if copied {
             return Ok(checked);
         }
-        let hardware = self.hevc_hardware();
-        let mut hardwares = vec![hardware];
-        if hardware != Hardware::None {
-            // A complaint of the chip may be about the chip: the processor has the last word.
-            hardwares.push(Hardware::None);
+        if let Ok((size, modified)) = facts::file_stamp(film) {
+            plan.read.of(size, modified);
         }
-        let mut why = String::new();
-        for hardware in hardwares {
-            let args = command::read_through_args(film, hardware);
-            match self.run_step(true, &args, made.duration, (looks, 1.0 - looks)).await {
-                Ok(errors) if errors.1.trim().is_empty() => return Ok(checked),
-                Ok(errors) => why = errors.1.lines().next().unwrap_or_default().to_string(),
-                Err(e @ Error::Tool(_)) => return Err(e),
-                Err(e) => why = e.to_string(),
+        let pace = std::sync::Mutex::new(Pace::new(plan.read.to));
+        let look = |at: f64, _: bool| {
+            let still = self.stands_still(true);
+            let (since, speed) = pace.lock().unwrap_or_else(|p| p.into_inner()).look(still, at);
+            if let Some(m) = self.making_now().as_mut() {
+                m.worked += since;
+                m.progress = looks + (1.0 - looks) * (at / made.duration.max(0.1)).clamp(0.0, 1.0);
+                m.speed = speed;
+                m.seconds_left = speed.map(|s| ((made.duration - at).max(0.0) / s.max(0.001)) as i64);
             }
+            still
+        };
+        let working = film.parent().unwrap_or(film).to_path_buf();
+        let mut state = std::mem::take(&mut plan.read);
+        let plan = std::sync::Mutex::new(plan);
+        let keep = |read: &ReadTo| {
+            let mut plan = plan.lock().unwrap_or_else(|p| p.into_inner());
+            plan.read = read.clone();
+            let _ = plan.save(&working);
+        };
+        match self.read_pieces(film, &made, &mut state, &look, &keep).await? {
+            None => Ok(checked),
+            Some(why) => wrong(why),
         }
-        wrong(format!("reading it to its end gave an error ({why})"))
     }
 
     /// Compare the picture of a version with the original's at places all over the film. Returns at how

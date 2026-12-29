@@ -21,10 +21,12 @@ pub(crate) mod look;
 pub mod offline;
 pub mod offline_queue;
 mod picked;
+mod pieces;
 pub mod plain;
 pub mod plan;
 pub mod plays;
 pub mod previews;
+pub mod reading;
 mod recovery;
 pub mod session;
 pub mod skips;
@@ -93,6 +95,9 @@ pub enum Error {
     NotFound,
     #[error("the stream was not ready in time")]
     Timeout,
+    /// ffmpeg was told to stop from outside, as when the whole machine or service stops.
+    #[error("ffmpeg was stopped")]
+    Stopped,
     #[error("the disk of the prepared files is full")]
     DiskFull,
     /// The prepared files take all the room they may.
@@ -207,6 +212,8 @@ struct Inner {
     /// The version being made now.
     making: Mutex<Option<versions::Making>>,
     versions_need_room: std::sync::atomic::AtomicBool,
+    reading: Mutex<Option<reading::Reading>>,
+    piece_length: std::sync::OnceLock<f64>,
     /// The night's small work is going on (see `previews::night_work`).
     night_work: std::sync::atomic::AtomicBool,
     /// Which films get pictures next.
@@ -405,6 +412,8 @@ impl Streaming {
                 making: Mutex::default(),
                 tests: Mutex::default(),
                 versions_need_room: Default::default(),
+                reading: Mutex::default(),
+                piece_length: Default::default(),
                 night_work: Default::default(),
                 previews: Mutex::default(),
                 sheets: Default::default(),

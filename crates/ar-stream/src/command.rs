@@ -214,6 +214,12 @@ pub enum Map {
         default: bool,
         forced: bool,
     },
+    /// The picture from pieces that were made before, as a list for ffmpeg. `offset`: when its first one shows.
+    Joined {
+        list: PathBuf,
+        offset: f64,
+        codec: VideoCodec,
+    },
     /// Font attachments of an MKV (files only), so ASS keeps its look.
     Attachments,
 }
@@ -385,8 +391,14 @@ pub fn args(job: &Job) -> Vec<String> {
     }
     a.extend(["-i".into(), job.input.to_string_lossy().into_owned()]);
     for map in &job.maps {
-        if let Map::SubtitleFile { path, .. } = map {
-            a.extend(["-i".into(), path.to_string_lossy().into_owned()]);
+        match map {
+            Map::SubtitleFile { path, .. } => a.extend(["-i".into(), path.to_string_lossy().into_owned()]),
+            Map::Joined { list, offset, .. } => {
+                a.extend(["-itsoffset".into(), format!("{offset:.6}")]);
+                a.extend(["-f", "concat", "-safe", "0", "-i"].map(String::from));
+                a.push(list.to_string_lossy().into_owned());
+            }
+            _ => {}
         }
     }
 
@@ -452,6 +464,13 @@ pub fn args(job: &Job) -> Vec<String> {
                 };
                 a.extend([format!("-disposition:s:{subtitle_out}"), marks.into()]);
                 subtitle_out += 1;
+            }
+            Map::Joined { codec, .. } => {
+                files += 1;
+                a.extend(["-map".into(), format!("{files}:v:0"), "-c:v".into(), "copy".into()]);
+                if *codec == VideoCodec::Hevc {
+                    a.extend(["-tag:v", "hvc1"].map(String::from));
+                }
             }
             Map::Attachments => a.extend(["-map".into(), "0:t?".into(), "-c:t".into(), "copy".into()]),
         }
@@ -832,10 +851,10 @@ pub fn subtitles_args(input: &Path, wanted: &[(u32, SubtitleFormat, PathBuf)]) -
     a
 }
 
-/// Arguments that read the picture and the sound of a file to the end and write nothing: every error in
-/// it is told.
-pub fn read_through_args(input: &Path, hardware: Hardware) -> Vec<String> {
-    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
+/// Arguments that read the picture and the sound of a file, from `from` on and for `length` seconds or to the
+/// end, and write nothing: every error in it is told, each time.
+pub fn read_through_args(input: &Path, hardware: Hardware, from: f64, length: Option<f64>) -> Vec<String> {
+    let mut a: Vec<String> = ["-hide_banner", "-loglevel", "repeat+error", "-nostdin"].map(String::from).to_vec();
     let on_chip: &[&str] = match hardware {
         Hardware::None => &[],
         Hardware::VideoToolbox => &["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"],
@@ -846,6 +865,12 @@ pub fn read_through_args(input: &Path, hardware: Hardware) -> Vec<String> {
     a.extend(on_chip.iter().map(|s| s.to_string()));
     if hardware == Hardware::Vaapi {
         a.extend(["-hwaccel_device".into(), vaapi_device()]);
+    }
+    if from > 0.0 {
+        a.extend(["-ss".into(), format!("{from:.3}")]);
+    }
+    if let Some(length) = length {
+        a.extend(["-t".into(), format!("{length:.3}")]);
     }
     a.extend(["-i".into(), input.to_string_lossy().into_owned()]);
     a.extend(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"].map(String::from));

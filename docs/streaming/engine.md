@@ -161,7 +161,7 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 ## When playing fails (built, 0.2.0-pre.14)
 
 `recovery.rs`. A session remembers what was tried in its play. A start with `previous` ends the failed session and takes the next way: for the
-same file as it is, repackaged, converted, converted on the processor; between them the item's finished versions and its other files; after
+same file as it is, repackaged (also the other way round, when a second player of the device can take the file itself), converted, converted on the processor; between them the item's finished versions and its other files; after
 `stalled` each smaller size once. A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
 of playing, the way that played is kept for this device and this file (`way_that_played`), with the size and date of the file, the app's
 version and the server's; when one of them is another, it is forgotten. The log has one line for each failure, `play failed`, with
@@ -213,6 +213,34 @@ One thing at a time, so that openings, pictures and versions do not take the dis
 
 Pictures are made in this order: what somebody is in the middle of and what came in the last 14 days, the newest first; then what was not watched yet
 of the titles played most in the last 90 days; then the rest, the newest first. So the first morning shows them for what is most likely watched.
+
+## Reading a film to its end (built, 0.2.0-pre.16)
+
+`reading.rs`. A new file is read to its end before it takes the place of another, and every version after it was made. The whole film is decoded:
+damage in a film is often one place of a few kilobytes, and a check of the beginning, the end and some places between would pass over it nearly
+every time. The old file goes after this check, so it is worth the time; what changed is who does it and what a stop costs.
+
+- **The graphics chip decodes** where a working one is set. What it complains about, only that piece of 5 minutes, the processor reads
+  again, and the processor has the last word. Before 0.2.0-pre.16 one complaint sent the whole film to the processor. After two pieces that only the chip
+  complained about, the processor reads the rest. The log says "the graphics chip complained about a piece".
+- H.264 up to 1080p goes to the processor (not on a Mac): it notices broken pictures itself and is about as quick there. H.264 with 10 bits always does, as no
+  chip here reads it.
+- **In pieces of 5 minutes**, each 10 seconds into the next. How far it is, is kept with the case (`file_case.proving`) or with the half-made
+  version, with the size and date of the file. After a stop it goes on by itself at the last whole piece. A complaint about the first pictures of a piece
+  that belong to the one before is told apart by reading once more from 30 seconds earlier.
+- The card "Unwanted files" shows how far it is, the time left, chip or processor, and when it waits for somebody who watches.
+
+## A version is made in pieces (built, 0.2.0-pre.16)
+
+`pieces.rs`. Before, a stop of the server threw away everything of a version that was being made. Now the picture is made in pieces of 5 minutes or a little more, each cut just before a
+keyframe of the original, and at the end joined with the sound and the texts, which are made in one go. A stop costs the piece that was being made.
+
+- The pieces and `.plan.json` are in `.making-<id>` beside the version. They count only while the original, the settings of the profile, ffmpeg's version
+  and the chip are the same; else it begins anew. What belongs to no waiting version any more is removed at the start of the server.
+- The film is made in one go, as before, when it has no index or no steady rate, when there is not room for it twice, or when the pieces do not fit
+  together (another head, another number of pictures).
+- When the server is told to stop, ffmpeg is told so too; that is not counted as a failure of the version.
+- Conversions for a device's download are not made in pieces: a stop begins them anew.
 
 ## Pre-warm
 

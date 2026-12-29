@@ -187,7 +187,7 @@ async fn make_file(
             Ok(()) => return Ok(()),
             Err(Error::Timeout) => return Err(Error::TooLong(limit)),
             // ffmpeg itself does not start: the next way would not either.
-            Err(Error::Tool(_)) => return result,
+            Err(Error::Tool(_) | Error::Stopped) => return result,
             Err(_) => {}
         }
     }
@@ -308,6 +308,14 @@ pub(crate) async fn run_fed(
     let errors = errors.await.unwrap_or_default();
     if status.success() {
         return Ok(errors);
+    }
+    // ffmpeg ends with 255 when it was told to stop.
+    #[cfg(unix)]
+    let told = std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGTERM);
+    #[cfg(not(unix))]
+    let told = false;
+    if told || status.code() == Some(255) {
+        return Err(Error::Stopped);
     }
     let why = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("offline conversion failed");
     Err(Error::Ffmpeg(why.trim().to_string()))

@@ -274,6 +274,13 @@ const STYLE: Partial<Record<FileCase['state'], string>> = {
   given_up: 'bg-destructive/15 text-destructive',
 }
 
+/** While a new file may be checked the page looks again: often while it is, now and then while one is on its way. */
+const whileChecked = (query: { state: { data?: { cases: FileCase[] } } }) => {
+  const cases = query.state.data?.cases ?? []
+  if (cases.some((c) => c.check)) return 5_000
+  return cases.some((c) => c.state === 'downloading') ? 30_000 : false
+}
+
 function CaseRow({ row, withTitle }: { row: FileCase; withTitle: boolean }) {
   const act = useAct()
   const keep = useMutation({ mutationFn: () => fileRulesApi.keep(row.mediaFileId), ...act })
@@ -304,6 +311,11 @@ function CaseRow({ row, withTitle }: { row: FileCase; withTitle: boolean }) {
           {caseWords(row)}
           {next}
         </p>
+        {row.check && (
+          <div className="mt-2 h-1 max-w-sm overflow-hidden rounded-full bg-muted">
+            <div className="h-full rounded-full bg-primary" style={{ width: `${row.check.progress * 100}%` }} />
+          </div>
+        )}
         {row.offer && (
           <Button variant="outline" size="sm" className="mt-2" disabled={take.isPending} onClick={() => take.mutate()}>
             {takeWords(row.offer)}
@@ -354,7 +366,7 @@ export function FileRulesCard() {
   const act = useAct()
   const rules = useQuery({ queryKey: ['file-rules', 'rules'], queryFn: fileRulesApi.rules })
   const found = useQuery({ queryKey: ['file-rules', 'found'], queryFn: fileRulesApi.found })
-  const cases = useQuery({ queryKey: ['file-rules', 'cases'], queryFn: fileRulesApi.cases })
+  const cases = useQuery({ queryKey: ['file-rules', 'cases'], queryFn: fileRulesApi.cases, refetchInterval: whileChecked })
   const [open, setOpen] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
   const turn = useMutation({
@@ -429,7 +441,7 @@ export function FileRulesCard() {
 /** What the rules did with a title's files, and whether they hold for it. */
 export function TitleFileRules({ titleId }: { titleId: number }) {
   const act = useAct()
-  const title = useQuery({ queryKey: ['file-rules', 'title', titleId], queryFn: () => fileRulesApi.title(titleId) })
+  const title = useQuery({ queryKey: ['file-rules', 'title', titleId], queryFn: () => fileRulesApi.title(titleId), refetchInterval: whileChecked })
   const rules = useQuery({ queryKey: ['file-rules', 'rules'], queryFn: fileRulesApi.rules })
   const turn = useMutation({ mutationFn: (on: boolean) => fileRulesApi.setTitle(titleId, on), ...act })
   if (!title.data || !rules.data) return null

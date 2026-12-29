@@ -128,9 +128,19 @@ export const STATES: Record<FileCase['state'], string> = {
 
 /** What a case is called now: a version that is ready ends the converting. */
 export function stateWords(row: FileCase): string {
+  if (row.check) return 'Being checked'
   if (row.state !== 'converting') return STATES[row.state]
   if (row.versionState === 'ready') return 'Version ready'
   return row.versionState === 'failed' || row.versionState === 'left' ? 'Not converted' : STATES.converting
+}
+
+/** How far the check of the new file is. */
+export function checkWords(check: NonNullable<FileCase['check']>): string {
+  const minutes = check.secondsLeft === null ? null : Math.max(1, Math.round(check.secondsLeft / 60))
+  const left = minutes === null ? '' : minutes < 90 ? `, about ${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left` : `, about ${Math.round(minutes / 60)} hours left`
+  const waits = { playback: ' It waits while somebody watches.', download: ' It waits while a download is prepared.' }
+  const how = check.onChip ? 'on the graphics chip' : 'on the processor'
+  return `The new file is read to its end, to be sure that nothing in it is broken: ${Math.floor(check.progress * 100)} %${check.waitsFor ? '.' : `${left}, ${how}.`}${check.waitsFor ? waits[check.waitsFor] : ''}`
 }
 
 /** What can be taken by hand, and how long. */
@@ -149,7 +159,8 @@ export function caseWords(row: FileCase): string {
   if (row.state === 'kept') return 'You keep this file, whatever the rules say.'
   if (row.found) out.push(`${row.found}.`)
   if (row.state === 'given_up') out.push('Three others were downloaded and none was right, so no more are.')
-  if (row.state === 'downloading' && row.release) out.push(row.pack ? `On its way, a season pack: ${row.release}. Only episodes a rule met are taken from it.` : `On its way: ${row.release}.`)
+  if (row.state === 'downloading' && row.release) out.push(row.check ? `It is here: ${row.release}.` : row.pack ? `On its way, a season pack: ${row.release}. Only episodes a rule met are taken from it.` : `On its way: ${row.release}.`)
+  if (row.check) out.push(checkWords(row.check))
   if (row.note && row.note !== `${row.offer?.release}: ${row.offer?.why}`) out.push(row.note)
   if (row.offer) out.push(offerWords(row.offer))
   if (row.state !== 'solved') {

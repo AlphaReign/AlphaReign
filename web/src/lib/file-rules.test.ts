@@ -65,6 +65,15 @@ test('a case says what it is, what happened and what comes', () => {
   assert.equal(caseWords({ ...row, state: 'kept' }), 'You keep this file, whatever the rules say.')
 })
 
+test('the check of a new file says how far it is and what it waits for', () => {
+  const check = { progress: 0.427, speed: 2.1, secondsLeft: 1500, onChip: true, waitsFor: null }
+  const on = { ...row, state: 'downloading' as const, release: 'A.Film.2160p', check }
+  assert.equal(stateWords(on), 'Being checked')
+  assert.match(caseWords(on), /It is here: A\.Film\.2160p\. The new file is read to its end, .*: 42 %, about 25 minutes left, on the graphics chip\.$/)
+  assert.match(caseWords({ ...on, check: { ...check, onChip: false, secondsLeft: 9000 } }), /about 3 hours left, on the processor\.$/)
+  assert.match(caseWords({ ...on, check: { ...check, waitsFor: 'playback' } }), /42 %\. It waits while somebody watches\.$/)
+})
+
 test('a shorter release is offered once, with its days and what the button takes', () => {
   const until = Date.now() / 1000 + 6 * 86_400 + 60
   const offer = { release: 'A.Show.S01-PACK', why: 'It has 23:05 minutes, the file there has 25:10.', pack: true, whole: false, episodes: 7, until }

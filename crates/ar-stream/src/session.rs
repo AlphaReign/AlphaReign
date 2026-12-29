@@ -261,7 +261,7 @@ impl Rendition {
     pub fn stream_index(&self) -> u32 {
         match self.spec().map {
             Map::Video { index, .. } | Map::Audio { index, .. } | Map::Subtitle { index, .. } => index,
-            Map::SubtitleFile { .. } | Map::Attachments => 0,
+            Map::SubtitleFile { .. } | Map::Joined { .. } | Map::Attachments => 0,
         }
     }
 

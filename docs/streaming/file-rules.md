@@ -193,7 +193,7 @@ search goes on with new releases, at most three downloads. The nine files there 
   blocklist for this film only, known by its name at every indexer. The search takes the same quality or a better one: every 6 hours at first, then
   daily, after 30 days weekly. Two are downloaded at a time, and at most three for a file; "Try three more" goes on.
 - **The new file takes the place only when** its picture is at least as large, its place in the quality profile at least as high, it is not
-  more than 5 % shorter than the old one (or a person took it, see below), fits no rule that converts or replaces, and was **read to its end without an error**. Else its release is
+  more than 5 % shorter than the old one (or a person took it, see below), fits no rule that converts or replaces, and was **read to its end without an error** (`engine.md`, Reading a film to its end; it goes on after a stop of the server). Else its release is
   blocked too and the old file is not touched. A 1080p file may so be replaced by another in 1080p, a 4K file only by 4K.
 - **A little shorter:** a disc often lacks the recap, the preview or the credits of the stream: of 25 minutes, 5 % are 75 seconds. When
   everything else is right and it is 5 to 12 % shorter, nothing is replaced by itself. Its files stay for 7 days, and "Unwanted files" shows both lengths

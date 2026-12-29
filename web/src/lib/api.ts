@@ -1755,6 +1755,8 @@ export interface FileCase {
   release: string | null
   /** The release is a season pack: only the episodes a rule met are taken from it. */
   pack: boolean
+  /** The new file is here and is read to its end before it takes the old one's place. */
+  check?: { progress: number; speed: number | null; secondsLeft: number | null; onChip: boolean; waitsFor: 'playback' | 'download' | null } | null
   /** Another release that is right but some minutes shorter. It waits for a person until `until`. */
   offer: { release: string; why: string; pack: boolean; whole: boolean; episodes: number; until: number } | null
   versionState: VersionRow['state'] | null
