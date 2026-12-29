@@ -266,7 +266,7 @@ the answer to a start:
 In the web app the choice is on My settings, one line for each kind, and in the player's menu, where a child's profile finds it too. How the
 server finds the marks: `engine.md`, "Openings and credits".
 
-### Small pictures while seeking (agreed for 0.2.0-pre.15, not built yet)
+### Small pictures while seeking (built, 0.2.0-pre.15)
 
 With `previews` in `capabilities`. The answer to a start has `previews`, null when there are none (yet: they are made at night):
 
@@ -281,8 +281,10 @@ With `previews` in `capabilities`. The answer to a start has `previews`, null wh
 - For an app that draws its own bar: `url` is a sheet of `columns` by `rows` pictures, `{n}` to be replaced by its number from 0. The picture for
   second `s` is number `p = min(floor(s / interval), count - 1)`: on sheet `floor(p / (columns * rows))`, column `p % columns`, row
   `floor(p / columns) % rows`. The last sheet may be black after the last picture. `{t}` is filled in already, only `{n}` is left.
-- Take `interval`, `count` and the sizes from the answer: they differ when pictures of another program are used. The picture itself may be
-  from a few seconds before or after, as only keyframes are shown.
+- Take `interval`, `count` and the sizes from the answer. Today a picture is always 10 s apart and 320 wide (a film that is higher than wide:
+  320 high); the height follows the shape the film is shown in. The picture itself may be from a few seconds before or after, as only keyframes
+  are shown. A film shorter than 10 s has one.
+- How the server makes them, and in what order: `engine.md`, "Small pictures while seeking".
 - For AVPlayer: `master.m3u8` has `EXT-X-I-FRAME-STREAM-INF` when there are pictures, so the system's own player shows them by itself. For a
   file played as it is there is no master playlist; `playlist` is the I-frame playlist alone, for an app that wants to use it.
 - A sheet may take a second when nobody asked for it before. Fetch the one around the finger first. 404: show none.
@@ -362,7 +364,7 @@ The event stream sends `playback` events when sessions start and end.
 - `GET /api/v1/play/library/filters[?library=N]`: `{"genres": [{"name", "count"}], "years": [1937, 2026],
   "sorts": [...]}`, from titles with a file. `years` is null when there are none. After an update the
   server fetches genres, ratings and people over some hours; until then titles lack them.
-- **The library's sort and filters (agreed for 0.2.0-pre.15, not built yet).** With `library_views` in `capabilities`:
+- **The library's sort and filters (built, 0.2.0-pre.15).** With `library_views` in `capabilities`:
   - `GET /play/library` also takes `year=1990-1999` (a range, either end may be left out: `2020-`), `rating=7` (at least so much, 0 to 10; titles
     without a rating are left out) and `genre` more than once in one parameter, with `|` between (`Comedy|Drama`: both). `year=1999` stays.
   - `GET /play/library/letters`, with the same parameters as the list (without `sort`, `cursor`, `limit`): `{"letters": [{"letter": "A", "at": "0",
@@ -410,7 +412,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`) |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views` |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |
@@ -531,8 +533,10 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 - `GET /api/v1/play/files/{id}/facts`: what was read from a file. `POST` reads it now (`?packets=true`
   reads every packet when the file has no index).
 
-- Small pictures while seeking (agreed for 0.2.0-pre.15): `GET /previews`: `{"files", "done", "failed", "bytes", "libraries": [{"libraryId", "on",
-  "files", "done", "bytes"}], "waitsFor"}`; `PUT /libraries/{id}/previews` with `{"on": false}` removes the library's pictures.
+- Small pictures while seeking (0.2.0-pre.15): `GET /previews`: `{"files", "done", "failed", "bytes", "libraries": [{"libraryId", "on",
+  "files", "done", "failed", "bytes"}], "waitsFor"}`, the last one `night`, `playback`, `download`, `space`, or null when nothing waits;
+  `PUT /libraries/{id}/previews` with `{"on": false}` removes the library's pictures. `GET /versions` can have `waitsFor` `night` too: the short
+  work of the night comes first.
 - Conversion profiles and versions (file-rules.md), under `/api/v1`:
 
 | Call | What |

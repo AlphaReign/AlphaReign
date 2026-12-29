@@ -137,7 +137,7 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
         <select aria-label="Sort by" className={selectClass} value={view.sort ?? 'name'} onChange={(e) => change({ ...view, sort: e.target.value as WatchView['sort'], order: undefined })}>
           {SORTS.map((sort) => (
             <option key={sort.value} value={sort.value}>
-              {sort.name}
+              By {sort.name.toLowerCase()}
             </option>
           ))}
         </select>

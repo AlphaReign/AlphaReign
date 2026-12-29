@@ -1,6 +1,6 @@
 # Plan for 0.2.0-pre.15: small pictures while seeking
 
-Not built. A person who moves along the bar sees what is there: on the Apple TV in its own player, in the web player and in the other apps
+**Built** in 0.2.0-pre.15, all but part 5 (how it is: `engine.md`, "Small pictures while seeking"; the contract: `api.md`). A person who moves along the bar sees what is there: on the Apple TV in its own player, in the web player and in the other apps
 on their own bar. A picture every 10 seconds, 320 wide.
 
 ## What decides the cost: reading the film, not making pictures
@@ -52,5 +52,5 @@ the time, the reading and whether somebody who watches notices it.
 
 ## For the owner to decide
 
-- On for all libraries at first, or only where switched on? Recommended: on, with the space shown.
-- A bar of our own in the web player in this release or the next? Recommended: the next, after the Apple TV has the pictures.
+- On for all libraries at first, or only where switched on? Decided: on, with the space shown and a switch for each library.
+- A bar of our own in the web player in this release or the next? Decided as recommended: the next.

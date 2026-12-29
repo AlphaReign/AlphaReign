@@ -1,6 +1,7 @@
 # Plan for 0.2.0-pre.15: sort and filter the library
 
-Not built, but most of the server's part is: `GET /api/v1/play/library` sorts by name, date added, year, rating and last played, filters by
+**Parts 1, 2 and 4 are built** in 0.2.0-pre.15, and of part 3 several genres, ranges of years and the rating (the contract: `api.md`; the times:
+`measurements.md`). Part 5, and resolution, HDR and language as filters, are not. How it was before: `GET /api/v1/play/library` sorts by name, date added, year, rating and last played, filters by
 genre, person, year and watched, and gives pages of 60; genres, ratings and people are fetched and stored. The Apple app uses it. What is
 missing is the web page, a jump to a letter, a better search, and speed in a large library.
 
@@ -46,5 +47,5 @@ episodes and watched marks of every title, twice (once for the total).
 
 ## For the owner to decide
 
-- The library page for people who only watch and the admin's page with states and bulk changes: one page with a switch (recommended), or two?
-- Is the choice of sort and filter remembered for each library (recommended), or does it begin by name each time?
+- The library page for people who only watch and the admin's page with states and bulk changes: decided: one page with a switch.
+- Is the choice of sort and filter remembered? Decided: for each library and person.

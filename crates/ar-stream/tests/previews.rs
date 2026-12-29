@@ -352,6 +352,7 @@ fn what_is_watched_and_new_comes_first() {
 }
 
 /// How long the pictures of a film take, and their size: AR_FILMS=/a.mkv:/b.mkv, with --release --ignored --nocapture.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement"]
 async fn how_long_a_film_takes() {

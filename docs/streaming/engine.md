@@ -184,6 +184,36 @@ what was taken instead.
   of the connection. Switched off again, its answers are not used.
 - A file that changed is looked at anew.
 
+## Small pictures while seeking (built, 0.2.0-pre.15)
+
+`previews.rs`, `picked.rs` and `alone.rs`. One picture every 10 seconds, 320 wide, kept in `<data>/previews` as one small H.264 film for each file in
+which every picture is a keyframe. The I-frame playlist points into it by byte range; the sheets (10 by 10 pictures) are made of it when one is
+asked for, all at once, and removed after two days without use.
+
+- **Where they come from**, the first that works: a `.bif` file beside the film (`<film>.bif`, `<film>-320-10.bif`), a `<film>.trickplay` folder, single
+  keyframes from the places the film's own index names (MKV, MP4), or the whole file when it has no index (TS, AVI), up to 4 GB. Pictures of
+  another program are used only when their times fit the length of the film and they are at most 15 s apart.
+- **Single keyframes** go to one ffmpeg as a small Matroska stream. A keyframe of H.264 in an open group (most Blu-rays) counts its place from an
+  earlier one: a decoder that sees only keyframes mixes up their order, as ffmpeg's own `-skip_frame nokey` does. Such a picture gets the head of
+  an IDR picture; in HEVC a CRA picture is named BLA. Films coded in fields (some 1080i discs) are not rewritten, and may stay without pictures.
+- HDR becomes SDR on the processor, after the picture was made small. Dolby Vision 5 needs `tonemapx` for right colours, as everywhere.
+- A file that changed gets new ones, one that is gone loses them. One that failed is not tried again until it changes; one on a disk that is off
+  is tried the next night. A library can be switched off; a kept version shows the pictures of its original.
+- **What it costs:** `measurements.md`. **Not yet measured on the NAS**, not tried with the Apple player, only with made films.
+
+## The order of quiet work (built, 0.2.0-pre.15)
+
+One thing at a time, so that openings, pictures and versions do not take the disk from each other:
+
+1. **Somebody watches:** everything else stands still, at once, also ffmpeg in the middle of a file.
+2. **A download is prepared for a device:** the rest waits.
+3. **At night** (`streaming.night_from_hour` to `streaming.night_to_hour`, 1:00 to 5:59): an episode is listened to for its opening, then a film gets
+   its pictures, in turn, one file at a time. A kept version that is being made stands still meanwhile and goes on where it was.
+4. **Kept versions** at every other hour, and at night as soon as neither openings nor pictures are left.
+
+Pictures are made in this order: what somebody is in the middle of and what came in the last 14 days, the newest first; then what was not watched yet
+of the titles played most in the last 90 days; then the rest, the newest first. So the first morning shows them for what is most likely watched.
+
 ## Pre-warm
 
 When a title page opens with a Play button for a file not yet in the cache, the server may decide the

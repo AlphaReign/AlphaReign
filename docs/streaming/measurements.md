@@ -717,3 +717,39 @@ What each result means. "Near A" is: grey within 12, U and V within 8, on averag
 | None of them, E says `ok` | The Vulkan filter, after one more measurement of its speed |
 | None at all | Not live on this NAS: an SDR version is made ahead at night on the processor, where the speed does not matter. Until it is there the picture stays pale |
 | F is 1.5 or more | It is fast enough for live. From 1.0 to 1.5: live in 720p. Below: only versions made ahead |
+
+## 19. The library's list and the small pictures (2026-12-28)
+
+On a Mac with a release build and made data; **nothing of this is measured on the NAS yet**.
+
+**The list**, 10,000 films and 50,000 episodes, one page of 60, median, in ms. "Slow cores" are the Mac's efficiency cores at the lowest priority. The
+plain loop (only arithmetic) took 21 to 22 ms on the fast ones, and 47.6 (old) and 37.9 (new) on the slow ones, so the two slow columns are not
+quite from the same speed.
+
+| Page | Old | New | Old, slow cores | New, slow cores |
+|---|---|---|---|---|
+| By name | 78.5 | 2.6 | 497 | 13.9 |
+| By name, page 50 | 81.2 | 2.6 | 479 | 15.8 |
+| By date added | 78.7 | 3.5 | 471 | 21.1 |
+| By rating | 77.9 | 2.9 | 411 | 18.0 |
+| Last played | 77.8 | 17.9 | 414 | 108.1 |
+| One genre | 70.4 | 1.3 | 403 | 8.6 |
+| One person | 51.7 | 0.1 | 285 | 0.4 |
+| A word | 1.7 | 0.8 | 7 | 5.7 |
+| Not watched | 81.4 | 16.7 | 348 | 86.7 |
+| Begun | 79.4 | 15.3 | 232 | 84.8 |
+| Letters | - | 2.1 | - | 11.0 |
+| Genres, decades and the like | - | 4.6 | - | 34.4 |
+
+**The pictures**, films of one hour, on the processor:
+
+| Film | Pictures | Time | Kept | First sheet |
+|---|---|---|---|---|
+| 4K HDR HEVC, 22.8 GB | 360 | 21 s | 1.1 MB | 46 ms, 180 KB |
+| 1080p H.264, 3.7 GB | 360 | 4.3 s | 1.8 MB | 51 ms, 512 KB |
+
+ffmpeg took up to 430 MB of memory for the 4K film. With the NAS taken as seven times slower (an assumption), a 4K film of two hours takes about five
+minutes and an episode of 45 minutes under half a minute; the disk of the NAS may add to that.
+
+Again: `cargo test --release -p ar-server --lib how_long_a_large_library_takes -- --ignored --nocapture`, and
+`cargo test --release -p ar-stream --test previews how_long_a_film_takes -- --ignored --nocapture`.
