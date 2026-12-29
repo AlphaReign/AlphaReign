@@ -170,7 +170,9 @@ async fn end(
     Query(at): Query<EndAt>,
 ) -> ApiResult<StatusCode> {
     let session = owned(&state, &user, &id)?;
-    if let Some(position) = at.position.filter(|p| p.is_finite() && *p >= 0.0) {
+    // After the state `ended` everything is said: the position would put a watched episode back into Continue watching.
+    let done = session.done.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(position) = at.position.filter(|p| p.is_finite() && *p >= 0.0 && !done) {
         note_progress(&state, &session, position, true, false)?;
     }
     state.streaming.end(&id);

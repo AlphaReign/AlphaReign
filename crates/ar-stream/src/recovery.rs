@@ -156,6 +156,10 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, sources: &[Source]) -> Optio
     if let Some(s) = own_remux.filter(|_| tried.file >= 0 || was(own, Way::Direct)) {
         return next(s.file, Way::Remux, None);
     }
+    // Another player of the same device may take the very file that was repackaged for the one that failed.
+    if let Some(s) = sources.iter().find(|s| s.file == own && s.direct && !was(own, Way::Direct)) {
+        return next(s.file, Way::Direct, None);
+    }
     if let Some(s) = sources.iter().find(whole) {
         return next(s.file, if s.direct { Way::Direct } else { Way::Remux }, None);
     }
@@ -525,6 +529,19 @@ mod tests {
         let none = [Source { file: 10, ..Default::default() }];
         let seen = all(tried(10, Transcode, Some(1080)), |_| "decode", &none);
         assert_eq!(seen, [(10, Transcode, Some(1080)), (10, Surest, None)]);
+    }
+
+    #[test]
+    fn a_second_player_gets_the_file_as_it_is_after_the_first_failed_with_it_repackaged() {
+        let sources = [source(10, 9), source(11, 5)];
+        let seen: Vec<_> = all(tried(10, Remux, None), |_| "decode", &sources).iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(&seen[..4], &[(10, Remux), (10, Direct), (11, Direct), (11, Remux)]);
+        // One player only: its profile did not take the file as it is, and nothing changes.
+        let one = [Source { file: 10, remux: true, ..Default::default() }];
+        let seen: Vec<_> = all(tried(10, Remux, None), |_| "decode", &one).iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(seen, [(10, Remux), (10, Transcode), (10, Surest)]);
+        let words = told(&tried(10, Remux, None), "decode", (10, Direct));
+        assert_eq!(words, "The repackaged file did not play, so it is played as it is.");
     }
 
     #[test]

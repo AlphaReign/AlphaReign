@@ -1133,6 +1133,7 @@ impl Streaming {
             paused: Mutex::new(None),
             position: Mutex::new(start),
             watched_marked: Mutex::new(false),
+            done: Default::default(),
             cost: self.cost(&facts, &decision, metadata),
             large_dovi: large,
             viewer: request.viewer.clone(),
@@ -1725,6 +1726,7 @@ impl Streaming {
     pub fn progress(&self, session: &Session, position: f64, paused: bool, ended: bool) -> Result<bool> {
         session.set_paused(paused);
         session.touch();
+        session.done.store(ended, std::sync::atomic::Ordering::Relaxed);
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
         self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
         let percent = self.inner.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;

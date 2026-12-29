@@ -126,6 +126,8 @@ knows every way, and the client has no ladder of its own. Without it, a client k
   later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
   within a minute, or once for 45 s, while the server answers (not after a jump); `network` when the server cannot be reached.
   A piece answered 500 or 409 will not come right by asking again: go on at once, without the player's own retries.
+- **A device with two players** may send the profile of the other one with `previous`, after one failed: when that takes the file as it is and it was
+  only given repackaged, the file as it is comes next (0.2.0-pre.16). So a client need not start anew without `previous`.
 - The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
   converted on the processor, and after `stalled` each smaller size once. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
@@ -253,7 +255,8 @@ the answer to a start:
 - Two marks may touch: after a jump the next one counts at once, so recap and intro can go in one.
 - A client that goes to the next episode from the credits sends a last report with `"state": "ended"` and the position. In or after a `credits` mark
   this counts as watched, also before the "Watched after" setting. Without that report, leaving in the credits counts by the setting only.
-  It must arrive before the session is ended. The way back into the credits starts a little after the beginning of the mark, else `always` skips
+  It must arrive before the session is ended. A `position` in the `DELETE` after it is ignored (0.2.0-pre.16): the episode does not come back
+  into Continue watching. The way back into the credits starts a little after the beginning of the mark, else `always` skips
   them again.
 
 **The person's choice** is in their preferences, the same on every device; a child's profile has its own:
@@ -562,7 +565,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `GET`, `POST /file-rules`; `PUT`, `DELETE /file-rules/{id}` | The rules: `{"name", "condition", "value", "action": "mark" \| "convert" \| "replace", "profileId", "libraryIds", "enabled"}`. A ready-made one cannot be deleted |
 | `GET /file-rules/found` | For each rule, also one that is off, the files that are there and fit. Changes nothing |
 | `POST /file-rules/{id}/existing` | Start with those files. Only for a rule that is on |
-| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken. `offer`: another release that is right but some minutes shorter, or null: `{"release", "why", "pack", "whole", "episodes", "until"}`. `whole` false: the rest of the pack is fetched when it is taken; `episodes`: for how many files it would be taken |
+| `GET /file-rules/cases` | The files the rules met, and what became of them. `pack`: the `release` on its way is a season pack, of which only the episodes with a case are taken. `offer`: another release that is right but some minutes shorter, or null: `{"release", "why", "pack", "whole", "episodes", "until"}`. `whole` false: the rest of the pack is fetched when it is taken; `episodes`: for how many files it would be taken. `check`: the new file is here and is read to its end now, or null: `{"progress": 0.42, "speed": 2.1, "secondsLeft": 1500, "onChip": true, "waitsFor": null}`; `speed` and `secondsLeft` null until known; `waitsFor`: `playback` or `download` while it stands still for that. The same in `GET /titles/{id}/file-rules` |
 | `POST`, `DELETE /media-files/{id}/keep` | Keep this file whatever the rules say, or apply them again |
 | `POST /media-files/{id}/search-another` | Search now; after three downloads, allow three more |
 | `POST /media-files/{id}/take-shorter` | Take the `offer`: `{"files"}` says for how many. 400 while another release is on its way, 404 when there is none |

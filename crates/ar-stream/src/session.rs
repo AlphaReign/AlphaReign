@@ -822,6 +822,8 @@ pub struct Session {
     pub paused: Mutex<Option<Instant>>,
     pub position: Mutex<f64>,
     pub watched_marked: Mutex<bool>,
+    /// The last report said that the viewer is through with it.
+    pub done: std::sync::atomic::AtomicBool,
     /// What it costs the machine, in 1080p conversions (see `cost`).
     pub cost: f64,
     /// The pixels of the source when it is Dolby Vision larger than 1080p on a machine that may not

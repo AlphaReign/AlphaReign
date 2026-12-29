@@ -659,6 +659,21 @@ async fn a_device_is_told_what_it_may_choose_from() {
     assert_eq!(status, 400, "{why}");
 }
 
+#[tokio::test]
+async fn the_end_of_a_play_does_not_store_the_position_again_after_the_state_ended() {
+    let home = Home::new(1).await;
+    let start = json!({"itemId": home.episodes[0], "profile": phone()});
+    for (state, kept) in [("ended", 40), ("playing", 30)] {
+        let (_, started) = home.ask("POST", "/play/sessions", start.clone()).await;
+        let session = format!("/play/sessions/{}", started["sessionId"].as_str().unwrap());
+        let report = json!({"position": 40.0, "state": state});
+        let (status, answer) = home.ask("POST", &format!("{session}/progress"), report).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(home.ask("DELETE", &format!("{session}?position=30"), json!({})).await.0, 204);
+        assert_eq!(home.number("SELECT CAST(position AS INTEGER) FROM play_position"), kept, "{state}");
+    }
+}
+
 impl Home {
     fn number(&self, sql: &str) -> i64 {
         self.server.db.read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
