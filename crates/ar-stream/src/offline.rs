@@ -204,6 +204,47 @@ pub(crate) async fn run_ffmpeg(
     step_aside: StepAside<'_>,
     done: &Arc<AtomicU64>,
 ) -> Result<String> {
+    run_fed(ffmpeg, args, left, step_aside, done, None).await
+}
+
+/// What ffmpeg reads, written from another thread. It ends when the writing side is dropped.
+pub(crate) type Source = tokio::sync::mpsc::Receiver<Vec<u8>>;
+
+pub(crate) struct Pipe(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>);
+
+/// A pipe into ffmpeg for a thread that may wait. Writing fails when ffmpeg has ended.
+pub(crate) fn pipe() -> (Pipe, Source) {
+    let (into, from) = tokio::sync::mpsc::channel(4);
+    (Pipe(into, Vec::new()), from)
+}
+
+impl std::io::Write for Pipe {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.1.extend_from_slice(bytes);
+        if self.1.len() >= 1 << 18 {
+            self.flush()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.1.is_empty() {
+            return Ok(());
+        }
+        let gone = |_| std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        self.0.blocking_send(std::mem::take(&mut self.1)).map_err(gone)
+    }
+}
+
+/// The same with something to read at its standard input.
+pub(crate) async fn run_fed(
+    ffmpeg: &Path,
+    args: &[String],
+    left: &mut Duration,
+    step_aside: StepAside<'_>,
+    done: &Arc<AtomicU64>,
+    source: Option<Source>,
+) -> Result<String> {
     while step_aside() {
         tokio::time::sleep(LOOK).await;
     }
@@ -211,12 +252,21 @@ pub(crate) async fn run_ffmpeg(
     command
         .args(["-progress", "pipe:1", "-nostats"])
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if source.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     lowest_priority(&mut command);
     let mut child = command.spawn().map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
+    if let (Some(mut source), Some(mut stdin)) = (source, child.stdin.take()) {
+        tokio::spawn(async move {
+            while let Some(bytes) = source.recv().await {
+                if tokio::io::AsyncWriteExt::write_all(&mut stdin, &bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
     if let Some(stdout) = child.stdout.take() {
         let done = done.clone();
         tokio::spawn(async move {

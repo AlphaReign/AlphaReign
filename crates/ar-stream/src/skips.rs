@@ -244,12 +244,17 @@ impl Streaming {
     /// Whether listening may go on now.
     fn may_listen(&self) -> bool {
         let settings = &self.inner.settings;
-        let (from, to) = (settings.get_int("streaming.night_from_hour"), settings.get_int("streaming.night_to_hour"));
-        let hour = i64::from(chrono::Timelike::hour(&chrono::Local::now()));
         settings.get_bool("streaming.enabled")
             && settings.get_bool("streaming.skip_by_sound")
-            && is_night(hour, from, to)
+            && self.is_night_now()
             && self.watched_or_preparing().is_none()
+    }
+
+    /// Whether it is one of the hours for quiet work.
+    pub(crate) fn is_night_now(&self) -> bool {
+        let settings = &self.inner.settings;
+        let (from, to) = (settings.get_int("streaming.night_from_hour"), settings.get_int("streaming.night_to_hour"));
+        is_night(i64::from(chrono::Timelike::hour(&chrono::Local::now())), from, to)
     }
 
     /// Listen to one episode of a season that was not looked at, when it is night and nobody watches. True

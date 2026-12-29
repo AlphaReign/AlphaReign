@@ -52,7 +52,7 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-mod mkv {
+pub(crate) mod mkv {
     //! Just enough EBML to find TimestampScale, the first video track and the Cues.
     use std::collections::HashSet;
 
@@ -74,7 +74,33 @@ mod mkv {
     const CUE_TIME: u32 = 0xB3;
     const CUE_TRACK_POSITIONS: u32 = 0xB7;
     const CUE_TRACK: u32 = 0xF7;
+    const CUE_CLUSTER_POSITION: u32 = 0xF1;
+    const CUE_RELATIVE_POSITION: u32 = 0xF0;
     const CLUSTER: u32 = 0x1F43_B675;
+    const CLUSTER_TIME: u32 = 0xE7;
+    const SIMPLE_BLOCK: u32 = 0xA3;
+    const BLOCK_GROUP: u32 = 0xA0;
+    const BLOCK: u32 = 0xA1;
+    /// No keyframe is larger, and no head of a track.
+    const LARGEST: u64 = 64 << 20;
+
+    /// Where a keyframe is, as the Cues say it.
+    #[derive(Debug, Clone)]
+    pub struct Point {
+        /// In seconds, and in the file's own steps.
+        pub time: f64,
+        steps: u64,
+        cluster: Option<u64>,
+        inside: Option<u64>,
+    }
+
+    pub struct Index {
+        pub points: Vec<Point>,
+        track: u64,
+        /// The TrackEntry's content: the codec and what a decoder needs to begin.
+        entry: (u64, u64),
+        end: u64,
+    }
 
     /// A size of all ones: the element runs to the end of its parent.
     const UNKNOWN: u64 = u64::MAX;
@@ -188,6 +214,98 @@ mod mkv {
 
     /// The Cue times of the first video track, in seconds.
     pub fn cues<R: Read + Seek>(r: &mut R) -> io::Result<Option<Vec<f64>>> {
+        Ok(index(r)?.map(|i| i.points.into_iter().map(|p| p.time).collect()))
+    }
+
+    impl Index {
+        /// What the file says of the track, as it stands there, and the number of the track.
+        pub fn head<R: Read + Seek>(&self, r: &mut R) -> io::Result<(u64, Vec<u8>)> {
+            if self.entry.1 > LARGEST {
+                return Err(invalid("the head of the track is too large"));
+            }
+            r.seek(SeekFrom::Start(self.entry.0))?;
+            let mut entry = vec![0; self.entry.1 as usize];
+            r.read_exact(&mut entry)?;
+            Ok((self.track, entry))
+        }
+
+        /// The picture at a point, as it lies in the file. None when it is not where the Cues say.
+        pub fn picture<R: Read + Seek>(&self, r: &mut R, point: &Point) -> io::Result<Option<Vec<u8>>> {
+            let Some(cluster) = point.cluster.filter(|at| *at < self.end) else { return Ok(None) };
+            r.seek(SeekFrom::Start(cluster))?;
+            if read_id(r)? != CLUSTER {
+                return Ok(None);
+            }
+            let size = read_size(r)?;
+            let data = r.stream_position()?;
+            let end = if size == UNKNOWN { self.end } else { data.saturating_add(size).min(self.end) };
+            // The cluster's own time is its first child or near it.
+            let mut began = None;
+            let mut seen = 0;
+            while r.stream_position()? < end && seen < 100_000 {
+                seen += 1;
+                let id = read_id(r)?;
+                let len = read_size(r)?;
+                let at = r.stream_position()?;
+                if len == UNKNOWN || id == CLUSTER || at.saturating_add(len) > end {
+                    return Ok(None);
+                }
+                match id {
+                    CLUSTER_TIME => {
+                        began = Some(read_uint(r, len)?);
+                        if let Some(inside) = point.inside.map(|i| data.saturating_add(i)).filter(|i| *i > at && *i < end) {
+                            r.seek(SeekFrom::Start(inside))?;
+                            continue;
+                        }
+                    }
+                    SIMPLE_BLOCK => {
+                        if let Some(picture) = self.block(r, len, began, point)? {
+                            return Ok(Some(picture));
+                        }
+                    }
+                    BLOCK_GROUP => {
+                        for (child, clen, cat) in children(r, len, end)? {
+                            if child == BLOCK {
+                                r.seek(SeekFrom::Start(cat))?;
+                                if let Some(picture) = self.block(r, clen, began, point)? {
+                                    return Ok(Some(picture));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                r.seek(SeekFrom::Start(at.saturating_add(len)))?;
+            }
+            Ok(None)
+        }
+
+        /// The content of a block when it is the one at this point: of this track and time, and one frame.
+        fn block<R: Read + Seek>(
+            &self,
+            r: &mut R,
+            len: u64,
+            began: Option<u64>,
+            point: &Point,
+        ) -> io::Result<Option<Vec<u8>>> {
+            let start = r.stream_position()?;
+            let track = read_size(r)?;
+            let mut head = [0u8; 3];
+            r.read_exact(&mut head)?;
+            let time = began.map(|b| b as i64 + i16::from_be_bytes([head[0], head[1]]) as i64);
+            let one_frame = head[2] & 0x06 == 0;
+            let left = len.saturating_sub(r.stream_position()? - start);
+            if track != self.track || time != Some(point.steps as i64) || !one_frame || left == 0 || left > LARGEST {
+                return Ok(None);
+            }
+            let mut picture = vec![0; left as usize];
+            r.read_exact(&mut picture)?;
+            Ok(Some(picture))
+        }
+    }
+
+    /// The Cues of the first video track.
+    pub fn index<R: Read + Seek>(r: &mut R) -> io::Result<Option<Index>> {
         // The EBML header, then the Segment.
         let id = read_id(r)?;
         let size = read_size(r)?;
@@ -289,6 +407,7 @@ mod mkv {
             return Err(invalid("timestamp scale 0"));
         }
         let mut video_track = None;
+        let mut entry = (0, 0);
         if let Some(size) = element(r, TRACKS)? {
             for (id, len, at) in children(r, size, segment_end)? {
                 if id != TRACK_ENTRY || video_track.is_some() {
@@ -307,12 +426,13 @@ mod mkv {
                 }
                 if kind == Some(1) {
                     video_track = number;
+                    entry = (at, len);
                 }
             }
         }
         let Some(video_track) = video_track else { return Ok(None) };
         let Some(size) = element(r, CUES)? else { return Ok(None) };
-        let mut times = Vec::new();
+        let mut points = Vec::new();
         for (id, len, at) in children(r, size, segment_end)? {
             if id != CUE_POINT {
                 continue;
@@ -321,31 +441,40 @@ mod mkv {
             let point_end = at.checked_add(len).ok_or_else(|| invalid("size overflow"))?;
             let mut time = None;
             let mut for_video = false;
+            let (mut cluster, mut inside) = (None, None);
             for (field, flen, fat) in children(r, len, point_end)? {
                 r.seek(SeekFrom::Start(fat))?;
                 match field {
                     CUE_TIME => time = Some(read_uint(r, flen)?),
                     CUE_TRACK_POSITIONS => {
                         let pos_end = fat.checked_add(flen).ok_or_else(|| invalid("size overflow"))?;
+                        let (mut this, mut at, mut within) = (false, None, None);
                         for (pos, plen, pat) in children(r, flen, pos_end)? {
-                            if pos == CUE_TRACK {
-                                r.seek(SeekFrom::Start(pat))?;
-                                for_video |= read_uint(r, plen)? == video_track;
+                            r.seek(SeekFrom::Start(pat))?;
+                            match pos {
+                                CUE_TRACK => this = read_uint(r, plen)? == video_track,
+                                CUE_CLUSTER_POSITION => at = segment.checked_add(read_uint(r, plen)?),
+                                CUE_RELATIVE_POSITION => within = Some(read_uint(r, plen)?),
+                                _ => {}
                             }
+                        }
+                        if this {
+                            for_video = true;
+                            (cluster, inside) = (at, within);
                         }
                     }
                     _ => {}
                 }
             }
             if let (Some(time), true) = (time, for_video) {
-                times.push(time as f64 * scale as f64 / 1e9);
+                points.push(Point { time: time as f64 * scale as f64 / 1e9, steps: time, cluster, inside });
             }
         }
-        Ok(if times.is_empty() { None } else { Some(times) })
+        Ok((!points.is_empty()).then_some(Index { points, track: video_track, entry, end: segment_end }))
     }
 }
 
-mod mp4 {
+pub(crate) mod mp4 {
     //! The sync samples of the first video track, from its sample tables (stss, stts, ctts) and
     //! its edit list, the way ffmpeg turns them into presentation times.
     use super::*;
@@ -353,6 +482,119 @@ mod mp4 {
     const MAX_TABLE_RUNS: usize = 2_000_000;
     const MAX_TOTAL_SAMPLES: u64 = 50_000_000;
     const MAX_SYNC_SAMPLES: usize = 2_000_000;
+
+    /// The keyframes of the first video track: when each is shown, and which sample it is.
+    pub struct Index {
+        pub times: Vec<f64>,
+        samples: Vec<u64>,
+        total: u64,
+        table: (u64, u64),
+    }
+
+    /// The codec of a track: the name of its sample entry, the size of the picture, and the box a decoder
+    /// needs to begin (avcC, hvcC, av1C).
+    pub struct Head {
+        pub name: [u8; 4],
+        pub width: u16,
+        pub height: u16,
+        pub setup: Vec<u8>,
+    }
+
+    impl Index {
+        pub fn head<R: Read + Seek>(&self, r: &mut R) -> io::Result<Option<Head>> {
+            let Some(stsd) = find(r, self.table.0, self.table.1, b"stsd")? else { return Ok(None) };
+            r.seek(SeekFrom::Start(stsd.data + 8))?;
+            let Some(entry) = next_box(r, stsd.end)? else { return Ok(None) };
+            // A visual sample entry: 24 bytes, the size, 50 more, then its boxes.
+            if entry.end - entry.data < 78 {
+                return Ok(None);
+            }
+            r.seek(SeekFrom::Start(entry.data + 24))?;
+            let size = u32_at(r)?;
+            let mut setup = Vec::new();
+            for kind in [b"avcC", b"hvcC", b"av1C"] {
+                if let Some(b) = find(r, entry.data + 78, entry.end, kind)? {
+                    if b.end - b.data > 1 << 20 {
+                        return Ok(None);
+                    }
+                    setup = vec![0; (b.end - b.data) as usize];
+                    r.read_exact(&mut setup)?;
+                    break;
+                }
+            }
+            Ok(Some(Head { name: entry.kind, width: (size >> 16) as u16, height: size as u16, setup }))
+        }
+
+        /// Where the keyframes with these numbers (places in `times`) lie in the file: offset and length.
+        pub fn places<R: Read + Seek>(&self, r: &mut R, wanted: &[usize]) -> io::Result<Option<Vec<(u64, u64)>>> {
+            let (from, to) = self.table;
+            let Some(stsz) = find(r, from, to, b"stsz")? else { return Ok(None) };
+            full(r)?;
+            let same = u32_at(r)?;
+            let count = u32_at(r)? as u64;
+            if count < self.total || (same == 0 && count > stsz.end.saturating_sub(r.stream_position()?) / 4) {
+                return Err(invalid("stsz runs past box"));
+            }
+            let sizes: Vec<u32> = if same == 0 { u32s(r, count)? } else { Vec::new() };
+            let size = |sample: u64| if same == 0 { sizes[sample as usize] as u64 } else { same as u64 };
+
+            let mut chunks: Vec<u64> = Vec::new();
+            for (kind, wide) in [(b"stco", false), (b"co64", true)] {
+                let Some(b) = find(r, from, to, kind)? else { continue };
+                full(r)?;
+                let count = u32_at(r)? as u64;
+                if count > b.end.saturating_sub(r.stream_position()?) / if wide { 8 } else { 4 } {
+                    return Err(invalid("chunk offsets run past box"));
+                }
+                if wide {
+                    let raw = u32s(r, count * 2)?;
+                    chunks = raw.as_chunks::<2>().0.iter().map(|[a, b]| (*a as u64) << 32 | *b as u64).collect();
+                } else {
+                    chunks = u32s(r, count)?.into_iter().map(u64::from).collect();
+                }
+                break;
+            }
+            let Some(stsc) = find(r, from, to, b"stsc")? else { return Ok(None) };
+            full(r)?;
+            let count = u32_at(r)? as u64;
+            if count > stsc.end.saturating_sub(r.stream_position()?) / 12 {
+                return Err(invalid("stsc runs past box"));
+            }
+            let runs = u32s(r, count * 3)?;
+            let runs = runs.as_chunks::<3>().0;
+
+            // Through the chunks once, with the wanted samples in their order.
+            let mut order: Vec<usize> = (0..wanted.len()).collect();
+            order.sort_by_key(|n| self.samples.get(wanted[*n]).copied().unwrap_or(u64::MAX));
+            let mut out = vec![(0, 0); wanted.len()];
+            let mut next = 0;
+            let mut sample = 0u64;
+            for (n, [first, each, _]) in runs.iter().enumerate() {
+                let until = runs.get(n + 1).map_or(chunks.len() as u64 + 1, |r| r[0] as u64);
+                for chunk in (*first).max(1) as u64..until {
+                    let Some(mut at) = chunks.get(chunk as usize - 1).copied() else { break };
+                    let after = (sample + *each as u64).min(self.total);
+                    while next < order.len() {
+                        let Some(&which) = self.samples.get(wanted[order[next]]) else { return Ok(None) };
+                        if which >= after {
+                            break;
+                        }
+                        while sample < which {
+                            at += size(sample);
+                            sample += 1;
+                        }
+                        out[order[next]] = (at, size(which));
+                        next += 1;
+                    }
+                    if next == order.len() {
+                        return Ok(Some(out));
+                    }
+                    sample = after;
+                }
+            }
+            Ok(None)
+        }
+    }
 
     struct Box_ {
         kind: [u8; 4],
@@ -426,6 +668,15 @@ mod mp4 {
         Ok(u64::from_be_bytes(b))
     }
 
+    fn u32s<R: Read>(r: &mut R, count: u64) -> io::Result<Vec<u32>> {
+        if count > MAX_TOTAL_SAMPLES {
+            return Err(invalid("too long a table"));
+        }
+        let mut raw = vec![0; count as usize * 4];
+        r.read_exact(&mut raw)?;
+        Ok(raw.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b)).collect())
+    }
+
     /// Version and flags of a full box.
     fn full<R: Read>(r: &mut R) -> io::Result<u8> {
         Ok((u32_at(r)? >> 24) as u8)
@@ -446,6 +697,10 @@ mod mp4 {
     }
 
     pub fn sync_samples<R: Read + Seek>(r: &mut R) -> io::Result<Option<Vec<f64>>> {
+        Ok(index(r)?.map(|i| i.times))
+    }
+
+    pub fn index<R: Read + Seek>(r: &mut R) -> io::Result<Option<Index>> {
         let file_end = r.seek(SeekFrom::End(0))?;
         let Some(moov) = find(r, 0, file_end, b"moov")? else { return Ok(None) };
         let movie_timescale = if find(r, moov.data, moov.end, b"mvhd")?.is_some() {
@@ -463,7 +718,7 @@ mod mp4 {
             0.0
         };
 
-        let mut fallback_single: Option<Vec<f64>> = None;
+        let mut fallback_single: Option<Index> = None;
         for trak in all(r, moov.data, moov.end, b"trak")? {
             let Some(mdia) = find(r, trak.data, trak.end, b"mdia")? else { continue };
             let Some(_) = find(r, mdia.data, mdia.end, b"hdlr")? else { continue };
@@ -592,7 +847,7 @@ mod mp4 {
             };
 
             // No stss: every sample is a keyframe.
-            let times = if let Some(stss) = find(r, stbl.data, stbl.end, b"stss")? {
+            let samples: Vec<u64> = if let Some(stss) = find(r, stbl.data, stbl.end, b"stss")? {
                 full(r)?;
                 let entries = u32_at(r)?;
                 let stss_pos = r.stream_position()?;
@@ -608,23 +863,25 @@ mod mp4 {
                 }
                 sync_indices.sort_unstable();
                 sync_indices.dedup();
-                sync_indices.into_iter().map(&mut pts_at).collect::<Vec<f64>>()
+                sync_indices
             } else {
                 if total_samples > MAX_SYNC_SAMPLES as u64 {
                     return Err(invalid("too many sync samples"));
                 }
-                (0..total_samples).map(&mut pts_at).collect::<Vec<f64>>()
+                (0..total_samples).collect()
             };
-            if times.is_empty() {
+            if samples.is_empty() {
                 continue;
             }
+            let times = samples.iter().copied().map(&mut pts_at).collect();
+            let found = Index { times, samples, total: total_samples, table: (stbl.data, stbl.end) };
             if total_samples <= 1 {
                 if fallback_single.is_none() {
-                    fallback_single = Some(times);
+                    fallback_single = Some(found);
                 }
                 continue;
             }
-            return Ok(Some(times));
+            return Ok(Some(found));
         }
         Ok(fallback_single)
     }

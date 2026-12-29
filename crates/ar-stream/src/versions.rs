@@ -271,12 +271,13 @@ impl Streaming {
     }
 
     /// What making versions waits for now: `paused` (by the owner), `playback` (somebody watches),
-    /// `download` (one is prepared for a device), or nothing.
+    /// `download` (one is prepared for a device), `night` (the small work of the night comes first), or nothing.
     pub fn versions_wait_for(&self) -> Option<&'static str> {
         if self.inner.settings.get_bool("streaming.versions_paused") {
             return Some("paused");
         }
-        self.watched_or_preparing()
+        let night = || (self.is_night_now() && self.inner.night_work.load(Ordering::Relaxed)).then_some("night");
+        self.watched_or_preparing().or_else(night)
     }
 
     /// Somebody watches, or a download is prepared for a device.

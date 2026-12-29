@@ -8,6 +8,7 @@
 //! builder, with file output).
 
 mod alike;
+mod alone;
 pub mod caps;
 pub mod command;
 pub mod conversion;
@@ -19,9 +20,11 @@ pub mod labels;
 pub(crate) mod look;
 pub mod offline;
 pub mod offline_queue;
+mod picked;
 pub mod plain;
 pub mod plan;
 pub mod plays;
+pub mod previews;
 mod recovery;
 pub mod session;
 pub mod skips;
@@ -204,6 +207,12 @@ struct Inner {
     /// The version being made now.
     making: Mutex<Option<versions::Making>>,
     versions_need_room: std::sync::atomic::AtomicBool,
+    /// The night's small work is going on (see `previews::night_work`).
+    night_work: std::sync::atomic::AtomicBool,
+    /// Which films get pictures next.
+    previews: Mutex<previews::Queue>,
+    /// The sheets of one film are made at a time.
+    sheets: tokio::sync::Mutex<()>,
     /// The test of a few films before existing files are converted.
     tests: Mutex<Option<estimate::Tests>>,
 }
@@ -276,6 +285,8 @@ pub struct Started {
     pub chapters: Vec<facts::Chapter>,
     /// Parts a player can offer to skip (see `skips`).
     pub marks: Vec<skips::Mark>,
+    /// Small pictures for the bar while seeking; null while there are none.
+    pub previews: Option<previews::Previews>,
     /// What the person wants for each kind of mark.
     pub skip: skips::Skip,
     /// After a failure: which way of the play this is, and a sentence for the person.
@@ -394,6 +405,9 @@ impl Streaming {
                 making: Mutex::default(),
                 tests: Mutex::default(),
                 versions_need_room: Default::default(),
+                night_work: Default::default(),
+                previews: Mutex::default(),
+                sheets: Default::default(),
             }),
         }
     }
@@ -571,7 +585,7 @@ impl Streaming {
     /// Remove pieces left by an earlier run of the program.
     pub fn clear_cache(&self) {
         let dir = self.cache_dir();
-        for sub in ["r", "subs", "fonts", "version-test"] {
+        for sub in ["r", "subs", "fonts", "version-test", "previews"] {
             let _ = std::fs::remove_dir_all(dir.join(sub));
         }
     }
@@ -1083,7 +1097,7 @@ impl Streaming {
             },
         );
         let (chapters, marks) = self.chapters_and_marks(media_file_id, &facts);
-        let master = self.master(&facts, &decision, &audio, &audio_plans);
+        let master = self.master(media_file_id, &facts, &decision, &audio, &audio_plans);
         let session = Arc::new(Session {
             id: id.clone(),
             token: token.clone(),
@@ -1132,6 +1146,7 @@ impl Streaming {
         Ok(Started {
             chapters,
             marks,
+            previews: self.previews(media_file_id, &format!("/stream/{}", session.token), true),
             contract: CONTRACT,
             version_id: (-media_file_id).max(0),
             versions: chosen.versions,
@@ -1216,6 +1231,7 @@ impl Streaming {
 
     fn master(
         &self,
+        file: i64,
         facts: &MediaFacts,
         decision: &Decision,
         audio: &[Arc<Rendition>],
@@ -1287,7 +1303,9 @@ impl Streaming {
         labels::make_unique(&mut names, &details);
         subtitles.iter_mut().zip(names).for_each(|(s, n)| s.name = n);
         let bandwidth = plan.bitrate.or(facts.bit_rate).unwrap_or(8_000_000).max(500_000) + 384_000;
-        plan::master_playlist(&video, bandwidth, &entries, &subtitles)
+        let mut out = plan::master_playlist(&video, bandwidth, &entries, &subtitles);
+        out.extend(self.preview_line(file));
+        out
     }
 
     /// A subtitle of a session's file as a file: extracted once, kept in the cache.
@@ -1500,6 +1518,7 @@ impl Streaming {
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
         self.keep_cache_under(cap);
         self.prune_offline_cache();
+        self.drop_old_sheets();
     }
 
     /// A conversion that is slower than watching, and whose viewer has nearly caught up with it, ends

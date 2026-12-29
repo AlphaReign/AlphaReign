@@ -191,6 +191,38 @@ pub struct Db {
     readers: r2d2::Pool<SqliteConnectionManager>,
     background_readers: r2d2::Pool<SqliteConnectionManager>,
     path: Arc<PathBuf>,
+    /// Last, so that every connection is closed before the folder goes.
+    _temporary: Option<Arc<TempFolder>>,
+}
+
+/// A folder of a test, removed when its last user is done.
+pub struct TempFolder(PathBuf);
+
+impl TempFolder {
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("alphareign-test-{}-{nanos}-{n}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Default for TempFolder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Db {
@@ -232,6 +264,7 @@ impl Db {
             readers,
             background_readers,
             path: Arc::new(path.to_path_buf()),
+            _temporary: None,
         })
     }
 
@@ -252,13 +285,12 @@ impl Db {
         Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?)
     }
 
-    /// Open a fresh database in a new temporary folder. For tests.
+    /// Open a fresh database in a new temporary folder, which goes with it. For tests.
     pub fn open_temp() -> DbResult<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("alphareign-test-{}-{nanos}-{n}", std::process::id()));
-        Self::open(&dir.join("alphareign.db"))
+        let dir = TempFolder::new();
+        let mut db = Self::open(&dir.path().join("alphareign.db"))?;
+        db._temporary = Some(Arc::new(dir));
+        Ok(db)
     }
 
     /// The writer connection. Hold it only for the length of one statement or transaction.

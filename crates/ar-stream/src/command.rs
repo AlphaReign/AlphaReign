@@ -310,6 +310,13 @@ fn software_tone_map(how: ToneMap) -> &'static str {
     }
 }
 
+/// The same for pictures that are small already, from HDR of this kind. Dolby Vision without a base layer
+/// needs its names first.
+pub(crate) fn tone_map_small(how: ToneMap, base: &str) -> String {
+    let names = if base == "dovi" { format!("{DOVI_NAMES},") } else { String::new() };
+    format!("{names}format=yuv420p10le,{}", software_tone_map(how))
+}
+
 /// Arguments for one ffmpeg run (without the program name).
 pub fn args(job: &Job) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "error", "-nostdin"].map(String::from).to_vec();
