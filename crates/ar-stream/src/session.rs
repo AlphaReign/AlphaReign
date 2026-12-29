@@ -831,6 +831,8 @@ pub struct Session {
     pub record: Mutex<crate::plays::Record>,
     /// A stream that fails is asked for again and again: the log says it once.
     pub failure_logged: std::sync::atomic::AtomicBool,
+    /// It played for a minute, and what that says about the device was noted.
+    pub settled: std::sync::atomic::AtomicBool,
 }
 
 impl Session {

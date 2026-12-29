@@ -10,7 +10,8 @@ use ar_db::{Db, Settings};
 use ar_stream::command::SubtitleFormat;
 use ar_stream::conversion::{ProfileInput, Settings as Wanted};
 use ar_stream::estimate::Files;
-use ar_stream::plan::Method;
+use ar_stream::plan::{Method, Profile};
+use ar_stream::plays::Viewer;
 use ar_stream::versions::{FOLDER, SIDE};
 use ar_stream::{Previous, StartRequest, Started, Streaming, facts};
 
@@ -832,4 +833,101 @@ async fn hlg_that_was_shown_pale_gets_a_version_in_sdr_for_screens_without_hdr()
     assert_eq!(versions.iter().map(|v| v.hdr.as_deref()).collect::<Vec<_>>(), [Some("hlg"), None]);
     // A screen that shows it gets the original.
     assert_eq!(server.play(1, |_| {}).await.version_id, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_device_could_not_play_is_remembered_until_something_changes() {
+    if !have_tools() {
+        return;
+    }
+    let mut server = Server::new();
+    simple(&server.root, "1.mkv", 6);
+    server.add(1, "1.mkv", 1);
+    let failed = |s: &Started, how: &str| Previous {
+        session_id: s.session_id.clone(),
+        failed: how.into(),
+        detail: Some("the decoder gave up".into()),
+    };
+    // An app that plays the file as it is, or says so.
+    let start = async |server: &Server, app: &str, previous: Option<Previous>, quality: Option<&str>| {
+        let mut profile = Profile { containers: vec!["mkv".into(), "mp4".into()], ..new_device() };
+        let ac3 = ar_stream::plan::AudioSupport { codec: "ac3".into(), ..profile.audio[0].clone() };
+        profile.audio.push(ac3);
+        let request = StartRequest {
+            item_id: 1,
+            profile,
+            previous,
+            quality: quality.map(str::to_string),
+            viewer: Viewer { device_id: Some(4), device: "A phone".into(), app_version: app.into(), remote: false },
+            ..Default::default()
+        };
+        server.streaming.start(1, request, 0).await
+    };
+    let minute = |server: &Server, s: &Started| {
+        let session = server.streaming.by_id(&s.session_id).unwrap();
+        server.streaming.it_plays(&session, Duration::from_secs(61)).unwrap();
+    };
+    let methods = |s: &Started| (s.decision.method, s.decision.reasons.contains(&"failed_before"));
+    let rows = |server: &Server| server.number("SELECT count(*) FROM way_that_played");
+
+    // Every way once, then a plain end.
+    let mut s = start(&server, "1", None, None).await.unwrap();
+    assert_eq!((methods(&s), s.retry.is_none()), ((Method::Direct, false), true));
+    let mut ways = vec![s.decision.method];
+    let end = loop {
+        match start(&server, "1", Some(failed(&s, "decode")), None).await {
+            Ok(next) => s = next,
+            Err(e) => break e.to_string(),
+        }
+        ways.push(s.decision.method);
+        assert_eq!(s.retry.as_ref().unwrap().attempt as usize, ways.len());
+    };
+    assert_eq!(end, format!("This film does not play on this device. The server tried {} ways.", ways.len()));
+    assert_eq!(&ways[..3], &[Method::Direct, Method::Remux, Method::Transcode]);
+    assert_eq!(rows(&server), 0, "nothing played, so nothing is known");
+
+    // The next way plays for a minute: the next start begins there, also after a new start of the server.
+    let first = start(&server, "1", None, None).await.unwrap();
+    let second = start(&server, "1", Some(failed(&first, "open")), None).await.unwrap();
+    let said = second.retry.as_ref().unwrap();
+    assert_eq!(
+        (said.attempt, said.message.as_str()),
+        (2, "The file did not play as it is, so the server repackages it.")
+    );
+    minute(&server, &second);
+    server.restart();
+    let known = start(&server, "1", None, None).await.unwrap();
+    assert_eq!((methods(&known), known.retry.is_none()), ((Method::Remux, true), true));
+    // If that fails one day, what failed before is not tried in between, and it is forgotten.
+    let after = start(&server, "1", Some(failed(&known, "decode")), None).await.unwrap();
+    assert_eq!((methods(&after), rows(&server)), ((Method::Transcode, false), 0));
+    minute(&server, &after);
+    assert_eq!(methods(&start(&server, "1", None, None).await.unwrap()), (Method::Transcode, true));
+
+    // Another version of the app, another file: tried anew.
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+    let again = async |server: &Server| {
+        let first = start(server, "2", None, None).await.unwrap();
+        minute(server, &start(server, "2", Some(failed(&first, "decode")), None).await.unwrap());
+        assert_eq!(methods(&start(server, "2", None, None).await.unwrap()), (Method::Remux, true));
+    };
+    again(&server).await;
+    server.db.write().execute("UPDATE way_that_played SET server_version = '0'", []).unwrap();
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+    again(&server).await;
+    let large = ["-f", "lavfi", "-i", "testsrc2=size=848x480:rate=24:duration=6", "-c:v", "libx264", "-g", "24"];
+    ffmpeg(&[&large[..], &["-preset", "ultrafast", "-pix_fmt", "yuv420p"]].concat(), &server.root.join("1.mkv"));
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+
+    // A person who wants the original gets it, and when it plays the rest is forgotten.
+    again(&server).await;
+    let original = start(&server, "2", None, Some("original")).await.unwrap();
+    assert_eq!((methods(&original), rows(&server)), ((Method::Direct, false), 1));
+    minute(&server, &original);
+    assert_eq!(rows(&server), 0);
+    // A slow line says nothing about the device.
+    let slow = start(&server, "2", Some(failed(&original, "stalled")), None).await.unwrap();
+    assert_eq!((slow.decision.method, slow.decision.video.as_ref().unwrap().height), (Method::Transcode, Some(480)));
+    minute(&server, &slow);
+    assert_eq!(rows(&server), 0);
 }

@@ -31,7 +31,7 @@ impl From<ar_stream::Error> for ApiError {
             E::Invalid(why) => Self::bad_request(&why),
             E::Disabled => Self::new(StatusCode::FORBIDDEN, "streaming_off", e.to_string()),
             E::Busy => Self::new(StatusCode::SERVICE_UNAVAILABLE, "server_busy", e.to_string()),
-            E::NoWayLeft => Self::new(StatusCode::CONFLICT, "no_way_left", e.to_string()),
+            E::NoWayLeft(why) => Self::new(StatusCode::CONFLICT, "no_way_left", why),
             E::TooSlow => Self::new(StatusCode::CONFLICT, "too_slow", e.to_string()),
             E::NotPlayable(why) => Self::new(StatusCode::CONFLICT, "not_playable", why),
             E::Timeout => Self::new(StatusCode::SERVICE_UNAVAILABLE, "not_ready", e.to_string()),
@@ -89,14 +89,15 @@ async fn start(
     let device = crate::devices::device_of(&state.db, &headers)?;
     body.viewer = ar_stream::plays::Viewer {
         device_id: device.as_ref().map(|d| d.0),
+        app_version: match &device {
+            Some(_) => body.app_version.take().unwrap_or_default().trim().chars().take(40).collect(),
+            None => crate::devices::browser_version(&headers),
+        },
         device: device.map_or_else(|| crate::devices::browser_name(&headers), |d| d.1),
         remote,
     };
     let before = body.previous.as_ref().map(|p| p.session_id.clone());
-    let (item, name) = (body.item_id, body.viewer.device.clone());
-    let started = state.streaming.start(user.id, body, limit).await.inspect_err(|e| {
-        state.streaming.log_failure(user.id, item, &name, None, &format!("could not start: {e}"));
-    })?;
+    let started = state.streaming.start(user.id, body, limit).await?;
     if let Some(id) = before {
         state.publish("playback", json!({"sessionId": id, "state": "ended"}));
     }
@@ -238,7 +239,8 @@ async fn progress(
             if failure.codes.is_empty() { "no details".into() } else { failure.codes.join(", ") },
             failure.way.as_deref().unwrap_or("not said"),
         );
-        state.streaming.log_failure(session.user_id, session.item_id, &session.viewer.device, Some(&id), &error);
+        let v = &session.viewer;
+        state.streaming.log_failure(session.user_id, session.item_id, &v.device, &v.app_version, Some(&id), &error);
         session.touch();
         return Ok(Json(json!({"watched": false})));
     }
@@ -398,7 +400,8 @@ fn piece_failed(state: &AppState, s: &ar_stream::session::Session, e: ar_stream:
         if matches!(e, ar_stream::Error::Ffmpeg(_)) {
             state.streaming.conversion_failed(s);
         }
-        state.streaming.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
+        let v = &s.viewer;
+        state.streaming.log_failure(s.user_id, s.item_id, &v.device, &v.app_version, Some(&s.id), &error);
     }
     failed(e)
 }

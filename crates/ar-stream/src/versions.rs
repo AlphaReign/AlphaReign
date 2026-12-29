@@ -19,7 +19,8 @@ use crate::conversion::{self, Picture, Work};
 use crate::facts::{self, MediaFacts, Stream};
 use crate::look::{self, Seen};
 use crate::plan::{self, Choice, Decision, Method};
-use crate::{Error, Next, Result, StartRequest, Streaming, Way, keyframes, offline, offline_queue, plain};
+use crate::recovery::{Next, Way};
+use crate::{Error, Result, StartRequest, Streaming, keyframes, offline, offline_queue, plain};
 
 /// The folder inside a library that holds the versions: hidden, so that Plex and Jellyfin pass it over.
 pub const FOLDER: &str = ".alphareign-versions";
@@ -140,8 +141,11 @@ pub(crate) struct Device {
 
 impl Device {
     pub fn new(user_id: i64, viewer: &crate::plays::Viewer, profile: &plan::Profile) -> Device {
-        let key = viewer.device_id.map_or_else(|| format!("u:{user_id}:{}", viewer.device), |id| format!("d:{id}"));
-        Device { key, kind: kind_of(profile) }
+        Device { key: Self::key_of(user_id, viewer), kind: kind_of(profile) }
+    }
+
+    pub fn key_of(user_id: i64, viewer: &crate::plays::Viewer) -> String {
+        viewer.device_id.map_or_else(|| format!("u:{user_id}:{}", viewer.device), |id| format!("d:{id}"))
     }
 }
 
@@ -568,6 +572,13 @@ impl Streaming {
         (translate(request.audio_track, "audio"), translate(request.subtitle_track, "subtitle"))
     }
 
+    /// Whether a version cannot show the subtitle asked for: what lies beside it cannot be drawn into its
+    /// picture.
+    pub(crate) fn loses_subtitle(request: &StartRequest, subtitle: Option<u32>, decision: &Decision) -> bool {
+        (request.subtitle_track.is_some() && subtitle.is_none())
+            || decision.subtitle.as_ref().is_some_and(|s| s.action == "burn")
+    }
+
     /// What a start plays: after a failure what comes next; the version the person chose; else the best
     /// for the device (see `best_version`).
     pub(crate) async fn choose_version(
@@ -590,36 +601,34 @@ impl Streaming {
             max_bitrate: limit,
             ..Default::default()
         };
+        if after.is_none() && request.version_id.is_none() && request.quality.as_deref() != Some("original") {
+            // What played on this device when this file did not. A version made since then comes before converting.
+            let known = self.remembered_way(device, &request.viewer.app_version, original)?;
+            after = known.filter(|n| {
+                let made_since = |file: i64| file < 0 && !n.failed.iter().any(|g| g.file == file);
+                let best = Self::best_version(&files, &request.profile, &choice);
+                let there = n.file >= 0 && self.locate(n.file).is_some_and(|(_, item)| item == request.item_id);
+                (there || files.iter().any(|c| c.file == n.file))
+                    && !(n.at_least >= Way::Transcode && best.is_some_and(made_since))
+            });
+            if let Some(n) = after.as_ref().filter(|n| n.file >= 0 && n.file != original) {
+                // It was another file of the same item.
+                let versions = self.all_versions(n.file, Some(device)).await?.into_iter().map(|c| c.info).collect();
+                return Ok(Chosen { file: n.file, after, versions });
+            }
+        }
+        let first = after.as_ref().map(|n| n.file);
         let mut file = match (first, request.version_id) {
             (Some(file), _) if there(file) => file,
             (Some(_), _) | (None, Some(0)) => original,
             (None, Some(version)) if version > 0 && there(-version) => -version,
             _ => Self::best_version(&files, &request.profile, &choice).unwrap_or(original),
         };
-        // Too much for the line: a smaller version first, before anything is encoded.
-        let stalled = request.previous.as_ref().is_some_and(|p| p.failed == "stalled");
-        if let Some(next) = after.as_mut().filter(|n| stalled && n.at_least >= Way::Transcode) {
-            let rate = |c: &Candidate| c.facts.bit_rate.unwrap_or(0);
-            let now = files.iter().find(|c| c.file == file).map_or(0, rate);
-            let smaller = files
-                .iter()
-                .filter(|c| {
-                    c.file < 0 && !c.left_out && c.file != file && rate(c) > 0 && (rate(c) as f64) < now as f64 * 0.75
-                })
-                .filter(|c| !next.failed.iter().any(|(f, _)| *f == c.file))
-                .filter(|c| plan::decide(&c.facts, &request.profile, &choice).method != Method::Transcode)
-                .max_by_key(|c| rate(c));
-            if let Some(smaller) = smaller {
-                file = smaller.file;
-                (next.file, next.at_least, next.max_height) = (file, Way::Direct, None);
-            }
-        }
         // A subtitle that lies beside a version cannot be drawn into its picture.
         if let Some(version) = files.iter().find(|c| c.file == file && file < 0) {
             let (_, subtitle) = self.tracks_in(numbered, file, &version.facts, request);
             let decision = plan::decide(&version.facts, &request.profile, &Choice { subtitle, ..choice });
-            let lost = request.subtitle_track.is_some() && subtitle.is_none();
-            if lost || decision.subtitle.is_some_and(|s| s.action == "burn") {
+            if Self::loses_subtitle(request, subtitle, &decision) {
                 file = original;
             }
         }

@@ -16,6 +16,8 @@ pub struct Viewer {
     pub device_id: Option<i64>,
     /// The device's name, or the browser and the system.
     pub device: String,
+    /// The app's own version, or the browser's.
+    pub app_version: String,
     /// From outside the home.
     pub remote: bool,
 }
@@ -33,11 +35,13 @@ pub struct Record {
     row: Option<i64>,
     last: Instant,
     paused: bool,
+    /// How long it has played.
+    played: Duration,
 }
 
 impl Default for Record {
     fn default() -> Self {
-        Self { row: None, last: Instant::now(), paused: false }
+        Self { row: None, last: Instant::now(), paused: false, played: Duration::ZERO }
     }
 }
 
@@ -126,14 +130,21 @@ impl Streaming {
 
     /// One line when something did not play. `error` can come from a device: it is made short and
     /// loses its control characters.
-    pub fn log_failure(&self, user_id: i64, item_id: i64, device: &str, session: Option<&str>, error: &str) {
-        let (user, title) = self.names(user_id, item_id);
-        let error: String = error.chars().map(|c| if c.is_control() { ' ' } else { c }).take(400).collect();
-        tracing::warn!(user, title, device, error, session, "play failed");
+    pub fn log_failure(&self, user: i64, item: i64, device: &str, app: &str, session: Option<&str>, error: &str) {
+        let (user, title) = self.names(user, item);
+        let error: String = error.chars().map(|c| if c.is_control() { ' ' } else { c }).take(700).collect();
+        tracing::warn!(user, title, device, app, error, session, "play failed");
     }
 
-    /// Note a report in the record. The seconds since the last one count when it was playing.
-    pub(crate) fn record_play(&self, session: &Session, position: f64, paused: bool, finished: bool) -> Result<()> {
+    /// Note a report in the record. The seconds since the last one count when it was playing. Returns how
+    /// long this session has played.
+    pub(crate) fn record_play(
+        &self,
+        session: &Session,
+        position: f64,
+        paused: bool,
+        finished: bool,
+    ) -> Result<Duration> {
         let mut record = session.record.lock().unwrap_or_else(|p| p.into_inner());
         let mut step = if record.paused { Duration::ZERO } else { record.last.elapsed().min(LONGEST_STEP) };
         if record.row.is_none() {
@@ -141,9 +152,10 @@ impl Streaming {
             let moved = (position - session.start).max(0.0);
             step = step.min(Duration::from_secs_f64(moved.min(60.0)));
             if paused && step.is_zero() {
-                return Ok(());
+                return Ok(record.played);
             }
         }
+        record.played += step;
         (record.last, record.paused) = (Instant::now(), paused);
         let now = facts::now();
         let conn = self.db().write();
@@ -214,6 +226,6 @@ impl Streaming {
             ],
         )
         .map_err(ar_db::DbError::from)?;
-        Ok(())
+        Ok(record.played)
     }
 }
