@@ -7,6 +7,7 @@
 //! `Streaming::capabilities` and `Streaming::hardware_for`), and `command` (the one ffmpeg command
 //! builder, with file output).
 
+mod alike;
 pub mod caps;
 pub mod command;
 pub mod conversion;
@@ -21,7 +22,9 @@ pub mod offline_queue;
 pub mod plain;
 pub mod plan;
 pub mod plays;
+mod recovery;
 pub mod session;
+pub mod skips;
 pub mod tools;
 pub mod versions;
 
@@ -39,6 +42,8 @@ use crate::caps::Capabilities;
 use crate::command::{AudioOp, Burn, Hardware, Lift, Map, SubtitleFormat, ToneMap, VideoCodec, VideoEncode, VideoOp};
 use crate::facts::MediaFacts;
 use crate::plan::{AudioEntry, Choice, Decision, Grid, Method, Profile, SubtitleEntry};
+pub use crate::recovery::Retry;
+use crate::recovery::{Next, Tried, Way};
 use crate::session::{Rendition, Session, Spec};
 
 /// The job that reads the facts and keyframes of files.
@@ -100,8 +105,9 @@ pub enum Error {
         "The server cannot convert this film as fast as it plays. Start it again: the server then makes a smaller picture."
     )]
     TooSlow,
-    #[error("no way of playing this file worked on this device")]
-    NoWayLeft,
+    /// Every way was given and none played, in one sentence for the person.
+    #[error("{0}")]
+    NoWayLeft(String),
     #[error("watching in AlphaReign is switched off")]
     Disabled,
     #[error("the server is converting as many streams as it can; try again when one ends, or a lower quality")]
@@ -230,6 +236,8 @@ pub struct StartRequest {
     pub profile: Profile,
     /// The session this one takes the place of, because playing it failed.
     pub previous: Option<Previous>,
+    /// The app's own version and build. What a device could not play is tried anew with another one.
+    pub app_version: Option<String>,
     /// Set by the server, not by the client.
     #[serde(skip)]
     pub viewer: plays::Viewer,
@@ -244,82 +252,6 @@ pub struct Previous {
     pub failed: String,
     /// The player's own words, for the log.
     pub detail: Option<String>,
-}
-
-/// Ways to play a file, from the least work to the surest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Way {
-    Direct,
-    Remux,
-    Transcode,
-    /// H.264 made on the processor: what plays everywhere, made without the graphics hardware.
-    Surest,
-}
-
-/// How a session was played, kept a while after it, so that what failed is not tried again.
-#[derive(Debug, Clone)]
-struct Tried {
-    user_id: i64,
-    item_id: i64,
-    file: i64,
-    way: Way,
-    /// The height of a converted picture.
-    height: Option<u32>,
-    device: String,
-    /// What the device said it plays (`versions::kind_of`).
-    kind: String,
-    /// What failed before it, for the same person and item.
-    failed: Vec<(i64, Way)>,
-    at: Instant,
-}
-
-/// Where to go on after a failure.
-#[derive(Debug, Clone, PartialEq)]
-struct Next {
-    file: i64,
-    at_least: Way,
-    max_height: Option<u32>,
-    failed: Vec<(i64, Way)>,
-    changed: bool,
-}
-
-/// The next way to try. `files` are the item's files, the preferred first. None: all have failed.
-fn next_way(tried: &Tried, failed: &str, files: &[i64]) -> Option<Next> {
-    let mut next = Next {
-        file: tried.file,
-        at_least: Way::Direct,
-        max_height: None,
-        failed: tried.failed.clone(),
-        changed: failed != "network",
-    };
-    let least = |list: &[(i64, Way)], file: i64| match list.iter().filter(|(f, _)| *f == file).map(|(_, w)| *w).max() {
-        None => Some(Way::Direct),
-        Some(Way::Direct) => Some(Way::Remux),
-        Some(Way::Remux) => Some(Way::Transcode),
-        Some(Way::Transcode) => Some(Way::Surest),
-        Some(Way::Surest) => None,
-    };
-    if failed == "network" {
-        // The way was fine: the same again, as small as it was.
-        next.at_least = tried.way;
-        next.max_height = tried.height;
-        return Some(next);
-    }
-    if failed == "stalled" {
-        // Too much for the line or the player: the same picture smaller, before anything else.
-        next.max_height = [1080, 720, 480].into_iter().find(|h| tried.height.is_none_or(|t| *h < t));
-        if next.max_height.is_some() {
-            next.at_least = Way::Transcode.max(least(&next.failed, tried.file).unwrap_or(Way::Surest));
-            return Some(next);
-        }
-    }
-    next.failed.push((tried.file, tried.way));
-    let others = files.iter().copied().filter(|f| *f != tried.file);
-    // A kept version that does not play is not converted: its original is there.
-    let own = Some(tried.file).filter(|f| *f >= 0);
-    let (file, at_least) = own.into_iter().chain(others).find_map(|f| least(&next.failed, f).map(|way| (f, way)))?;
-    (next.file, next.at_least) = (file, at_least);
-    Some(next)
 }
 
 /// The answer to a start: contract draft 1.
@@ -342,8 +274,12 @@ pub struct Started {
     pub next: Option<NextItem>,
     /// The file's chapters, on the player's timeline; empty when it has none.
     pub chapters: Vec<facts::Chapter>,
-    /// Parts a player can offer to skip, from the names of the chapters.
-    pub marks: Vec<labels::Mark>,
+    /// Parts a player can offer to skip (see `skips`).
+    pub marks: Vec<skips::Mark>,
+    /// What the person wants for each kind of mark.
+    pub skip: skips::Skip,
+    /// After a failure: which way of the play this is, and a sentence for the person.
+    pub retry: Option<Retry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -576,7 +512,8 @@ impl Streaming {
         tone_path_on(&caps, self.hardware_for(codec), source, codec, metadata)
     }
 
-    /// What an HDR10 picture gets first where the chip makes SDR too dark. `metadata`: as in `tone_path`.
+    /// What an HDR10 picture gets first where the chip makes SDR too dark, and how much stronger the
+    /// colours of HLG become. `metadata`: as in `tone_path`.
     fn lift(
         &self,
         source: &facts::Stream,
@@ -585,13 +522,16 @@ impl Streaming {
         metadata: bool,
     ) -> Option<Lift> {
         let measured = tone_map == Some(ToneMap::Hardware) && source.hdr_base() == Some("hdr10");
+        if tone_map == Some(ToneMap::Colours) {
+            return self.capabilities()?.colours(hardware);
+        }
         self.capabilities().filter(|_| measured)?.lift(hardware, metadata)
     }
 
     /// Whether the startup HDR test found that software tone-mapping could not keep up at 1080p.
     fn software_tone_map_is_slow(&self) -> bool {
         self.capabilities().is_some_and(|c| {
-            let soft: Vec<_> = c.tone_maps.iter().filter(|t| t.method != ToneMap::Hardware).collect();
+            let soft: Vec<_> = c.tone_maps.iter().filter(|t| !t.method.on_the_chip()).collect();
             !soft.is_empty() && !soft.iter().any(|t| t.works)
         })
     }
@@ -730,43 +670,6 @@ impl Streaming {
         id.ok_or(Error::NotFound)
     }
 
-    /// Where to go on when `previous` failed: None when it is not known (the server started anew, or
-    /// it was another person's). The session itself is ended, so its room is free.
-    fn after_failure(&self, user_id: i64, request: &StartRequest, previous: &Previous) -> Result<Option<Next>> {
-        let (item_id, device) = (request.item_id, request.viewer.device.as_str());
-        let tried = self.inner.tried.lock().unwrap_or_else(|p| p.into_inner()).get(&previous.session_id).cloned();
-        let Some(tried) = tried.filter(|t| t.user_id == user_id && t.item_id == item_id) else { return Ok(None) };
-        self.end_because(&previous.session_id, plays::Stop::Failed);
-        let original = self.original_of(tried.file).filter(|_| tried.file < 0);
-        if tried.file < 0 && matches!(previous.failed.as_str(), "open" | "decode") {
-            // The one that failed is the one it was sent to: a client may ask for less now.
-            let mut on = versions::Device::new(user_id, &request.viewer, &request.profile);
-            on.kind.clone_from(&tried.kind);
-            self.version_failed_to_play(-tried.file, &on, device)?;
-        }
-        let mut files: Vec<i64> = {
-            let conn = self.inner.db.read()?;
-            let mut list = conn
-                .prepare("SELECT id FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL ORDER BY added_at DESC")
-                .map_err(ar_db::DbError::from)?;
-            let rows = list.query_map([item_id], |r| r.get(0)).map_err(ar_db::DbError::from)?;
-            rows.collect::<std::result::Result<_, _>>().map_err(ar_db::DbError::from)?
-        };
-        // Of a version the original comes first.
-        files.sort_by_key(|f| Some(*f) != original);
-        let next = next_way(&tried, &previous.failed, &files);
-        let error = format!(
-            "{} on the device: {} (file {}, tried {:?}, next {:?})",
-            previous.failed.chars().take(20).collect::<String>(),
-            previous.detail.as_deref().unwrap_or("no details").chars().take(300).collect::<String>(),
-            tried.file,
-            tried.way,
-            next.as_ref().map(|n| (n.file, n.at_least)),
-        );
-        self.log_failure(user_id, item_id, device, Some(&previous.session_id), &error);
-        next.map(Some).ok_or(Error::NoWayLeft)
-    }
-
     fn remember_way(&self, id: &str, tried: Tried) {
         let mut all = self.inner.tried.lock().unwrap_or_else(|p| p.into_inner());
         if all.len() >= 500 {
@@ -800,18 +703,17 @@ impl Streaming {
         }
     }
 
-    /// Start watching. `limit` is the most bits per second this person may get now (0: none).
-    pub async fn start(&self, user_id: i64, request: StartRequest, limit: u64) -> Result<Started> {
-        if !self.inner.settings.get_bool("streaming.enabled") {
-            return Err(Error::Disabled);
-        }
-        let after = match &request.previous {
-            Some(previous) => self.after_failure(user_id, &request, previous)?,
-            None => None,
-        };
-        let numbered = self.numbered_by(user_id, &request);
+    /// One start (see `recovery` for what comes after a failure): `after` says where it begins.
+    async fn start_once(
+        &self,
+        user_id: i64,
+        request: &StartRequest,
+        limit: u64,
+        after: Option<Next>,
+    ) -> Result<Started> {
+        let numbered = self.numbered_by(user_id, request);
         let device = versions::Device::new(user_id, &request.viewer, &request.profile);
-        let chosen = self.choose_version(&device, &request, numbered, after, limit).await?;
+        let chosen = self.choose_version(&device, request, numbered, after, limit).await?;
         let after = chosen.after;
         let media_file_id = chosen.file;
         let at_least = after.as_ref().map_or(Way::Direct, |n| n.at_least);
@@ -820,7 +722,7 @@ impl Streaming {
             return Err(Error::NotFound);
         }
         let (facts, keyframes, stamp) = self.facts_for(media_file_id, &path).await?;
-        let (audio, subtitle) = self.tracks_in(numbered, media_file_id, &facts, &request);
+        let (audio, subtitle) = self.tracks_in(numbered, media_file_id, &facts, request);
         let mut choice = Choice {
             audio,
             subtitle,
@@ -962,6 +864,9 @@ impl Streaming {
             }
             decision.reasons.push("previous_failed");
         }
+        if after.as_ref().is_some_and(|n| n.remembered) {
+            decision.reasons.push("failed_before");
+        }
         let start = match request.start {
             Some(s) => s,
             None => self.position(user_id, item_id)?.map(|p| p.position).unwrap_or(0.0),
@@ -1021,6 +926,12 @@ impl Streaming {
                         (true, true) => (self.hardware_for(codec), Some(self.software_tone_map())),
                         (true, false) => {
                             let (hardware, how) = self.tone_path(source, codec, metadata);
+                            if how.is_none()
+                                && source.hdr_base() == Some("hlg")
+                                && let Err(e) = self.want_in_sdr(media_file_id)
+                            {
+                                tracing::warn!(error = %e, "a version in SDR could not be put on the list");
+                            }
                             (hardware, how)
                         }
                     };
@@ -1162,13 +1073,16 @@ impl Streaming {
                     }
                     Method::Transcode => Way::Transcode,
                 },
-                height: decision.video.as_ref().and_then(|v| v.height),
+                height: decision.video.as_ref().and_then(|v| v.height).or_else(|| facts.video().and_then(|v| v.height)),
                 device: request.viewer.device.clone(),
                 kind: device.kind,
+                attempt: after.as_ref().map_or(1, |n| n.attempt),
+                remembered: after.as_ref().is_some_and(|n| n.remembered),
                 failed: after.map(|n| n.failed).unwrap_or_default(),
                 at: Instant::now(),
             },
         );
+        let (chapters, marks) = self.chapters_and_marks(media_file_id, &facts);
         let master = self.master(&facts, &decision, &audio, &audio_plans);
         let session = Arc::new(Session {
             id: id.clone(),
@@ -1197,6 +1111,8 @@ impl Streaming {
             viewer: request.viewer.clone(),
             record: Mutex::default(),
             failure_logged: Default::default(),
+            settled: Default::default(),
+            marks: marks.clone(),
         });
         self.log_start(&session);
         {
@@ -1213,14 +1129,6 @@ impl Streaming {
             self.try_large(&session).await?;
         }
         let next = self.next_item(item_id)?;
-        let at = |t: f64| (t - facts.start_time).clamp(0.0, facts.duration.max(0.0));
-        let chapters: Vec<facts::Chapter> = facts
-            .chapters
-            .iter()
-            .map(|c| facts::Chapter { start: at(c.start), end: at(c.end), title: c.title.clone() })
-            .filter(|c| c.end > c.start)
-            .collect();
-        let marks = labels::marks(&chapters, facts.duration);
         Ok(Started {
             chapters,
             marks,
@@ -1234,6 +1142,8 @@ impl Streaming {
             urls,
             tracks,
             next,
+            retry: None,
+            skip: self.skip_of(user_id),
         })
     }
 
@@ -1626,7 +1536,7 @@ impl Streaming {
         video.give_up();
         s.failure_logged.store(true, std::sync::atomic::Ordering::Relaxed);
         let error = format!("too slow to convert at {height}p: {speed:.2} times the speed of watching");
-        self.log_failure(s.user_id, s.item_id, &s.viewer.device, Some(&s.id), &error);
+        self.log_failure(s.user_id, s.item_id, &s.viewer.device, &s.viewer.app_version, Some(&s.id), &error);
     }
 
     fn trouble_was(&self, media_file_id: i64, change: impl FnOnce(&mut Trouble)) {
@@ -1780,14 +1690,17 @@ impl Streaming {
 
     /// A progress report: keeps the session alive and stores the resume point. Returns true the
     /// first time the position passes the "watched" mark.
-    pub fn progress(&self, session: &Session, position: f64, paused: bool) -> Result<bool> {
+    pub fn progress(&self, session: &Session, position: f64, paused: bool, ended: bool) -> Result<bool> {
         session.set_paused(paused);
         session.touch();
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
         self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
         let percent = self.inner.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;
         let finished = session.duration > 0.0 && position >= session.duration * percent;
-        if let Err(e) = self.record_play(session, position, paused, finished) {
+        // Who goes on from the credits has seen it, however long they are.
+        let finished = finished || (ended && skips::in_the_credits(&session.marks, position));
+        let recorded = self.record_play(session, position, paused, finished);
+        if let Err(e) = recorded.and_then(|played| self.it_plays(session, played)) {
             tracing::warn!(error = %e, item = session.item_id, "a play could not be recorded");
         }
         if finished {
@@ -1985,57 +1898,18 @@ mod tone_path_tests {
         // Pale, but it plays.
         assert_eq!(path(&only, &film("hdr10", None), false), (Hardware::Qsv, None));
         assert_eq!(path(&both, &film("hlg", None), true), (Hardware::Qsv, None));
+        // Its colours made stronger on the chip are near enough: HLG goes that way, and nothing else does.
+        let mut hlg = celeron(true);
+        let lift = Some(crate::command::Lift { contrast: 90, saturation: 150, ..crate::command::Lift::NONE });
+        let way = ToneMapTest { method: ToneMap::Colours, lift, works: true, error: None, ..hlg.tone_maps[9].clone() };
+        hlg.tone_maps.push(way);
+        assert_eq!(path(&hlg, &film("hlg", None), true), (Hardware::Vaapi, Some(ToneMap::Colours)));
+        assert_eq!((hlg.colours(Hardware::Vaapi), hlg.lift(Hardware::Vaapi, true)), (lift, None));
+        assert_eq!(path(&hlg, &film("hdr10", None), true), on_chip);
         // Dolby Vision alone: always try converting on the processor with the GPU encoder.
         let mut with_tonemapx = both;
         with_tonemapx.filters.push(("tonemapx".into(), true));
         assert_eq!(path(&with_tonemapx, &film("dovi", Some(5)), true), (Hardware::Qsv, Some(ToneMap::Tonemapx)));
-    }
-}
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-
-    fn tried(way: Way, height: Option<u32>, failed: &[(i64, Way)]) -> Tried {
-        Tried {
-            user_id: 1,
-            item_id: 1,
-            file: 10,
-            way,
-            height,
-            device: String::new(),
-            kind: String::new(),
-            failed: failed.to_vec(),
-            at: Instant::now(),
-        }
-    }
-
-    #[test]
-    fn each_failure_leads_to_a_surer_way_then_another_file_then_an_end() {
-        let mut t = tried(Way::Direct, None, &[]);
-        let mut seen = Vec::new();
-        while let Some(n) = next_way(&t, "decode", &[10, 11]) {
-            seen.push((n.file, n.at_least));
-            t = Tried { file: n.file, way: n.at_least, failed: n.failed, ..t };
-            assert!(seen.len() < 20);
-        }
-        use Way::*;
-        let all = [Remux, Transcode, Surest].map(|w| (10, w));
-        assert_eq!(seen, [&all[..], &[Direct, Remux, Transcode, Surest].map(|w| (11, w))].concat());
-    }
-
-    #[test]
-    fn a_stall_makes_the_picture_smaller_and_a_lost_line_changes_nothing() {
-        let n = next_way(&tried(Way::Direct, None, &[]), "stalled", &[10]).unwrap();
-        assert_eq!((n.at_least, n.max_height), (Way::Transcode, Some(1080)));
-        let n = next_way(&tried(Way::Transcode, Some(1080), &[]), "stalled", &[10]).unwrap();
-        assert_eq!((n.at_least, n.max_height), (Way::Transcode, Some(720)));
-        let n = next_way(&tried(Way::Transcode, Some(480), &[]), "stalled", &[10]).unwrap();
-        assert_eq!((n.at_least, n.max_height), (Way::Surest, None));
-        let n = next_way(&tried(Way::Remux, None, &[(10, Way::Direct)]), "network", &[10]).unwrap();
-        assert_eq!((n.at_least, n.changed), (Way::Remux, false));
-        let n = next_way(&tried(Way::Transcode, Some(720), &[]), "network", &[10]).unwrap();
-        assert_eq!((n.at_least, n.max_height), (Way::Transcode, Some(720)));
     }
 }
 
@@ -2361,7 +2235,7 @@ impl Streaming {
         if let (Some(plan), Some(source)) = (decision.video.as_ref().filter(|v| v.tone_map), facts.video()) {
             let codec = if plan.codec == "hevc" { VideoCodec::Hevc } else { VideoCodec::H264 };
             let (hardware, how) = self.tone_path(source, codec, metadata);
-            if hardware != Hardware::None && how.is_some_and(|h| h != ToneMap::Hardware) {
+            if hardware != Hardware::None && how.is_some_and(|h| !h.on_the_chip()) {
                 units += (plan.height.unwrap_or(1080) as f64 / 1080.0).powi(2);
             }
         }

@@ -1,8 +1,6 @@
 //! What tracks and chapters are called: language tags, names that differ, and the parts of an
 //! episode a player can skip.
 
-use serde::Serialize;
-
 use crate::facts::{Chapter, Stream};
 
 /// The languages films are likely to have: ISO 639-2 (both forms), ISO 639-1 and the English name.
@@ -132,23 +130,13 @@ pub fn channels(count: u32) -> String {
     }
 }
 
-/// A part of the item a player can offer to skip.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Mark {
-    /// intro, recap, credits or preview.
-    pub kind: &'static str,
-    pub start: f64,
-    pub end: f64,
-}
-
 /// The longest an intro, a recap or a preview is believed to be: a film's first chapter is often
 /// called "Opening" too.
 const LONGEST_INTRO: f64 = 180.0;
 const LONGEST_RECAP: f64 = 300.0;
 
-/// Marks from the names people give chapters. Only names that say it plainly count.
-pub fn marks(chapters: &[Chapter], duration: f64) -> Vec<Mark> {
+/// Marks (kind, start, end) from the names people give chapters. Only names that say it plainly count.
+pub fn marks(chapters: &[Chapter], duration: f64) -> Vec<(&'static str, f64, f64)> {
     chapters
         .iter()
         .filter_map(|c| {
@@ -180,7 +168,7 @@ pub fn marks(chapters: &[Chapter], duration: f64) -> Vec<Mark> {
                 }
                 _ => None,
             }?;
-            (long > 1.0).then_some(Mark { kind, start: c.start, end: c.end })
+            (long > 1.0).then_some((kind, c.start, c.end))
         })
         .collect()
 }
@@ -224,7 +212,7 @@ mod tests {
             c(1200.0, 1290.0, "Ending 2"),
             c(1290.0, 1320.0, "Preview"),
         ];
-        let kinds: Vec<_> = marks(&list, 1320.0).into_iter().map(|m| (m.kind, m.start)).collect();
+        let kinds: Vec<_> = marks(&list, 1320.0).into_iter().map(|m| (m.0, m.1)).collect();
         assert_eq!(kinds, [("recap", 0.0), ("intro", 60.0), ("credits", 1200.0), ("preview", 1290.0)]);
         // A film: a long "Opening", an "Ending" in the middle and numbered chapters say nothing.
         let film = [c(0.0, 500.0, "Opening"), c(500.0, 900.0, "Ending"), c(900.0, 6000.0, "Chapter 03")];

@@ -511,7 +511,7 @@ impl Streaming {
         let Some((path, _)) = self.locate(film.file) else { return Ok(()) };
         let (facts, _, stamp) = self.facts_for(film.file, &path).await?;
         let Some(source) = facts.video() else { return Ok(()) };
-        let ways = self.ways(source, Picture::Encode { height: film.height }, quality);
+        let ways = self.ways(source, Picture::Encode { height: film.height }, quality, settings.sdr);
         let most = most_bits(settings, stamp.0, facts.duration, film.sound);
         let Sampled { bits, speed, .. } = self.sample(None, &path, &facts, source, &ways, folder, PIECES, most).await?;
         self.keep_sample((film.file, film.library, stamp.0), &facts, film.height, quality, (bits, speed), None)

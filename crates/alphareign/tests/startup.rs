@@ -31,7 +31,9 @@ impl Install {
         let cwd = cwd.canonicalize().unwrap();
         let built = Path::new(env!("CARGO_BIN_EXE_alphareign"));
         let program = dir.join("alphareign");
-        if std::fs::hard_link(built, &program).is_err() {
+        // On a Mac each test has a copy, which costs no space there: when one link to a program that was just
+        // built is deleted while the system still checks it, the system kills those started by the other links.
+        if cfg!(target_os = "macos") || std::fs::hard_link(built, &program).is_err() {
             std::fs::copy(built, &program).unwrap();
         }
         Self { root, dir, cwd }

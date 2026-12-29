@@ -110,6 +110,7 @@ function ProfileForm({ initial, profile, onDone, onCopy }: { initial: Draft; pro
           settings.onlySmaller,
           (onlySmaller) => set({ onlySmaller }),
         )}
+        {check('HDR becomes SDR', 'For screens that show no HDR. The picture is always converted then.', settings.sdr ?? false, (sdr) => set({ sdr }))}
         {check('Surround sound beside stereo', 'As E-AC-3 5.1, for films that have it.', settings.surround, (surround) => set({ surround }))}
         {check('Dolby Atmos first', 'A track with Atmos becomes the one that plays by itself.', settings.atmosFirst, (atmosFirst) => set({ atmosFirst }))}
       </div>

@@ -602,3 +602,118 @@ for L in "" "-compression_level 7"; do
 done
 rm -r $D
 ```
+
+## 18. HLG to SDR on the reference NAS (measured 2026-12-28)
+
+Result: the chip with stronger colours, live in 1080p. Measured with the commands below while the NAS was busy (load 6.5):
+
+| Way | Grey, off | U, off | V, off | 4K to 1080p |
+|---|---|---|---|---|
+| Right (A) | `17 28 39 56 68 79 84 96 107 118 135 152 169 186 197 214` | `128 120 120 102 118 147 176 152` | `128 144 188 158 78 77 107 157` | |
+| B, as it is; the chip asked for BT.709 is the same | 14.9 | 4.1 | 13.3 | |
+| C, `b=6:s=1.4` | 19.9 | 8.8 | 6.8 | 1.22 |
+| C, `b=0:c=0.95:s=1.4` | 9.4 | 7.4 | 7.5 | |
+| C, `b=0:c=0.9:s=1.5` | 5.2 | 7.8 | 7.4 | |
+| D, `b=35:c=0.6` | 11.0 | 7.0 | 14.1 | |
+| E | no Vulkan on that chip | | | |
+| `scale_vaapi` to nv12, then `procamp_vaapi` | as C | as C | as C | 2.06 (720p: 2.65) |
+
+Green stays weaker than it should be, by about 20 in V; turning the hue by 5 does not help. The start-up test looks for the three
+values by itself, with this film (`assets/hlg-colours.mp4`) and A as the goal, in at most 9 conversions of half a second. "Near" is grey
+within 12 and colours within 10: at 8, as first planned, the best of this chip (7.4 to 7.8) would pass or fail by chance.
+
+8 bits before the colours are changed: calculated for smooth areas (CIE94, a difference below about 2 is hard to see even side by side),
+the largest step between two neighbouring shades:
+
+| Area | As HLG in 8 bits | Colours changed in 8 bits | In 10 bits |
+|---|---|---|---|
+| Sky by day | 1.1 | 1.9 | 1.0 |
+| Evening sky | 1.2 | 2.4 | 1.2 |
+| Dark blue | 1.4 | 2.3 | 1.2 |
+| Dark grey | 0.6 | 0.6 | 0.6 |
+| Skin | 1.0 | 1.7 | 0.9 |
+
+The steps of brightness stay as they were, so dark scenes do not get worse. Those of colour can go up by two instead of one, which can just
+be seen in an even evening sky. So the test measures the way in 10 bits too, and it is used where it does 1.5 times the speed of
+playing; on this NAS (1.22) it is not.
+
+What was run to find this out:
+
+Every way in the start-up test fails for HLG on the Celeron J4125: Quick Sync leaves the colours as they are, `tonemap_vaapi`
+gives no picture, and `tonemapx` is too slow because every picture has to be copied out of the chip.
+
+HLG was made so that an ordinary screen can show it. Calculated with the curve of section 17, the right SDR values of 16 even steps are
+`16 33 49 65 81 97 114 130 146 162 179 196 211 224 232 235`, and the HLG picture as it is has
+`16 30 45 60 74 89 104 118 133 147 162 177 191 206 220 235`. So no tone curve is needed: only the colours have to go from BT.2020 to
+BT.709, and the picture may become a little brighter. Which filter of the chip does that is the question.
+
+In the container, as one shell (`docker exec -it <container> sh`). A to E together take about 20 seconds and work on a film of half a
+second and 640x360; F takes about 10 seconds. Nothing is written but one small file in `/tmp`.
+
+First: is a film being converted now? If this prints a line, wait.
+
+```sh
+grep -l ffmpeg /proc/[0-9]*/comm
+```
+
+The test film (16 grey steps above, 8 colours below), and what reads it:
+
+```sh
+FF="nice -n 19 /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -nostdin"; D=/tmp/ar-hlg; mkdir -p $D
+VA="-init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_output_format vaapi"
+C() { echo "512+gte(Y,90)*($1*eq(floor(X/40),1)+$2*eq(floor(X/40),2)+$3*eq(floor(X/40),3)+$4*eq(floor(X/40),4)+$5*eq(floor(X/40),5)+$6*eq(floor(X/40),6)+$7*eq(floor(X/40),7))"; }
+$FF -v error -y -f lavfi -i "color=black:size=640x360:rate=24:duration=0.5,format=yuv420p10le,geq=lum='if(lt(Y,180),64+58.4*floor(X/40),500)':cb='$(C -40 -60 -120 -70 60 160 90)':cr='$(C 50 160 90 -90 -90 -40 90)'" -c:v libx265 -x265-params log-level=error:crf=4:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc $D/hlg.mkv
+look() { od -An -tu1 -v -w16 | awk 'NR==1{print "  grey",$0} NR==5{print "  U   ",$9,$10,$11,$12,$13,$14,$15,$16} NR==6{print "  V   ",$9,$10,$11,$12,$13,$14,$15,$16}'; }
+END="format=yuv420p,scale=16:4:flags=area"
+chip() { echo "$1"; $FF -v error $VA -i $D/hlg.mkv -vf "$1,hwdownload,format=nv12,$END" -frames:v 1 -f rawvideo - 2>&1 | look; }
+```
+
+A. What is right, made on the processor:
+
+```sh
+$FF -v error -i $D/hlg.mkv -vf "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p,$END" -frames:v 1 -f rawvideo - | look
+```
+
+B. As it is now, and the chip asked for BT.709 colours:
+
+```sh
+chip "scale_vaapi=format=nv12"
+chip "scale_vaapi=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
+chip "setparams=color_trc=bt2020-10,scale_vaapi=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
+```
+
+C. The colours made stronger instead, which comes near it:
+
+```sh
+for S in 1.1 1.2 1.3 1.4; do chip "scale_vaapi=format=p010,procamp_vaapi=b=6:s=$S,scale_vaapi=format=nv12:out_color_matrix=bt709"; done
+```
+
+D. The chip's tone mapping told that the film is HDR10, with the contrast lowered to match:
+
+```sh
+for B in 35 45; do chip "scale_vaapi=format=p010,procamp_vaapi=b=$B:c=0.6,setparams=color_trc=smpte2084,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709"; done
+```
+
+E. Whether the graphics chip can be used as a graphics card too (Vulkan), which has a right filter for HLG. No line but `ok` is good:
+
+```sh
+$FF -v error -init_hw_device vulkan=vk -f lavfi -i nullsrc=s=16x16 -frames:v 1 -f null - && echo ok
+```
+
+F. The speed of the longest way of B and C together, with `F` a 4K film in HLG, or any 4K HDR film when there is none (the speed is the same):
+
+```sh
+timeout 60 $FF $VA -ss 600 -t 15 -i "$F" -map 0:v:0 -vf "scale_vaapi=w=-2:h=1080:format=p010,procamp_vaapi=b=6:s=1.2,setparams=color_trc=bt2020-10,scale_vaapi=format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709" -c:v h264_vaapi -b:v 8M -maxrate 8M -bufsize 16M -f null - 2>&1 | grep -E "speed=|rror" | tail -2
+rm -r $D
+```
+
+What each result means. "Near A" is: grey within 12, U and V within 8, on average.
+
+| Result | What is built |
+|---|---|
+| B, second or third line, is near A in U and V | The chip changes the colours itself: HLG live in 1080p. The best and simplest |
+| B's lines are all the same, one of C is near A | The chip with stronger colours, live in 1080p; the start-up test chooses how strong |
+| Neither, but D is near A | The chip's HDR10 way with a changed contrast; the start-up test chooses the values |
+| None of them, E says `ok` | The Vulkan filter, after one more measurement of its speed |
+| None at all | Not live on this NAS: an SDR version is made ahead at night on the processor, where the speed does not matter. Until it is there the picture stays pale |
+| F is 1.5 or more | It is fast enough for live. From 1.0 to 1.5: live in 720p. Below: only versions made ahead |

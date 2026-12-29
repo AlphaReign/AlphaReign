@@ -90,6 +90,9 @@ impl VideoCodec {
 pub enum ToneMap {
     /// On the GPU of the hardware path (scale_vt, vpp_qsv, tonemap_vaapi, tonemap_cuda).
     Hardware,
+    /// HLG on a chip that has no way for it: HLG was made to be shown by an ordinary screen, so only
+    /// its colours are made stronger (VA-API). Near the right picture, not the same.
+    Colours,
     /// jellyfin-ffmpeg's fast software filter.
     Tonemapx,
     /// zimg: correct, slower.
@@ -106,6 +109,33 @@ pub struct Lift {
     pub brightness: i32,
     /// They are stretched by this first, in hundredths.
     pub contrast: u32,
+    /// The colours are made stronger by this, in hundredths. Only with `ToneMap::Colours`.
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub saturation: u32,
+    /// The colours are changed in 10 bits, so that their steps stay as small as they were. It takes the
+    /// chip longer. Only with `ToneMap::Colours`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ten_bit: bool,
+}
+
+fn hundred() -> u32 {
+    100
+}
+
+fn is_hundred(n: &u32) -> bool {
+    *n == 100
+}
+
+impl Lift {
+    /// The picture as it is.
+    pub const NONE: Lift = Lift { brightness: 0, contrast: 100, saturation: 100, ten_bit: false };
+}
+
+impl ToneMap {
+    /// The graphics chip does it all; else the picture goes through the processor.
+    pub fn on_the_chip(self) -> bool {
+        matches!(self, ToneMap::Hardware | ToneMap::Colours)
+    }
 }
 
 /// A subtitle drawn into the picture.
@@ -128,7 +158,7 @@ pub struct VideoEncode {
     /// Constant quality instead of a bitrate (for files): x264 CRF scale.
     pub quality: Option<u32>,
     pub tone_map: Option<ToneMap>,
-    /// With `ToneMap::Hardware` on VA-API.
+    /// With `ToneMap::Hardware` or `ToneMap::Colours` on VA-API.
     pub lift: Option<Lift>,
     /// 10-bit output (HEVC, AV1); else 8-bit.
     pub ten_bit: bool,
@@ -274,7 +304,7 @@ fn software_tone_map(how: ToneMap) -> &'static str {
             "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
         }
         // No zimg: tone curve on the coded values, then the colour space. Not exact.
-        ToneMap::Basic | ToneMap::Hardware => {
+        ToneMap::Basic | ToneMap::Hardware | ToneMap::Colours => {
             "format=gbrpf32le,tonemap=tonemap=hable:desat=0,colorspace=all=bt709:iall=bt2020:itrc=bt2020-10:format=yuv420p"
         }
     }
@@ -297,7 +327,7 @@ pub fn args(job: &Job) -> Vec<String> {
     // mapping on the processor for Quick Sync (whose hardware decoder drops HDR data) and for Dolby
     // Vision without a base layer (whose RPU reshaping data only software decoding preserves, and
     // whose tonemapx path requires yuv420p10le rather than GPU p010le).
-    let soft_tonemap = encode.is_some_and(|e| e.tone_map.is_some_and(|t| t != ToneMap::Hardware));
+    let soft_tonemap = encode.is_some_and(|e| e.tone_map.is_some_and(|t| !t.on_the_chip()));
     let dovi_only = video.is_some_and(|(_, _, s)| s.hdr_base() == Some("dovi"));
     let hw_frames = encode.is_some_and(|e| {
         e.hardware != Hardware::None
@@ -466,7 +496,7 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
     let mut chain: Vec<String> = Vec::new();
     let mut upload_tail: Vec<String> = Vec::new();
     let hdr_out = e.tone_map.is_none() && source.hdr.is_some();
-    if let (true, Some(how)) = (hw_frames, e.tone_map.filter(|t| *t != ToneMap::Hardware)) {
+    if let (true, Some(how)) = (hw_frames, e.tone_map.filter(|t| !t.on_the_chip())) {
         // Decoded and made smaller on the GPU, tone mapped on the processor, encoded on the GPU.
         let size = |w: &str| height.map(|h| format!("w={w}:h={h}")).unwrap_or_default();
         match e.hardware {
@@ -507,7 +537,18 @@ fn video_encode(a: &mut Vec<String>, index: u32, e: &VideoEncode, source: &Strea
             }
             Hardware::Vaapi => {
                 let scale = height.map(|h| format!("w=-2:h={h}:")).unwrap_or_default();
-                if e.tone_map.is_some() {
+                if e.tone_map == Some(ToneMap::Colours) {
+                    let lift = e.lift.unwrap_or(Lift::NONE);
+                    let [contrast, strength] = [lift.contrast, lift.saturation].map(|v| f64::from(v) / 100.0);
+                    let colours = format!("procamp_vaapi=b={}:c={contrast}:s={strength}", lift.brightness);
+                    let made = "format=nv12:out_color_matrix=bt709";
+                    if lift.ten_bit {
+                        chain.extend([format!("scale_vaapi={scale}format=p010"), colours]);
+                        chain.push(format!("scale_vaapi={made}"));
+                    } else {
+                        chain.extend([format!("scale_vaapi={scale}{made}"), colours]);
+                    }
+                } else if e.tone_map.is_some() {
                     // Smaller first: changing the colours of a 4K picture took a small chip as long
                     // as everything else together.
                     if height.is_some() {
@@ -944,11 +985,26 @@ mod tests {
         // A chip that is too dark gets the picture brighter; H.264 keeps the driver's own speed.
         let mut lifted = encode(Hardware::Vaapi, Some(ToneMap::Hardware), None);
         if let Map::Video { op: VideoOp::Encode(e), .. } = &mut lifted.maps[0] {
-            e.lift = Some(Lift { brightness: 12, contrast: 110 });
+            e.lift = Some(Lift { brightness: 12, contrast: 110, ..Lift::NONE });
         }
         let lifted = joined(&lifted);
         assert!(lifted.contains(":format=p010,procamp_vaapi=b=12:c=1.1,tonemap_vaapi=format=nv12"), "{lifted}");
         assert!(!lifted.contains("compression_level"), "{lifted}");
+        // HLG: only the colours, in 8 bits after the scaling, or in 10 bits where there is time.
+        let mut hlg = encode(Hardware::Vaapi, Some(ToneMap::Colours), None);
+        for (ten_bit, wanted) in [
+            (false, "-vf scale_vaapi=w=-2:h=1080:format=nv12:out_color_matrix=bt709,procamp_vaapi=b=-2:c=0.9:s=1.5 "),
+            (
+                true,
+                "-vf scale_vaapi=w=-2:h=1080:format=p010,procamp_vaapi=b=-2:c=0.9:s=1.5,scale_vaapi=format=nv12:out_color_matrix=bt709 ",
+            ),
+        ] {
+            if let Map::Video { op: VideoOp::Encode(e), .. } = &mut hlg.maps[0] {
+                e.lift = Some(Lift { brightness: -2, contrast: 90, saturation: 150, ten_bit });
+            }
+            let hlg = joined(&hlg);
+            assert!(hlg.contains(wanted) && hlg.contains("-hwaccel vaapi"), "{hlg}");
+        }
         let nv = joined(&encode(Hardware::Nvenc, None, None));
         assert!(
             nv.contains("-hwaccel cuda") && nv.contains("scale_cuda=w=-2:h=1080") && nv.contains("-forced-idr 1"),

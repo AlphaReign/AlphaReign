@@ -154,7 +154,7 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "user": person,
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads"],
+        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks"],
     })))
 }
 
@@ -182,6 +182,9 @@ struct PreferencesBody {
     library: Option<i64>,
     /// The person's own order of the libraries, as ids; empty goes back to the server's order.
     library_order: Option<Vec<i64>>,
+    /// For intro, recap, credits and preview: `never`, `ask` or `always` skip it. Only the kinds named
+    /// change.
+    skip: Option<std::collections::BTreeMap<String, String>>,
 }
 
 async fn set_preferences(
@@ -199,6 +202,14 @@ async fn set_preferences(
     {
         return Err(ApiError::bad_request("The colour scheme is the name of a colour in small letters."));
     }
+    for (kind, choice) in body.skip.iter().flatten() {
+        if !ar_stream::skips::KINDS.contains(&kind.as_str()) {
+            return Err(ApiError::bad_request("What can be skipped is recap, intro, credits and preview."));
+        }
+        if !ar_stream::skips::CHOICES.contains(&choice.as_str()) {
+            return Err(ApiError::bad_request("Skipping is never, ask or always."));
+        }
+    }
     let raw: String =
         state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
     let mut saved: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
@@ -213,6 +224,14 @@ async fn set_preferences(
     }
     if let Some(show) = body.discover_show_owned {
         saved["discoverShowOwned"] = json!(show);
+    }
+    if let Some(skip) = body.skip {
+        if !saved["skip"].is_object() {
+            saved["skip"] = json!({});
+        }
+        for (kind, choice) in skip {
+            saved["skip"][kind] = json!(choice);
+        }
     }
     if let Some(home) = body.home {
         if !matches!(home.as_str(), "watch" | "server") {

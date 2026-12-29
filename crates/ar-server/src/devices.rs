@@ -168,6 +168,15 @@ pub fn browser_name(headers: &HeaderMap) -> String {
     }
 }
 
+/// The browser's own version, such as "141": after an update it may play what it did not.
+pub fn browser_version(headers: &HeaderMap) -> String {
+    let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    // In the order of `browser_name`. Safari says its version beside the word Version.
+    let marks = ["Edg/", "OPR/", "Firefox/", "Chrome/", "Version/"];
+    let after = marks.iter().find_map(|mark| agent.split_once(mark)).map_or("", |(_, rest)| rest);
+    after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').take(20).collect()
+}
+
 /// The server's id and key for a device that signed in before there were any.
 async fn own_key(State(state): State<AppState>, _user: User, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let (id, _) = device_of(&state.db, &headers)?

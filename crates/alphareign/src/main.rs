@@ -1290,6 +1290,39 @@ impl JobHandler for ReadFacts {
     }
 }
 
+/// Asks TheIntroDB for openings and credits that are not known here, while an admin has that switched on.
+async fn ask_for_marks(streaming: ar_stream::Streaming) {
+    use ar_sources::theintrodb::Answer;
+    let service = ar_sources::theintrodb::TheIntroDb::default();
+    loop {
+        let question = streaming.next_question().unwrap_or_else(|error| {
+            tracing::warn!(%error, "what to ask TheIntroDB could not be found");
+            None
+        });
+        let mut pause = std::time::Duration::from_secs(if question.is_some() { 3 } else { 60 });
+        if let Some(q) = question {
+            match service.parts(q.tmdb_id, q.episode, q.duration).await {
+                Ok(Answer::Parts(parts)) => {
+                    let found: Vec<_> = parts
+                        .into_iter()
+                        .map(|p| ar_stream::skips::Found { kind: p.kind.into(), start: p.start, end: p.end })
+                        .collect();
+                    if let Err(error) = streaming.keep_answer(q.media_file_id, &found) {
+                        tracing::warn!(%error, "what TheIntroDB said could not be kept");
+                        pause = std::time::Duration::from_secs(900);
+                    }
+                }
+                Ok(Answer::Later(wait)) => pause = wait,
+                Err(error) => {
+                    tracing::info!(%error, "TheIntroDB did not answer; it is asked again in an hour");
+                    pause = std::time::Duration::from_secs(3600);
+                }
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Converts videos in the libraries that ask for it, one file at a time.
 struct ConvertFiles(ar_import::Importer);
 
@@ -2036,6 +2069,24 @@ async fn run(
             }
         }
     });
+    tokio::spawn({
+        let streaming = state.streaming.clone();
+        async move {
+            loop {
+                // By night, one episode after another; else a look now and then whether it is night.
+                let pause = match streaming.listen_to_next().await {
+                    Ok(true) => 1,
+                    Ok(false) => 60,
+                    Err(error) => {
+                        tracing::warn!(%error, "no episode could be listened to for its opening and credits");
+                        900
+                    }
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+            }
+        }
+    });
+    tokio::spawn(ask_for_marks(state.streaming.clone()));
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
     let announcer = if state.settings.get_bool("network.announce") {
         match ar_server::devices::server_id(&state) {

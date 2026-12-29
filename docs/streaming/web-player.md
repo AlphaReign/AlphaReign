@@ -26,7 +26,10 @@ their own home (watch-first or today's) in the account settings. Title and episo
 - Controls: play, pause, seek bar with chapters, ±10 s, volume, audio and subtitle menus, quality
   (Auto, Original, 1080p, 720p, 480p), full screen, picture-in-picture, AirPlay in Safari. Keyboard:
   space, arrows, F, M, C. The Media Session API for media keys and the lock screen.
-- Up next near the end of an episode; the next one plays by itself (a setting).
+- Up next while the credits run, else in the last 30 s; the next one plays by itself at the end.
+- Skipping (built): `web/src/lib/skipping.ts` decides, once a look, whether to jump, to offer a button or to show Up next.
+- When playing fails (built): `web/src/lib/going-on.ts` says what counts as failed, how long to wait and when to stop. The last picture stays
+  until the next way plays.
 - Progress every 10 s and on pause, stop and leaving (`api.md`).
 - An info panel shows direct play, remux or transcode, the reasons, codecs, bitrate, buffer and
   dropped frames, so testers' reports are precise.

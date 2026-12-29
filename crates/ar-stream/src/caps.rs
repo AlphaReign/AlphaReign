@@ -90,6 +90,12 @@ impl Capabilities {
         self.tone_maps.iter().filter(of).find(|t| t.source == source)?.lift
     }
 
+    /// How the colours of HLG are made stronger on a chip that has no way of its own for it.
+    pub(crate) fn colours(&self, hardware: Hardware) -> Option<Lift> {
+        let of = |t: &&ToneMapTest| t.hardware == hardware.name() && t.method == ToneMap::Colours && t.works;
+        self.tone_maps.iter().find(of)?.lift
+    }
+
     pub fn encoder_works(&self, name: &str) -> bool {
         self.encoders.iter().any(|e| e.encoder == name && e.works)
     }
@@ -261,6 +267,20 @@ const STEPS_RIGHT: Steps =
 const CLOSE_ENOUGH: f64 = 4.0;
 /// So many lifts are tried.
 const LIFTS: usize = 14;
+/// HLG: sixteen grey steps above, grey and seven colours below.
+const COLOURS_CLIP: &[u8] = include_bytes!("../assets/hlg-colours.mp4");
+/// What `tonemapx` makes of that film, in 8-bit video values: right on an ordinary screen.
+const COLOURS_RIGHT: Colours = Colours {
+    grey: [17.0, 28.0, 39.0, 56.0, 68.0, 79.0, 84.0, 96.0, 107.0, 118.0, 135.0, 152.0, 169.0, 186.0, 197.0, 214.0],
+    u: [128.0, 120.0, 120.0, 102.0, 118.0, 147.0, 176.0, 152.0],
+    v: [128.0, 144.0, 188.0, 158.0, 78.0, 77.0, 107.0, 157.0],
+};
+/// Near enough to be used: the grey steps within 12, and each of the two colour values within 10, on
+/// average. Passed on unchanged, HLG is 13 to 17 off in both; the chip of the reference NAS comes to 5
+/// and 7.5.
+const NEAR: (f64, f64) = (12.0, 10.0);
+/// So many strengths are tried.
+const STRENGTHS: usize = 8;
 const SPEED_CLIP: &[u8] = include_bytes!("../assets/hdr10-4k.mp4");
 /// How long the 4K film plays.
 const SPEED_SECONDS: f64 = 3.0;
@@ -359,8 +379,165 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
             (test.lift, test.brightness_off, test.speed) = (lift, Some(off), speed);
         }
     }
+    // HLG where nothing else works: its colours made stronger on the chip.
+    let through_va = chosen_or_beside(caps);
+    if through_va && !out.iter().any(|t| t.works && t.source == "hlg") {
+        out.push(stronger_colours(ffmpeg, &dir).await);
+    }
     let _ = tokio::fs::remove_dir_all(&dir).await;
     out
+}
+
+/// Whether this machine converts through VA-API, or could.
+fn chosen_or_beside(caps: &Capabilities) -> bool {
+    matches!(caps.hardware.as_deref(), Some("vaapi" | "qsv")) && caps.encoder_works("h264_vaapi")
+}
+
+/// HLG with stronger colours through VA-API: how strong is right on this chip, whether that is near
+/// enough, and whether it is fast enough.
+async fn stronger_colours(ffmpeg: &Path, dir: &Path) -> ToneMapTest {
+    let film = dir.join("hlg-colours.mp4");
+    let mut test = ToneMapTest {
+        source: "hlg".into(),
+        hardware: Hardware::Vaapi.name().into(),
+        method: ToneMap::Colours,
+        speed: None,
+        lift: None,
+        brightness_off: None,
+        works: false,
+        error: None,
+    };
+    if let Err(e) = tokio::fs::write(&film, COLOURS_CLIP).await {
+        test.error = Some(e.to_string());
+        return test;
+    }
+    let film = &film;
+    let measure = |lift| async move {
+        let limit = Duration::from_secs(15);
+        let made = convert(ffmpeg, film, CLIP_SIZE, "hlg", Hardware::Vaapi, ToneMap::Colours, Some(lift), limit);
+        colours_of(&first_picture(ffmpeg, &made.await?).await?).ok_or_else(|| "no picture came out".to_string())
+    };
+    let (lift, before, after) = match right_colours(measure).await {
+        Ok(found) => found,
+        Err(e) => {
+            test.error = Some(e);
+            return test;
+        }
+    };
+    test.lift = Some(lift);
+    test.brightness_off = Some((before.0, after.0));
+    if after.0 > NEAR.0 || after.1 > NEAR.1 {
+        test.error =
+            Some(format!("the picture is too far from the right one (grey {:.0}, colours {:.0})", after.0, after.1));
+        return test;
+    }
+    let speed = |lift| tone_map_speed_with(ffmpeg, dir, Hardware::Vaapi, ToneMap::Colours, Some(lift));
+    test.speed = speed(lift).await;
+    match test.speed {
+        Some(s) if s >= FAST_ENOUGH => test.works = true,
+        Some(s) => test.error = Some(format!("too slow: 4K at {s:.1} times its own speed, {FAST_ENOUGH} needed")),
+        None => test.error = Some("too slow: the speed test did not end in time".into()),
+    }
+    // Colours made stronger in 8 bits go up by two where they went up by one. In 10 bits they do not,
+    // which takes a small chip nearly twice as long.
+    if test.speed.is_some_and(|s| s >= FAST_ENOUGH) {
+        let finer = Lift { ten_bit: true, ..lift };
+        if let Some(s) = speed(finer).await.filter(|s| *s >= FAST_ENOUGH) {
+            (test.lift, test.speed) = (Some(finer), Some(s));
+        }
+    }
+    test
+}
+
+/// What the film with the colours became.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Colours {
+    grey: Steps,
+    u: [f64; 8],
+    v: [f64; 8],
+}
+
+/// How far a picture is from the right one: the grey steps, and the worse of the two colour values.
+fn off_the_colours(made: &Colours) -> (f64, f64) {
+    let far = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f64>() / a.len() as f64;
+    let grey = far(&made.grey, &COLOURS_RIGHT.grey) + (made.grey[0] - 18.0).max(0.0) * 2.0;
+    (grey, far(&made.u, &COLOURS_RIGHT.u).max(far(&made.v, &COLOURS_RIGHT.v)))
+}
+
+/// How far off a picture was: the grey steps, the colours.
+type Off = (f64, f64);
+
+/// The strength that brings the picture nearest to the right one, and how far off it is without and with
+/// it. What each strength would make is reckoned from the chip's own picture, corrected by what the
+/// reckoning missed so far, and the most promising one is tried.
+async fn right_colours<F, R>(measure: F) -> Result<(Lift, Off, Off), String>
+where
+    F: Fn(Lift) -> R,
+    R: Future<Output = Result<Colours, String>>,
+{
+    let score = |off: Off| off.0 / NEAR.0 + off.1 / NEAR.1;
+    let own = measure(Lift::NONE).await?;
+    let before = off_the_colours(&own);
+    let mut best = (Lift::NONE, before);
+    let reckon = |lift: &Lift| {
+        let (contrast, strength) = (f64::from(lift.contrast) / 100.0, f64::from(lift.saturation) / 100.0);
+        let grey = |v: f64| ((v - 16.0) * contrast + 16.0 + f64::from(lift.brightness)).clamp(16.0, 235.0);
+        let colour = |v: f64| ((v - 128.0) * contrast * strength + 128.0).clamp(16.0, 240.0);
+        Colours { grey: own.grey.map(grey), u: own.u.map(colour), v: own.v.map(colour) }
+    };
+    let mut left: Vec<Lift> = Vec::new();
+    for brightness in (-10..=10).step_by(2) {
+        for contrast in (75..=120).step_by(5) {
+            let of = |saturation| Lift { brightness, contrast, saturation, ten_bit: false };
+            left.extend((100..=200).step_by(10).map(of).filter(|l| *l != Lift::NONE));
+        }
+    }
+    let mut missed = Colours { grey: [0.0; 16], u: [0.0; 8], v: [0.0; 8] };
+    for tried in 1..=STRENGTHS {
+        let promise = |lift: &Lift| {
+            let mut made = reckon(lift);
+            made.grey.iter_mut().zip(missed.grey).for_each(|(m, by)| *m += by);
+            made.u.iter_mut().zip(missed.u).for_each(|(m, by)| *m += by);
+            made.v.iter_mut().zip(missed.v).for_each(|(m, by)| *m += by);
+            score(off_the_colours(&made))
+        };
+        let Some(next) = (0..left.len()).min_by(|a, b| promise(&left[*a]).total_cmp(&promise(&left[*b]))) else {
+            break;
+        };
+        let lift = left.swap_remove(next);
+        let Ok(made) = measure(lift).await else { continue };
+        let off = off_the_colours(&made);
+        if score(off) < score(best.1) {
+            best = (lift, off);
+        }
+        // The mean of what was missed in all tries.
+        let (reckoned, n) = (reckon(&lift), tried as f64);
+        let mean = |by: &mut f64, made: f64, reckoned: f64| *by += (made - reckoned - *by) / n;
+        (0..16).for_each(|i| mean(&mut missed.grey[i], made.grey[i], reckoned.grey[i]));
+        (0..8).for_each(|i| mean(&mut missed.u[i], made.u[i], reckoned.u[i]));
+        (0..8).for_each(|i| mean(&mut missed.v[i], made.v[i], reckoned.v[i]));
+    }
+    Ok((best.0, before, best.1))
+}
+
+/// The grey steps in the upper half of a picture and the colours in its lower half.
+fn colours_of(picture: &[u8]) -> Option<Colours> {
+    let (w, h) = MADE_SIZE;
+    if picture.len() < w * h * 3 / 2 {
+        return None;
+    }
+    // The mean of the middle of a field.
+    let mean = |start: usize, line: usize, (x, wide): (usize, usize), (y, high): (usize, usize)| {
+        let row = |y: usize| &picture[start + y * line + x + wide / 4..][..wide / 2];
+        let sum: usize = (y + high / 4..y + high * 3 / 4).flat_map(row).map(|v| *v as usize).sum();
+        sum as f64 / ((high * 3 / 4 - high / 4) * (wide / 2)) as f64
+    };
+    let plane = |start: usize| std::array::from_fn(|n| mean(start, w / 2, (n * w / 16, w / 16), (h / 4, h / 4)));
+    Some(Colours {
+        grey: std::array::from_fn(|n| mean(0, w, (n * w / 16, w / 16), (0, h / 2))),
+        u: plane(w * h),
+        v: plane(w * h * 5 / 4),
+    })
 }
 
 /// The lift that brings the grey steps closest to the right curve, and how far they are off without
@@ -400,7 +577,7 @@ where
     // its own, so their number is limited.
     let mut left: Vec<Lift> = (0..=30)
         .step_by(2)
-        .flat_map(|brightness| (80..=130).step_by(5).map(move |contrast| Lift { brightness, contrast }))
+        .flat_map(|brightness| (80..=130).step_by(5).map(move |contrast| Lift { brightness, contrast, ..Lift::NONE }))
         .filter(|l| (l.brightness, l.contrast) != (0, 100))
         .collect();
     let mut missed: Vec<(Lift, Steps)> = Vec::new();
@@ -670,7 +847,7 @@ mod tests {
     /// a tenth of the range too low.
     fn dark_chip(lift: Option<Lift>) -> Vec<u8> {
         let (w, h) = MADE_SIZE;
-        let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
+        let lift = lift.unwrap_or(Lift::NONE);
         let step = |n: usize| {
             let value = n as f64 * 0.05 * f64::from(lift.contrast) / 100.0 + f64::from(lift.brightness) / 219.0;
             // Dark parts lose more, as measured; black stays black.
@@ -738,7 +915,7 @@ mod tests {
     /// What that chip makes with a lift: as measured, or, where nobody measured, reckoned from its own curve
     /// and corrected by the measured ones around.
     fn nas_chip(lift: Option<Lift>) -> Steps {
-        let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
+        let lift = lift.unwrap_or(Lift::NONE);
         if let Some((.., steps)) = MEASURED.iter().find(|m| (m.0, m.1) == (lift.brightness, lift.contrast)) {
             return steps.map(f64::from);
         }
@@ -748,7 +925,7 @@ mod tests {
         for (brightness, contrast, made) in MEASURED {
             let far = (f64::from(brightness - lift.brightness) / 4.0).powi(2)
                 + ((f64::from(contrast) - f64::from(lift.contrast)) / 5.0).powi(2);
-            let reckoned = moved_along(&own, Lift { brightness, contrast });
+            let reckoned = moved_along(&own, Lift { brightness, contrast, ..Lift::NONE });
             weights += (-far).exp();
             (0..16).for_each(|n| by[n] += (-far).exp() * (f64::from(made[n]) - reckoned[n]));
         }
@@ -758,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_chip_of_the_reference_nas_gets_the_lift_that_was_nearest_there() {
-        let nearest = Some(Lift { brightness: 22, contrast: 95 });
+        let nearest = Some(Lift { brightness: 22, contrast: 95, ..Lift::NONE });
         assert_eq!(MEASURED[15].0, 0, "the chip as it is");
         let tries = std::cell::Cell::new(0);
         let measured = |lift| {
@@ -781,7 +958,8 @@ mod tests {
             }
             std::future::ready(Some(steps))
         };
-        let off = async |b, c| off_the_curve(&bumpy(Some(Lift { brightness: b, contrast: c })).await.unwrap());
+        let off =
+            async |b, c| off_the_curve(&bumpy(Some(Lift { brightness: b, contrast: c, ..Lift::NONE })).await.unwrap());
         let middle = off(16, 100).await;
         for (b, c) in [(18, 95), (16, 105), (14, 100), (18, 100), (16, 95), (14, 105)] {
             assert!(off(b, c).await > middle, "{b}/{c} is no trap");
@@ -792,7 +970,7 @@ mod tests {
 
     #[tokio::test]
     async fn films_without_light_data_get_the_same_lift_or_one_of_their_own() {
-        let best = Some(Lift { brightness: 22, contrast: 95 });
+        let best = Some(Lift { brightness: 22, contrast: 95, ..Lift::NONE });
         let known = Some((best, 3.0));
         // The chip treats them alike: one look at it is enough.
         let tries = std::cell::Cell::new(0);
@@ -804,8 +982,8 @@ mod tests {
         assert_eq!((found.0, tries.get()), (best, 2));
         // It takes them for brighter films, and makes them darker still.
         let darker = |lift: Option<Lift>| {
-            let lift = lift.unwrap_or(Lift { brightness: 0, contrast: 100 });
-            let steps = nas_chip(Some(Lift { brightness: lift.brightness - 8, contrast: lift.contrast }));
+            let lift = lift.unwrap_or(Lift::NONE);
+            let steps = nas_chip(Some(Lift { brightness: lift.brightness - 8, ..lift }));
             std::future::ready(Some(steps))
         };
         let there = off_the_curve(&darker(best).await.unwrap());
@@ -814,6 +992,98 @@ mod tests {
         // Bright enough as it is: none.
         let right = |_| std::future::ready(Some(STEPS_RIGHT));
         assert_eq!(right_brightness(right, true, known).await.unwrap().0, None);
+    }
+
+    /// What the reference NAS's chip made of the HLG film, measured on 2026-12-28: brightness, contrast,
+    /// colours in hundredths; grey, U, V.
+    type MeasuredColours = (i32, u32, u32, [u8; 16], [u8; 8], [u8; 8]);
+    #[rustfmt::skip]
+    const MEASURED_COLOURS: [MeasuredColours; 7] = [
+        (0, 100, 100, [17, 28, 39, 62, 73, 84, 107, 118, 129, 146, 163, 174, 191, 203, 219, 231],
+         [128, 118, 113, 98, 110, 143, 168, 151], [128, 140, 168, 150, 106, 105, 118, 150]),
+        (0, 100, 130, [17, 28, 39, 62, 73, 84, 107, 118, 129, 146, 163, 174, 191, 203, 219, 231],
+         [128, 114, 106, 88, 107, 149, 181, 155], [128, 144, 180, 156, 99, 99, 116, 157]),
+        (0, 100, 140, [17, 28, 39, 62, 73, 84, 107, 118, 129, 146, 163, 174, 191, 203, 219, 231],
+         [128, 113, 104, 84, 105, 150, 184, 157], [128, 146, 184, 159, 96, 97, 114, 159]),
+        (0, 100, 150, [17, 28, 39, 62, 73, 84, 107, 118, 129, 146, 163, 174, 191, 203, 219, 231],
+         [128, 112, 103, 81, 104, 152, 188, 160], [128, 147, 188, 162, 93, 94, 114, 163]),
+        (-6, 100, 140, [17, 28, 39, 51, 68, 84, 96, 107, 124, 141, 152, 169, 186, 197, 214, 225],
+         [128, 113, 104, 84, 105, 150, 184, 157], [128, 146, 184, 159, 96, 97, 114, 159]),
+        (0, 95, 140, [17, 28, 39, 56, 73, 84, 96, 107, 124, 141, 152, 169, 180, 197, 208, 225],
+         [128, 114, 105, 87, 107, 149, 181, 156], [128, 145, 181, 158, 98, 98, 116, 159]),
+        (0, 90, 150, [17, 28, 39, 51, 68, 84, 96, 107, 118, 129, 146, 158, 174, 186, 197, 208],
+         [128, 114, 105, 86, 105, 149, 182, 156], [128, 145, 182, 158, 98, 98, 116, 159]),
+    ];
+
+    /// The picture that chip makes: as measured, or reckoned from the nearest one measured.
+    fn nas_colours(lift: Lift) -> Colours {
+        let far = |m: &&MeasuredColours| {
+            (m.0 - lift.brightness).abs() * 2
+                + (m.1 as i32 - lift.contrast as i32).abs()
+                + (m.2 as i32 - lift.saturation as i32).abs()
+        };
+        let near = MEASURED_COLOURS.iter().min_by_key(far).unwrap();
+        let contrast = f64::from(lift.contrast) / f64::from(near.1);
+        let strength = contrast * f64::from(lift.saturation) / f64::from(near.2);
+        let grey = |v: u8| (f64::from(v) - 16.0) * contrast + 16.0 + f64::from(lift.brightness - near.0);
+        let colour = |v: u8| (f64::from(v) - 128.0) * strength + 128.0;
+        Colours { grey: near.3.map(|v| grey(v).clamp(16.0, 235.0)), u: near.4.map(colour), v: near.5.map(colour) }
+    }
+
+    #[tokio::test]
+    async fn hlg_gets_the_strength_that_is_nearest_on_the_chip_of_the_reference_nas() {
+        let tries = std::cell::Cell::new(0);
+        let measured = |lift| {
+            tries.set(tries.get() + 1);
+            std::future::ready(Ok(nas_colours(lift)))
+        };
+        let (lift, before, after) = right_colours(measured).await.unwrap();
+        assert!(before.0 > NEAR.0 && before.1 > NEAR.1, "as it is it is not near: {before:?}");
+        assert!(after.0 < 6.0 && after.1 < 8.0, "{lift:?}: {after:?}");
+        assert!((120..=170).contains(&lift.saturation) && lift.contrast <= 95, "{lift:?}");
+        assert!(tries.get() <= STRENGTHS + 1, "{} tries", tries.get());
+
+        // Another chip makes everything a little darker and its colours weaker: it gets other values.
+        let weaker = |lift: Lift| {
+            let mut made = nas_colours(lift);
+            made.grey.iter_mut().for_each(|v| *v = (*v - 12.0).max(16.0));
+            made.u.iter_mut().chain(&mut made.v).for_each(|v| *v = (*v - 128.0) * 0.85 + 128.0);
+            std::future::ready(Ok(made))
+        };
+        let (other, _, after) = right_colours(weaker).await.unwrap();
+        assert!(other.saturation * other.contrast > lift.saturation * lift.contrast, "{other:?} after {lift:?}");
+        assert!(after.0 < NEAR.0 && after.1 < NEAR.1, "{after:?}");
+
+        // One that changes nothing is not near, and one that fails says why.
+        let same = |_| std::future::ready(Ok(nas_colours(Lift::NONE)));
+        let (_, _, after) = right_colours(same).await.unwrap();
+        assert!(after.0 > NEAR.0 && after.1 > NEAR.1);
+        let broken = |_| std::future::ready(Err("no such filter".to_string()));
+        assert_eq!(right_colours(broken).await.unwrap_err(), "no such filter");
+    }
+
+    /// The film in `assets` read as the test reads what a chip made: sixteen even steps and the colours.
+    #[test]
+    fn the_fields_of_the_hlg_film_are_read_where_they_are() {
+        let (w, h) = MADE_SIZE;
+        let mut picture = vec![0u8; w * h * 3 / 2];
+        for y in 0..h {
+            for x in 0..w {
+                picture[y * w + x] = if y < h / 2 { 16 + 14 * (x / (w / 16)) as u8 } else { 126 };
+            }
+        }
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let field = if y < h / 4 { 0 } else { (x / (w / 16)) as u8 };
+                picture[w * h + y * w / 2 + x] = 128 + 5 * field;
+                picture[w * h * 5 / 4 + y * w / 2 + x] = 128 - 7 * field;
+            }
+        }
+        let made = colours_of(&picture).unwrap();
+        assert_eq!(made.grey, std::array::from_fn(|n| 16.0 + 14.0 * n as f64));
+        assert_eq!(made.u, std::array::from_fn(|n| 128.0 + 5.0 * n as f64));
+        assert_eq!(made.v, std::array::from_fn(|n| 128.0 - 7.0 * n as f64));
+        assert_eq!(colours_of(&[]), None);
     }
 
     #[test]

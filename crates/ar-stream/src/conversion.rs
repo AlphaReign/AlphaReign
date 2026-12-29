@@ -28,6 +28,9 @@ pub struct Settings {
     pub surround: bool,
     /// An E-AC-3 track with Atmos goes first.
     pub atmos_first: bool,
+    /// HDR becomes SDR, for screens that show no HDR. Such a picture is never taken over.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sdr: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +43,7 @@ impl Default for Settings {
             only_smaller: false,
             surround: true,
             atmos_first: true,
+            sdr: false,
         }
     }
 }
@@ -332,7 +336,9 @@ pub fn work_on(facts: &MediaFacts, settings: &Settings, bytes: i64) -> Work {
         && plain_colour
         && ((video.codec == "hevc" && depth <= 10) || (video.codec == "h264" && depth <= 8))
         && (settings.max_mbps == 0 || picture_mbps(facts, bytes) <= f64::from(settings.max_mbps));
-    let picture = if settings.copy_picture && fits { Picture::Copy } else { Picture::Encode { height } };
+    let becomes_sdr = settings.sdr && video.hdr.is_some();
+    let picture =
+        if settings.copy_picture && fits && !becomes_sdr { Picture::Copy } else { Picture::Encode { height } };
     let native = |a: &Stream| matches!(a.codec.as_str(), "aac" | "eac3");
     if picture == Picture::Copy
         && crate::plan::container_name(facts) == "mp4"

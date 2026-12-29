@@ -10,7 +10,8 @@ use ar_db::{Db, Settings};
 use ar_stream::command::SubtitleFormat;
 use ar_stream::conversion::{ProfileInput, Settings as Wanted};
 use ar_stream::estimate::Files;
-use ar_stream::plan::Method;
+use ar_stream::plan::{Method, Profile};
+use ar_stream::plays::Viewer;
 use ar_stream::versions::{FOLDER, SIDE};
 use ar_stream::{Previous, StartRequest, Started, Streaming, facts};
 
@@ -286,7 +287,7 @@ async fn an_anime_episode_becomes_a_file_every_device_plays_and_nothing_of_it_is
     server.add(1, "episode.mkv", i64::MAX / 2);
     server.streaming.look_at_versions().unwrap();
     server.make_all().await;
-    assert_eq!(server.text("SELECT state || coalesce(reason, '') FROM media_version"), "ready");
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
 
     let folder = made_in(&server.root, 1, DEVICES);
     let made = facts::probe(Path::new("ffprobe"), &folder.join("film.mp4")).await.unwrap();
@@ -779,4 +780,154 @@ async fn the_numbers_come_from_a_test_of_some_files_and_then_from_what_was_made(
     let rest = streaming.estimate_existing(Files::Waiting, DEVICES).await.unwrap();
     assert_eq!((rest.files, rest.made), (2, 5));
     assert!((rest.bytes_low..=rest.bytes_high).contains(&(made * 2 / 7)), "{made} in {rest:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hlg_that_was_shown_pale_gets_a_version_in_sdr_for_screens_without_hdr() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let film = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=24:duration=8,format=yuv420p10le",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=8",
+        "-c:v",
+        "libx265",
+        "-preset",
+        "ultrafast",
+        "-x265-params",
+        "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ];
+    ffmpeg(&film, &server.root.join("1.mkv"));
+    server.add(1, "1.mkv", 1);
+    assert_eq!(server.number("SELECT count(*) FROM conversion_profile WHERE built_in = 0"), 0);
+    // Switched off, nothing is made; and one film is put on the list once.
+    server.settings.set("streaming.sdr_versions", serde_json::json!(false)).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    assert_eq!(server.number("SELECT count(*) FROM media_version"), 0);
+    server.settings.set("streaming.sdr_versions", serde_json::json!(true)).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    server.streaming.want_in_sdr(1).unwrap();
+    // The title's own profiles do not ask for it, and it is made all the same.
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.set_library_profiles(1, &[]).unwrap();
+    server.make_all().await;
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
+    assert_eq!(server.number("SELECT count(*) FROM conversion_profile WHERE name = 'For screens without HDR'"), 1);
+
+    let screen_without_hdr = |r: &mut StartRequest| r.profile.video.iter_mut().for_each(|v| v.hdr.clear());
+    let plain = server.play(1, screen_without_hdr).await;
+    assert!(plain.version_id > 0, "{:?}", plain.decision.reasons);
+    server.streaming.end(&plain.session_id);
+    let versions = server.streaming.versions_of_item(1).await.unwrap();
+    assert_eq!(versions.iter().map(|v| v.hdr.as_deref()).collect::<Vec<_>>(), [Some("hlg"), None]);
+    // A screen that shows it gets the original.
+    assert_eq!(server.play(1, |_| {}).await.version_id, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_device_could_not_play_is_remembered_until_something_changes() {
+    if !have_tools() {
+        return;
+    }
+    let mut server = Server::new();
+    simple(&server.root, "1.mkv", 6);
+    server.add(1, "1.mkv", 1);
+    let failed = |s: &Started, how: &str| Previous {
+        session_id: s.session_id.clone(),
+        failed: how.into(),
+        detail: Some("the decoder gave up".into()),
+    };
+    // An app that plays the file as it is, or says so.
+    let start = async |server: &Server, app: &str, previous: Option<Previous>, quality: Option<&str>| {
+        let mut profile = Profile { containers: vec!["mkv".into(), "mp4".into()], ..new_device() };
+        let ac3 = ar_stream::plan::AudioSupport { codec: "ac3".into(), ..profile.audio[0].clone() };
+        profile.audio.push(ac3);
+        let request = StartRequest {
+            item_id: 1,
+            profile,
+            previous,
+            quality: quality.map(str::to_string),
+            viewer: Viewer { device_id: Some(4), device: "A phone".into(), app_version: app.into(), remote: false },
+            ..Default::default()
+        };
+        server.streaming.start(1, request, 0).await
+    };
+    let minute = |server: &Server, s: &Started| {
+        let session = server.streaming.by_id(&s.session_id).unwrap();
+        server.streaming.it_plays(&session, Duration::from_secs(61)).unwrap();
+    };
+    let methods = |s: &Started| (s.decision.method, s.decision.reasons.contains(&"failed_before"));
+    let rows = |server: &Server| server.number("SELECT count(*) FROM way_that_played");
+
+    // Every way once, then a plain end.
+    let mut s = start(&server, "1", None, None).await.unwrap();
+    assert_eq!((methods(&s), s.retry.is_none()), ((Method::Direct, false), true));
+    let mut ways = vec![s.decision.method];
+    let end = loop {
+        match start(&server, "1", Some(failed(&s, "decode")), None).await {
+            Ok(next) => s = next,
+            Err(e) => break e.to_string(),
+        }
+        ways.push(s.decision.method);
+        assert_eq!(s.retry.as_ref().unwrap().attempt as usize, ways.len());
+    };
+    assert_eq!(end, format!("This film does not play on this device. The server tried {} ways.", ways.len()));
+    assert_eq!(&ways[..3], &[Method::Direct, Method::Remux, Method::Transcode]);
+    assert_eq!(rows(&server), 0, "nothing played, so nothing is known");
+
+    // The next way plays for a minute: the next start begins there, also after a new start of the server.
+    let first = start(&server, "1", None, None).await.unwrap();
+    let second = start(&server, "1", Some(failed(&first, "open")), None).await.unwrap();
+    let said = second.retry.as_ref().unwrap();
+    assert_eq!(
+        (said.attempt, said.message.as_str()),
+        (2, "The file did not play as it is, so the server repackages it.")
+    );
+    minute(&server, &second);
+    server.restart();
+    let known = start(&server, "1", None, None).await.unwrap();
+    assert_eq!((methods(&known), known.retry.is_none()), ((Method::Remux, true), true));
+    // If that fails one day, what failed before is not tried in between, and it is forgotten.
+    let after = start(&server, "1", Some(failed(&known, "decode")), None).await.unwrap();
+    assert_eq!((methods(&after), rows(&server)), ((Method::Transcode, false), 0));
+    minute(&server, &after);
+    assert_eq!(methods(&start(&server, "1", None, None).await.unwrap()), (Method::Transcode, true));
+
+    // Another version of the app, another file: tried anew.
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+    let again = async |server: &Server| {
+        let first = start(server, "2", None, None).await.unwrap();
+        minute(server, &start(server, "2", Some(failed(&first, "decode")), None).await.unwrap());
+        assert_eq!(methods(&start(server, "2", None, None).await.unwrap()), (Method::Remux, true));
+    };
+    again(&server).await;
+    server.db.write().execute("UPDATE way_that_played SET server_version = '0'", []).unwrap();
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+    again(&server).await;
+    let large = ["-f", "lavfi", "-i", "testsrc2=size=848x480:rate=24:duration=6", "-c:v", "libx264", "-g", "24"];
+    ffmpeg(&[&large[..], &["-preset", "ultrafast", "-pix_fmt", "yuv420p"]].concat(), &server.root.join("1.mkv"));
+    assert_eq!(methods(&start(&server, "2", None, None).await.unwrap()), (Method::Direct, false));
+
+    // A person who wants the original gets it, and when it plays the rest is forgotten.
+    again(&server).await;
+    let original = start(&server, "2", None, Some("original")).await.unwrap();
+    assert_eq!((methods(&original), rows(&server)), ((Method::Direct, false), 1));
+    minute(&server, &original);
+    assert_eq!(rows(&server), 0);
+    // A slow line says nothing about the device.
+    let slow = start(&server, "2", Some(failed(&original, "stalled")), None).await.unwrap();
+    assert_eq!((slow.decision.method, slow.decision.video.as_ref().unwrap().height), (Method::Transcode, Some(480)));
+    minute(&server, &slow);
+    assert_eq!(rows(&server), 0);
 }

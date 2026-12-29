@@ -16,7 +16,7 @@ use crate::command::{
 };
 use crate::facts::{self, MediaFacts};
 use crate::plan::{self, AudioSupport, Choice, Decision, Method, Profile};
-use crate::{Error, Result, Streaming, Track, Tracks, fingerprint, labels, quality_height};
+use crate::{Error, Result, Streaming, Track, Tracks, fingerprint, quality_height};
 
 /// Background job that converts or repackages an item's media file into an offline MP4.
 pub const JOB_PREPARE_OFFLINE: &str = "prepare_offline_download";
@@ -40,7 +40,7 @@ pub struct OfflineInspection {
     pub tracks: Tracks,
     pub fonts: Vec<String>,
     pub chapters: Vec<facts::Chapter>,
-    pub marks: Vec<labels::Mark>,
+    pub marks: Vec<crate::skips::Mark>,
     /// What making it costs, in 1080p conversions.
     pub(crate) cost: f64,
     /// About how large it becomes, in bytes.
@@ -167,18 +167,6 @@ fn build_tracks(facts: &MediaFacts, audio_plans: &std::collections::HashMap<u32,
             })
             .collect(),
     }
-}
-
-fn chapters_and_marks(facts: &MediaFacts) -> (Vec<facts::Chapter>, Vec<labels::Mark>) {
-    let at = |t: f64| (t - facts.start_time).clamp(0.0, facts.duration.max(0.0));
-    let chapters: Vec<facts::Chapter> = facts
-        .chapters
-        .iter()
-        .map(|c| facts::Chapter { start: at(c.start), end: at(c.end), title: c.title.clone() })
-        .filter(|c| c.end > c.start)
-        .collect();
-    let marks = labels::marks(&chapters, facts.duration);
-    (chapters, marks)
 }
 
 /// Try these ways of making a file one after another until one works, all together within `limit`.
@@ -403,7 +391,7 @@ impl Streaming {
         let direct_decision = plan::decide(&facts, &direct_profile, &direct_choice);
 
         let fonts: Vec<String> = facts.font_attachments().into_iter().map(|(_, name)| name).collect();
-        let (chapters, marks) = chapters_and_marks(&facts);
+        let (chapters, marks) = self.chapters_and_marks(media_file_id, &facts);
 
         // A kept version that was chosen is sent as it is, whatever quality was asked for.
         let as_it_is = max_height.is_none() || media_file_id < 0;

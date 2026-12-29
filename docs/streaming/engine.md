@@ -108,7 +108,12 @@ from the index), and it is the path most plays will take.
   curve on the processor. Dolby Vision without a base layer (profile 5) always takes the last one. HDR10
   without light data is tested by itself (`hdr10-plain`), as some tone mappers refuse it. When no
   right way is fast enough, HDR10 and HLG are converted without a tone curve and look pale, and
-  Dolby Vision 5 does not start: `not_playable` with a sentence that says why. The results are in
+  Dolby Vision 5 does not start: `not_playable` with a sentence that says why. HLG on an Intel chip that
+  has no way for it gets one more: only its colours are made stronger (`colours` in `toneMaps`). The test
+  looks for the brightness, contrast and strength whose picture of 16 grey steps and 7 colours is nearest to
+  the right one, and uses it when the steps are within 12 and the colours within 10 on average
+  (`measurements.md`, section 18). Where that fails too, the first person sees HLG pale, and a version in SDR
+  is made ahead while nobody watches (setting `streaming.sdr_versions`). The results are in
   `GET /play/capabilities` under `toneMaps`.
 - Tone mapping: hardware where tested good (VideoToolbox measured 13x at 0.3 cores for 4K to 1080p),
   else software, else (weak CPU, no working hardware) the decision offers the HDR original to clients
@@ -152,6 +157,32 @@ AlphaReign's GPL-3. The Docker change is phase 3.
   near the viewer. Cleared on start-up of a new version.
 - Measured sizes: 1080p at 8 Mb/s is 3.6 GB per hour; a remux of a 4K film costs its own size.
   A remux cache is therefore kept only around the play position (5 minutes behind, read-ahead in front).
+
+## When playing fails (built, 0.2.0-pre.14)
+
+`recovery.rs`. A session remembers what was tried in its play. A start with `previous` ends the failed session and takes the next way: for the
+same file as it is, repackaged, converted, converted on the processor; between them the item's finished versions and its other files; after
+`stalled` each smaller size once. A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
+of playing, the way that played is kept for this device and this file (`way_that_played`), with the size and date of the file, the app's
+version and the server's; when one of them is another, it is forgotten. The log has one line for each failure, `play failed`, with
+what was taken instead.
+
+## Openings and credits (built, 0.2.0-pre.14)
+
+`skips.rs` and `alike.rs`. For each kind of mark the surest source that has it: the names of the chapters, the sound, a service.
+
+- **Sound.** At night, from 1:00 to 5:59 (`streaming.night_from_hour`, `streaming.night_to_hour`: the first and the last hour), while nobody watches and nothing is prepared, one
+  episode at a time: ffmpeg on one thread at the lowest priority reads the first 10 and the last 6 minutes (at most 40 % of the episode each) as
+  5.5 kHz mono, and stands still when somebody begins to watch. That becomes 8 numbers of 32 bits a second. The longest stretch that is the
+  same in the four nearest episodes, and at least 15 s long, is the opening (at most 200 s) or the credits. The numbers of the last three
+  episodes of a season stay in the cache, so a new one next week needs only itself. Off with `streaming.skip_by_sound`.
+- **What it costs.** On the development Mac 130 ms for the numbers of 20 minutes and 20 ms for a comparison, beside ffmpeg. The brake
+  is the disk: ffmpeg reads those 16 minutes with the picture, about 1 GB for an episode of 8 Mb/s. **Not yet measured on the NAS**, and not
+  tried with real episodes, only with made ones.
+- **A service** (TheIntroDB, `streaming.skip_service`, off by itself). Asked only for what neither chapters nor sound say, one question every
+  3 seconds, and again after a month when it knew nothing. It learns the TMDB number, season, episode and length, and the address
+  of the connection. Switched off again, its answers are not used.
+- A file that changed is looked at anew.
 
 ## Pre-warm
 
