@@ -130,8 +130,7 @@ impl Ends {
         let bytes = std::fs::read(path).ok()?;
         let (from, rest) = bytes.split_first_chunk::<8>()?;
         let (head, rest) = rest.split_first_chunk::<4>()?;
-        let numbers: Vec<u32> =
-            rest.chunks_exact(4).filter_map(|c| c.try_into().ok()).map(u32::from_le_bytes).collect();
+        let numbers: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         let (head, tail) = numbers.split_at_checked(u32::from_le_bytes(*head) as usize)?;
         Some(Ends { head: head.to_vec(), tail: tail.to_vec(), tail_from: f64::from_le_bytes(*from) })
     }
@@ -400,7 +399,7 @@ impl Streaming {
         let _ = std::fs::remove_file(&raw);
         let bytes = bytes?.map_err(|e| Error::Io(e.to_string()))?;
         tokio::task::spawn_blocking(move || {
-            let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
             alike::print_of(&samples)
         })
         .await

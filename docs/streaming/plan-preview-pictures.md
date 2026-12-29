@@ -46,7 +46,7 @@ Parts 1 to 3 are one release for the Apple app; 4 and 5 can follow in the next.
 | Read from the disk | about 1 GB | about 100 MB |
 | Kept | about 5 MB | about 2 MB |
 
-A library of 1,000 films and 10,000 episodes: about 25 GB kept, and some 130 hours of work, so a month at 4 hours a night. New files are
+A library of 1,000 films and 10,000 episodes: about 25 GB kept, and some 130 hours of work, so a month at 5 hours a night. New files are
 done the same night. AV1 cannot be decoded by such a chip and takes longer. Before building part 2: one film and one episode on the NAS, for
 the time, the reading and whether somebody who watches notices it.
 

@@ -130,7 +130,9 @@ async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
 
     // By day, while somebody watches, and switched off: nothing.
     let set = |key: &str, value: serde_json::Value| server.settings.set(key, value).unwrap();
-    (set("streaming.night_from_hour", 0.into()), set("streaming.night_to_hour", 23.into()));
+    let hour = chrono::Timelike::hour(&chrono::Local::now());
+    set("streaming.night_from_hour", hour.into());
+    set("streaming.night_to_hour", ((hour + 2) % 24).into());
     let watched = server.play(1).await;
     assert!(watched.marks.is_empty());
     assert!(!server.streaming.listen_to_next().await.unwrap());

@@ -171,7 +171,7 @@ what was taken instead.
 
 `skips.rs` and `alike.rs`. For each kind of mark the surest source that has it: the names of the chapters, the sound, a service.
 
-- **Sound.** From 1 to 5 at night (`streaming.night_from_hour`, `streaming.night_to_hour`), while nobody watches and nothing is prepared, one
+- **Sound.** At night, from 1:00 to 5:59 (`streaming.night_from_hour`, `streaming.night_to_hour`: the first and the last hour), while nobody watches and nothing is prepared, one
   episode at a time: ffmpeg on one thread at the lowest priority reads the first 10 and the last 6 minutes (at most 40 % of the episode each) as
   5.5 kHz mono, and stands still when somebody begins to watch. That becomes 8 numbers of 32 bits a second. The longest stretch that is the
   same in the four nearest episodes, and at least 15 s long, is the opening (at most 200 s) or the credits. The numbers of the last three
