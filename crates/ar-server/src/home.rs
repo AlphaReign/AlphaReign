@@ -290,7 +290,7 @@ pub fn continue_watching(conn: &Connection, v: &Viewer) -> Sql<Vec<Tile>> {
     let sql = format!(
         "SELECT i.id, i.title_id, i.kind, p.position, p.duration FROM play_position p JOIN item i ON i.id = p.item_id
           WHERE p.user_id = ?1 AND p.position >= 1 AND (p.duration IS NULL OR p.duration <= 0 OR p.position < p.duration * ?2)
-            AND NOT EXISTS (SELECT 1 FROM watch_state w WHERE w.user_id = ?1 AND w.item_id = i.id AND w.played_at > p.updated_at)
+            AND NOT EXISTS (SELECT 1 FROM watch_state w WHERE w.user_id = ?1 AND w.item_id = i.id AND w.played_at >= p.updated_at)
             AND {HAS_FILE}
           ORDER BY p.updated_at DESC LIMIT 40"
     );

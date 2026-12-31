@@ -1401,6 +1401,15 @@ struct CancelDownload {
 impl JobHandler for CancelDownload {
     async fn run(&self, payload: Value) -> Result<Value, String> {
         let item_id = payload["itemId"].as_i64().ok_or("the job has no itemId")?;
+        if let Some(download_id) = payload["downloadId"].as_i64() {
+            let torrents = self.torrents.open_downloads_of_item(item_id).map_err(|e| e.to_string())?;
+            if torrents.contains(&download_id) {
+                self.torrents.cancel(download_id).await.map_err(|e| e.to_string())?;
+            } else {
+                self.usenet.cancel(download_id).map_err(|e| e.to_string())?;
+            }
+            return Ok(json!({"stopped": 1}));
+        }
         // Episodes that waited for one of these downloads look for their own release again.
         self.indexers.release_waiting_for_item(item_id).map_err(|e| e.to_string())?;
         let torrents = self.torrents.open_downloads_of_item(item_id).map_err(|e| e.to_string())?;
@@ -2059,19 +2068,30 @@ async fn run(
     if let Err(error) = state.streaming.recover_versions() {
         tracing::warn!(%error, "the kept versions could not be looked at");
     }
-    tokio::spawn({
+    let versions_task = tokio::spawn({
         let streaming = state.streaming.clone();
+        let mut stop = stop.subscribe();
         async move {
             let mut pause = 20;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(pause)) => {}
+                    _ = stop.changed() => return,
+                }
+                if *stop.borrow() {
+                    return;
+                }
                 let s = streaming.clone();
                 if let Ok(Err(error)) = tokio::task::spawn_blocking(move || s.look_at_versions()).await {
                     tracing::warn!(%error, "the kept versions could not be looked at");
                 }
+                if *stop.borrow() {
+                    return;
+                }
                 pause = match streaming.make_next_version().await {
                     Ok(true) => 1,
                     Ok(false) => 20,
+                    Err(ar_stream::Error::Stopped) => return,
                     Err(error) => {
                         tracing::warn!(%error, "no version could be made");
                         300
@@ -2080,25 +2100,42 @@ async fn run(
             }
         }
     });
-    tokio::spawn({
+    let night_task = tokio::spawn({
         let streaming = state.streaming.clone();
+        let mut stop = stop.subscribe();
         async move {
             loop {
+                if *stop.borrow() {
+                    return;
+                }
                 // By night, one file after another, listened to and given its pictures in turn; else a look now
                 // and then whether it is night.
                 let pause = match streaming.night_work().await {
                     Ok(true) => 1,
                     Ok(false) => 60,
+                    Err(ar_stream::Error::Stopped) => return,
                     Err(error) => {
                         tracing::warn!(%error, "the work of the night stopped for a while");
                         900
                     }
                 };
-                tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(pause)) => {}
+                    _ = stop.changed() => return,
+                }
             }
         }
     });
-    tokio::spawn(ask_for_marks(state.streaming.clone()));
+    let marks_task = tokio::spawn({
+        let streaming = state.streaming.clone();
+        let mut stop = stop.subscribe();
+        async move {
+            tokio::select! {
+                _ = ask_for_marks(streaming) => {}
+                _ = stop.changed() => {}
+            }
+        }
+    });
     let addr = SocketAddr::new(config.host, state.settings.get_int("port").clamp(1, 65535) as u16);
     let announcer = if state.settings.get_bool("network.announce") {
         match ar_server::devices::server_id(&state) {
@@ -2119,19 +2156,27 @@ async fn run(
         _ = stop_signal() => tracing::info!("stop signal received, shutting down"),
         result = server => {
             // The server only ends by itself when it could not start or it failed.
-            state.streaming.end_all();
+            state.streaming.stop_background();
             let _ = stop.send(true);
-            let _ = queue.await;
+            state.streaming.end_all();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                let _ = tokio::join!(versions_task, night_task, marks_task, queue);
+            })
+            .await;
             let _ = state.db.checkpoint_truncate();
             return result.context("server task failed")?.with_context(|| format!("cannot listen on {addr}"));
         }
     }
 
     drop(announcer);
+    state.streaming.stop_background();
+    let _ = stop.send(true);
     state.streaming.end_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.anidb.sign_out()).await;
-    let _ = stop.send(true);
-    let _ = queue.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let _ = tokio::join!(versions_task, night_task, marks_task, queue);
+    })
+    .await;
     let _ = state.db.checkpoint_truncate();
     tracing::info!("stopped");
     Ok(())

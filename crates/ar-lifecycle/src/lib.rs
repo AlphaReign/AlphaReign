@@ -2149,7 +2149,9 @@ impl Lifecycle {
         // A disk that cannot be measured (a folder that is not there yet) is not seen as full.
         let short = fs4::available_space(&root).map(|free| reserve.saturating_sub(free)).unwrap_or(0);
         let used: i64 = self.db.read()?.query_row(
-            "SELECT coalesce(sum(size), 0) FROM (SELECT max(size_bytes) AS size FROM media_file WHERE deleted_at IS NULL GROUP BY library_id, path)",
+            "SELECT coalesce(sum(size), 0)
+                    + (SELECT coalesce(sum(size_bytes), 0) FROM media_version WHERE state = 'ready')
+               FROM (SELECT max(size_bytes) AS size FROM media_file WHERE deleted_at IS NULL GROUP BY library_id, path)",
             [],
             |r| r.get(0),
         )?;
@@ -2338,6 +2340,7 @@ impl Lifecycle {
 
         let from = from_id.map(|id| self.catalog.library(id)).transpose()?;
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut moved_versions: Vec<(PathBuf, PathBuf)> = Vec::new();
         if let Some(from) = &from {
             let from_root = self.catalog.library_path(from);
             let to_root = self.catalog.library_path(&to);
@@ -2356,6 +2359,40 @@ impl Lifecycle {
                 }
                 moved.push((source, target));
             }
+            // Move kept versions (.alphareign-versions/<file>-<profile>) alongside the title.
+            let version_folders: Vec<String> = {
+                let conn = self.db.read()?;
+                let mut stmt = conn.prepare(
+                    "SELECT folder FROM media_version
+                      WHERE folder IS NOT NULL
+                        AND media_file_id IN (SELECT id FROM media_file WHERE item_id IN (SELECT id FROM item WHERE title_id = ?1))",
+                )?;
+                stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for folder in version_folders {
+                let source = from_root.join(&folder);
+                let target = to_root.join(&folder);
+                if source.exists() && source != target {
+                    if let Err(error) = move_path(&source, &target) {
+                        for (s, t) in moved_versions.iter().rev() {
+                            let _ = move_path(t, s);
+                        }
+                        for (s, t) in moved.iter().rev() {
+                            let _ = move_path(t, s);
+                        }
+                        return Err(LifecycleError::Invalid(format!(
+                            "{} could not be moved to {}: {error}. Nothing was changed.",
+                            source.display(),
+                            to.name
+                        )));
+                    }
+                    moved_versions.push((source, target));
+                }
+            }
+            if !moved_versions.is_empty() {
+                ar_db::hide_folder(&to_root.join(".alphareign-versions"));
+                ar_db::remove_hidden_folder(&from_root.join(".alphareign-versions"));
+            }
             for (source, _) in &moved {
                 remove_empty_parents(source, &from_root);
             }
@@ -2368,6 +2405,11 @@ impl Lifecycle {
             // The rows of files that were deleted earlier go too: they are the title's history.
             tx.execute(
                 "UPDATE media_file SET library_id = ?1 WHERE item_id IN (SELECT id FROM item WHERE title_id = ?2)",
+                params![to.id, title_id],
+            )?;
+            tx.execute(
+                "UPDATE media_version SET library_id = ?1
+                  WHERE media_file_id IN (SELECT id FROM media_file WHERE item_id IN (SELECT id FROM item WHERE title_id = ?2))",
                 params![to.id, title_id],
             )?;
             tx.commit()?;

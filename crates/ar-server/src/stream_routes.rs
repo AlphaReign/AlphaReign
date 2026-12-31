@@ -417,10 +417,33 @@ async fn file(State(state): State<AppState>, Path(token): Path<String>, request:
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
+    let guard = state.streaming.hold_offline_item(s.item_id);
     match tower_http::services::ServeFile::new(&s.path).oneshot(request).await {
         Ok(response) => {
-            let mut response = response.map(Body::new);
-            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            let mut response = response.map(|body| {
+                let start = (Body::new(body).into_data_stream(), std::time::Instant::now(), false);
+                let state = state.clone();
+                let token = token.clone();
+                Body::from_stream(futures_util::stream::unfold(start, move |(mut data, mut looked, ended)| {
+                    let _held = &guard;
+                    let (state, token) = (state.clone(), token.clone());
+                    async move {
+                        if ended {
+                            return None;
+                        }
+                        let piece = futures_util::StreamExt::next(&mut data).await?;
+                        if looked.elapsed() >= std::time::Duration::from_secs(2) {
+                            let Some(live) = state.streaming.by_token(&token) else {
+                                return Some((Err(axum::Error::new("this stream has ended")), (data, looked, true)));
+                            };
+                            live.touch();
+                            looked = std::time::Instant::now();
+                        }
+                        Some((piece, (data, looked, false)))
+                    }
+                }))
+            });
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
             response
         }
         Err(e) => match e {},

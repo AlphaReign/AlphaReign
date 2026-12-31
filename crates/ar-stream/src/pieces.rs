@@ -140,8 +140,17 @@ impl Streaming {
             }],
             output: Output::File { path: path.to_path_buf(), container: Container::Mp4 },
         };
-        let working_on = working.join(".working.mp4");
-        let made_by = format!("{:?} {edges:?}", command::args(&job(None, None, &working_on)));
+        let working_on = working.join(format!(".working.{}.{}.mp4", std::process::id(), facts::now()));
+        let canonical_working = working.join(".working.mp4");
+        let made_by = format!("{:?} {edges:?}", command::args(&job(None, None, &canonical_working)));
+        // Unlink any stale temp files from an earlier crashed run so an orphaned ffmpeg cannot share our inode.
+        for entry in std::fs::read_dir(working).map_err(io)?.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == ".working.mp4" || (name.starts_with(".working.") && name.ends_with(".mp4")) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         if plan.made_by != made_by {
             for entry in std::fs::read_dir(working).map_err(io)?.flatten() {
                 if entry.file_name().to_string_lossy().starts_with(".piece-") {
@@ -219,13 +228,16 @@ impl Streaming {
         let mut first = None;
         let mut header = None;
         for n in 0..=last {
-            let run = tokio::process::Command::new(tools::ffprobe(&self.inner.settings))
+            let probe = tokio::process::Command::new(tools::ffprobe(&self.inner.settings))
                 .args(["-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5"])
                 .args(["-show_entries", "stream=start_time,extradata_hash", "-of", "json"])
                 .arg(working.join(piece_name(n)))
+                .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
-                .output()
+                .output();
+            let run = tokio::time::timeout(std::time::Duration::from_secs(90), probe)
                 .await
+                .map_err(|_| Error::Timeout)?
                 .map_err(|e| Error::Tool(format!("ffprobe could not be started: {e}")))?;
             let said: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap_or_default();
             let stream = &said["streams"][0];

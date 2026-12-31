@@ -228,7 +228,7 @@ pub fn prune_sessions(db: &Db) -> ApiResult<usize> {
     Ok(db.write().execute("DELETE FROM session WHERE expires_at < ?1", [now()])?)
 }
 
-fn user_for_session(db: &Db, token: &str) -> ApiResult<Option<User>> {
+pub fn user_for_session(db: &Db, token: &str) -> ApiResult<Option<User>> {
     let conn = db.read()?;
     let found: Option<(User, Option<i64>)> = conn
         .query_row(

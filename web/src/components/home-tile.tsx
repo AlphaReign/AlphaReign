@@ -105,7 +105,7 @@ export function HomeTileCard({ tile, wide }: { tile: HomeTile; wide?: boolean })
   const plays = tile.playable && tile.itemId !== null
   const action = plays ? (tile.position > 0 ? `Resume ${tile.titleName}` : `Play ${tile.titleName}`) : `Open ${tile.titleName}`
   return (
-    <li className={wide ? 'min-w-0' : 'w-36 shrink-0'}>
+    <li className={wide ? 'ar-card-visibility min-w-0' : 'w-36 shrink-0'}>
       <div className="group relative">
         <Link to={tileLink(tile)} className="block rounded-xl outline-none ring-ring focus-visible:ring-2" aria-label={`${action}${label ? ` ${label}` : ''}`}>
           <Poster path={tile.posterPath} name={tile.titleName} className={waiting ? 'opacity-60' : undefined} />

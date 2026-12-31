@@ -146,7 +146,53 @@ impl Sum {
     }
 }
 
+type FileFactsRow = (i64, i64, i64, Option<MediaFacts>);
+
 impl Streaming {
+    /// The files, each with its library, size, and stored JSON facts (in one query, without keyframes).
+    fn files_with_facts_of(&self, files: Files, profile_id: i64) -> Result<Vec<FileFactsRow>> {
+        let (library, title) = match files {
+            Files::Library(id) => (Some(id), None),
+            Files::Title(id) => (None, Some(id)),
+            _ => (None, None),
+        };
+        let which = match files {
+            Files::Library(_) | Files::Title(_) => {
+                "NOT EXISTS (SELECT 1 FROM media_version v WHERE v.media_file_id = f.id AND v.profile_id = p.id
+                              AND v.state != 'failed' AND NOT (v.state = 'left' AND v.settings != p.settings))"
+            }
+            Files::Older => {
+                "EXISTS (SELECT 1 FROM media_version v WHERE v.media_file_id = f.id AND v.profile_id = p.id
+                          AND v.state = 'ready' AND v.again = 0 AND v.settings != p.settings)"
+            }
+            Files::Waiting => {
+                "EXISTS (SELECT 1 FROM media_version v WHERE v.media_file_id = f.id AND v.profile_id = p.id
+                          AND ((v.state = 'waiting' AND v.existing = 1) OR v.again = 1))"
+            }
+        };
+        let conn = self.db().read()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT f.id, f.library_id, coalesce(x.size_bytes, f.size_bytes), x.facts
+                   FROM media_file f JOIN item i ON i.id = f.item_id
+                   JOIN title t ON t.id = i.title_id
+                   JOIN title_profile e ON e.title_id = t.id JOIN conversion_profile p ON p.id = e.profile_id
+                   LEFT JOIN media_facts x ON x.media_file_id = f.id
+                  WHERE p.id = ?3 AND f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
+                    AND (?1 IS NULL OR t.library_id = ?1) AND (?2 IS NULL OR t.id = ?2) AND {which}
+                  ORDER BY t.sort_name, i.season_number, i.episode_number, f.id"
+            ))
+            .map_err(DbError::from)?;
+        let rows = stmt
+            .query_map(params![library, title, profile_id], |r| {
+                let raw: Option<String> = r.get(3)?;
+                let parsed = raw.and_then(|s| serde_json::from_str::<MediaFacts>(&s).ok());
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, parsed))
+            })
+            .map_err(DbError::from)?;
+        Ok(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?)
+    }
+
     /// The files, each with its library.
     fn files_of(&self, files: Files, profile_id: i64) -> Result<Vec<(i64, i64)>> {
         let (library, title) = match files {
@@ -238,10 +284,9 @@ impl Streaming {
         let mut films: HashMap<(i64, bool), Vec<Film>> = HashMap::new();
         let mut from = HashSet::new();
         let mut root = None;
-        for (file, library) in self.files_of(files, profile_id)? {
+        for (file, library, bytes, facts) in self.files_with_facts_of(files, profile_id)? {
             out.files += 1;
-            let stored = facts::load(self.db(), file)?;
-            let Some((bytes, facts)) = stored.and_then(|s| Some((s.size_bytes, s.facts?))) else {
+            let Some(facts) = facts else {
                 out.unread += 1;
                 continue;
             };
@@ -469,17 +514,16 @@ impl Streaming {
         let settings = self.conversion_profile(profile_id)?.settings;
         let known = self.known(settings.quality)?;
         let (mut films, mut tested) = (Vec::new(), 0);
-        for (file, library) in self.files_of(files, profile_id)? {
-            let Some(stored) = facts::load(self.db(), file)? else { continue };
-            let Some(facts) = stored.facts else { continue };
+        for (file, library, bytes, facts) in self.files_with_facts_of(files, profile_id)? {
+            let Some(facts) = facts else { continue };
             let Work::Make { picture: Picture::Encode { height }, audio } =
-                conversion::work_on(&facts, &settings, stored.size_bytes)
+                conversion::work_on(&facts, &settings, bytes)
             else {
                 continue;
             };
-            let film = self.film(file, library, stored.size_bytes, &facts, height, settings.quality);
+            let film = self.film(file, library, bytes, &facts, height, settings.quality);
             let film = Film { sound: conversion::sound_bits(&facts, &audio) as f64, ..film };
-            match known.iter().any(|k| (k.file, k.source_bytes) == (file, stored.size_bytes)) {
+            match known.iter().any(|k| (k.file, k.source_bytes) == (file, bytes)) {
                 true => tested += 1,
                 false => films.push(film),
             }

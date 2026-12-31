@@ -89,7 +89,7 @@ export function MediaCard({ name, year, posterPath, state, detail, to, action, o
     </>
   )
   return (
-    <div className="group flex flex-col">
+    <div className="group ar-card-visibility flex flex-col">
       {onSelect ? (
         <button
           type="button"

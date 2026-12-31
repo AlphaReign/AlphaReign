@@ -161,30 +161,46 @@ pub fn acting(conn: &Connection, account: User, profile_id: Option<i64>) -> ApiR
 const FREE_TRIES: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
+const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
+const MAX_GUARD_ENTRIES: usize = 10_000;
 
 /// Wrong PINs for each account: after five, each further one waits, twice as long each time.
 #[derive(Clone, Default)]
 pub struct PinGuard(Arc<Mutex<HashMap<i64, Tries>>>);
 
-/// How many wrong ones, and until when the next one waits.
-type Tries = (u32, Option<Instant>);
+/// How many wrong ones, until when the next one waits, and when the last wrong one happened.
+#[derive(Clone, Copy)]
+struct Tries {
+    wrong: u32,
+    until: Option<Instant>,
+    last: Instant,
+}
 
 impl PinGuard {
     fn wait(&self, account: i64) -> Option<Duration> {
         let all = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        all.get(&account)?.1?.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        all.get(&account)?.until?.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
     }
 
     /// Count a wrong one. Gives the tries that are left before a wait, and the wait.
     fn wrong(&self, account: i64) -> (u32, Option<Duration>) {
+        let now = Instant::now();
         let mut all = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = all.entry(account).or_default();
-        entry.0 += 1;
-        if entry.0 < FREE_TRIES {
-            return (FREE_TRIES - entry.0, None);
+        if all.len() >= MAX_GUARD_ENTRIES {
+            all.retain(|_, t| now.saturating_duration_since(t.last) < FORGET_AFTER || t.until.is_some_and(|u| u > now));
         }
-        let wait = FIRST_WAIT.saturating_mul(1 << (entry.0 - FREE_TRIES).min(10)).min(LONGEST_WAIT);
-        entry.1 = Some(Instant::now() + wait);
+        let entry = all.entry(account).or_insert(Tries { wrong: 0, until: None, last: now });
+        if now.saturating_duration_since(entry.last) >= FORGET_AFTER && entry.until.is_none_or(|u| u <= now) {
+            entry.wrong = 0;
+            entry.until = None;
+        }
+        entry.last = now;
+        entry.wrong += 1;
+        if entry.wrong < FREE_TRIES {
+            return (FREE_TRIES - entry.wrong, None);
+        }
+        let wait = FIRST_WAIT.saturating_mul(1 << (entry.wrong - FREE_TRIES).min(10)).min(LONGEST_WAIT);
+        entry.until = Some(now + wait);
         (0, Some(wait))
     }
 
@@ -218,19 +234,22 @@ fn wrong_pin(tries_left: u32, wait: Option<Duration>) -> Response {
 }
 
 /// None when the PIN is right, else the answer to give.
-fn check_pin(state: &AppState, account: i64, hash: &str, given: Option<&str>) -> Option<Response> {
+async fn check_pin(state: &AppState, account: i64, hash: &str, given: Option<&str>) -> Option<Response> {
     if let Some(wait) = state.pin_guard.wait(account) {
         return Some(wrong_pin(0, Some(wait)));
     }
-    if given.is_some_and(|pin| auth::verify_password(pin.trim(), hash)) {
-        state.pin_guard.right(account);
-        return None;
-    }
+    let trimmed = given.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
     // Without one it is a question, not a guess.
-    if given.is_none_or(|pin| pin.trim().is_empty()) {
+    let Some(pin) = trimmed else {
         let error =
             json!({"error": {"code": "pin_needed", "message": "The PIN is needed to leave a child's profile."}});
         return Some((StatusCode::FORBIDDEN, Json(error)).into_response());
+    };
+    let stored = hash.to_string();
+    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&pin, &stored)).await.unwrap_or(false);
+    if ok {
+        state.pin_guard.right(account);
+        return None;
     }
     let (left, wait) = state.pin_guard.wrong(account);
     tracing::warn!(account, tries_left = left, "wrong PIN for the profiles");
@@ -256,18 +275,24 @@ async fn set_pin(State(state): State<AppState>, user: User, Json(body): Json<New
         let password: Option<String> =
             state.db.read()?.query_row("SELECT password_hash FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
         let by_password = match (&body.password, &password) {
-            (Some(given), Some(hash)) if state.pin_guard.wait(user.id).is_none() => auth::verify_password(given, hash),
+            (Some(given), Some(stored)) if state.pin_guard.wait(user.id).is_none() => {
+                let (given, stored) = (given.clone(), stored.clone());
+                tokio::task::spawn_blocking(move || auth::verify_password(&given, &stored)).await.unwrap_or(false)
+            }
             _ => false,
         };
         if by_password {
             state.pin_guard.right(user.id);
         } else if let Some(refused) =
-            check_pin(&state, user.id, &hash, body.current.as_deref().or(body.password.as_deref()))
+            check_pin(&state, user.id, &hash, body.current.as_deref().or(body.password.as_deref())).await
         {
             return Ok(refused);
         }
     }
-    let hash = auth::hash_password(pin)?;
+    let pin_owned = pin.to_string();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&pin_owned))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     state.db.write().execute("UPDATE user SET profile_pin_hash = ?1 WHERE id = ?2", params![hash, user.id])?;
     tracing::info!(by = %user.username, "the PIN of the profiles was set");
     Ok(Json(json!({"ok": true})).into_response())
@@ -510,7 +535,7 @@ async fn enter(
     }
     if (id == THE_ACCOUNT || user.child.is_some())
         && let Some(hash) = pin_hash(&state.db, account)?
-        && let Some(refused) = check_pin(&state, account, &hash, body.pin.as_deref())
+        && let Some(refused) = check_pin(&state, account, &hash, body.pin.as_deref()).await
     {
         return Ok(refused);
     }

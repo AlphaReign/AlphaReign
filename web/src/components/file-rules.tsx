@@ -51,7 +51,7 @@ function RuleForm({ initial, rule, onDone }: { initial: FileRuleInput; rule?: Fi
     onDone()
   }
   const save = useMutation({
-    mutationFn: () => (rule ? fileRulesApi.update(rule.id, form) : fileRulesApi.create(form)),
+    mutationFn: (input: FileRuleInput) => (rule ? fileRulesApi.update(rule.id, input) : fileRulesApi.create(input)),
     onSuccess: done,
     onError: act.onError,
   })
@@ -60,7 +60,8 @@ function RuleForm({ initial, rule, onDone }: { initial: FileRuleInput; rule?: Fi
   const helps = convertingHelps(form.condition)
   function submit(event: FormEvent) {
     event.preventDefault()
-    save.mutate()
+    const profileId = form.action !== 'mark' && helps ? (form.profileId ?? profiles[0]?.id ?? null) : form.action === 'mark' ? null : form.profileId
+    save.mutate({ ...form, profileId })
   }
   return (
     <form onSubmit={submit} className="grid min-w-0 gap-5 rounded-xl border border-border/60 bg-background/40 p-4">
@@ -131,7 +132,13 @@ function RuleForm({ initial, rule, onDone }: { initial: FileRuleInput; rule?: Fi
               className="mt-0.5 size-4 shrink-0 accent-[var(--primary)]"
               checked={form.action === action}
               disabled={action === 'convert' && !helps}
-              onChange={() => setForm({ ...form, action })}
+              onChange={() =>
+                setForm({
+                  ...form,
+                  action,
+                  profileId: action === 'mark' ? null : (form.profileId ?? profiles[0]?.id ?? null),
+                })
+              }
             />
             <span>
               {ACTIONS[action].label}

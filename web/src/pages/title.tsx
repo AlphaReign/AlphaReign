@@ -546,7 +546,7 @@ export function TitlePage({ user }: { user: User }) {
             {/* Row 1: what to do now (play, or ask for it), the strong buttons, with Play on Plex
                 beside them in the quiet style. Row 2: the rest, all quiet. */}
             <div className="mt-4 flex flex-wrap items-center gap-2">
-              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && !item.unplayable && (
                 <FilmPlayButton itemId={item.id} name={t.name} />
               )}
               {streaming && isSeries && <SeriesPlayButton titleId={t.id} />}
@@ -566,7 +566,7 @@ export function TitlePage({ user }: { user: User }) {
               {waiting && <span className="self-center text-sm text-muted-foreground">Your request waits for an admin.</span>}
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1 empty:hidden">
-              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && (
+              {streaming && !isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && !item.unplayable && (
                 <FilmMoreButtons itemId={item.id} titleId={t.id} name={t.name} />
               )}
               {streaming && isSeries && <SeriesMoreButtons titleId={t.id} />}

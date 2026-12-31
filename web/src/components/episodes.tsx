@@ -233,7 +233,7 @@ function Season({
                   ) : (
                     <span className="shrink-0 text-xs text-muted-foreground">Not aired</span>
                   )}
-                  {streaming && (episode.state === 'on_disk' || episode.state === 'watched') && (
+                  {streaming && (episode.state === 'on_disk' || episode.state === 'watched') && !episode.unplayable && (
                     <Button
                       variant="ghost"
                       size="icon-sm"

@@ -145,10 +145,12 @@ async fn update(
     let current: Option<(String, bool)> = state
         .db
         .read()?
-        .query_row("SELECT role, disabled FROM user WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row("SELECT role, disabled FROM user WHERE id = ?1 AND parent_id IS NULL", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
     let Some((role, disabled)) = current else { return Err(ApiError::not_found("The user was not found.")) };
-    let new_role = body.role.clone().unwrap_or(role);
+    let new_role = body.role.clone().unwrap_or_else(|| role.clone());
     check_role(&new_role)?;
     let new_disabled = body.disabled.unwrap_or(disabled);
     // AlphaReign must always have an admin who can sign in.
@@ -166,7 +168,7 @@ async fn update(
         )?;
     }
     if let Some(password) = body.password.as_deref().filter(|p| !p.is_empty()) {
-        set_password(&state, id, password, None)?;
+        set_password(&state, id, password, None).await?;
     }
     if let Some(all) = body.all_libraries {
         state.db.write().execute("UPDATE user SET all_libraries = ?1 WHERE id = ?2", params![all, id])?;
@@ -198,7 +200,7 @@ async fn update(
     }
     // A stream of something the user may no longer see, or of a user switched off, ends now and not
     // when the viewer stops. So does a request for a title they may no longer see.
-    if new_disabled || body.libraries.is_some() || body.all_libraries.is_some() {
+    if new_disabled || new_role != role || body.libraries.is_some() || body.all_libraries.is_some() {
         let user = crate::auth::user_by_id(&state.db, id)?;
         let children = children_of(&state, id)?;
         for s in state.streaming.sessions().into_iter().filter(|s| s.user_id == id || children.contains(&s.user_id)) {
@@ -239,11 +241,19 @@ async fn update(
     Ok(Json(json!({"users": all_users(&state)?})))
 }
 
-fn set_password(state: &AppState, user_id: i64, password: &str, keep_session_hash: Option<&str>) -> ApiResult<()> {
+async fn set_password(
+    state: &AppState,
+    user_id: i64,
+    password: &str,
+    keep_session_hash: Option<&str>,
+) -> ApiResult<()> {
     if password.chars().count() < 10 {
         return Err(ApiError::bad_request("The password must be at least 10 characters."));
     }
-    let hash = auth::hash_password(password)?;
+    let owned = password.to_string();
+    let hash = tokio::task::spawn_blocking(move || auth::hash_password(&owned))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     let conn = state.db.write();
     conn.execute("UPDATE user SET password_hash = ?1 WHERE id = ?2", params![hash, user_id])?;
     match keep_session_hash {
@@ -282,7 +292,7 @@ async fn remove(State(state): State<AppState>, Admin(admin): Admin, Path(id): Pa
     for request in requests {
         state.lifecycle.cancel_request(id, true, request)?;
     }
-    let removed = state.db.write().execute("DELETE FROM user WHERE id = ?1", [id])?;
+    let removed = state.db.write().execute("DELETE FROM user WHERE id = ?1 AND parent_id IS NULL", [id])?;
     if removed == 0 {
         return Err(ApiError::not_found("The user was not found."));
     }
@@ -316,7 +326,9 @@ async fn change_password(
     let hash: Option<String> =
         state.db.read()?.query_row("SELECT password_hash FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
     if let Some(hash) = hash {
-        if !auth::verify_password(&body.current, &hash) {
+        let current = body.current.clone();
+        let ok = tokio::task::spawn_blocking(move || auth::verify_password(&current, &hash)).await.unwrap_or(false);
+        if !ok {
             state.login_guard.wrong(ip, &counted);
             tokio::time::sleep(std::time::Duration::from_millis(750)).await;
             return Err(ApiError::bad_request("The current password is wrong."));
@@ -328,7 +340,7 @@ async fn change_password(
         .map(str::to_string)
         .or_else(|| auth::session_token(&jar, &headers))
         .map(|token| auth::token_hash(&token));
-    set_password(&state, user.id, &body.new, current_hash.as_deref())?;
+    set_password(&state, user.id, &body.new, current_hash.as_deref()).await?;
     tracing::info!(user = %user.username, at = now(), "password changed");
     Ok(Json(json!({"ok": true})))
 }

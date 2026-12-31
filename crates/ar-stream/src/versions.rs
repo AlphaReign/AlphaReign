@@ -1005,22 +1005,23 @@ impl Streaming {
     /// Make the next version of the list, if there is one and nothing holds it back. Returns whether
     /// something was done, so that the next can follow at once.
     pub async fn make_next_version(&self) -> Result<bool> {
-        if self.versions_wait_for().is_some() || self.is_testing() {
+        if self.is_stopping() || self.versions_wait_for().is_some() || self.is_testing() {
             return Ok(false);
         }
-        let row: Option<Row> = {
+        let rows: Vec<Row> = {
             let conn = self.db().read()?;
-            conn.query_row(
-                &format!(
+            let mut stmt = conn
+                .prepare(&format!(
                     "SELECT v.id, v.media_file_id, v.library_id, v.profile_id, v.again, v.for_rule
                    FROM media_version v JOIN conversion_profile p ON p.id = v.profile_id
                    JOIN media_file f ON f.id = v.media_file_id AND f.deleted_at IS NULL
                   WHERE (v.state = 'waiting' OR v.again = 1)
                     AND ((v.existing = 0 AND v.again = 0) OR p.go_on = 1 OR {FIRST_MADE} < ?1)
-                  ORDER BY v.existing OR v.again, v.id LIMIT 1"
-                ),
-                [FIRST],
-                |r| {
+                  ORDER BY v.existing OR v.again, v.id"
+                ))
+                .map_err(DbError::from)?;
+            let mapped = stmt
+                .query_map([FIRST], |r| {
                     Ok(Row {
                         id: r.get(0)?,
                         media_file_id: r.get(1)?,
@@ -1029,31 +1030,60 @@ impl Streaming {
                         again: r.get(4)?,
                         for_rule: r.get(5)?,
                     })
-                },
-            )
-            .optional()
-            .map_err(DbError::from)?
+                })
+                .map_err(DbError::from)?;
+            mapped.collect::<rusqlite::Result<_>>().map_err(DbError::from)?
         };
-        let Some(row) = row else {
+        if rows.is_empty() {
+            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).clear();
             self.inner.versions_need_room.store(false, Ordering::Relaxed);
             return Ok(false);
-        };
-        // An empty folder is a disk that is not there now.
+        }
+        // An empty folder is a disk that is not there now. Skip offline libraries and versions that
+        // already did not fit on disk until free space grows so smaller versions are never starved.
         let is_there = |root: &PathBuf| std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
-        let Some(root) = self.library_root(row.library_id).filter(is_there) else { return Ok(false) };
+        let reserve = self.reserve();
+        let mut chosen: Option<(Row, PathBuf)> = None;
+        let mut skipped_for_room = false;
+        for candidate in rows {
+            let Some(root) = self.library_root(candidate.library_id).filter(is_there) else { continue };
+            let headroom = fs4::available_space(&root).unwrap_or(u64::MAX).saturating_sub(reserve);
+            let mut no_room = self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(&failed_headroom) = no_room.get(&candidate.id) {
+                if headroom <= failed_headroom {
+                    skipped_for_room = true;
+                    continue;
+                }
+                no_room.remove(&candidate.id);
+            }
+            drop(no_room);
+            chosen = Some((candidate, root));
+            break;
+        }
+        let Some((row, root)) = chosen else {
+            self.inner.versions_need_room.store(skipped_for_room, Ordering::Relaxed);
+            return Ok(false);
+        };
         self.begin(&row, true)?;
         let working = root.join(FOLDER).join(format!("{MAKING}{}", row.id));
         let _guard = MakingGuard(self);
         self.step(row.id, "sample");
         let made = self.make_version(&row, &root, &working).await;
-        // Told to stop, or no ffmpeg now: what is done stays for the next time.
-        if !matches!(made, Err(Error::Stopped | Error::Tool(_))) {
+        // Told to stop, out of room, or no ffmpeg now: keep samples and completed pieces for next time.
+        if !matches!(made, Err(Error::Stopped | Error::Tool(_) | Error::NoRoom | Error::DiskFull)) {
             let _ = std::fs::remove_dir_all(&working);
         }
         // Not before: a library that cannot be written to is told of by the making itself.
         ar_db::hide_folder(&root.join(FOLDER));
         let no_room = matches!(made, Err(Error::NoRoom | Error::DiskFull));
-        self.inner.versions_need_room.store(no_room, Ordering::Relaxed);
+        if no_room {
+            let headroom = fs4::available_space(&root).unwrap_or(0).saturating_sub(self.reserve());
+            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).insert(row.id, headroom);
+        } else {
+            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).remove(&row.id);
+        }
+        let any_no_room = no_room || !self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+        self.inner.versions_need_room.store(any_no_room, Ordering::Relaxed);
         match made {
             Ok(Outcome::Ready) => {}
             Ok(Outcome::Left(why)) => self.not_made(&row, "left", &why)?,
@@ -1216,7 +1246,8 @@ impl Streaming {
             .enumerate()
             .map(|(n, (index, op))| Map::Audio { index: *index, op: op.clone(), default: n == 0 })
             .collect();
-        let (texts, beside, mut notes) = self.subtitles_of(row.media_file_id, &path, &facts, working).await?;
+        let (texts, sub_sources, beside, mut notes) =
+            self.subtitles_of(row.media_file_id, &path, &facts, working).await?;
         maps.extend(texts);
         let film = working.join(FILM);
         // It ends when the disk is full, whatever the sample said.
@@ -1285,7 +1316,7 @@ impl Streaming {
             return Ok(Outcome::Later);
         }
         pieces::tidy(working).map_err(io)?;
-        let made = with_what_lies_beside(checked.facts, &facts, &audio, beside);
+        let made = with_what_lies_beside(checked.facts, &facts, &audio, &sub_sources, beside);
         let film_stamp = facts::file_stamp(&film).map_err(io)?;
         let keys = {
             let film = film.clone();
@@ -1400,7 +1431,7 @@ impl Streaming {
             }
             still
         };
-        match offline::run_ffmpeg(&self.ffmpeg(), args, &mut left, &look, &done).await {
+        match offline::run_ffmpeg(&self.ffmpeg(), args, &mut left, &look, &done, self.stop_flag()).await {
             Ok(errors) => Ok((limit.saturating_sub(left), errors)),
             Err(Error::Timeout) => Err(Error::TooLong(limit)),
             Err(e) => Err(e),
@@ -1524,13 +1555,14 @@ impl Streaming {
         path: &Path,
         facts: &MediaFacts,
         working: &Path,
-    ) -> Result<(Vec<Map>, Vec<Stream>, Vec<String>)> {
-        let (mut maps, mut beside, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+    ) -> Result<(Vec<Map>, Vec<Option<u32>>, Vec<Stream>, Vec<String>)> {
+        let (mut maps, mut sub_sources, mut beside, mut notes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut wanted = Vec::new();
         for s in facts.subtitles() {
             let format = match s.codec.as_str() {
                 "subrip" | "webvtt" | "mov_text" | "text" => {
                     maps.push(Map::Subtitle { index: s.index, mov_text: true });
+                    sub_sources.push(Some(s.index));
                     continue;
                 }
                 "ass" | "ssa" => SubtitleFormat::Ass,
@@ -1587,6 +1619,7 @@ impl Streaming {
                         default: s.default,
                         forced: s.forced,
                     });
+                    sub_sources.push(None);
                 }
             }
             let from = Some(s.index);
@@ -1611,7 +1644,7 @@ impl Streaming {
                 None => notes.push(format!("The font {name} could not be read and is only in the original.")),
             }
         }
-        Ok((maps, beside, notes))
+        Ok((maps, sub_sources, beside, notes))
     }
 
     /// Whether what was made is whole: as long as the original, every sound track in it, the right kind
@@ -1762,6 +1795,7 @@ fn with_what_lies_beside(
     mut made: MediaFacts,
     original: &MediaFacts,
     audio: &[(u32, command::AudioOp)],
+    sub_sources: &[Option<u32>],
     beside: Vec<Stream>,
 ) -> MediaFacts {
     let named = |index: u32| original.streams.iter().find(|s| s.index == index);
@@ -1772,19 +1806,10 @@ fn with_what_lies_beside(
             track.atmos |= from.atmos && track.codec == "eac3" && track.channels == from.channels;
         }
     }
-    let texts: Vec<Stream> = original
-        .subtitles()
-        .filter(|s| matches!(s.codec.as_str(), "subrip" | "webvtt" | "mov_text" | "text"))
-        .cloned()
-        .collect();
-    // In the file the texts stand in the original's order, among the plain lines of the styled ones.
-    let styled = beside.iter().filter(|s| matches!(s.codec.as_str(), "ass" | "ssa")).map(|s| s.index - SIDE);
-    let mut order: Vec<u32> = texts.iter().map(|s| s.index).chain(styled).collect();
-    order.sort_unstable();
     let in_file: Vec<u32> = made.subtitles().map(|s| s.index).collect();
-    if in_file.len() == order.len() {
-        for (track, index) in in_file.iter().zip(&order) {
-            let from = texts.iter().find(|s| s.index == *index);
+    if in_file.len() == sub_sources.len() {
+        for (track, source_idx) in in_file.iter().zip(sub_sources) {
+            let from = source_idx.and_then(named);
             made.streams.retain_mut(|s| {
                 if s.index != *track || s.kind != "subtitle" {
                     return true;

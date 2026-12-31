@@ -826,33 +826,64 @@ impl Usenet {
         if !report.bad_needed_files().is_empty() || !missing.is_empty() {
             let bad = report.bad_articles();
             let total = report.total_articles();
-            if post::main_par2(folder).is_none() {
-                return Err(UsenetError::Incomplete(format!(
-                    "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
-                )));
-            }
-            if recovery.is_empty() && !missing.is_empty() {
+            let only_par2_bad = missing.is_empty()
+                && report.bad_needed_files().iter().all(|f| f.name.to_ascii_lowercase().ends_with(".par2"));
+            if post::main_par2(folder).is_none() && recovery.is_empty() {
+                if only_par2_bad {
+                    // All payload files arrived intact; only the .par2 index was missing.
+                } else if let Some(error) = report.server_errors.first() {
+                    return Err(UsenetError::ServersDown(error.clone()));
+                } else {
+                    return Err(UsenetError::Incomplete(format!(
+                        "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
+                    )));
+                }
+            } else if recovery.is_empty() && !missing.is_empty() {
+                if let Some(error) = report.server_errors.first() {
+                    return Err(UsenetError::ServersDown(error.clone()));
+                }
                 return Err(UsenetError::Incomplete(format!(
                     "the post lacks {} and has no recovery volumes to make {} again",
                     name_list(&missing),
                     if missing.len() == 1 { "it" } else { "them" }
                 )));
-            }
-            self.set_state(id, "repairing", None)?;
-            // The recovery files need the connections too: they wait for the download that has them.
-            let recovered = {
-                let _slot = self.fetch_slot.lock().await;
-                fetch(recovery, servers, folder, progress, cancel.clone()).await?
-            };
-            tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
-            post::repair(folder).await.map_err(|e| {
-                UsenetError::Incomplete(if missing.is_empty() {
-                    e
+            } else {
+                self.set_state(id, "repairing", None)?;
+                // The recovery files need the connections too: they wait for the download that has them.
+                let recovered = {
+                    let _slot = self.fetch_slot.lock().await;
+                    fetch(recovery, servers, folder, progress, cancel.clone()).await?
+                };
+                if post::restore_names(folder) > 0 {
+                    crate::fetch::clear_resume_note(folder);
+                }
+                if post::main_par2(folder).is_none() {
+                    if !only_par2_bad {
+                        if let Some(error) = report.server_errors.first().or_else(|| recovered.server_errors.first()) {
+                            return Err(UsenetError::ServersDown(error.clone()));
+                        }
+                        return Err(UsenetError::Incomplete(format!(
+                            "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
+                        )));
+                    }
                 } else {
-                    format!("the post lacks {} and the repair could not make it again: {e}", name_list(&missing))
-                })
-            })?;
-            repaired = true;
+                    tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
+                    post::repair(folder).await.map_err(|e| {
+                        if let Some(error) = report.server_errors.first().or_else(|| recovered.server_errors.first()) {
+                            return UsenetError::ServersDown(error.clone());
+                        }
+                        UsenetError::Incomplete(if missing.is_empty() {
+                            e
+                        } else {
+                            format!(
+                                "the post lacks {} and the repair could not make it again: {e}",
+                                name_list(&missing)
+                            )
+                        })
+                    })?;
+                    repaired = true;
+                }
+            }
         }
         if *cancel.borrow() {
             return Err(UsenetError::Cancelled);

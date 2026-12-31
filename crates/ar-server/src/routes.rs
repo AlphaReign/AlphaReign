@@ -102,7 +102,11 @@ async fn setup(
     jar: CookieJar,
     Json(body): Json<Credentials>,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
-    let user = auth::create_initial_admin(&state.db, &body.username, &body.password)?;
+    let db = state.db.clone();
+    let (username, password) = (body.username.clone(), body.password.clone());
+    let user = tokio::task::spawn_blocking(move || auth::create_initial_admin(&db, &username, &password))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     tracing::info!(user = %user.username, "created the admin account");
     let cookie = auth::start_session(&state, &user, &headers)?;
     Ok((jar.add(cookie), Json(json!({"user": user}))))
@@ -116,7 +120,12 @@ async fn login(
     Json(body): Json<Credentials>,
 ) -> ApiResult<(CookieJar, Json<Value>)> {
     state.login_guard.check(ip, &body.username)?;
-    let Some(user) = auth::check_login(&state.db, &body.username, &body.password)? else {
+    let db = state.db.clone();
+    let (username, password) = (body.username.clone(), body.password.clone());
+    let found = tokio::task::spawn_blocking(move || auth::check_login(&db, &username, &password))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+    let Some(user) = found else {
         // Slow down guessing.
         state.login_guard.wrong(ip, &body.username);
         tokio::time::sleep(Duration::from_millis(750)).await;
@@ -467,22 +476,35 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "",
         );
     }
-    // The media folder must exist and take new files.
+    // The media folder must exist and take new files. Run disk probes off `ar-page`.
     let media_dir = state.media_dir();
-    let probe = media_dir.join(".alphareign-write-test");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
+    let (write_result, free_space) = tokio::task::spawn_blocking({
+        let media_dir = media_dir.clone();
+        move || {
+            let probe = media_dir.join(".alphareign-write-test");
+            let write_result = match std::fs::write(&probe, b"") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let free = fs4::available_space(&media_dir).ok();
+            (write_result, free)
         }
-        Err(error) => add(
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    if let Err(error) = write_result {
+        add(
             "error",
             format!("AlphaReign cannot write in the media folder {}: {error}.", media_dir.display()),
             "Check the folder and its permissions.",
             "storage",
-        ),
+        );
     }
     let reserve = state.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
-    if let Ok(free) = fs4::available_space(&media_dir)
+    if let Some(free) = free_space
         && free < reserve
     {
         add(
@@ -577,45 +599,51 @@ struct FolderQuery {
 /// The folders inside a folder on the machine AlphaReign runs on, for choosing the media folder.
 /// A browser cannot look at that machine's disk, so AlphaReign lists it. Names only, admins only.
 async fn list_folders(_admin: Admin, Query(query): Query<FolderQuery>) -> ApiResult<Json<Value>> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-            .filter(|home| home.is_dir())
-            .unwrap_or_else(|| std::path::PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
-    };
-    let asked = std::path::PathBuf::from(query.path.trim());
-    // Nothing typed, or not a full path: start from the home folder. A folder that is not there
-    // yet (AlphaReign makes it when it is chosen) shows the nearest folder above it that is.
-    let mut start = if asked.is_absolute() { asked.clone() } else { home() };
-    while !start.is_dir() {
-        match start.parent() {
-            Some(parent) => start = parent.to_path_buf(),
-            None => {
-                start = home();
-                break;
+    let raw = query.path;
+    let out = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let home = || {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)
+                .filter(|home| home.is_dir())
+                .unwrap_or_else(|| std::path::PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
+        };
+        let asked = std::path::PathBuf::from(raw.trim());
+        // Nothing typed, or not a full path: start from the home folder. A folder that is not there
+        // yet (AlphaReign makes it when it is chosen) shows the nearest folder above it that is.
+        let mut start = if asked.is_absolute() { asked.clone() } else { home() };
+        while !start.is_dir() {
+            match start.parent() {
+                Some(parent) => start = parent.to_path_buf(),
+                None => {
+                    start = home();
+                    break;
+                }
             }
         }
-    }
-    let entries = std::fs::read_dir(&start)
-        .map_err(|e| ApiError::bad_request(format!("{} cannot be opened: {e}.", start.display())))?;
-    let mut folders: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        // Hidden folders are never where media goes.
-        .filter(|name| !name.starts_with('.') && !name.starts_with('$'))
-        .collect();
-    folders.sort_by_key(|name| name.to_lowercase());
-    folders.truncate(500);
-    Ok(Json(json!({
-        "path": start.display().to_string(),
-        // False when the folder that was asked for is not there (yet) and one above it is shown.
-        "exists": asked.as_os_str().is_empty() || asked == start,
-        "parent": start.parent().map(|p| p.display().to_string()),
-        "folders": folders.iter().map(|name| json!({"name": name, "path": start.join(name).display().to_string()})).collect::<Vec<_>>(),
-        "freeBytes": fs4::available_space(&start).ok(),
-    })))
+        let entries = std::fs::read_dir(&start)
+            .map_err(|e| ApiError::bad_request(format!("{} cannot be opened: {e}.", start.display())))?;
+        let mut folders: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            // Hidden folders are never where media goes.
+            .filter(|name| !name.starts_with('.') && !name.starts_with('$'))
+            .collect();
+        folders.sort_by_key(|name| name.to_lowercase());
+        folders.truncate(500);
+        Ok(json!({
+            "path": start.display().to_string(),
+            // False when the folder that was asked for is not there (yet) and one above it is shown.
+            "exists": asked.as_os_str().is_empty() || asked == start,
+            "parent": start.parent().map(|p| p.display().to_string()),
+            "folders": folders.iter().map(|name| json!({"name": name, "path": start.join(name).display().to_string()})).collect::<Vec<_>>(),
+            "freeBytes": fs4::available_space(&start).ok(),
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(out))
 }
 
 /// Sign in to AniDB with what is saved in the settings.
@@ -917,21 +945,50 @@ fn hello() -> Value {
     json!({"type": "hello", "data": {"version": VERSION}})
 }
 
-async fn events(State(state): State<AppState>, user: User) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    user: User,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // Non-admin users hear only what kind of thing changed, never internal job/download details
     // or ids of titles, requests, or streams from libraries they do not see.
     let limited = !user.is_admin();
+    let initial_child = user.child.is_some();
+    enum Cred {
+        Session(String),
+        Device(String),
+        ApiKey,
+    }
+    let cred = if let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        Cred::Device(bearer.trim().to_string())
+    } else if let Some(token) = auth::session_token(&jar, &headers) {
+        Cred::Session(token)
+    } else {
+        Cred::ApiKey
+    };
     let first = tokio_stream::once(Ok(Event::default().data(hello().to_string())));
     let mut checked = std::time::Instant::now();
     let mut progress_told: Option<std::time::Instant> = None;
     let db = state.db.clone();
     let messages = BroadcastStream::new(state.events.subscribe()).map_while(move |message| {
-        // An account that was switched off or given another role hears no more; its page connects
-        // again as what it is now.
+        // An account that signed out, switched profiles, was disabled, or changed role hears no
+        // more; its page connects again as what it is now.
         let users_changed = message.as_ref().is_ok_and(|value| value["type"] == "users");
         if users_changed || checked.elapsed() > Duration::from_secs(30) {
             checked = std::time::Instant::now();
-            if !auth::user_by_id(&db, user.id).ok().flatten().is_some_and(|now| now.role == user.role) {
+            let current = match &cred {
+                Cred::Session(token) => auth::user_for_session(&db, token).ok().flatten(),
+                Cred::Device(token) => crate::devices::user_for_device(&db, token).ok().flatten(),
+                Cred::ApiKey => auth::user_by_id(&db, user.id).ok().flatten(),
+            };
+            if !current
+                .is_some_and(|now| now.id == user.id && now.role == user.role && now.child.is_some() == initial_child)
+            {
                 return None;
             }
         }

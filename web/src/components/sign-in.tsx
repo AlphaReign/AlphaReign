@@ -3,6 +3,7 @@ import { ExternalLinkIcon, Loader2Icon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { AuthCard } from '@/components/auth-card'
 import { Button } from '@/components/ui/button'
+import { fetchSessionMe } from '@/hooks/use-streaming'
 import { api, type SignInProvider } from '@/lib/api'
 
 /** Sign in with a Plex account: a plex.tv page opens, and AlphaReign waits until it is approved there. */
@@ -21,7 +22,8 @@ function PlexButton({ provider }: { provider: SignInProvider }) {
         const answer = await api.plexSignInCheck(ticket)
         if (answer.approved && answer.user && !stopped) {
           clearInterval(timer)
-          client.setQueryData(['me'], answer.user)
+          client.clear()
+          await client.fetchQuery({ queryKey: ['me'], queryFn: fetchSessionMe })
         }
       } catch (e) {
         clearInterval(timer)
@@ -91,8 +93,9 @@ export function SignIn({ instanceName }: { instanceName: string }) {
       submitLabel={chosen ? 'Sign in with Jellyfin' : 'Sign in'}
       usernameLabel={chosen ? 'Jellyfin user name' : undefined}
       onSubmit={async (username, password) => {
-        const { user } = chosen ? await api.jellyfinSignIn(chosen.id, username, password) : await api.login(username, password)
-        client.setQueryData(['me'], user)
+        await (chosen ? api.jellyfinSignIn(chosen.id, username, password) : api.login(username, password))
+        client.clear()
+        await client.fetchQuery({ queryKey: ['me'], queryFn: fetchSessionMe })
       }}
       below={
         (others.length > 0 || chosen) && (

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLinkIcon, LinkIcon, Loader2Icon, UnlinkIcon } from 'lucide-react'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -48,6 +48,10 @@ function JellyfinLink({ server, onDone }: { server: Server; onDone: () => void }
 
 function PlexLink({ server, onDone }: { server: Server; onDone: () => void }) {
   const [ticket, setTicket] = useState<string | null>(null)
+  const onDoneRef = useRef(onDone)
+  useEffect(() => {
+    onDoneRef.current = onDone
+  }, [onDone])
   const start = useMutation({
     mutationFn: api.plexSignInStart,
     onSuccess: ({ signIn }) => {
@@ -58,22 +62,28 @@ function PlexLink({ server, onDone }: { server: Server; onDone: () => void }) {
   })
   useEffect(() => {
     if (!ticket) return
+    let stopped = false
     const timer = setInterval(async () => {
       try {
-        if ((await api.linkPlex(ticket)).approved) {
+        if ((await api.linkPlex(ticket)).approved && !stopped) {
           clearInterval(timer)
           setTicket(null)
           toast.success(`Linked your Plex account on ${server.name}`)
-          onDone()
+          onDoneRef.current()
         }
       } catch (e) {
         clearInterval(timer)
-        setTicket(null)
-        toast.error(e instanceof Error ? e.message : 'The Plex account was not linked.')
+        if (!stopped) {
+          setTicket(null)
+          toast.error(e instanceof Error ? e.message : 'The Plex account was not linked.')
+        }
       }
     }, 2000)
-    return () => clearInterval(timer)
-  }, [ticket, server.name, onDone])
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, [ticket, server.name])
   return (
     <Button variant="outline" size="sm" disabled={start.isPending || ticket !== null} onClick={() => start.mutate()}>
       {start.isPending || ticket ? <Loader2Icon className="animate-spin" /> : <ExternalLinkIcon />}

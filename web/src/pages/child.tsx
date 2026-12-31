@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeftIcon, LibraryIcon, PlayIcon } from 'lucide-react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 
 import { Poster } from '@/components/media'
 import { EmptyState, PageHeader } from '@/components/page'
@@ -17,10 +17,18 @@ import { api } from '@/lib/api'
 /** Everything the child may watch. */
 export function ChildLibraryPage() {
   const { libraries, chosen, choose } = useChosenLibrary({ videoOnly: true })
+  const [, setParams] = useSearchParams()
   return (
     <>
       <PageHeader title="Library" />
-      <WatchLibrary libraries={libraries} chosen={chosen} choose={choose} />
+      <WatchLibrary
+        libraries={libraries}
+        chosen={chosen}
+        choose={(id) => {
+          setParams(new URLSearchParams())
+          choose(id)
+        }}
+      />
     </>
   )
 }
@@ -69,18 +77,21 @@ export function ChildTitlePage() {
             <ul className="divide-y divide-border/60">
               {here
                 .filter((i) => (i.seasonNumber ?? 0) === season)
-                .map((episode) => (
-                  <li key={episode.id}>
-                    <Link
-                      to={`/watch/${episode.id}`}
-                      className="flex items-center gap-3 rounded-lg px-2 py-3 text-sm outline-none ring-ring hover:bg-muted/50 focus-visible:ring-2"
-                    >
-                      <PlayIcon className="size-4 shrink-0 text-primary" />
-                      <span className="w-8 shrink-0 text-muted-foreground tabular-nums">{episode.episodeNumber}</span>
-                      <span className="truncate">{episode.name ?? `Episode ${episode.episodeNumber ?? ''}`}</span>
-                    </Link>
-                  </li>
-                ))}
+                .map((episode) => {
+                  const epLabel = `S${String(episode.seasonNumber ?? 0).padStart(2, '0')}E${String(episode.episodeNumber ?? 0).padStart(2, '0')}${episode.name ? ` · ${episode.name}` : ''}`
+                  return (
+                    <li key={episode.id}>
+                      <Link
+                        to={`/watch/${episode.id}?name=${encodeURIComponent(`${t.name} · ${epLabel}`)}`}
+                        className="flex items-center gap-3 rounded-lg px-2 py-3 text-sm outline-none ring-ring hover:bg-muted/50 focus-visible:ring-2"
+                      >
+                        <PlayIcon className="size-4 shrink-0 text-primary" />
+                        <span className="w-8 shrink-0 text-muted-foreground tabular-nums">{episode.episodeNumber}</span>
+                        <span className="truncate">{episode.name ?? `Episode ${episode.episodeNumber ?? ''}`}</span>
+                      </Link>
+                    </li>
+                  )
+                })}
             </ul>
           </section>
         ))}

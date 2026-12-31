@@ -50,6 +50,7 @@ import {
 } from '@/components/ui/sidebar'
 import { useStreaming } from '@/hooks/use-streaming'
 import { api, type User } from '@/lib/api'
+import { broadcastSessionChange } from '@/lib/session-sync'
 
 interface NavItem {
   to: string
@@ -118,6 +119,7 @@ function UserMenu({ user }: { user: User }) {
     mutationFn: api.logout,
     onSuccess: () => {
       queryClient.clear()
+      broadcastSessionChange()
       window.location.assign('/')
     },
   })

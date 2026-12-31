@@ -407,14 +407,11 @@ pub async fn advance_download_row(
     let evicted =
         cur_state == "ready" && cur_key.as_deref().is_some_and(|key| !state.streaming.offline_file_path(key).is_file());
     if cur_state == "ready" && !evicted {
-        // One that is sent as it is leads to this very file: when a better one took its place, to that.
-        if cur_key.is_none() {
-            let has_live_file =
-                file_id.and_then(|file| state.streaming.resolve_file(file)).is_some_and(|(_, item)| item == item_id);
-            if has_live_file {
-                return Ok(());
-            }
-        } else {
+        // Check that the underlying file (or kept version) is still live on disk: if an upgrade
+        // soft-deleted the old original, re-place so the client receives the upgraded file.
+        let has_live_file =
+            file_id.and_then(|file| state.streaming.resolve_file(file)).is_some_and(|(_, item)| item == item_id);
+        if has_live_file {
             return Ok(());
         }
     }
@@ -472,7 +469,7 @@ pub async fn notify_items_imported(
         let rows: Vec<(i64, String, String)> = match db.read() {
             Ok(conn) => match conn.prepare(
                 "SELECT id, quality, profile_json FROM offline_download
-                  WHERE item_id = ?1 AND state = 'waiting_for_server'",
+                  WHERE item_id = ?1 AND state IN ('waiting_for_server', 'preparing', 'ready')",
             ) {
                 Ok(mut stmt) => stmt
                     .query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1476,28 +1473,47 @@ fn lookup_token(state: &AppState, token: &str, headers: &HeaderMap) -> Result<Re
     if !state.settings.get_bool("streaming.enabled") {
         return Err(StatusCode::FORBIDDEN);
     }
-    let row: Option<(i64, ResolvedOffline)> = state
+    let row: Option<(i64, Option<i64>, ResolvedOffline)> = state
         .db
         .read()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .query_row(
-            "SELECT user_id, item_id, coalesce(-version_id, media_file_id), prepared_key, container, state
+            "SELECT user_id, device_id, item_id, coalesce(-version_id, media_file_id), prepared_key, container, state
                FROM offline_download WHERE token = ?1",
             [token],
             |r| {
                 let resolved = ResolvedOffline {
-                    item_id: r.get(1)?,
-                    media_file_id: r.get(2)?,
-                    prepared_key: r.get(3)?,
-                    container: r.get(4)?,
-                    state: r.get(5)?,
+                    item_id: r.get(2)?,
+                    media_file_id: r.get(3)?,
+                    prepared_key: r.get(4)?,
+                    container: r.get(5)?,
+                    state: r.get(6)?,
                 };
-                Ok((r.get(0)?, resolved))
+                Ok((r.get(0)?, r.get(1)?, resolved))
             },
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((user_id, resolved)) = row else { return Err(StatusCode::NOT_FOUND) };
+    let Some((user_id, device_id, resolved)) = row else { return Err(StatusCode::NOT_FOUND) };
+    // If this download belongs to a registered device, ensure the device is still active and has not
+    // switched into another profile (e.g. a child profile) since the download was queued.
+    if let Some(dev_id) = device_id {
+        let active_person: Option<i64> = state
+            .db
+            .read()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .query_row(
+                "SELECT coalesce((SELECT p.person_id FROM profile p WHERE p.id = d.profile_id), d.user_id)
+                   FROM device d WHERE d.id = ?1",
+                [dev_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if active_person != Some(user_id) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let person = crate::profiles::person_by_id(&state.db, user_id).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let Some(person) = person else { return Err(StatusCode::UNAUTHORIZED) };
     if !crate::access::may_see_item(&state.db, &person, resolved.item_id).unwrap_or(false) {

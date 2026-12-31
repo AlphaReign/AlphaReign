@@ -36,6 +36,17 @@ export function applyColorScheme(scheme?: ColorScheme) {
   for (const listener of listeners) listener()
 }
 
+/** Return to the default colour scheme and clear any remembered browser choice. */
+export function resetColorScheme() {
+  document.documentElement.dataset.color = DEFAULT
+  try {
+    localStorage.removeItem(KEY)
+  } catch {
+    // No storage to clear.
+  }
+  for (const listener of listeners) listener()
+}
+
 /** The colour scheme in use. */
 export function useColorScheme(): ColorScheme {
   return useSyncExternalStore(

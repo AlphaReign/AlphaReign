@@ -22,7 +22,7 @@ export function AvatarCard({ user }: { user: User }) {
     },
     onSuccess: ({ avatar }) => {
       toast.success(avatar ? 'Your picture is changed' : 'Your picture is removed')
-      for (const queryKey of [['me'], ['users']]) void queryClient.invalidateQueries({ queryKey })
+      for (const queryKey of [['me'], ['users'], ['profiles']]) void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
   })

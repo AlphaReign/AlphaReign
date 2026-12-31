@@ -1,4 +1,4 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { type InfiniteData, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronUpIcon, LibraryIcon, SearchIcon, XIcon } from 'lucide-react'
 import { useDeferredValue, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -23,6 +23,7 @@ const PAGE = 60
  */
 export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library[]; chosen: Library | null; choose: (id: number | null) => void }) {
   const [params, setParams] = useSearchParams()
+  const queryClient = useQueryClient()
   const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
   const save = useSavePreferences()
   const key = chosen ? String(chosen.id) : 'all'
@@ -31,8 +32,9 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
   const words = params.get('q') ?? ''
   const query = listQuery(library, view, useDeferredValue(words))
   // Where the list begins: at a letter that was chosen, else at its start. It belongs to one list.
-  const [jump, setJump] = useState<{ query: string; from: number } | null>(null)
+  const [jump, setJump] = useState<{ query: string; from: number; seq: number } | null>(null)
   const from = jump?.query === query ? jump.from : 0
+  const jumpSeq = jump?.query === query ? jump.seq : 0
 
   const change = (next: WatchView) => {
     const tidy = tidyView({ ...next })
@@ -73,14 +75,29 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
   }, [hasNextPage, isFetchingNextPage, fetchNextPage, tiles.length])
 
   const top = useRef<HTMLDivElement>(null)
-  const goTo = (at: number) => {
-    setJump({ query, from: at })
-    // Just under the top bar (48 px), which hides the row of filters 12 px above.
-    top.current?.scrollIntoView({ block: 'start' })
-  }
-  const alphabet = byName && total > 0 && (letters.data?.letters.length ?? 0) > 1 ? (letters.data?.letters ?? []) : []
-  const current = alphabet.findLast((l) => Number(l.at) <= from)?.letter
   const [lettersOpen, setLettersOpen] = useState(false)
+  const goTo = (at: number) => {
+    setLettersOpen(false)
+    // Trim any earlier pages prepended by `fetchPreviousPage` so re-jumping to the same letter lands at its start.
+    const existingKey = ['watch-home', 'library', query, at] as const
+    queryClient.setQueryData<InfiniteData<Awaited<ReturnType<typeof api.playLibrary>>, { from: number; limit: number }>>(existingKey, (data) => {
+      if (!data) return data
+      const idx = data.pageParams.findIndex((p) => p.from === at)
+      if (idx <= 0) return data
+      return {
+        pages: data.pages.slice(idx),
+        pageParams: data.pageParams.slice(idx),
+      }
+    })
+    setJump((before) => ({ query, from: at, seq: (before?.seq ?? 0) + 1 }))
+  }
+  useEffect(() => {
+    // Scroll after commit so mobile `lettersOpen` unmounts before measuring `top`.
+    if (jumpSeq > 0) top.current?.scrollIntoView({ block: 'start' })
+  }, [jumpSeq])
+  const alphabet = byName && total > 0 && (letters.data?.letters.length ?? 0) > 1 ? (letters.data?.letters ?? []) : []
+  const firstPageFrom = list.isPlaceholderData ? from : ((list.data?.pageParams[0] as { from: number } | undefined)?.from ?? from)
+  const current = alphabet.findLast((l) => Number(l.at) <= firstPageFrom)?.letter
 
   const chips = chipsOf(view)
   const genres = view.genre?.split('|') ?? []
@@ -93,15 +110,12 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
       key={l.letter}
       type="button"
       aria-label={`${l.letter === '#' ? 'Digits and signs' : l.letter === '…' ? 'Other scripts' : l.letter}, ${l.count} ${l.count === 1 ? 'title' : 'titles'}`}
-      aria-current={l.letter === current && from > 0 ? 'true' : undefined}
-      onClick={() => {
-        goTo(Number(l.at))
-        setLettersOpen(false)
-      }}
+      aria-current={l.letter === current && firstPageFrom > 0 ? 'true' : undefined}
+      onClick={() => goTo(Number(l.at))}
       className={cn(
         'rounded-md font-medium outline-none ring-ring transition hover:bg-muted hover:text-foreground focus-visible:ring-2',
         small ? 'w-6 py-px text-xs' : 'size-10 bg-muted/60 text-sm',
-        l.letter === current && from > 0 ? 'text-primary' : 'text-muted-foreground',
+        l.letter === current && firstPageFrom > 0 ? 'text-primary' : 'text-muted-foreground',
       )}
     >
       {l.letter}

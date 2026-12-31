@@ -8,13 +8,24 @@ import pgsWorkerUrl from 'libpgs/dist/libpgs.worker.js?url'
 export async function drawSubtitles(video: HTMLVideoElement, kind: 'ass' | 'pgs', url: string, fonts?: string[]): Promise<() => void> {
   if (kind === 'ass') {
     const { default: JASSUB } = await import('jassub')
-    const options = {
+    const options: ConstructorParameters<typeof JASSUB>[0] = {
       video,
       subUrl: url,
+      // Server extracts MKV font attachments into `session.urls.fonts`; avoid prompting for local fonts.
+      queryFonts: false,
       ...(fonts && fonts.length > 0 ? { fonts } : {}),
-    } as ConstructorParameters<typeof JASSUB>[0]
+    }
     const renderer = new JASSUB(options)
+    const parent = video.parentElement
+    const observer =
+      parent && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            void renderer.ready.then(() => renderer.resize()).catch(() => {})
+          })
+        : null
+    if (observer && parent) observer.observe(parent)
     return () => {
+      observer?.disconnect()
       void renderer.destroy()
     }
   }

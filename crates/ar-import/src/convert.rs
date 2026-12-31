@@ -123,22 +123,36 @@ async fn run_ffmpeg(ffmpeg: &Path, source: &Path, arguments: &[String], target: 
 }
 
 impl Importer {
-    /// The items with a file that waits to be converted, oldest first, skipping items currently playing.
+    /// The items with a file that waits to be converted, oldest first, skipping items currently playing
+    /// and libraries whose disk is not mounted right now.
     pub fn items_to_convert(&self, limit: i64) -> ImportResult<Vec<i64>> {
-        let candidates: Vec<i64> = {
+        let candidates: Vec<(i64, i64)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT f.item_id FROM media_file f JOIN library l ON l.id = f.library_id
+                "SELECT f.item_id, f.library_id FROM media_file f JOIN library l ON l.id = f.library_id
                   WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
-                  ORDER BY f.id LIMIT ?1",
+                  GROUP BY f.item_id ORDER BY min(f.id)",
             )?;
-            stmt.query_map([limit.saturating_mul(2).max(limit)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         };
-        Ok(candidates
-            .into_iter()
-            .filter(|id| !self.lifecycle.is_item_active(*id))
-            .take(limit.max(0) as usize)
-            .collect())
+        let mut mounted: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        let want = limit.max(0) as usize;
+        for (item_id, library_id) in candidates {
+            if out.len() >= want {
+                break;
+            }
+            let online = *mounted.entry(library_id).or_insert_with(|| {
+                self.catalog.library(library_id).ok().is_some_and(|lib| {
+                    let root = self.catalog.library_path(&lib);
+                    std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_some())
+                })
+            });
+            if online && !self.lifecycle.is_item_active(item_id) {
+                out.push(item_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Convert the video files of an item, when its library asks for it. Returns what was done,

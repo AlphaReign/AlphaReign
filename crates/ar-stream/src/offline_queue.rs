@@ -195,7 +195,10 @@ impl Streaming {
                 continue;
             }
             let profile: Profile = serde_json::from_str(&profile).unwrap_or_default();
-            match self.prepare_offline(item_id, media_file_id, &quality, &profile).await {
+            // If the originally selected media_file was soft-deleted by an upgrade or rule replacement,
+            // fall back to picking the item's newest active file instead of failing against the dead ID.
+            let active_file = media_file_id.filter(|&f| self.locate(f).is_some_and(|(_, i)| i == item_id));
+            match self.prepare_offline(item_id, active_file, &quality, &profile).await {
                 Ok(file) => {
                     // Not when somebody asked for another quality meanwhile, or took it off the list.
                     self.inner

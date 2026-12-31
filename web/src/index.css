@@ -159,6 +159,12 @@
   background-image: linear-gradient(120deg, var(--ar-grad-1), var(--ar-grad-2));
 }
 
+/* Defer layout and paint of off-screen poster cards in large library grids. */
+@utility ar-card-visibility {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+}
+
 /* A select box with its own arrow, set in from the edge, in place of the browser's. */
 .ar-select {
   appearance: none;

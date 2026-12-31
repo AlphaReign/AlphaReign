@@ -521,7 +521,11 @@ impl FileRules {
             )
             .optional()?;
         if let Some(item_id) = not_needed {
-            self.jobs.enqueue(ar_lifecycle::JOB_CANCEL_DOWNLOAD, json!({"itemId": item_id}), 20)?;
+            self.jobs.enqueue(
+                ar_lifecycle::JOB_CANCEL_DOWNLOAD,
+                json!({"itemId": item_id, "downloadId": download}),
+                20,
+            )?;
         }
         Ok(())
     }
@@ -855,12 +859,13 @@ impl FileRules {
     /// that is the title's own or one of the setting "Languages of releases".
     fn sounds_to_keep(&self, old: &Media) -> RuleResult<Vec<String>> {
         let Some(before) = &old.facts else { return Ok(Vec::new()) };
-        let (setting, made_in): (Option<String>, Option<String>) = self.db.read()?.query_row(
-            "SELECT (SELECT value FROM setting WHERE key = 'releases.languages'), original_language FROM title WHERE id = ?1",
-            [old.title_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let setting = setting.and_then(|s| serde_json::from_str::<String>(&s).ok()).unwrap_or_else(|| "en".into());
+        let made_in: Option<String> =
+            self.db
+                .read()?
+                .query_row("SELECT original_language FROM title WHERE id = ?1", [old.title_id], |r| r.get(0))?;
+        let setting = self.streaming.settings().get_text("releases.languages");
+        let setting = if setting.trim().is_empty() { "en".to_string() } else { setting };
+        let keep_all = setting.split(',').any(|p| p.trim().eq_ignore_ascii_case("any"));
         let mut wanted: Vec<String> = setting.split(',').filter_map(ar_parser::language::track_language).collect();
         wanted.extend(made_in.as_deref().and_then(ar_parser::language::track_language));
         // What was heard first before an earlier replacement counts, not what this file happens to begin with.
@@ -868,7 +873,7 @@ impl FileRules {
             Some(code) => Some(code),
             None => before.first_sound().and_then(|a| a.spoken()),
         };
-        let others = before.audio().filter_map(|a| a.spoken()).filter(|code| wanted.contains(code));
+        let others = before.audio().filter_map(|a| a.spoken()).filter(|code| keep_all || wanted.contains(code));
         let kept = |code: &String| before.audio().any(|a| a.spoken().as_ref() == Some(code));
         Ok(first.filter(kept).into_iter().chain(others).collect())
     }
@@ -1211,6 +1216,29 @@ impl FileRules {
                 self.db.write().execute("DELETE FROM file_case WHERE id = ?1", [id])?;
                 self.stop(file, download)?;
             }
+        }
+        // Converting cases whose rule-driven version is ready are solved.
+        let converted: Vec<(i64, i64, String, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT c.id, c.item_id, c.rule_name, v.name
+                   FROM file_case c
+                   JOIN media_version v ON v.media_file_id = c.media_file_id AND v.for_rule = 1 AND v.state = 'ready'
+                  WHERE c.state = 'converting'",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, item_id, rule, version_name) in converted {
+            let note = format!("Converted ({version_name}).");
+            self.db.write().execute(
+                "UPDATE file_case SET state = 'solved', note = ?1, next_at = NULL, updated_at = ?2 WHERE id = ?3",
+                params![note, now(), id],
+            )?;
+            let title: i64 =
+                self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+            let message = format!("The rule \u{201c}{rule}\u{201d} is satisfied. {note}");
+            self.lifecycle.record("file_rule", Some(title), Some(item_id), None, &message)?;
         }
         // It failed on the way, which says nothing about the picture: the next release, in an hour.
         let failed: Vec<(i64, i64, Option<i64>)> = {

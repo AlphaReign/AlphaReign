@@ -76,7 +76,7 @@ struct Written {
 
 impl Written {
     fn bit(&mut self, bit: u32) {
-        if self.used % 8 == 0 {
+        if self.used.is_multiple_of(8) {
             self.data.push(0);
         }
         if let Some(last) = self.data.last_mut() {
@@ -162,10 +162,10 @@ fn sps_of(unit: &[u8]) -> Option<Sps> {
             }
         }
     }
-    out.frame_num_bits = b.number()? + 4;
+    out.frame_num_bits = b.number()?.checked_add(4)?;
     out.order = b.number()?;
     if out.order == 0 {
-        out.order_bits = b.number()? + 4;
+        out.order_bits = b.number()?.checked_add(4)?;
     } else if out.order == 1 {
         out.no_differences = b.flag()?;
         b.number()?;
@@ -346,7 +346,7 @@ impl Setup {
         }
         if pps.cabac {
             w.copy(&data, from..b.at);
-            while w.used % 8 != 0 {
+            while !w.used.is_multiple_of(8) {
                 w.bit(1);
             }
             w.data.extend(data.get(b.at.div_ceil(8)..)?);

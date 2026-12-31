@@ -1398,6 +1398,7 @@ impl Catalog {
         }
         let movie = self.tmdb.movie(tmdb_id).await?;
         let id = self.insert_movie(&movie, library_id)?;
+        let _ = self.fetch_details(id).await;
         self.title(id)
     }
 
@@ -1471,6 +1472,7 @@ impl Catalog {
         let (show, episodes) = self.tmdb.show(tmdb_id).await?;
         let id = self.upsert_series(&show, &episodes, Some(library_id))?;
         self.set_alternate_numbers(id, tmdb_id).await;
+        let _ = self.fetch_details(id).await;
         self.title(id)
     }
 
@@ -1858,10 +1860,15 @@ pub fn folder_name(name: &str) -> String {
 
 /// The name used for sorting: lower case, without a leading article.
 pub fn sort_name(name: &str) -> String {
-    let lower = ar_parser::fold_accents(&name.trim().to_lowercase());
+    let trimmed = name.trim();
+    let unquoted = trimmed
+        .trim_start_matches(['\'', '"', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{00a1}', '\u{00bf}'])
+        .trim_start();
+    let base = if unquoted.chars().next().is_some_and(|c| c.is_alphanumeric()) { unquoted } else { trimmed };
+    let lower = ar_parser::fold_accents(&base.to_lowercase());
     for article in ["the ", "a ", "an "] {
         if let Some(rest) = lower.strip_prefix(article) {
-            return rest.to_string();
+            return rest.trim_start().to_string();
         }
     }
     lower

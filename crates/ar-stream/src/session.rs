@@ -548,12 +548,26 @@ impl Rendition {
         let mut split = Splitter::new(stdout);
         let mut current: Option<usize> = None;
         let mut buffer: Vec<u8> = Vec::new();
+        let mut pending_init: Option<Vec<u8>> = None;
+        let mut last_end: f64 = 0.0;
         let mut working = Duration::ZERO;
         let mut since = Instant::now();
         let stale = |r: &Rendition| r.unused() || !r.lock().running.iter().any(|run| run.id == generation);
         if let Some(run) = self.lock().running.iter_mut().find(|run| run.id == generation) {
             run.pid = child.id();
         }
+        struct PidGuard<'a> {
+            rendition: &'a Rendition,
+            generation: u64,
+        }
+        impl Drop for PidGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(run) = self.rendition.lock().running.iter_mut().find(|r| r.id == self.generation) {
+                    run.pid = None;
+                }
+            }
+        }
+        let _pid_guard = PidGuard { rendition: self, generation };
         let _working = Working::new(&spec.load, spec.cost);
         loop {
             let wait_stale = async {
@@ -575,15 +589,20 @@ impl Rendition {
             };
             match piece {
                 Some(Piece::Init(bytes)) => {
-                    let first = !self.lock().init;
-                    if first {
-                        write_atomic(&self.init_path(), &bytes)?;
-                        self.lock().init = true;
-                        self.changed.notify_waiters();
+                    if !self.lock().init {
+                        pending_init = Some(bytes);
                     }
                 }
                 Some(Piece::Fragment { time, duration, bytes }) => {
+                    if let Some(init) = pending_init.take()
+                        && !self.lock().init
+                    {
+                        write_atomic(&self.init_path(), &init)?;
+                        self.lock().init = true;
+                        self.changed.notify_waiters();
+                    }
                     let time = time - TIMELINE_OFFSET;
+                    last_end = last_end.max(time + duration.max(0.0));
                     // `fmp4` reports presentation time (tfdt + first sample composition offset);
                     // allow a few milliseconds for container timescale rounding on video cuts, and
                     // keep up to 40 ms of audio pre-roll at the seek target so opening audio is not lost.
@@ -647,9 +666,7 @@ impl Rendition {
             }
         }
         // Clear `run.pid` before reaping the child so `background()` can never signal a recycled PID.
-        if let Some(run) = self.lock().running.iter_mut().find(|r| r.id == generation) {
-            run.pid = None;
-        }
+        drop(_pid_guard);
         let status = child.wait().await.map_err(|e| Error::Ffmpeg(e.to_string()))?;
         let errors = errors.await.unwrap_or_default();
         if !status.success() && !stale(self) {
@@ -659,14 +676,21 @@ impl Rendition {
         }
         tracing::debug!(rendition = %self.key, seconds = started.elapsed().as_secs_f64(), "ffmpeg run ended");
         // Segments the grid has but the file never reached (a short last piece): mark them empty
-        // so a request does not wait forever.
+        // only when ffmpeg actually reached near the end of the file, so a truncated read does not
+        // poison the cache with 0-byte segments.
         if !stale(self) {
             let last = grid.len() - 1;
-            let mut state = self.lock();
-            for n in start..=last {
-                if !state.done.contains(&n) && !self.segment_path(n).exists() {
-                    let _ = std::fs::write(self.segment_path(n), []);
-                    state.done.insert(n);
+            let near_end = grid.end <= 10.0 || last_end + 15.0 >= grid.end || start == last;
+            if !near_end && made_this_run.load(Ordering::SeqCst) == 0 {
+                return Err(Error::Ffmpeg("ffmpeg stopped before producing any segments".into()));
+            }
+            if near_end {
+                let mut state = self.lock();
+                for n in start..=last {
+                    if !state.done.contains(&n) && !self.segment_path(n).exists() {
+                        let _ = std::fs::write(self.segment_path(n), []);
+                        state.done.insert(n);
+                    }
                 }
             }
         }

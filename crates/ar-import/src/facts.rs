@@ -76,16 +76,16 @@ pub fn ffprobe_check() -> CheckVideo {
 
 /// Read a file's streams with `ffprobe`: it must open, and have a video stream.
 pub async fn check_with(ffprobe: &Path, file: &Path) -> VideoCheck {
-    let output = match tokio::process::Command::new(ffprobe)
+    let run = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_streams"])
         .arg(file)
         .stdin(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
-    {
-        Ok(output) => output,
-        Err(error) => return VideoCheck::CannotCheck(format!("ffprobe could not be started: {error}")),
+        .output();
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(90), run).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return VideoCheck::CannotCheck(format!("ffprobe could not be started: {error}")),
+        Err(_) => return VideoCheck::CannotCheck("ffprobe took too long".into()),
     };
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
@@ -111,15 +111,14 @@ pub fn ffprobe_reader() -> ReadFacts {
 
 /// Read file facts using a configured `ffprobe` binary path.
 pub async fn read_with(ffprobe: &Path, file: &Path) -> Option<FileFacts> {
-    let output = tokio::process::Command::new(ffprobe)
+    let run = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(file)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), run).await.ok()?.ok()?;
     if !output.status.success() {
         return None;
     }

@@ -96,7 +96,7 @@ struct Pieces {
 }
 
 fn pieces(path: &Path) -> io::Result<Pieces> {
-    let mut file = io::BufReader::new(std::fs::File::open(path)?);
+    let mut file = std::fs::File::open(path)?;
     let end = file.seek(SeekFrom::End(0))?;
     let (mut at, mut began, mut out) = (0, None, Pieces::default());
     while at + 8 <= end {
@@ -413,12 +413,25 @@ impl Streaming {
     /// The line of a master playlist that names the pictures.
     pub(crate) fn preview_line(&self, file: i64) -> Option<String> {
         let stored = self.stored_previews(file)?;
-        let film = pieces(&stored.path).ok()?;
-        let largest = film.pictures.iter().map(|p| p.bytes).max()?;
+        let cached = self.inner.preview_heads.lock().unwrap_or_else(|p| p.into_inner()).get(&stored.path).cloned();
+        let (codec, largest) = match cached {
+            Some(pair) => pair,
+            None => {
+                let film = pieces(&stored.path).ok()?;
+                let largest = film.pictures.iter().map(|p| p.bytes).max()?;
+                let codec = film.codec?;
+                let mut heads = self.inner.preview_heads.lock().unwrap_or_else(|p| p.into_inner());
+                if heads.len() >= 1024 {
+                    heads.clear();
+                }
+                heads.insert(stored.path.clone(), (codec.clone(), largest));
+                (codec, largest)
+            }
+        };
         let bandwidth = (largest as f64 * 8.0 / stored.interval).ceil() as u64;
         Some(format!(
-            "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH={bandwidth},CODECS=\"{}\",RESOLUTION={}x{},URI=\"previews/index.m3u8\"\n",
-            film.codec?, stored.width, stored.height
+            "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH={bandwidth},CODECS=\"{codec}\",RESOLUTION={}x{},URI=\"previews/index.m3u8\"\n",
+            stored.width, stored.height
         ))
     }
 
@@ -553,7 +566,7 @@ impl Streaming {
                 self.keep_previews(file, Some(stamp), Ok((made, how)))?;
             }
             // Not the fault of the film.
-            Err(e @ (Error::Tool(_) | Error::Io(_))) => return Err(e),
+            Err(e @ (Error::Tool(_) | Error::Io(_) | Error::Stopped)) => return Err(e),
             Err(e) => {
                 tracing::info!(file, "no pictures could be made for the bar of a film: {e}");
                 self.keep_previews(file, Some(stamp), Err(e.to_string()))?;
@@ -605,7 +618,7 @@ impl Streaming {
             _ => None,
         };
         std::fs::create_dir_all(self.previews_dir()).map_err(|e| Error::Io(e.to_string()))?;
-        let working = self.previews_dir().join(".making.mp4");
+        let working = self.previews_dir().join(format!(".making-{}-{}.mp4", std::process::id(), facts::now()));
         let mut left = LONGEST;
         let mut why = Error::Unreadable("it has no index, and is too large to be read whole".into());
         for way in ways {
@@ -615,7 +628,7 @@ impl Streaming {
             match self.run_way(way, path, &args, count, &mut left).await {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(e @ (Error::Tool(_) | Error::Timeout)) => return Err(e),
+                Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped)) => return Err(e),
                 Err(e) => {
                     why = e;
                     continue;
@@ -639,7 +652,7 @@ impl Streaming {
     async fn run_way(&self, way: Way, film: &Path, args: &[String], count: u32, left: &mut Duration) -> Result<bool> {
         let aside = || self.watched_or_preparing().is_some();
         if matches!(way, Way::Whole) {
-            offline::run_ffmpeg(&self.ffmpeg(), args, left, &aside, &Default::default()).await?;
+            offline::run_ffmpeg(&self.ffmpeg(), args, left, &aside, &Default::default(), self.stop_flag()).await?;
             return Ok(true);
         }
         let film = film.to_path_buf();
@@ -649,14 +662,16 @@ impl Streaming {
             pipe.flush()?;
             Ok::<_, io::Error>(found)
         });
-        let run = offline::run_fed(&self.ffmpeg(), args, left, &aside, &Default::default(), Some(source)).await;
+        let run =
+            offline::run_fed(&self.ffmpeg(), args, left, &aside, &Default::default(), Some(source), self.stop_flag())
+                .await;
         let found = feeder.await.map_err(|e| Error::Io(e.to_string()))?;
         match (run, found) {
             // Pictures at a few places may be damaged; the one before stands for them.
             (Ok(_), Ok(found)) => Ok(found * 10 >= count as usize * 9),
             // It had all it needs before the end.
             (Ok(_), Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(true),
-            (Err(e @ (Error::Tool(_) | Error::Timeout)), _) => Err(e),
+            (Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped)), _) => Err(e),
             (_, Ok(0)) => Ok(false),
             (Err(e), _) => Err(e),
             (Ok(_), Err(e)) => Err(Error::Unreadable(e.to_string())),

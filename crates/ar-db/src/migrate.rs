@@ -82,6 +82,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (70, include_str!("../migrations/0070_previews.sql")),
     (71, include_str!("../migrations/0071_library_lists.sql")),
     (72, include_str!("../migrations/0072_reading_on.sql")),
+    (73, include_str!("../migrations/0073_pre_launch_indexes.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -171,21 +172,32 @@ mod copy_tests {
         let first = dir.join(format!("alphareign.v{before}.bak"));
         let second = dir.join(format!("alphareign.v{before}.2.bak"));
 
-        // Something in the database stops the migration (a column the newest one adds,
+        // Something in the database stops the migration (a column or index the newest one adds,
         // read from its text): each time the same answer, about the migration.
-        let (table, column) = MIGRATIONS
-            .iter()
-            .filter(|m| m.0 == latest_version())
-            .flat_map(|m| m.1.lines())
+        let newest = MIGRATIONS.iter().find(|m| m.0 == latest_version()).unwrap().1;
+        let (needle, block_sql, unblock_sql) = if let Some((table, column)) = newest
+            .lines()
             .find_map(|l| l.strip_prefix("ALTER TABLE ")?.split_once(" ADD COLUMN "))
             .map(|(table, rest)| (table, rest.split_whitespace().next().unwrap()))
-            .expect("the newest migration adds a column; if not, block it here some other way");
+        {
+            (
+                column,
+                format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;"),
+                format!("ALTER TABLE {table} DROP COLUMN {column};"),
+            )
+        } else {
+            let index = newest
+                .lines()
+                .find_map(|l| l.strip_prefix("CREATE INDEX IF NOT EXISTS ")?.split_whitespace().next())
+                .expect("the newest migration adds a column or index");
+            (index, format!("CREATE TABLE {index} (x INTEGER);"), format!("DROP TABLE {index};"))
+        };
         older(&path, "first");
         let mut conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT;")).unwrap();
+        conn.execute_batch(&block_sql).unwrap();
         for _ in 0..3 {
             let error = run(&mut conn, &path).unwrap_err().to_string();
-            assert!(error.contains(column), "{error}");
+            assert!(error.contains(needle), "{error}");
         }
         assert_eq!(
             std::fs::read_dir(&dir)
@@ -194,7 +206,7 @@ mod copy_tests {
                 .count(),
             2
         );
-        conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};")).unwrap();
+        conn.execute_batch(&unblock_sql).unwrap();
         run(&mut conn, &path).unwrap();
         drop(conn);
         assert_eq!(mark(&first), "first");

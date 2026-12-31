@@ -510,6 +510,7 @@ impl Importer {
         // A file rule may not want one of them in the place of the file that is there. What a person
         // chose by hand goes before every rule.
         let mut plan = Vec::with_capacity(checked.len());
+        let mut not_proven = Vec::new();
         for (source, item_ids) in checked {
             let verdict = match &self.judge {
                 Some(judge) if !by_hand => {
@@ -532,13 +533,16 @@ impl Importer {
                 Verdict::Shorter { why, offer: short } if is_own => {
                     return Err(ImportError::Unwanted(vec![Refusal { item_id, why, short }]));
                 }
-                Verdict::NotProven if is_own => return Err(ImportError::NotProven(vec![(source, vec![item_id])])),
+                Verdict::NotProven => not_proven.push((source, item_ids)),
                 Verdict::NotWanted if is_own => return Err(ImportError::NotWanted),
                 left_out => {
                     let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     tracing::info!(download = download_id, %file, verdict = ?left_out, "a file rule leaves a video of the pack out");
                 }
             }
+        }
+        if !not_proven.is_empty() {
+            return Err(ImportError::NotProven(not_proven));
         }
 
         let mut own: Option<Imported> = None;
@@ -883,7 +887,9 @@ impl Importer {
         for (source, items) in &ready {
             let (path, size_bytes, file_name) = self.place_file(&place, source, items).await?;
             for item in items {
-                self.lifecycle.transition(*item, ItemState::OnDisk, None)?;
+                if !matches!(self.lifecycle.item_state(*item)?, ItemState::OnDisk | ItemState::Watched) {
+                    self.lifecycle.transition(*item, ItemState::OnDisk, None)?;
+                }
                 let message = format!("Upgraded to {file_name} from {release_name}");
                 self.lifecycle.record("imported", Some(title.id), Some(*item), None, &message)?;
             }
@@ -924,7 +930,7 @@ impl Importer {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT c.item_id FROM file_case c JOIN item i ON i.id = c.item_id
                JOIN media_file f ON f.id = c.media_file_id AND f.deleted_at IS NULL
-              WHERE c.download_id = ?1 AND c.state = 'downloading' AND i.state = 'on_disk'
+              WHERE c.download_id = ?1 AND c.state = 'downloading' AND i.state IN ('on_disk', 'watched')
                 AND i.title_id = ?2 ORDER BY i.season_number, i.episode_number, i.id",
         )?;
         Ok(stmt.query_map(params![download_id, title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)

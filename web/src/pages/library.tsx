@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { EyeOffIcon, ListChecksIcon, LibraryIcon, PlayIcon, SearchIcon } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useDeferredValue, useMemo, useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { LibraryBulkBar } from '@/components/library-bulk'
 import { LibrarySelector } from '@/components/library-selector'
@@ -14,6 +14,8 @@ import { WatchLibrary } from '@/components/watch-library'
 import { useStreaming } from '@/hooks/use-streaming'
 import { api, type Library, type TitleSummary } from '@/lib/api'
 import { libraryViewParams, readLibraryView, type LibraryFilter, type LibraryView } from '@/lib/library-view'
+
+const EMPTY_TITLES: TitleSummary[] = []
 
 type Filter = LibraryFilter
 
@@ -180,7 +182,7 @@ function Catalogue({ isAdmin, views }: { isAdmin: boolean; views: ReactNode }) {
     remembered.choose(id)
   }
   const [split, setSplit] = useState(readSplit)
-  const all = titles.data?.titles ?? []
+  const all = titles.data?.titles ?? EMPTY_TITLES
   // In the person's order (the server sends it so: their own, else the admin's default).
   const libraries: Library[] = libraryList.data?.libraries ?? []
   // A library that was removed meanwhile is not a filter any more.
@@ -204,7 +206,15 @@ function Catalogue({ isAdmin, views }: { isAdmin: boolean; views: ReactNode }) {
 
   // A movie is on disk by its state; a series or an artist when at least one episode or album is.
   const onDisk = (t: TitleSummary) => (t.kind === 'series' || t.kind === 'artist' ? t.episodesOnDisk > 0 : t.state === 'on_disk' || t.state === 'watched')
-  const wanted = words.trim().toLowerCase()
+  const libraryCounts = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const t of all) {
+      if (t.libraryId !== null) counts.set(t.libraryId, (counts.get(t.libraryId) ?? 0) + 1)
+    }
+    return counts
+  }, [all])
+  const deferredWords = useDeferredValue(words)
+  const wanted = deferredWords.trim().toLowerCase()
   const shown = all
     .filter((t) => filter === 'all' || (filter === 'on_disk' ? onDisk(t) : !onDisk(t)))
     .filter((t) => chosen === null || t.libraryId === chosen.id)
@@ -277,7 +287,7 @@ function Catalogue({ isAdmin, views }: { isAdmin: boolean; views: ReactNode }) {
               libraries={libraries}
               chosen={chosen}
               choose={setLibraryId}
-              count={(library) => all.filter((t) => t.libraryId === library.id).length}
+              count={(library) => libraryCounts.get(library.id) ?? 0}
             />
           )}
           {several && chosen === null && (

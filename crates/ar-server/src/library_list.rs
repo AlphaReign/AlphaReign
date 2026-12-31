@@ -289,16 +289,24 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
         Sort::Played => "nullif(c.played, 0)",
     };
     let direction = if chosen.down { "DESC" } else { "ASC" };
-    // First which titles, and in what order: on the titles alone. What is not known comes last whichever way
-    // the list goes.
-    let ids: Vec<i64> = conn
-        .prepare_cached(&format!(
-            "{with} SELECT t.id {titles} ORDER BY {column} IS NULL, {column} {direction}, t.sort_name COLLATE NOCASE, t.id"
-        ))?
-        .query_map(params_from_iter(binds.iter()), |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    let total = ids.len();
-    let ids = &ids[from.min(total)..(from + limit).min(total)];
+    // First count and fetch just this page's IDs so large libraries don't materialize every row on
+    // every scroll. For Sort::Name, sort_name is NOT NULL so omit `{column} IS NULL` to use the index.
+    let order_by = if chosen.sort == Sort::Name {
+        format!("t.sort_name COLLATE NOCASE {direction}, t.id {direction}")
+    } else {
+        format!("{column} IS NULL, {column} {direction}, t.sort_name COLLATE NOCASE, t.id")
+    };
+    let total: usize = conn
+        .prepare_cached(&format!("{with} SELECT count(*) {titles}"))?
+        .query_row(params_from_iter(binds.iter()), |r| r.get::<_, i64>(0))?
+        .max(0) as usize;
+    let ids: Vec<i64> = if from < total {
+        conn.prepare_cached(&format!("{with} SELECT t.id {titles} ORDER BY {order_by} LIMIT {limit} OFFSET {from}"))?
+            .query_map(params_from_iter(binds.iter()), |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
     // Then what the tiles of this page show.
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let mut stmt = conn.prepare(&FACTS.replace("{COUNTS}", COUNTS).replace("{IDS}", &list))?;
@@ -353,7 +361,7 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
 fn letter(sort_name: &str) -> char {
     match sort_name.chars().next() {
         Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
-        Some(c) if c < 'a' => '#',
+        Some(c) if !c.is_alphabetic() => '#',
         None => '#',
         Some(_) => '…',
     }
@@ -361,10 +369,13 @@ fn letter(sort_name: &str) -> char {
 
 /// Where each letter begins in the list by name, and how many titles it has.
 pub fn letters_of(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Vec<(char, usize, usize)>> {
-    let chosen = Chosen { sort: Sort::Name, down: false, ..Chosen::of(q)? };
+    let down = matches!(given(&q.order), Some("desc"));
+    let chosen = Chosen { sort: Sort::Name, down, ..Chosen::of(q)? };
+    let direction = if chosen.down { "DESC" } else { "ASC" };
     let Titles { with, from, binds } = titles(conn, v, q, &chosen)?;
-    let mut stmt =
-        conn.prepare_cached(&format!("{with} SELECT t.sort_name {from} ORDER BY t.sort_name COLLATE NOCASE, t.id"))?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "{with} SELECT t.sort_name {from} ORDER BY t.sort_name COLLATE NOCASE {direction}, t.id {direction}"
+    ))?;
     let mut rows = stmt.query(params_from_iter(binds.iter()))?;
     let mut out: Vec<(char, usize, usize)> = Vec::new();
     let mut at = 0;
@@ -440,15 +451,25 @@ fn viewer_of(state: &AppState, user: &User, library: Option<i64>) -> ApiResult<V
 
 async fn list(State(state): State<AppState>, user: User, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let v = viewer_of(&state, &user, q.library)?;
-    let conn = state.db.read()?;
-    let page = page(&conn, &v, &q)?;
+    let db = state.db.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        let conn = db.read()?;
+        page(&conn, &v, &q)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(json!({"tiles": page.tiles, "total": page.total, "nextCursor": page.next})))
 }
 
 async fn letters(State(state): State<AppState>, user: User, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let v = viewer_of(&state, &user, q.library)?;
-    let conn = state.db.read()?;
-    let letters = letters_of(&conn, &v, &q)?;
+    let db = state.db.clone();
+    let letters = tokio::task::spawn_blocking(move || {
+        let conn = db.read()?;
+        letters_of(&conn, &v, &q)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     let letters: Vec<Value> = letters
         .into_iter()
         .map(|(letter, at, count)| json!({"letter": letter, "at": at.to_string(), "count": count}))
@@ -459,17 +480,30 @@ async fn letters(State(state): State<AppState>, user: User, Query(q): Query<List
 #[derive(Deserialize)]
 struct FilterQuery {
     library: Option<i64>,
+    show: Option<String>,
 }
 
-/// What there is to filter by, from titles with a file.
+/// What there is to filter by.
 async fn filters(State(state): State<AppState>, user: User, Query(q): Query<FilterQuery>) -> ApiResult<Json<Value>> {
     let v = viewer_of(&state, &user, q.library)?;
-    let conn = state.db.read()?;
-    Ok(Json(filters_of(&conn, &v)?))
+    let show = q.show.clone();
+    let db = state.db.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let conn = db.read()?;
+        filters_of(&conn, &v, show.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+    Ok(Json(out))
 }
 
-fn filters_of(conn: &Connection, v: &Viewer) -> ApiResult<Value> {
-    let here = format!("t.kind IN ('movie', 'series') AND {} AND t.newest_file IS NOT NULL", visible(conn, v)?);
+fn filters_of(conn: &Connection, v: &Viewer, show: Option<&str>) -> ApiResult<Value> {
+    let files = match show.map(str::trim) {
+        Some("all") => "",
+        Some("missing") => " AND t.newest_file IS NULL",
+        _ => " AND t.newest_file IS NOT NULL",
+    };
+    let here = format!("t.kind IN ('movie', 'series') AND {}{files}", visible(conn, v)?);
     let genres = conn
         .prepare(&format!(
             "SELECT g.name, count(*) FROM title t JOIN title_genre g ON g.title_id = t.id WHERE {here}
@@ -822,7 +856,7 @@ mod tests {
         println!(
             "filters: {:.1} ms",
             median(&|| {
-                filters_of(&conn, &v).unwrap_or_else(|_| panic!("filters"));
+                filters_of(&conn, &v, None).unwrap_or_else(|_| panic!("filters"));
             })
         );
     }

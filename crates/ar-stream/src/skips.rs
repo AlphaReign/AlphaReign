@@ -260,7 +260,11 @@ impl Streaming {
     /// Listen to one episode of a season that was not looked at, when it is night and nobody watches. True
     /// when something was done, so that the next can follow.
     pub async fn listen_to_next(&self) -> Result<bool> {
-        if !self.may_listen() {
+        if !self.is_night_now() {
+            self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            return Ok(false);
+        }
+        if self.is_stopping() || !self.may_listen() {
             return Ok(false);
         }
         self.listen_now().await
@@ -270,19 +274,40 @@ impl Streaming {
     #[doc(hidden)]
     pub async fn listen_now(&self) -> Result<bool> {
         let Some(season) = self.next_season()? else { return Ok(false) };
+        let away = self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).clone();
         // Of a season the one with the lowest number first, so that the sounds of the last ones are used again.
-        let Some(own) = season.iter().position(|e| !e.looked) else { return Ok(false) };
-        let mut others: Vec<usize> = (0..season.len()).filter(|n| *n != own).collect();
+        let Some(own) = season.iter().position(|e| !e.looked && !away.contains(&e.file)) else { return Ok(false) };
+        let file = season[own].file;
+        let Some((own_path, _)) = self.locate(file) else {
+            self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
+            return Ok(false);
+        };
+        if !own_path.is_file() {
+            self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
+            return Ok(false);
+        }
+        // Never compare two files of the exact same episode against each other.
+        let mut others: Vec<usize> =
+            (0..season.len()).filter(|n| *n != own && season[*n].number != season[own].number).collect();
         others.sort_by_key(|n| (season[*n].number.abs_diff(season[own].number), *n));
         others.truncate(OTHERS);
-        let file = season[own].file;
         let Some((ends, duration)) = self.ends_of(file).await? else {
             self.keep_sound_marks(file, &[])?;
             return Ok(true);
         };
         let mut compared = Vec::new();
+        let mut offline_other = false;
         for n in others {
-            compared.extend(self.ends_of(season[n].file).await?.map(|e| e.0));
+            let other_file = season[n].file;
+            if !self.locate(other_file).is_some_and(|(p, _)| p.is_file()) {
+                offline_other = true;
+                continue;
+            }
+            compared.extend(self.ends_of(other_file).await?.map(|e| e.0));
+        }
+        if compared.is_empty() && offline_other {
+            self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
+            return Ok(false);
         }
         let found = tokio::task::spawn_blocking(move || found_in(&ends, &compared, duration))
             .await
@@ -301,31 +326,38 @@ impl Streaming {
     /// The episodes of a season with a file nobody listened to, that of the newest file first; one alone has
     /// nothing to be compared with. By their number.
     fn next_season(&self) -> Result<Option<Vec<Episode>>> {
+        let away = self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let conn = self.db().read()?;
         let there = "media_file f JOIN item i ON i.id = f.item_id JOIN media_facts x ON x.media_file_id = f.id
                       WHERE f.deleted_at IS NULL AND i.kind = 'episode' AND i.season_number > 0 AND x.facts IS NOT NULL";
-        let season: Option<(i64, i64)> = conn
-            .query_row(
-                &format!(
-                    "SELECT i.title_id, i.season_number FROM {there} GROUP BY i.title_id, i.season_number
-                     HAVING count(DISTINCT i.id) > 1 AND sum(x.sound_marks IS NULL) > 0 ORDER BY max(f.added_at) DESC LIMIT 1"
-                ),
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(DbError::from)?;
-        let Some((title, season)) = season else { return Ok(None) };
-        let mut list = conn
+        let mut seasons = conn
             .prepare(&format!(
-                "SELECT f.id, i.episode_number, x.sound_marks IS NOT NULL FROM {there}
-                    AND i.title_id = ?1 AND i.season_number = ?2 ORDER BY i.episode_number, f.id"
+                "SELECT i.title_id, i.season_number FROM {there} GROUP BY i.title_id, i.season_number
+                 HAVING count(DISTINCT i.id) > 1 AND sum(x.sound_marks IS NULL) > 0 ORDER BY max(f.added_at) DESC"
             ))
             .map_err(DbError::from)?;
-        let rows = list
-            .query_map([title, season], |r| Ok(Episode { file: r.get(0)?, number: r.get(1)?, looked: r.get(2)? }))
+        let candidates: Vec<(i64, i64)> = seasons
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(DbError::from)?
+            .collect::<rusqlite::Result<_>>()
             .map_err(DbError::from)?;
-        Ok(Some(rows.collect::<rusqlite::Result<_>>().map_err(DbError::from)?))
+        let mut list = conn
+            .prepare(&format!(
+                "SELECT f.id, coalesce(i.episode_number, 0), x.sound_marks IS NOT NULL FROM {there}
+                    AND i.title_id = ?1 AND i.season_number = ?2 ORDER BY coalesce(i.episode_number, 0), f.id"
+            ))
+            .map_err(DbError::from)?;
+        for (title, season) in candidates {
+            let rows: Vec<Episode> = list
+                .query_map([title, season], |r| Ok(Episode { file: r.get(0)?, number: r.get(1)?, looked: r.get(2)? }))
+                .map_err(DbError::from)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(DbError::from)?;
+            if rows.iter().any(|e| !e.looked && !away.contains(&e.file)) {
+                return Ok(Some(rows));
+            }
+        }
+        Ok(None)
     }
 
     fn keep_sound_marks(&self, file: i64, found: &[Found]) -> Result<()> {
@@ -370,7 +402,7 @@ impl Streaming {
         for (from, length) in [(0.0, head), (tail_from, tail)] {
             match self.print_from(&path, sound.index, from, length, &dir).await {
                 Ok(print) => prints.push(print),
-                Err(e @ Error::Tool(_)) => return Err(e),
+                Err(e @ (Error::Tool(_) | Error::Stopped)) => return Err(e),
                 Err(e) => {
                     tracing::info!(file, "the sound of an episode could not be read: {e}");
                     return Ok(None);
@@ -386,7 +418,7 @@ impl Streaming {
     /// A stretch of a file's sound as numbers. ffmpeg runs on one thread at the lowest priority, and stands
     /// still while somebody watches.
     async fn print_from(&self, path: &Path, track: u32, from: f64, length: f64, dir: &Path) -> Result<Print> {
-        let raw = dir.join("listening.pcm");
+        let raw = dir.join(format!("listening-{}-{}.pcm", std::process::id(), facts::now()));
         let mut args: Vec<String> =
             ["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1"].map(String::from).to_vec();
         if from > 0.0 {
@@ -399,7 +431,8 @@ impl Streaming {
         args.push(raw.to_string_lossy().into_owned());
         let mut left = Duration::from_secs(1800);
         let aside = || self.watched_or_preparing().is_some();
-        let run = offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &aside, &Default::default()).await;
+        let run =
+            offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &aside, &Default::default(), self.stop_flag()).await;
         let bytes = run.map(|_| std::fs::read(&raw));
         let _ = std::fs::remove_file(&raw);
         let bytes = bytes?.map_err(|e| Error::Io(e.to_string()))?;

@@ -177,6 +177,7 @@ async fn list(State(state): State<AppState>, user: User, Query(q): Query<History
 
 /// What there is to choose from in the filters.
 async fn filters(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let allowed = crate::access::libraries_of(&state.db, &user)?;
     let (keep, binds) = conditions(&user, &HistoryQuery::default())?;
     let conn = state.db.read()?;
     let pairs = |sql: String| -> ApiResult<Vec<Value>> {
@@ -188,9 +189,12 @@ async fn filters(State(state): State<AppState>, user: User) -> ApiResult<Json<Va
     };
     let users =
         pairs(format!("SELECT DISTINCT u.id, {NAME} AS name {FROM} WHERE {keep} ORDER BY name COLLATE NOCASE"))?;
-    let libraries = pairs(format!(
+    let libraries: Vec<Value> = pairs(format!(
         "SELECT DISTINCT l.id, l.name {FROM} JOIN library l ON l.id = t.library_id WHERE {keep} ORDER BY l.name COLLATE NOCASE"
-    ))?;
+    ))?
+    .into_iter()
+    .filter(|v| allowed.as_ref().is_none_or(|a| v["id"].as_i64().is_some_and(|id| a.contains(&id))))
+    .collect();
     let mut stmt =
         conn.prepare(&format!("SELECT DISTINCT p.device {FROM} WHERE {keep} ORDER BY p.device COLLATE NOCASE"))?;
     let devices =
@@ -208,36 +212,62 @@ fn cell(text: &str) -> String {
 /// The same plays as a CSV file, all of them.
 async fn export(State(state): State<AppState>, user: User, Query(q): Query<HistoryQuery>) -> ApiResult<Response> {
     let keep = conditions(&user, &q)?;
-    let conn = state.db.read()?;
-    // With a byte order mark, or Excel reads the letters wrong.
-    let mut out = String::from(
-        "\u{feff}Started (UTC),Ended (UTC),Person,Title,Episode,Minutes watched,Finished,Device,Away from home,Played,Codec,Height\r\n",
-    );
-    let mut time = conn.prepare("SELECT strftime('%Y-%m-%d %H:%M:%S', ?1, 'unixepoch')")?;
-    for p in plays(&conn, None, &keep, None, -1)? {
-        let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
-        let row = [
-            time.query_row([p.started_at], |r| r.get::<_, String>(0))?,
-            time.query_row([p.ended_at], |r| r.get::<_, String>(0))?,
-            cell(&p.user_name),
-            cell(&p.title_name),
-            cell(p.item_name.as_deref().unwrap_or("")),
-            format!("{:.1}", p.seconds as f64 / 60.0),
-            yes(p.finished),
-            cell(&p.device),
-            yes(p.remote),
-            match p.method.as_str() {
-                "direct" => "as it is",
-                "remux" => "repackaged",
-                _ => "converted",
-            }
-            .into(),
-            cell(p.video_codec.as_deref().unwrap_or("")),
-            p.height.map(|h| h.to_string()).unwrap_or_default(),
-        ];
-        out.push_str(&row.join(","));
-        out.push_str("\r\n");
-    }
+    let db = state.db.clone();
+    let out = tokio::task::spawn_blocking(move || -> ApiResult<String> {
+        let conn = db.read()?;
+        // With a byte order mark, or Excel reads the letters wrong.
+        let mut out = String::from(
+            "\u{feff}Started (UTC),Ended (UTC),Person,Title,Episode,Minutes watched,Finished,Device,Away from home,Played,Codec,Height\r\n",
+        );
+        let mut stmt = conn.prepare(&format!(
+            "SELECT strftime('%Y-%m-%d %H:%M:%S', p.started_at, 'unixepoch'),
+                    strftime('%Y-%m-%d %H:%M:%S', p.ended_at, 'unixepoch'),
+                    {NAME}, p.title_name, p.item_name, p.seconds, p.finished, p.device, p.remote,
+                    p.method, p.video_codec, p.height
+               {FROM} WHERE {} ORDER BY p.id DESC",
+            keep.0
+        ))?;
+        let mut rows = stmt.query(params_from_iter(keep.1.iter()))?;
+        while let Some(r) = rows.next()? {
+            let yes = |b: bool| if b { "yes" } else { "no" }.to_string();
+            let started: String = r.get(0)?;
+            let ended: String = r.get(1)?;
+            let user_name: String = r.get(2)?;
+            let title_name: String = r.get(3)?;
+            let item_name: Option<String> = r.get(4)?;
+            let seconds: i64 = r.get(5)?;
+            let finished: bool = r.get(6)?;
+            let device: String = r.get(7)?;
+            let remote: bool = r.get(8)?;
+            let method: String = r.get(9)?;
+            let video_codec: Option<String> = r.get(10)?;
+            let height: Option<u32> = r.get(11)?;
+            let row = [
+                started,
+                ended,
+                cell(&user_name),
+                cell(&title_name),
+                cell(item_name.as_deref().unwrap_or("")),
+                format!("{:.1}", seconds as f64 / 60.0),
+                yes(finished),
+                cell(&device),
+                yes(remote),
+                match method.as_str() {
+                    "direct" => "as it is",
+                    "remux" => "repackaged",
+                    _ => "converted",
+                }
+                .into(),
+                cell(video_codec.as_deref().unwrap_or("")),
+                height.map(|h| h.to_string()).unwrap_or_default(),
+            ];
+            out.push_str(&row.join(","));
+            out.push_str("\r\n");
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),

@@ -727,6 +727,13 @@ impl Torrents {
                     };
                     if let Err(error) = session.update_only_files(&handle, &chosen).await {
                         tracing::warn!(download = id, error = %format!("{error:#}"), "the files of a torrent could not be chosen");
+                        if next.is_some() {
+                            return Ok(Outcome::Failed {
+                                reason: format!(
+                                    "the episode to judge could not be selected before downloading: {error:#}"
+                                ),
+                            });
+                        }
                     }
                     looking = Some(next);
                     (last_progress_at, checked_space) = (now(), false);

@@ -199,7 +199,12 @@ async fn sign_in(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let name = device_name(&body.name)?;
     state.login_guard.check(ip, &body.username)?;
-    let Some(user) = auth::check_login(&state.db, &body.username, &body.password)? else {
+    let db = state.db.clone();
+    let (username, password) = (body.username.clone(), body.password.clone());
+    let found = tokio::task::spawn_blocking(move || auth::check_login(&db, &username, &password))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
+    let Some(user) = found else {
         state.login_guard.wrong(ip, &body.username);
         tokio::time::sleep(Duration::from_millis(750)).await;
         tracing::warn!(user = %body.username.trim(), "failed sign-in of a device");

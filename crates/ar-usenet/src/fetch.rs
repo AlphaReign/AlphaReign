@@ -526,8 +526,22 @@ async fn fetch_with(
     for server in servers {
         tiers.entry(server.priority).or_default().push(server);
     }
-    let tier_count = tiers.len();
-    for (index, (_, tier)) in tiers.into_iter().enumerate() {
+    // Build passes: same-priority servers share the initial pass concurrently, then if any peer in
+    // that priority had missing articles, each peer gets a dedicated fallback pass so articles
+    // missed by one provider are still tried on the others in the same priority tier.
+    let mut passes: Vec<Vec<&Server>> = Vec::new();
+    for (_, tier) in tiers {
+        if tier.len() > 1 {
+            passes.push(tier.clone());
+            for server in tier {
+                passes.push(vec![server]);
+            }
+        } else {
+            passes.push(tier);
+        }
+    }
+    let tier_count = passes.len();
+    for (index, tier) in passes.into_iter().enumerate() {
         let waiting = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).len();
         if waiting == 0 {
             break;

@@ -177,12 +177,14 @@ async fn make_file(
     working: &Path,
     limit: Duration,
     step_aside: StepAside<'_>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let mut left = limit;
     let mut result = Err(Error::Ffmpeg("there was nothing to make".into()));
     for job in &ways {
         let _ = std::fs::remove_file(working);
-        result = run_ffmpeg(ffmpeg, &command::args(job), &mut left, step_aside, &Arc::default()).await.map(|_| ());
+        result =
+            run_ffmpeg(ffmpeg, &command::args(job), &mut left, step_aside, &Arc::default(), stop).await.map(|_| ());
         match &result {
             Ok(()) => return Ok(()),
             Err(Error::Timeout) => return Err(Error::TooLong(limit)),
@@ -203,8 +205,9 @@ pub(crate) async fn run_ffmpeg(
     left: &mut Duration,
     step_aside: StepAside<'_>,
     done: &Arc<AtomicU64>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<String> {
-    run_fed(ffmpeg, args, left, step_aside, done, None).await
+    run_fed(ffmpeg, args, left, step_aside, done, None, stop).await
 }
 
 /// What ffmpeg reads, written from another thread. It ends when the writing side is dropped.
@@ -244,9 +247,16 @@ pub(crate) async fn run_fed(
     step_aside: StepAside<'_>,
     done: &Arc<AtomicU64>,
     source: Option<Source>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Result<String> {
     while step_aside() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Stopped);
+        }
         tokio::time::sleep(LOOK).await;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(Error::Stopped);
     }
     let mut command = tokio::process::Command::new(ffmpeg);
     command
@@ -296,7 +306,17 @@ pub(crate) async fn run_fed(
         if let Ok(status) = ended {
             break status.map_err(|e| Error::Io(e.to_string()))?;
         }
+        if stop.load(Ordering::Relaxed) {
+            if paused {
+                let _ = stand_still(&child, false);
+            }
+            let _ = child.kill().await;
+            return Err(Error::Stopped);
+        }
         if left.is_zero() {
+            if paused {
+                let _ = stand_still(&child, false);
+            }
             let _ = child.kill().await;
             return Err(Error::Timeout);
         }
@@ -695,7 +715,7 @@ impl Streaming {
         };
         let ffmpeg = self.ffmpeg();
         let made = tokio::select! {
-            made = make_file(&ffmpeg, ways, &working, limit, &step_aside) => made,
+            made = make_file(&ffmpeg, ways, &working, limit, &step_aside, self.stop_flag()) => made,
             () = disk_is_full => Err(Error::DiskFull),
         };
         let made = made.and_then(|()| {
@@ -926,7 +946,9 @@ mod tests {
         let (dir, ffmpeg) = made_up_ffmpeg("limit", "sleep 1; exit 1");
         let since = Instant::now();
         let ways = (0..4).map(|_| way(&dir)).collect();
-        let result = make_file(&ffmpeg, ways, &dir.join("out.mp4"), Duration::from_millis(1600), &|| false).await;
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let result =
+            make_file(&ffmpeg, ways, &dir.join("out.mp4"), Duration::from_millis(1600), &|| false, &never).await;
         assert!(matches!(result, Err(Error::TooLong(_))), "{result:?}");
         assert!(since.elapsed() < Duration::from_millis(2800), "{:?}", since.elapsed());
         assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 2);
@@ -986,7 +1008,8 @@ i=0; while [ $i -lt 20 ]; do echo $i >> \"$(dirname \"$0\")/work\"; i=$((i+1)); 
                 let busy = move || watched.load(Ordering::SeqCst);
                 // Less time than work and pause together: the pause does not count.
                 let limit = Duration::from_millis(4500);
-                make_file(&ffmpeg, vec![way(&dir)], &dir.join("out.mp4"), limit, &busy).await
+                let never = AtomicBool::new(false);
+                make_file(&ffmpeg, vec![way(&dir)], &dir.join("out.mp4"), limit, &busy, &never).await
             }
         });
         tokio::time::sleep(Duration::from_millis(800)).await;

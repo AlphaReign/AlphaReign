@@ -212,14 +212,22 @@ struct Inner {
     /// The version being made now.
     making: Mutex<Option<versions::Making>>,
     versions_need_room: std::sync::atomic::AtomicBool,
+    /// Waiting versions that did not fit on disk at the last check: version_id -> free bytes then.
+    versions_no_room: Mutex<HashMap<i64, u64>>,
     reading: Mutex<Option<reading::Reading>>,
     piece_length: std::sync::OnceLock<f64>,
     /// The night's small work is going on (see `previews::night_work`).
     night_work: std::sync::atomic::AtomicBool,
     /// Which films get pictures next.
     previews: Mutex<previews::Queue>,
+    /// Cached `(codec, max_frame_bytes)` of preview H.264 films to avoid re-scanning boxes on start.
+    preview_heads: Mutex<HashMap<PathBuf, (String, u64)>>,
     /// The sheets of one film are made at a time.
     sheets: tokio::sync::Mutex<()>,
+    /// Episode files on an offline drive skipped for the night by audio intro/credits detection.
+    skips_away: Mutex<std::collections::HashSet<i64>>,
+    /// Set during server shutdown so background ffmpeg work stops cleanly instead of stalling exit.
+    stopping: std::sync::atomic::AtomicBool,
     /// The test of a few films before existing files are converted.
     tests: Mutex<Option<estimate::Tests>>,
 }
@@ -412,17 +420,38 @@ impl Streaming {
                 making: Mutex::default(),
                 tests: Mutex::default(),
                 versions_need_room: Default::default(),
+                versions_no_room: Mutex::default(),
                 reading: Mutex::default(),
                 piece_length: Default::default(),
                 night_work: Default::default(),
                 previews: Mutex::default(),
+                preview_heads: Mutex::default(),
                 sheets: Default::default(),
+                skips_away: Mutex::default(),
+                stopping: Default::default(),
             }),
         }
     }
 
     pub fn ffmpeg(&self) -> PathBuf {
         tools::ffmpeg(&self.inner.settings)
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.inner.settings
+    }
+
+    /// Signal all background ffmpeg tasks (versions, previews, skips, offline prep, proving) to stop cleanly.
+    pub fn stop_background(&self) {
+        self.inner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.inner.stopping.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn stop_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.inner.stopping
     }
 
     pub fn ffprobe(&self) -> PathBuf {
@@ -1726,13 +1755,18 @@ impl Streaming {
     pub fn progress(&self, session: &Session, position: f64, paused: bool, ended: bool) -> Result<bool> {
         session.set_paused(paused);
         session.touch();
-        session.done.store(ended, std::sync::atomic::Ordering::Relaxed);
+        let already_done = session.done.fetch_or(ended, std::sync::atomic::Ordering::Relaxed);
         *session.position.lock().unwrap_or_else(|p| p.into_inner()) = position;
-        self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
         let percent = self.inner.settings.get_int("streaming.watched_percent").clamp(50, 100) as f64 / 100.0;
         let finished = session.duration > 0.0 && position >= session.duration * percent;
         // Who goes on from the credits has seen it, however long they are.
         let finished = finished || (ended && skips::in_the_credits(&session.marks, position));
+        let already_marked = *session.watched_marked.lock().unwrap_or_else(|p| p.into_inner());
+        if finished || already_marked {
+            self.clear_position(session.user_id, session.item_id)?;
+        } else if !already_done {
+            self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
+        }
         let recorded = self.record_play(session, position, paused, finished);
         if let Err(e) = recorded.and_then(|played| self.it_plays(session, played)) {
             tracing::warn!(error = %e, item = session.item_id, "a play could not be recorded");
@@ -1798,9 +1832,13 @@ impl Streaming {
         let conn = self.inner.db.read()?;
         let mut stmt = conn
             .prepare(
-                "SELECT item_id, position, duration, updated_at FROM play_position
-                  WHERE user_id = ?1 AND position >= 1 AND (duration IS NULL OR duration <= 0 OR position < duration * ?2)
-                  ORDER BY updated_at DESC LIMIT ?3",
+                "SELECT p.item_id, p.position, p.duration, p.updated_at FROM play_position p
+                  WHERE p.user_id = ?1 AND p.position >= 1
+                    AND (p.duration IS NULL OR p.duration <= 0 OR p.position < p.duration * ?2)
+                    AND NOT EXISTS (SELECT 1 FROM watch_state w
+                                     WHERE w.user_id = p.user_id AND w.item_id = p.item_id
+                                       AND w.played_at >= p.updated_at)
+                  ORDER BY p.updated_at DESC LIMIT ?3",
             )
             .map_err(ar_db::DbError::from)?;
         let rows = stmt

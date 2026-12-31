@@ -83,6 +83,7 @@ export function PlayerBar({
   const [dragging, setDragging] = useState(false)
   const track = useRef<HTMLDivElement>(null)
   const settle = useRef<{ timer: number; to: number } | null>(null)
+  const loadedSheets = useRef(new Set<string>())
 
   const [canShrink, setCanShrink] = useState(false)
 
@@ -98,9 +99,14 @@ export function PlayerBar({
       setAt(element.currentTime)
       setTold(Number.isFinite(element.duration) ? element.duration : 0)
       const { buffered: parts, currentTime } = element
+      let end = 0
       for (let i = 0; i < parts.length; i++) {
-        if (parts.start(i) <= currentTime + 0.5 && parts.end(i) >= currentTime) setBuffered(parts.end(i))
+        if (parts.start(i) <= currentTime + 0.5 && parts.end(i) >= currentTime) {
+          end = parts.end(i)
+          break
+        }
       }
+      setBuffered(end)
     }
     const playing = () => {
       setPaused(element.paused)
@@ -261,7 +267,9 @@ export function PlayerBar({
       className={`absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-3 pt-10 pb-[max(0.5rem,env(safe-area-inset-bottom))] transition-opacity duration-300 sm:px-4 ${shown ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
     >
       <div ref={track} data-hold={dragging || undefined} className="group/track relative flex h-6 cursor-pointer touch-none items-center" {...pointer}>
-        {look !== null && length > 0 && <Look at={look} left={percent(look)} long={long} part={partAt(look, chapters, marks)} previews={previews} />}
+        {look !== null && length > 0 && (
+          <Look at={look} left={percent(look)} long={long} part={partAt(look, chapters, marks)} previews={previews} loadedSheets={loadedSheets} />
+        )}
         <input
           type="range"
           data-player="seek"
@@ -270,7 +278,7 @@ export function PlayerBar({
           aria-valuetext={`${spoken(now)} of ${spoken(length)}${part ? `, ${part}` : ''}`}
           min={0}
           max={Math.floor(length)}
-          step={STEP}
+          step={1}
           value={Math.floor(now)}
           disabled={length <= 0}
           onKeyDown={onKeyDown}
@@ -390,19 +398,44 @@ export function PlayerBar({
 }
 
 /** The moment under the pointer or the one aimed at: its picture, when there is one, its time and its part. */
-function Look({ at, left, long, part, previews }: { at: number; left: string; long: boolean; part: string; previews: Previews | null }) {
+function Look({
+  at,
+  left,
+  long,
+  part,
+  previews,
+  loadedSheets,
+}: {
+  at: number
+  left: string
+  long: boolean
+  part: string
+  previews: Previews | null
+  loadedSheets: RefObject<Set<string>>
+}) {
   const place = previews && previews.count > 0 ? pictureAt(previews, at) : null
   const url = previews && place ? serverUrl(previews.url.replace('{n}', String(place.sheet))) : null
-  const [loaded, setLoaded] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState<string | null>(() => (url && loadedSheets.current.has(url) ? url : null))
+  const ready = url !== null && (loaded === url || loadedSheets.current.has(url))
   useEffect(() => {
-    if (!url) return
-    const image = new Image()
-    image.onload = () => setLoaded(url)
-    image.src = url
+    if (!url || loadedSheets.current.has(url)) return
+    let image: HTMLImageElement | null = null
+    const timer = window.setTimeout(() => {
+      image = new Image()
+      image.onload = () => {
+        loadedSheets.current.add(url)
+        setLoaded(url)
+      }
+      image.src = url
+    }, 40)
     return () => {
-      image.onload = null
+      window.clearTimeout(timer)
+      if (image) {
+        image.onload = null
+        image.src = ''
+      }
     }
-  }, [url])
+  }, [url, loadedSheets])
   const scale = previews ? fit(previews, 208, 208) : 1
   const width = previews ? Math.round(previews.width * scale) : 0
   // Half of it: at both ends it stays on the bar.
@@ -416,12 +449,12 @@ function Look({ at, left, long, part, previews }: { at: number; left: string; lo
     >
       {previews && place && url && (
         <div
-          data-picture={loaded === url ? 'shown' : 'waiting'}
+          data-picture={ready ? 'shown' : 'waiting'}
           className="overflow-hidden rounded-md bg-neutral-900 shadow-lg ring-2 ring-white/80"
           style={{
             width,
             height: Math.round(previews.height * scale),
-            backgroundImage: loaded === url ? `url("${url}")` : undefined,
+            backgroundImage: ready ? `url("${url}")` : undefined,
             backgroundSize: `${previews.width * previews.columns * scale}px ${previews.height * previews.rows * scale}px`,
             backgroundPosition: `-${place.x * scale}px -${place.y * scale}px`,
           }}

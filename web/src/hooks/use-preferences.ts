@@ -3,7 +3,10 @@ import { useTheme } from 'next-themes'
 import { useEffect } from 'react'
 import { toast } from 'sonner'
 import { api, type Preferences } from '@/lib/api'
-import { applyColorScheme, isColorScheme } from '@/lib/color-scheme'
+import { applyColorScheme, isColorScheme, resetColorScheme } from '@/lib/color-scheme'
+import { mergePreferences } from '@/lib/preferences'
+
+let latestPreferenceSeq = 0
 
 /** Read what the signed-in person chose and put it on the page. Used once, where the app starts. */
 export function usePreferencesSync(signedIn: boolean) {
@@ -12,8 +15,18 @@ export function usePreferencesSync(signedIn: boolean) {
   const saved = preferences.data?.preferences
   useEffect(() => {
     if (!saved) return
-    if (saved.theme) setTheme(saved.theme)
+    if (saved.theme) {
+      setTheme(saved.theme)
+    } else {
+      setTheme('dark')
+      try {
+        localStorage.removeItem('theme')
+      } catch {
+        // No storage to clear.
+      }
+    }
     if (isColorScheme(saved.colorScheme)) applyColorScheme(saved.colorScheme)
+    else resetColorScheme()
   }, [saved, setTheme])
 }
 
@@ -27,7 +40,24 @@ export function useSavePreferences() {
       if (isColorScheme(change.colorScheme)) applyColorScheme(change.colorScheme)
       return api.setPreferences(change)
     },
-    onSuccess: (data) => queryClient.setQueryData(['preferences'], data),
-    onError: (error) => toast.error(`The choice was not saved to your account: ${error.message}`),
+    onMutate: (change) => {
+      const seq = ++latestPreferenceSeq
+      void queryClient.cancelQueries({ queryKey: ['preferences'] })
+      const previous = queryClient.getQueryData<{ preferences: Preferences }>(['preferences'])
+      queryClient.setQueryData<{ preferences: Preferences }>(['preferences'], (old) => ({
+        preferences: mergePreferences(old?.preferences, change),
+      }))
+      return { seq, previous }
+    },
+    onSuccess: (data, _change, context) => {
+      if (context && context.seq !== latestPreferenceSeq) return
+      queryClient.setQueryData(['preferences'], data)
+    },
+    onError: (error, _change, context) => {
+      if (context && context.seq === latestPreferenceSeq && context.previous !== undefined) {
+        queryClient.setQueryData(['preferences'], context.previous)
+      }
+      toast.error(`The choice was not saved to your account: ${error.message}`)
+    },
   })
 }

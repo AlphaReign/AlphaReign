@@ -882,7 +882,7 @@ async fn move_title(
     let title_item_ids: std::collections::HashSet<i64> = title.items.iter().map(|i| i.id).collect();
     for s in state.streaming.sessions() {
         if title_item_ids.contains(&s.item_id) {
-            let keep = match crate::auth::user_by_id(&state.db, s.user_id)? {
+            let keep = match crate::profiles::person_by_id(&state.db, s.user_id)? {
                 Some(viewer) => crate::access::may_see_title(&state.db, &viewer, id)?,
                 None => false,
             };
@@ -899,7 +899,7 @@ async fn move_title(
     }
     // Whoever may not see it there cannot see or take back their request either: it ends.
     for request in state.lifecycle.requests(None)?.into_iter().filter(|r| r.title_id == id) {
-        let keep = match crate::auth::user_by_id(&state.db, request.user_id)? {
+        let keep = match crate::profiles::person_by_id(&state.db, request.user_id)? {
             Some(user) => crate::access::may_see_title(&state.db, &user, id)?,
             None => true,
         };
@@ -1385,22 +1385,61 @@ async fn image(
     _user: User,
     Path((size, file)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    // The picture of a series that AniDB alone knows is at AniDB, in one size.
+    // The picture of a series that AniDB alone knows is at AniDB, in one size, cached locally.
     if let Some(name) = file.strip_prefix("anidb-") {
         let fine =
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
         if !fine || name.contains("..") {
             return Err(ApiError::bad_request("That is not the name of a picture."));
         }
-        let answer = reqwest::get(format!("https://cdn.anidb.net/images/main/{name}"))
+        let content_type = if name.ends_with(".png") { "image/png" } else { "image/jpeg" };
+        let cache_dir = state.data_dir.join("cache").join("images").join("anidb");
+        let cached = cache_dir.join(name);
+        if let Ok(bytes) = tokio::fs::read(&cached).await {
+            return Ok((
+                [(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "private, max-age=604800")],
+                bytes,
+            )
+                .into_response());
+        }
+        static ANIDB_IMAGES: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = ANIDB_IMAGES.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+        let mut answer = client
+            .get(format!("https://cdn.anidb.net/images/main/{name}"))
+            .send()
             .await
             .and_then(|answer| answer.error_for_status())
             .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", e.without_url().to_string()))?;
-        let bytes = answer
-            .bytes()
+        const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+        if answer.content_length().is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
+            return Err(ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", "The picture is too large."));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = answer
+            .chunk()
             .await
-            .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", e.without_url().to_string()))?;
-        let content_type = if name.ends_with(".png") { "image/png" } else { "image/jpeg" };
+            .map_err(|e| ApiError::new(axum::http::StatusCode::BAD_GATEWAY, "upstream", e.without_url().to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(ApiError::new(
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    "upstream",
+                    "The picture is too large.",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if tokio::fs::create_dir_all(&cache_dir).await.is_ok() {
+            let tmp = cache_dir.join(format!(".{name}.tmp"));
+            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, &cached).await;
+            }
+        }
         return Ok(([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "private, max-age=604800")], bytes)
             .into_response());
     }

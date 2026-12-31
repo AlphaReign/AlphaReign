@@ -59,18 +59,27 @@ pub fn read(series: bool, v: &Value) -> Details {
             .filter_map(|r| Some((text(&r["iso_3166_1"])?, text(&r["rating"])?)))
             .collect()
     } else {
-        list(&v["release_dates"]["results"])
+        // Prefer Theatrical (3), then Limited (2), Digital/Physical (4/5), Premiere (1), and TV (6) last.
+        let mut typed: Vec<(u8, String, String)> = list(&v["release_dates"]["results"])
             .iter()
             .flat_map(|c| {
                 let country = text(&c["iso_3166_1"]).unwrap_or_default();
                 list(&c["release_dates"]).into_iter().filter_map(move |d| {
-                    Some((
-                        country.clone(),
-                        d["certification"].as_str().map(str::trim).filter(|s| !s.is_empty())?.to_string(),
-                    ))
+                    let cert = d["certification"].as_str().map(str::trim).filter(|s| !s.is_empty())?.to_string();
+                    let rank = match d["type"].as_u64() {
+                        Some(3) => 0,
+                        Some(2) => 1,
+                        Some(4 | 5) => 2,
+                        Some(1) => 3,
+                        Some(6) => 5,
+                        _ => 4,
+                    };
+                    Some((rank, country.clone(), cert))
                 })
             })
-            .collect()
+            .collect();
+        typed.sort_by_key(|(rank, _, _)| *rank);
+        typed.into_iter().map(|(_, country, cert)| (country, cert)).collect()
     };
     let age_rating = pick_rating(ratings);
     let person = |p: &Value, role: &'static str| Some((p["id"].as_i64()?, text(&p["name"])?, role));

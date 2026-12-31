@@ -268,7 +268,7 @@ impl Streaming {
         let args = command::read_through_args(path, hardware, from, length);
         let still = || look(from + read(), hardware != Hardware::None);
         let broken = |first: String| Heard { complaints: usize::MAX, first, read: read() };
-        match offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &still, &done).await {
+        match offline::run_ffmpeg(&self.ffmpeg(), &args, &mut left, &still, &done, self.stop_flag()).await {
             Ok(errors) => {
                 // About the times nothing is written with here, not about the film.
                 let mut lines =

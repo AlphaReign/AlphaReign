@@ -26,6 +26,7 @@ import {
 import { useSavePreferences } from '@/hooks/use-preferences'
 import { ApiError, api, type PlayFailure, type PlaySession, type PlayTrack } from '@/lib/api'
 import { type Failed, failedPiece, GoingOn } from '@/lib/going-on'
+import { syncNativeTextTracks } from '@/lib/native-subtitles'
 import { reasonWords } from '@/lib/play-reasons'
 import { playbackProfile } from '@/lib/playback-profile'
 import { serverBase, serverUrl } from '@/lib/server'
@@ -77,6 +78,10 @@ function switchNativeAudioTrack(el: HTMLVideoElement | null, indexInList: number
   if (!nativeTracks || nativeTracks.length <= 1 || indexInList < 0 || indexInList >= nativeTracks.length) return false
   for (let i = 0; i < nativeTracks.length; i++) nativeTracks[i].enabled = i === indexInList
   return true
+}
+
+function isPlayerControl(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest('button, a, input, select, [role="menu"], [role="group"], [data-player-overlay]') !== null
 }
 
 /** The server itself did not answer: no line, or only what stands before it did. */
@@ -153,7 +158,10 @@ function WatchPlayer({
   }))
   const [activeAudioIndex, setActiveAudioIndex] = useState<number | null>(null)
   const [activeSubIndex, setActiveSubIndex] = useState<number | null>(null)
+  const liveAudioRef = useRef<number | undefined>(undefined)
+  const liveSubtitleRef = useRef<number | null | undefined>(undefined)
   const [info, setInfo] = useState(false)
+  const [nearEnd, setNearEnd] = useState(false)
   const stalls = useRef({ count: 0, ms: 0, since: 0 })
   /** The session that plays now. Null while one is ended and the next is on its way: nothing is reported then. */
   const live = useRef<string | null>(null)
@@ -250,6 +258,7 @@ function WatchPlayer({
     let current: PlaySession | null = null
     let endedSent = false
     let onMediaError: (() => void) | null = null
+    let applySeek: (() => void) | null = null
     let again: number | undefined
     let looks: number | undefined
     const element = video.current
@@ -269,7 +278,13 @@ function WatchPlayer({
         // The server ends the one that failed when it gets the next start.
         endedSent = current !== null
         keepPicture()
-        setChoice((c) => ({ ...c, start: element.currentTime || current?.start || c.start, previous }))
+        setChoice((c) => ({
+          ...c,
+          audio: liveAudioRef.current ?? c.audio,
+          subtitle: liveSubtitleRef.current !== undefined ? liveSubtitleRef.current : c.subtitle,
+          start: element.readyState >= 1 ? element.currentTime : (current?.start ?? c.start),
+          previous,
+        }))
       }, next.wait)
     }
     goingOn.starts()
@@ -291,12 +306,18 @@ function WatchPlayer({
         }
         current = started
         live.current = started.sessionId
+        stalls.current = { count: 0, ms: 0, since: 0 }
+        setNearEnd(false)
         setError(null)
         setBusy(false)
         setSession(started)
         setSaid(started.retry?.message ?? null)
-        setActiveAudioIndex(choice.audio ?? started.audio?.index ?? started.tracks.audio[0]?.index ?? null)
-        setActiveSubIndex(choice.subtitle === null ? null : (started.subtitle?.index ?? choice.subtitle ?? null))
+        const nextAudio = choice.audio ?? started.audio?.index ?? started.tracks.audio[0]?.index ?? null
+        const nextSub = choice.subtitle === null ? null : (started.subtitle?.index ?? choice.subtitle ?? null)
+        setActiveAudioIndex(nextAudio)
+        setActiveSubIndex(nextSub)
+        liveAudioRef.current = nextAudio ?? undefined
+        liveSubtitleRef.current = choice.subtitle === null ? null : (nextSub ?? undefined)
 
         // Auto-select a forced subtitle matching the active audio language once if the viewer hasn't chosen one.
         if (!autoForcedChecked.current && choice.subtitle === undefined && !started.subtitle) {
@@ -352,7 +373,7 @@ function WatchPlayer({
           })
         } else {
           const mediaUrl = serverUrl((started.urls.hls ?? started.urls.file) as string)
-          const applySeek = () => {
+          applySeek = () => {
             if (started.start > 0 && Math.abs(element.currentTime - started.start) > 1) {
               try {
                 element.currentTime = started.start
@@ -397,7 +418,15 @@ function WatchPlayer({
     }
     // The browser may show this page again as it was left; its session has ended by then.
     const cameBack = (event: PageTransitionEvent) => {
-      if (event.persisted) setChoice((c) => ({ ...c, start: element.currentTime || c.start, previous: undefined }))
+      if (event.persisted) {
+        setChoice((c) => ({
+          ...c,
+          audio: liveAudioRef.current ?? c.audio,
+          subtitle: liveSubtitleRef.current !== undefined ? liveSubtitleRef.current : c.subtitle,
+          start: element.readyState >= 1 ? element.currentTime : c.start,
+          previous: undefined,
+        }))
+      }
     }
     window.addEventListener('pageshow', cameBack)
     window.addEventListener('pagehide', flushOnLeave)
@@ -410,9 +439,13 @@ function WatchPlayer({
       window.removeEventListener('pagehide', flushOnLeave)
       window.removeEventListener('pageshow', cameBack)
       const position = element.currentTime
+      if (applySeek) element.removeEventListener('loadedmetadata', applySeek)
       if (onMediaError) element.removeEventListener('error', onMediaError)
       hls.current?.destroy()
       hls.current = null
+      element.pause()
+      element.removeAttribute('src')
+      element.load()
       if (current && !endedSent) {
         endedSent = true
         void api
@@ -444,7 +477,13 @@ function WatchPlayer({
           if (state === 'playing' && live.current === session.sessionId && e instanceof ApiError && e.status === 404) {
             live.current = null
             setError(null)
-            setChoice((c) => ({ ...c, start: element.currentTime, previous: undefined }))
+            setChoice((c) => ({
+              ...c,
+              audio: liveAudioRef.current ?? c.audio,
+              subtitle: liveSubtitleRef.current !== undefined ? liveSubtitleRef.current : c.subtitle,
+              start: element.readyState >= 1 ? element.currentTime : c.start,
+              previous: undefined,
+            }))
           }
         })
     },
@@ -506,7 +545,7 @@ function WatchPlayer({
       if (event.key === ' ' || key === 'k') {
         if (target instanceof HTMLButtonElement && event.key === ' ') return
         event.preventDefault()
-        if (element.paused) void element.play()
+        if (element.paused) void element.play().catch(() => {})
         else element.pause()
       } else if (event.key === 'ArrowRight') {
         event.preventDefault()
@@ -550,10 +589,14 @@ function WatchPlayer({
       let undo: (() => void) | null = null
       let alive = true
       const fonts = session.urls.fonts?.map(serverUrl)
-      void drawSubtitles(element, plan.codec, serverUrl(session.urls.subtitle), fonts).then((u) => {
-        if (alive) undo = u
-        else u()
-      })
+      void drawSubtitles(element, plan.codec, serverUrl(session.urls.subtitle), fonts)
+        .then((u) => {
+          if (alive) undo = u
+          else u()
+        })
+        .catch(() => {
+          if (alive) setSaid('Could not display subtitles.')
+        })
       return () => {
         alive = false
         undo?.()
@@ -590,17 +633,51 @@ function WatchPlayer({
     }
   }, [session, choice.subtitle])
 
+  // Native HLS (Safari) and direct-play WebVTT textTracks synchronization when hls.js is not active.
+  useEffect(() => {
+    const element = video.current
+    if (!element || !session || hls.current) return
+    const wanted =
+      choice.subtitle === null || session.subtitle?.action === 'client' ? null : activeSubIndex
+    const isDirect = session.method === 'direct'
+    const sync = () => {
+      syncNativeTextTracks(element.textTracks, session.tracks.subtitles, wanted, isDirect)
+    }
+    sync()
+    element.textTracks.addEventListener('addtrack', sync)
+    element.addEventListener('loadedmetadata', sync)
+    return () => {
+      element.textTracks.removeEventListener('addtrack', sync)
+      element.removeEventListener('loadedmetadata', sync)
+    }
+  }, [session, activeSubIndex, choice.subtitle])
+
   // Up next: the card shows while the credits run, or in the last 30 seconds of an episode; at the end the
   // next one plays.
-  const [remaining, setRemaining] = useState<number | null>(null)
   const next = session?.next ?? null
   const series = title.split(' · ')[0]
   const playNext = async (credits?: Mark) => {
     if (!next || leaving.current) return
     leaving.current = true
+    const sid = session?.sessionId
+    live.current = null
     const position = video.current?.currentTime ?? 0
     // In the credits this counts as watched, so it goes out before the session ends; it does not hold anybody up.
-    await Promise.race([report('ended', false), new Promise((done) => window.setTimeout(done, 1000))])
+    if (sid) {
+      const endReport = api
+        .playProgress(sid, {
+          position,
+          state: 'ended',
+          paused: false,
+          stalls: stalls.current.count,
+          stallMs: Math.round(stalls.current.ms),
+        })
+        .then((res) => {
+          if (res.watched) invalidatePlaybackQueries()
+        })
+        .catch(() => {})
+      await Promise.race([endReport, new Promise((done) => window.setTimeout(done, 1000))])
+    }
     // Half a second on, so that the way back leads into the credits and not to their beginning.
     const back = `/watch/${id}?name=${encodeURIComponent(title)}&t=${(position + 0.5).toFixed(1)}`
     const state = credits ? { skipped: { kinds: [credits.kind], back } satisfies Skipped } : undefined
@@ -647,14 +724,26 @@ function WatchPlayer({
   }, [said])
 
   const restartWith = (change: Partial<typeof choice>) => {
+    const element = video.current
+    heldPaused.current = Boolean(element?.paused)
+    live.current = null
+    keepPicture()
+    element?.pause()
     setError(null)
     setBusy(false)
     goingOn.anew()
-    keepPicture()
-    setChoice((c) => ({ ...c, ...change, start: video.current?.currentTime || c.start, previous: undefined }))
+    setChoice((c) => ({
+      ...c,
+      audio: liveAudioRef.current ?? c.audio,
+      subtitle: liveSubtitleRef.current !== undefined ? liveSubtitleRef.current : c.subtitle,
+      ...change,
+      start: element && element.readyState >= 1 ? element.currentTime : c.start,
+      previous: undefined,
+    }))
   }
 
   const pickAudio = (track: PlayTrack) => {
+    liveAudioRef.current = track.index
     setActiveAudioIndex(track.index)
     const player = hls.current
     const n = player?.audioTracks.findIndex((t) => t.url.includes(`/a/${track.index}/`)) ?? -1
@@ -671,14 +760,18 @@ function WatchPlayer({
   const pickSubtitle = (track: PlayTrack | null) => {
     const player = hls.current
     if (!track) {
+      liveSubtitleRef.current = null
       setActiveSubIndex(null)
       if (player) {
         player.subtitleTrack = -1
         player.subtitleDisplay = false
+      } else {
+        syncNativeTextTracks(video.current?.textTracks, session?.tracks.subtitles ?? [], null, session?.method === 'direct')
       }
       if (session?.subtitle) restartWith({ subtitle: null })
       return
     }
+    liveSubtitleRef.current = track.index
     setActiveSubIndex(track.index)
     // Styled ASS/SSA and image PGS tracks must go through the session planner (`JASSUB` / `libpgs`),
     // not the lossy HLS WebVTT rendition.
@@ -689,27 +782,55 @@ function WatchPlayer({
         player.subtitleDisplay = true
         return
       }
+      if (!player && session?.urls.hls && session.subtitle?.action !== 'client') {
+        if (syncNativeTextTracks(video.current?.textTracks, session.tracks.subtitles, track.index, false)) {
+          return
+        }
+      }
     }
     restartWith({ subtitle: track.index })
   }
 
   const portalContainer = fullscreenRoot ?? undefined
-  const upNext = next !== null && (creditsRun || (remaining !== null && remaining < 30))
+  const upNext = next !== null && (creditsRun || nearEnd)
 
   return (
     <div
       // A finger's tap comes as a move of a mouse too, which would show the bar it has just hidden.
       onPointerMove={(e) => e.pointerType === 'mouse' && revealControls()}
       onTouchStart={revealControls}
+      onPointerDown={(e) => {
+        if (isPlayerControl(e.target)) return
+        touched.current = { byFinger: e.pointerType !== 'mouse', shown: controlsShown }
+      }}
+      onClick={(e) => {
+        if (isPlayerControl(e.target)) return
+        tapPicture()
+      }}
+      onDoubleClick={(e) => {
+        if (isPlayerControl(e.target)) return
+        if (!touched.current.byFinger) toggleFullscreen()
+      }}
       className={`absolute inset-0 flex flex-col ${controlsShown ? '' : 'cursor-none'}`}
     >
       <div
+        data-player-overlay
         onFocus={revealControls}
         className={`${fullscreen ? 'absolute inset-x-0 top-0 z-20' : ''} flex items-center gap-2 bg-gradient-to-b from-black/80 to-transparent p-3 transition-opacity duration-300 ${
           controlsShown ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        <Button variant="ghost" size="icon" className="text-white hover:bg-white/10" aria-label="Back" onClick={() => navigate(-1)}>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="text-white hover:bg-white/10"
+          aria-label="Back"
+          onClick={() => {
+            const idx = (window.history.state as { idx?: number } | null)?.idx
+            if (typeof idx === 'number' && idx > 0) navigate(-1)
+            else navigate('/', { replace: true })
+          }}
+        >
           <ArrowLeftIcon />
         </Button>
         <p className="min-w-0 flex-1 truncate font-medium">{title}</p>
@@ -811,11 +932,6 @@ function WatchPlayer({
           className="max-h-full max-w-full"
           playsInline
           autoPlay
-          onPointerDown={(e) => {
-            touched.current = { byFinger: e.pointerType !== 'mouse', shown: controlsShown }
-          }}
-          onClick={tapPicture}
-          onDoubleClick={() => !touched.current.byFinger && toggleFullscreen()}
           onPlay={() => {
             revealControls()
             void report('playing', false)
@@ -827,7 +943,8 @@ function WatchPlayer({
           onCanPlay={showsPicture}
           onTimeUpdate={(e) => {
             const v = e.currentTarget
-            if (v.duration > 0) setRemaining(v.duration - v.currentTime)
+            const total = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (session?.duration ?? 0)
+            setNearEnd(total > 0 && total - v.currentTime < 30)
             lookAtMarks(v)
           }}
           onEnded={() => {
@@ -845,18 +962,18 @@ function WatchPlayer({
           }}
         >
           {session?.method === 'direct' && session.subtitle?.action === 'convert' && session.urls.subtitle && (
-            <track kind="subtitles" src={serverUrl(session.urls.subtitle)} default />
+            <track key={session.urls.subtitle} kind="subtitles" src={serverUrl(session.urls.subtitle)} default />
           )}
         </video>
         <canvas ref={still} aria-hidden className={`pointer-events-none absolute max-h-full max-w-full ${session && loading ? '' : 'invisible'}`} />
-        {loading && !error && <Loader2Icon className="absolute size-10 animate-spin text-white/70" aria-label="Loading" />}
+        {loading && !error && <Loader2Icon className="absolute z-10 size-10 animate-spin text-white/70" aria-label="Loading" />}
         {said && !error && (
-          <p role="status" className="pointer-events-none absolute top-4 max-w-md rounded-lg bg-black/80 px-4 py-2 text-center text-sm">
+          <p role="status" className="pointer-events-none absolute top-4 z-10 max-w-md rounded-lg bg-black/80 px-4 py-2 text-center text-sm">
             {said}
           </p>
         )}
         {error && (
-          <div className="absolute flex max-w-md flex-col items-center gap-3 rounded-lg bg-black/80 p-4 text-center text-sm">
+          <div data-player-overlay className="absolute z-10 flex max-w-md flex-col items-center gap-3 rounded-lg bg-black/80 p-4 text-center text-sm">
             <p>{busy ? 'The server is converting as many streams as it can. Try again when someone stops watching.' : error}</p>
             <Button size="sm" variant="secondary" onClick={() => restartWith({})}>
               Try again
@@ -864,7 +981,7 @@ function WatchPlayer({
           </div>
         )}
         {skipped && !loading && !error && (
-          <div role="status" className="absolute bottom-28 left-4 z-10 flex items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+          <div data-player-overlay role="status" className="absolute bottom-28 left-4 z-10 flex items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <p>{skippedWords(skipped.kinds)}</p>
             <Button size="sm" variant="secondary" onClick={() => goBack(skipped)}>
               Go back
@@ -872,12 +989,12 @@ function WatchPlayer({
           </div>
         )}
         {offer && !error && !upNext && (
-          <Button className="absolute right-4 bottom-28 z-10" onClick={() => skip(offer, false)}>
+          <Button data-player-overlay className="absolute right-4 bottom-28 z-10" onClick={() => skip(offer, false)}>
             Skip {offer.kind}
           </Button>
         )}
         {next && upNext && !error && (
-          <div className="absolute right-4 bottom-28 z-10 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
+          <div data-player-overlay className="absolute right-4 bottom-28 z-10 flex max-w-xs items-center gap-3 rounded-lg bg-black/80 p-3 text-sm">
             <div className="min-w-0">
               <p className="text-white/70">Up next</p>
               <p className="truncate font-medium">
@@ -904,7 +1021,7 @@ function WatchPlayer({
           portalContainer={portalContainer}
         />
         {info && session && (
-          <div className="absolute top-3 right-3 max-w-sm space-y-1 rounded-lg bg-black/80 p-4 text-sm">
+          <div data-player-overlay className="absolute top-3 right-3 z-10 max-w-sm space-y-1 rounded-lg bg-black/80 p-4 text-sm">
             <p>{describe(session)}</p>
             {session.video && (
               <p className="text-white/70">

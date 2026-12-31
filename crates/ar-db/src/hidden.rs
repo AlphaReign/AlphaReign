@@ -31,13 +31,21 @@ pub fn hide_folder(folder: &Path) {
 /// Remove such a folder when nothing but those files is in it.
 pub fn remove_hidden_folder(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
-    if entries.flatten().any(|e| !FILES.iter().any(|(name, _)| e.file_name() == *name)) {
-        return;
+    for entry in entries {
+        let Ok(entry) = entry else { return };
+        if !FILES.iter().any(|(name, _)| entry.file_name() == *name) {
+            return;
+        }
     }
     for (name, _) in FILES {
         let _ = std::fs::remove_file(folder.join(name));
     }
-    let _ = std::fs::remove_dir(folder);
+    if let Err(error) = std::fs::remove_dir(folder)
+        && error.kind() != ErrorKind::NotFound
+    {
+        // Another task placed a file here between read_dir and remove_dir: restore the ignore files.
+        hide_folder(folder);
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { api, type ViewerProfile } from '@/lib/api'
+import { broadcastSessionChange } from '@/lib/session-sync'
 
 /** "Who's watching?": choose a profile. The PIN is asked by the server, not only here. */
 export function WhoPage() {
@@ -18,13 +19,17 @@ export function WhoPage() {
   const enter = useMutation({
     mutationFn: ({ profile, given }: { profile: ViewerProfile; given?: string }) => api.enterProfile(profile.id, given),
     // Everything on the page was another person's.
-    onSuccess: () => window.location.assign('/'),
+    onSuccess: () => {
+      broadcastSessionChange()
+      window.location.assign('/')
+    },
     onError: () => setPin(''),
   })
   const needsPin = (profile: ViewerProfile) => profile.locked || list.data?.leavePinNeeded === true
   const choose = (profile: ViewerProfile) => {
     if (profile.current) return window.location.assign('/')
     enter.reset()
+    setPin('')
     if (needsPin(profile)) setChosen(profile)
     else enter.mutate({ profile })
   }
