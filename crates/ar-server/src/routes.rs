@@ -41,6 +41,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .route("/jobs", get(list_jobs))
         .route("/events", get(events))
         .merge(crate::catalog_routes::routes())
+        .merge(crate::discover::routes())
         .merge(crate::request_routes::routes())
         .merge(crate::indexer_routes::routes())
         .merge(crate::download_routes::routes())
@@ -164,7 +165,7 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
         "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks",
-            "previews", "library_views"],
+            "previews", "library_views", "discover"],
     })))
 }
 

@@ -16,7 +16,7 @@ use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, Settings, now};
 use serde::Serialize;
 
-pub use tmdb::{Tmdb, TmdbEpisode, TmdbMovie, TmdbShow};
+pub use tmdb::{Browse, FEW_VOTES, ListPage, Tmdb, TmdbEpisode, TmdbMovie, TmdbShow};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {

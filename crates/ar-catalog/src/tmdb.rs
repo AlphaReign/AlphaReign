@@ -172,6 +172,41 @@ struct SearchPage {
     results: Vec<TmdbMovie>,
 }
 
+/// One page of a list, as TMDB sends it.
+#[derive(Debug, Clone, Default)]
+pub struct ListPage {
+    pub results: Vec<serde_json::Value>,
+    /// How many pages there are; TMDB gives none past 500.
+    pub pages: u32,
+    /// How many titles there are in all of them.
+    pub total: u32,
+}
+
+/// What Discover asks TMDB to filter: a list, and what its titles must be like.
+#[derive(Debug, Clone, Default)]
+pub struct Browse {
+    pub series: bool,
+    pub anime: bool,
+    /// `popular`, `upcoming`, `on_the_air`, or `trending` for anime, which TMDB has no list of.
+    pub list: String,
+    pub genres: Vec<i64>,
+    pub years: (Option<i64>, Option<i64>),
+    /// At least so much; it counts from [`FEW_VOTES`] votes on.
+    pub rating: Option<f64>,
+    /// `popular`, `rated` or `newest`. None: the list's own order.
+    pub sort: Option<String>,
+}
+
+/// With fewer votes a rating says little.
+pub const FEW_VOTES: u64 = 10;
+
+/// Answers of TMDB for lists, searches and genres, kept for a while.
+type Kept =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>>>;
+const KEEP_FOR: Duration = Duration::from_secs(3600);
+/// About 25 KB each.
+const KEEP_AT_MOST: usize = 400;
+
 #[derive(Clone)]
 pub struct Tmdb {
     settings: Settings,
@@ -179,6 +214,7 @@ pub struct Tmdb {
     api_base: String,
     image_base: String,
     image_cache: PathBuf,
+    kept: Kept,
 }
 
 impl Tmdb {
@@ -202,6 +238,7 @@ impl Tmdb {
             api_base: api_base.trim_end_matches('/').to_string(),
             image_base: image_base.trim_end_matches('/').to_string(),
             image_cache,
+            kept: Kept::default(),
         }
     }
 
@@ -251,6 +288,31 @@ impl Tmdb {
             .json()
             .await
             .map_err(|e| CatalogError::Upstream(format!("TMDB sent an answer AlphaReign cannot read: {e}")))
+    }
+
+    /// The same, from what was asked within the last hour when it is there. For what many presses ask again.
+    async fn get_kept(&self, path: &str, query: &[(&str, &str)]) -> CatalogResult<serde_json::Value> {
+        let setting = |name| self.settings.get_text(name);
+        let name = format!("{path} {query:?} {} {}", setting("metadata.language"), setting("metadata.tmdb_api_key"));
+        let kept = || self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, answer)) = kept().get(&name)
+            && at.elapsed() < KEEP_FOR
+        {
+            return Ok(answer.clone());
+        }
+        let mut answer: serde_json::Value = self.get(path, query).await?;
+        slim(&mut answer);
+        let mut kept = kept();
+        if kept.len() >= KEEP_AT_MOST {
+            kept.retain(|_, (at, _)| at.elapsed() < KEEP_FOR);
+        }
+        if kept.len() >= KEEP_AT_MOST
+            && let Some(oldest) = kept.iter().min_by_key(|(_, (at, _))| *at).map(|(name, _)| name.clone())
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert(name, (std::time::Instant::now(), answer.clone()));
+        Ok(answer)
     }
 
     pub async fn search_movies(&self, query: &str) -> CatalogResult<Vec<TmdbMovie>> {
@@ -370,8 +432,89 @@ impl Tmdb {
             format!("/discover/{kind}")
         };
         let query: Vec<(&str, &str)> = query.iter().map(|(key, value)| (*key, value.as_str())).collect();
-        let answer: serde_json::Value = self.get(&path, &query).await?;
-        Ok(page_of(answer))
+        Ok(page_of(self.get_kept(&path, &query).await?))
+    }
+
+    /// One page of what is talked about this week. TMDB filters nothing here.
+    pub async fn trending(&self, series: bool, page: u32) -> CatalogResult<ListPage> {
+        let path = if series { "/trending/tv/week" } else { "/trending/movie/week" };
+        self.get_kept(path, &[("page", &page.clamp(1, 500).to_string())]).await.map(list_page)
+    }
+
+    /// One page of a list that TMDB filters itself. Every list but `trending` is made of its search by properties, so
+    /// that a filter narrows the very same list.
+    pub async fn filtered(&self, ask: &Browse, page: u32) -> CatalogResult<ListPage> {
+        let date = if ask.series { "first_air_date" } else { "primary_release_date" };
+        let year = |y: Option<i64>, day: &str| y.map(|y| format!("{y:04}-{day}"));
+        let (mut from, mut to) = (year(ask.years.0, "01-01"), year(ask.years.1, "12-31"));
+        let mut votes = if ask.rating.is_some() { FEW_VOTES } else { 0 };
+        let mut query: Vec<(String, String)> = Vec::new();
+        let mut set = |name: &str, value: String| query.push((name.to_string(), value));
+        let mut since = |day: String| from = Some(from.take().map_or(day.clone(), |f| f.max(day)));
+        let mut own = "popularity.desc";
+        match ask.list.as_str() {
+            "upcoming" => since(days_ago(-1)),
+            "on_the_air" => {
+                set("air_date.gte", days_ago(7));
+                set("air_date.lte", days_ago(-7));
+            }
+            "trending" => since(days_ago(120)),
+            _ if ask.anime => own = "vote_count.desc",
+            _ => {}
+        }
+        let coming = ask.list == "upcoming";
+        let sort = match ask.sort.as_deref() {
+            None => own.to_string(),
+            Some("rated") => {
+                votes = if coming { votes } else { 200 };
+                "vote_average.desc".into()
+            }
+            Some("newest") if coming => format!("{date}.asc"),
+            Some("newest") => {
+                votes = votes.max(5);
+                let today = days_ago(0);
+                to = Some(to.map_or(today.clone(), |t| t.min(today)));
+                format!("{date}.desc")
+            }
+            Some(_) => "popularity.desc".into(),
+        };
+        set("sort_by", sort);
+        if let Some(day) = from {
+            set(&format!("{date}.gte"), day);
+        }
+        if let Some(day) = to {
+            set(&format!("{date}.lte"), day);
+        }
+        if votes > 0 {
+            set("vote_count.gte", votes.to_string());
+        }
+        if let Some(rating) = ask.rating {
+            set("vote_average.gte", rating.to_string());
+        }
+        // Animation made in Japan is anime here; TMDB has no lists of it.
+        let genres = ask.anime.then_some(16).into_iter().chain(ask.genres.iter().copied());
+        let genres = genres.map(|g| g.to_string()).collect::<Vec<_>>().join(",");
+        if !genres.is_empty() {
+            set("with_genres", genres);
+        }
+        if ask.anime {
+            set("with_original_language", "ja".into());
+        }
+        set("include_adult", "false".into());
+        set("page", page.clamp(1, 500).to_string());
+        let query: Vec<(&str, &str)> = query.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+        self.get_kept(if ask.series { "/discover/tv" } else { "/discover/movie" }, &query).await.map(list_page)
+    }
+
+    /// One page of what has these words in its name, the best match first. Of all filters TMDB takes only one year here.
+    pub async fn by_words(&self, series: bool, words: &str, year: Option<i64>, page: u32) -> CatalogResult<ListPage> {
+        let page = page.clamp(1, 500).to_string();
+        let year = year.map(|y| y.to_string());
+        let mut query = vec![("query", words.trim()), ("include_adult", "false"), ("page", page.as_str())];
+        if let Some(year) = &year {
+            query.push((if series { "first_air_date_year" } else { "primary_release_year" }, year));
+        }
+        self.get_kept(if series { "/search/tv" } else { "/search/movie" }, &query).await.map(list_page)
     }
 
     /// One page of a search by name, as TMDB sends it, and how many pages there are.
@@ -387,15 +530,13 @@ impl Tmdb {
         }
         let page = page.clamp(1, 500).to_string();
         let path = if series { "/search/tv" } else { "/search/movie" };
-        let answer: serde_json::Value =
-            self.get(path, &[("query", query), ("include_adult", "false"), ("page", &page)]).await?;
-        Ok(page_of(answer))
+        let query = [("query", query), ("include_adult", "false"), ("page", page.as_str())];
+        Ok(page_of(self.get_kept(path, &query).await?))
     }
 
     /// The genres TMDB sorts movies or series into, as (number, name).
     pub async fn genres(&self, series: bool) -> CatalogResult<Vec<(i64, String)>> {
-        let answer: serde_json::Value =
-            self.get(if series { "/genre/tv/list" } else { "/genre/movie/list" }, &[]).await?;
+        let answer = self.get_kept(if series { "/genre/tv/list" } else { "/genre/movie/list" }, &[]).await?;
         Ok(answer["genres"]
             .as_array()
             .into_iter()
@@ -424,8 +565,7 @@ impl Tmdb {
     /// What TMDB recommends to people who liked a movie or a series, as it sends it.
     pub async fn recommendations(&self, series: bool, id: i64) -> CatalogResult<Vec<serde_json::Value>> {
         let path = format!("/{}/{id}/recommendations", if series { "tv" } else { "movie" });
-        let answer: serde_json::Value = self.get(&path, &[]).await?;
-        Ok(page_of(answer).0)
+        Ok(page_of(self.get_kept(&path, &[]).await?).0)
     }
 
     /// A collection of movies that belong together, such as a trilogy, with its movies.
@@ -596,6 +736,35 @@ impl Tmdb {
 }
 
 /// The date so many days ago, as `YYYY-MM-DD` in UTC.
+/// Of the titles in a list only what is used, as many lists are kept.
+fn slim(answer: &mut serde_json::Value) {
+    const USED: [&str; 14] = [
+        "id",
+        "title",
+        "name",
+        "release_date",
+        "first_air_date",
+        "overview",
+        "poster_path",
+        "vote_average",
+        "vote_count",
+        "popularity",
+        "genre_ids",
+        "genres",
+        "original_language",
+        "media_type",
+    ];
+    for entry in answer["results"].as_array_mut().into_iter().flatten().filter_map(|e| e.as_object_mut()) {
+        entry.retain(|name, _| USED.contains(&name.as_str()));
+    }
+}
+
+fn list_page(answer: serde_json::Value) -> ListPage {
+    let total = answer["total_results"].as_u64().unwrap_or(0).min(10_000) as u32;
+    let (results, pages) = page_of(answer);
+    ListPage { results, pages, total }
+}
+
 /// The results of a page and the number of pages, from a list answer of TMDB.
 fn page_of(mut answer: serde_json::Value) -> (Vec<serde_json::Value>, u32) {
     let pages = answer["total_pages"].as_u64().unwrap_or(1).min(500) as u32;

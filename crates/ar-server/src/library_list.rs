@@ -25,6 +25,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListQuery {
     library: Option<i64>,
+    /// `movie`, `series` or `anime`.
+    kind: Option<String>,
     q: Option<String>,
     sort: Option<String>,
     order: Option<String>,
@@ -84,8 +86,45 @@ struct Chosen {
     watched: Option<&'static str>,
 }
 
-fn given(s: &Option<String>) -> Option<&str> {
+pub(crate) fn given(s: &Option<String>) -> Option<&str> {
     s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// `1999`, or a range: `1990-1999`, `2020-`, `-1950`.
+pub(crate) fn years_of(text: Option<&str>) -> ApiResult<(Option<i64>, Option<i64>)> {
+    let Some(text) = text else { return Ok((None, None)) };
+    let year = |t: &str| match t.trim() {
+        "" => Some(None),
+        t => t.parse::<i64>().ok().filter(|y| (0..=9999).contains(y)).map(Some),
+    };
+    let range = match text.split_once('-') {
+        Some((from, to)) => year(from).zip(year(to)).filter(|r| *r != (None, None)),
+        None => year(text).map(|y| (y, y)),
+    };
+    range.ok_or_else(|| ApiError::bad_request("year is one, or a range as 1990-1999, 2020- or -1950."))
+}
+
+/// The titles of a kind. Anime is a series in a library for anime.
+fn of_kind(kind: Option<&str>) -> ApiResult<&'static str> {
+    Ok(match kind {
+        None => "t.kind IN ('movie', 'series')",
+        Some("movie") => "t.kind = 'movie'",
+        Some("series") => {
+            "t.kind = 'series' AND coalesce(t.library_id, 0) NOT IN (SELECT id FROM library WHERE kind = 'anime')"
+        }
+        Some("anime") => "t.kind = 'series' AND t.library_id IN (SELECT id FROM library WHERE kind = 'anime')",
+        Some(_) => return Err(ApiError::bad_request("kind is movie, series or anime.")),
+    })
+}
+
+/// Whether titles must have a file.
+fn with_files(show: Option<&str>) -> ApiResult<&'static str> {
+    match show {
+        None => Ok(" AND t.newest_file IS NOT NULL"),
+        Some("missing") => Ok(" AND t.newest_file IS NULL"),
+        Some("all") => Ok(""),
+        Some(_) => Err(ApiError::bad_request("show is all or missing.")),
+    }
 }
 
 impl Chosen {
@@ -113,20 +152,7 @@ impl Chosen {
         if genres.len() > 10 {
             return Err(ApiError::bad_request("At most ten genres at once."));
         }
-        let years = match given(&q.year) {
-            None => (None, None),
-            Some(text) => {
-                let year = |t: &str| match t.trim() {
-                    "" => Some(None),
-                    t => t.parse::<i64>().ok().filter(|y| (0..=9999).contains(y)).map(Some),
-                };
-                let range = match text.split_once('-') {
-                    Some((from, to)) => year(from).zip(year(to)).filter(|r| *r != (None, None)),
-                    None => year(text).map(|y| (y, y)),
-                };
-                range.ok_or_else(|| ApiError::bad_request("year is one, or a range as 1990-1999, 2020- or -1950."))?
-            }
-        };
+        let years = years_of(given(&q.year))?;
         let rating = match given(&q.rating) {
             None => None,
             Some(text) => Some(
@@ -230,15 +256,11 @@ fn titles(conn: &Connection, v: &Viewer, q: &ListQuery, chosen: &Chosen) -> ApiR
     }
     // The values all statements share are named even where none is needed.
     from.push_str(&format!(
-        " WHERE t.kind IN ('movie', 'series') AND {} AND ?1 IS NOT NULL AND ?2 IS NOT NULL AND ?3 IS NOT NULL",
-        visible(conn, v)?
+        " WHERE {} AND {} AND ?1 IS NOT NULL AND ?2 IS NOT NULL AND ?3 IS NOT NULL{}",
+        of_kind(given(&q.kind))?,
+        visible(conn, v)?,
+        with_files(given(&q.show))?
     ));
-    match given(&q.show) {
-        None => from.push_str(" AND t.newest_file IS NOT NULL"),
-        Some("missing") => from.push_str(" AND t.newest_file IS NULL"),
-        Some("all") => {}
-        Some(_) => return Err(ApiError::bad_request("show is all or missing.")),
-    }
     if let Some(text) = given(&q.q) {
         let b = bind(like(text).into());
         from.push_str(&format!(
@@ -481,30 +503,34 @@ async fn letters(State(state): State<AppState>, user: User, Query(q): Query<List
 #[derive(Deserialize)]
 struct FilterQuery {
     library: Option<i64>,
+    kind: Option<String>,
     show: Option<String>,
 }
 
 /// What there is to filter by.
 async fn filters(State(state): State<AppState>, user: User, Query(q): Query<FilterQuery>) -> ApiResult<Json<Value>> {
     let v = viewer_of(&state, &user, q.library)?;
-    let show = q.show.clone();
     let db = state.db.clone();
     let out = tokio::task::spawn_blocking(move || {
         let conn = db.read()?;
-        filters_of(&conn, &v, show.as_deref())
+        filters_of(&conn, &v, given(&q.kind), given(&q.show))
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(out))
 }
 
-fn filters_of(conn: &Connection, v: &Viewer, show: Option<&str>) -> ApiResult<Value> {
-    let files = match show.map(str::trim) {
-        Some("all") => "",
-        Some("missing") => " AND t.newest_file IS NULL",
-        _ => " AND t.newest_file IS NOT NULL",
-    };
-    let here = format!("t.kind IN ('movie', 'series') AND {}{files}", visible(conn, v)?);
+fn filters_of(conn: &Connection, v: &Viewer, kind: Option<&str>, show: Option<&str>) -> ApiResult<Value> {
+    let seen = format!("{}{}", visible(conn, v)?, with_files(show)?);
+    let mut kinds = Vec::new();
+    for kind in ["movie", "series", "anime"] {
+        let sql = format!("SELECT count(*) FROM title t WHERE {} AND {seen}", of_kind(Some(kind))?);
+        let count: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
+        if count > 0 {
+            kinds.push(json!({"kind": kind, "count": count}));
+        }
+    }
+    let here = format!("{} AND {seen}", of_kind(kind)?);
     let genres = conn
         .prepare(&format!(
             "SELECT g.name, count(*) FROM title t JOIN title_genre g ON g.title_id = t.id WHERE {here}
@@ -524,6 +550,7 @@ fn filters_of(conn: &Connection, v: &Viewer, show: Option<&str>) -> ApiResult<Va
         .query_map([], |r| Ok(json!({"from": r.get::<_, i64>(0)?, "count": r.get::<_, i64>(1)?})))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
+        "kinds": kinds,
         "genres": genres,
         "decades": decades,
         "years": years.0.zip(years.1).map(|(a, b)| [a, b]),
@@ -630,6 +657,37 @@ mod tests {
         assert_eq!(by(|q| q.genre = some("Comedy|Drama")), [1]);
         assert_eq!(by(|q| (q.genre, q.watched) = (some("Drama"), some("started"))), [3]);
         assert_eq!(by(|q| (q.sort, q.watched) = (some("played"), some("no"))), [2]);
+    }
+
+    #[test]
+    fn a_kind_narrows_the_list_the_letters_and_the_filters() {
+        let (db, v) = (fixture(), viewer(None));
+        db.write()
+            .execute_batch(
+                "INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+                   SELECT 3, 'Anime', 'anime', 'anime', id, 0 FROM quality_profile LIMIT 1;
+                 INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at) VALUES
+                   (6, 'series', 3, 'Elder', 'elder', 2015, 0), (7, 'series', NULL, 'Figs', 'figs', 2016, 0);
+                 INSERT INTO item (id, title_id, kind, season_number, episode_number, state, state_changed_at) VALUES
+                   (6, 6, 'episode', 1, 1, 'on_disk', 0), (7, 7, 'episode', 1, 1, 'on_disk', 0);
+                 INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (6, 3, 'f', 1, 5), (7, 2, 'g', 1, 5);",
+            )
+            .unwrap();
+        let of = |kind: &str, show: Option<&str>| {
+            ids(&db, &v, ListQuery { kind: some(kind), show: show.map(String::from), ..Default::default() })
+        };
+        assert_eq!((of("movie", None), of("series", None), of("anime", None)), (vec![1, 2, 3], vec![4, 7], vec![6]));
+        assert_eq!((of("movie", Some("missing")), of("anime", Some("missing"))), (vec![5], vec![]));
+        let conn = db.read().unwrap();
+        let letters = |q| letters_of(&conn, &v, &q).unwrap_or_else(|_| panic!("letters"));
+        assert_eq!(letters(ListQuery { kind: some("anime"), ..Default::default() }), [('E', 0, 1)]);
+        let filters = |kind, show| filters_of(&conn, &v, kind, show).unwrap_or_else(|_| panic!("filters"));
+        let kinds =
+            json!([{"kind": "movie", "count": 3}, {"kind": "series", "count": 2}, {"kind": "anime", "count": 1}]);
+        let anime = filters(Some("anime"), None);
+        assert_eq!((&anime["kinds"], &anime["years"], &anime["genres"]), (&kinds, &json!([2015, 2015]), &json!([])));
+        assert_eq!(filters(Some("movie"), Some("missing"))["kinds"], json!([{"kind": "movie", "count": 1}]));
+        assert!(page(&conn, &v, &ListQuery { kind: some("music"), ..Default::default() }).is_err());
     }
 
     #[test]
@@ -866,7 +924,7 @@ mod tests {
         println!(
             "filters: {:.1} ms",
             median(&|| {
-                filters_of(&conn, &v, None).unwrap_or_else(|_| panic!("filters"));
+                filters_of(&conn, &v, None, None).unwrap_or_else(|_| panic!("filters"));
             })
         );
     }

@@ -37,6 +37,9 @@ async fn serve(app: Router) -> String {
 #[path = "offline/mod.rs"]
 mod offline;
 
+#[path = "discover/mod.rs"]
+mod discover;
+
 struct Server {
     db: Db,
     settings: Settings,
@@ -48,18 +51,19 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        let list = || get(|q: Params| async move { movie_page(&q) });
+        Self::start_with(Router::new().route("/3/trending/movie/week", list()).route("/3/search/movie", list())).await
+    }
+
+    /// With this in place of TMDB.
+    async fn start_with(tmdb: Router) -> Self {
         let db = Db::open_temp().unwrap();
         let data_dir = db.path().parent().unwrap().to_path_buf();
         let settings = Settings::load(db.clone()).unwrap();
         settings.set("metadata.tmdb_api_key", json!("made-up-key")).unwrap();
         // Whatever the disk of the machine that tests has left.
         settings.set("storage.min_free_gb", json!(0)).unwrap();
-        let tmdb_url = serve(
-            Router::new()
-                .route("/3/trending/movie/week", get(|q: Params| async move { movie_page(&q) }))
-                .route("/3/search/movie", get(|q: Params| async move { movie_page(&q) })),
-        )
-        .await;
+        let tmdb_url = serve(tmdb).await;
         let jobs = Jobs::new(db.clone(), 1);
         let mut state =
             AppState::new(db.clone(), settings.clone(), jobs, data_dir.clone(), None, data_dir.join("media"));
@@ -1002,7 +1006,8 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
             "play_retry",
             "skip_marks",
             "previews",
-            "library_views"
+            "library_views",
+            "discover"
         ])
     );
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;

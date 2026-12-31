@@ -88,7 +88,7 @@ const TMDB_PAGE: usize = 20;
 async fn search(State(state): State<AppState>, user: User, Query(query): Query<SearchQuery>) -> ApiResult<Json<Value>> {
     let kind = query.kind.as_deref().unwrap_or("movie");
     if kind == "music" {
-        return search_artists(&state, &user, &query.q).await;
+        return Ok(Json(json!({"results": artists(&state, &user, &query.q).await?, "configured": true})));
     }
     let series = match kind {
         "movie" => false,
@@ -246,6 +246,37 @@ async fn recommended(
     series: bool,
     show_owned: bool,
 ) -> ApiResult<Json<Value>> {
+    let (ranked, seeds) = recommendations(state, user, kind, series).await?;
+    let mut results = Vec::new();
+    for entry in ranked {
+        let Some(mut card) = tmdb_card(state, user, &entry, Some(series))? else { continue };
+        // In the catalogue already: nothing new, unless asked for.
+        if !show_owned && !card["titleId"].is_null() {
+            continue;
+        }
+        card["kind"] = json!(kind);
+        results.push(card);
+        if results.len() == 40 {
+            break;
+        }
+    }
+    Ok(Json(json!({
+        "results": results,
+        "page": 1,
+        "pages": 1,
+        "configured": state.catalog.tmdb().is_configured(),
+        "basedOn": seeds,
+    })))
+}
+
+/// What TMDB recommends for the person's latest titles, as TMDB sends it, the best first, without what they saved for
+/// later; and from how many titles it was made.
+pub(crate) async fn recommendations(
+    state: &AppState,
+    user: &User,
+    kind: &str,
+    series: bool,
+) -> ApiResult<(Vec<Value>, usize)> {
     let tmdb = state.catalog.tmdb();
     // The person's latest titles of this kind: watched, requested or saved for later.
     let seeds: Vec<(i64, String)> = {
@@ -296,31 +327,18 @@ async fn recommended(
     }
     let mut ranked: Vec<(f64, Value)> = scores.into_values().collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut results = Vec::new();
-    for (_, entry) in ranked {
-        let Some(mut card) = tmdb_card(state, user, &entry, Some(series))? else { continue };
-        // Anime is told from other series the way the lists do it.
-        if series && (card["kind"] == "anime") != (kind == "anime") {
-            continue;
-        }
-        // In the catalogue already (unless asked for), or on the person's list: nothing new to them.
-        if (!show_owned && !card["titleId"].is_null()) || card["tmdbId"].as_i64().is_some_and(|id| saved.contains(&id))
-        {
-            continue;
-        }
-        card["kind"] = json!(kind);
-        results.push(card);
-        if results.len() == 40 {
-            break;
-        }
-    }
-    Ok(Json(json!({
-        "results": results,
-        "page": 1,
-        "pages": 1,
-        "configured": tmdb.is_configured(),
-        "basedOn": seeds.len(),
-    })))
+    let ranked = ranked.into_iter().map(|(_, entry)| entry);
+    // Anime is told from other series the way the lists do it.
+    let ranked = ranked.filter(|entry| !series || is_anime(entry) == (kind == "anime"));
+    let ranked = ranked.filter(|entry| entry["id"].as_i64().is_some_and(|id| !saved.contains(&id)));
+    Ok((ranked.collect(), seeds.len()))
+}
+
+/// Animation made in Japan is anime here, as in the lists of Discover.
+fn is_anime(entry: &Value) -> bool {
+    entry["original_language"] == "ja"
+        && (entry["genre_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == 16))
+            || entry["genres"].as_array().is_some_and(|genres| genres.iter().any(|g| g["id"] == 16)))
 }
 
 /// The genres a list of movies, series or anime can be narrowed to.
@@ -355,12 +373,7 @@ fn tmdb_card(state: &AppState, user: &User, entry: &Value, series: Option<bool>)
         },
     };
     let Some(tmdb_id) = entry["id"].as_i64() else { return Ok(None) };
-    // Animation made in Japan is anime here, as in the lists of Discover.
-    let anime = series
-        && entry["original_language"] == "ja"
-        && (entry["genre_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == 16))
-            || entry["genres"].as_array().is_some_and(|genres| genres.iter().any(|g| g["id"] == 16)));
-    let kind = if anime {
+    let kind = if series && is_anime(entry) {
         "anime"
     } else if series {
         "series"
@@ -786,7 +799,7 @@ pub(crate) async fn add_from_tmdb(
 }
 
 /// Artists at MusicBrainz. Each result says whether the artist is already in the catalogue.
-async fn search_artists(state: &AppState, user: &User, query: &str) -> ApiResult<Json<Value>> {
+pub(crate) async fn artists(state: &AppState, user: &User, query: &str) -> ApiResult<Vec<Value>> {
     let found = state.catalog.musicbrainz().search_artists(query).await?;
     let mut results = Vec::with_capacity(found.len());
     for artist in found {
@@ -814,7 +827,7 @@ async fn search_artists(state: &AppState, user: &User, query: &str) -> ApiResult
             "state": null,
         }));
     }
-    Ok(Json(json!({"results": results, "configured": true})))
+    Ok(results)
 }
 
 #[derive(Deserialize)]

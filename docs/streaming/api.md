@@ -525,9 +525,9 @@ anything outside; **Discover** is everything else. Everything here is added; the
 - `hidden`: how many titles were left out of this page because they are here.
 - **Who applies the filters.** TMDB does for `popular`, `upcoming`, `on_the_air` and every list of anime except `recommended`: they are complete, up to the first 10,000
   titles. TMDB's search by words, its trending list and its recommendations take no filters (the search only a single year). There the server
-  applies kind `anime`, `genre`, `year`, `rating`, `sort` and `owned=hide` itself, to the first 200 titles TMDB gives. When TMDB had more than those,
+  applies kind `anime`, `genre`, `year`, `rating` and `sort` itself, to the first 200 titles TMDB gives. When TMDB had more than those,
   `among` is `200`: the client may say "Among the first 200". Otherwise `among` is null. Without any of these filters words and trending go on past 200.
-- `rated` leaves out titles with fewer than 200 votes in the lists TMDB filters, and `newest` those with fewer than 5 and those to come. Where the server sorts,
+- `rated` leaves out titles with fewer than 200 votes in the lists TMDB filters (not in `upcoming`), and `newest` those with fewer than 5 and those to come (in `upcoming` neither). Where the server sorts,
   nothing is left out; titles with fewer than 10 votes come last in `rated`.
 - `basedOn`: only for `recommended`: from how many of the person's titles the list was made. 0: "Watch or request something first". There `hide` leaves out all
   that is in the catalogue.

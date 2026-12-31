@@ -7,6 +7,7 @@ pub mod auth;
 mod avatars;
 mod catalog_routes;
 pub mod devices;
+mod discover;
 pub mod download_routes;
 pub mod error;
 mod file_import_routes;
