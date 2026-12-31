@@ -194,6 +194,22 @@ async fn each_title_says_how_it_stands_with_it_here() {
     assert_eq!(ids(&server.get(&person, "/discover?q=few").await), [1, 2]);
     assert_eq!(ids(&server.get(&person, "/discover?q=few&owned=hide").await), [2]);
 
+    // No recommendation: what is here, and what they have seen though its file is gone. What is on its way stays.
+    server
+        .db
+        .write()
+        .execute(
+            "INSERT INTO watch_state (user_id, item_id, played_at) SELECT id, 6, 1 FROM user WHERE username = 'sam'",
+            [],
+        )
+        .unwrap();
+    let page = server.get(&person, "/discover?list=recommended").await;
+    let found = ids(&page);
+    assert!(page["basedOn"].as_i64().unwrap() > 0 && found.contains(&2) && found.contains(&3), "{page}");
+    assert!(!found.contains(&1) && !found.contains(&6), "{found:?}");
+    let page = server.get(&person, "/discover?list=recommended&owned=show").await;
+    assert!(ids(&page).contains(&1), "{page}");
+
     // A library that is not theirs: as if it were not there.
     let id: i64 =
         server.db.read().unwrap().query_row("SELECT id FROM user WHERE username = 'alex'", [], |r| r.get(0)).unwrap();

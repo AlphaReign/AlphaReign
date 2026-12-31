@@ -287,8 +287,8 @@ async fn discover(State(state): State<AppState>, user: User, Query(q): Query<Ask
             let id = entry["id"].as_i64()?;
             let known = here.get(&id.to_string());
             let status = known.map_or("none", |k| k.status);
-            // What was recommended for something and is known already is nothing new.
-            let hide = ask.hide && (status == "in_library" || (recommended && known.is_some()));
+            // What they have seen is no recommendation, also when its file is gone.
+            let hide = ask.hide && (status == "in_library" || (recommended && known.is_some_and(|k| k.watched)));
             Some((
                 json!({
                     "kind": kind,
@@ -367,6 +367,8 @@ async fn music(state: &AppState, user: &User, words: Option<&str>) -> ApiResult<
 struct Known {
     title_id: i64,
     status: &'static str,
+    /// By this person, at least a part of it.
+    watched: bool,
     state: Option<String>,
 }
 
@@ -379,7 +381,7 @@ fn standing(state: &AppState, user: &User, source: &str, ids: &[String]) -> ApiR
     // A request that waits is the business of who asked and of the admins.
     let mut binds: Vec<Bind> = vec![user.is_admin().into(), user.id.into(), source.to_string().into()];
     binds.extend(ids.iter().map(|id| id.clone().into()));
-    let found: Vec<(String, i64, &'static str)> = {
+    let found: Vec<(String, i64, &'static str, bool)> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT e.value, e.title_id,
@@ -389,7 +391,9 @@ fn standing(state: &AppState, user: &User, source: &str, ids: &[String]) -> ApiR
                     EXISTS (SELECT 1 FROM item i WHERE i.title_id = e.title_id AND i.state = 'wanted')
                       OR EXISTS (SELECT 1 FROM request r WHERE r.title_id = e.title_id AND r.state = 'active'),
                     EXISTS (SELECT 1 FROM request r WHERE r.title_id = e.title_id AND r.state = 'pending'
-                             AND (?1 OR r.user_id = ?2))
+                             AND (?1 OR r.user_id = ?2)),
+                    EXISTS (SELECT 1 FROM item i JOIN watch_state w ON w.item_id = i.id AND w.user_id = ?2
+                             WHERE i.title_id = e.title_id)
                FROM external_id e WHERE e.source = ?3 AND e.value IN ({marks})"
         ))?;
         stmt.query_map(params_from_iter(binds), |r| {
@@ -400,14 +404,14 @@ fn standing(state: &AppState, user: &User, source: &str, ids: &[String]) -> ApiR
                 (_, _, _, true) => "waiting",
                 _ => "none",
             };
-            Ok((r.get(0)?, r.get(1)?, status))
+            Ok((r.get(0)?, r.get(1)?, status, r.get(6)?))
         })?
         .collect::<Result<_, _>>()?
     };
     let mut out = HashMap::new();
-    for (id, title_id, status) in found {
+    for (id, title_id, status, watched) in found {
         if crate::access::may_see_title(&state.db, user, title_id)? {
-            out.insert(id, Known { title_id, status, state: state.catalog.title_state(title_id)? });
+            out.insert(id, Known { title_id, status, watched, state: state.catalog.title_state(title_id)? });
         }
     }
     Ok(out)

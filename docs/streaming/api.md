@@ -529,8 +529,8 @@ anything outside; **Discover** is everything else. Everything here is added; the
   `among` is `200`: the client may say "Among the first 200". Otherwise `among` is null. Without any of these filters words and trending go on past 200.
 - `rated` leaves out titles with fewer than 200 votes in the lists TMDB filters (not in `upcoming`), and `newest` those with fewer than 5 and those to come (in `upcoming` neither). Where the server sorts,
   nothing is left out; titles with fewer than 10 votes come last in `rated`.
-- `basedOn`: only for `recommended`: from how many of the person's titles the list was made. 0: "Watch or request something first". There `hide` leaves out all
-  that is in the catalogue.
+- `basedOn`: only for `recommended`: from how many of the person's titles the list was made. 0: "Watch or request something first". There `hide` also leaves
+  out what the person has watched and is not here any more. What they saved for later is never in it.
 - **Music:** `kind=music` with `q` gives artists as today, on one page: `mbid` instead of `tmdbId`. The other parameters are not looked at, and without `q` it is empty.
 - When a list with filters is empty and it is not `popular`, offer to look in `popular`: that is everything.
 - The server keeps TMDB's answers for an hour, so a filter that is changed back and forth costs no new call there. An app need not keep them itself.
