@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cardActions, keepParam, markAdded } from './discover-card.ts'
-import type { SearchPage, SearchResult } from './api.ts'
+import { cardActions, markAdded } from './discover-card.ts'
+import type { SearchResult } from './api.ts'
 
 function card(tmdbId: number, titleId: number | null = null): SearchResult {
   return { kind: 'movie', tmdbId, name: `Made Up Film ${tmdbId}`, year: 2020, overview: null, posterPath: null, rating: null, titleId, state: null }
@@ -25,7 +25,7 @@ test('an added card is marked in place, and nothing else changes', () => {
     pages: [
       { results: [card(1), card(2)], configured: true },
       { results: [card(3)], configured: true },
-    ] as SearchPage[],
+    ],
     pageParams: [1, 2],
   }
   const next = markAdded(data, 'movie', 3, 42)
@@ -38,7 +38,9 @@ test('an added card is marked in place, and nothing else changes', () => {
   assert.equal(markAdded(undefined, 'movie', 3, 42), undefined)
 })
 
-test('titles added this visit are kept in the list', () => {
-  assert.equal(keepParam([]), '')
-  assert.equal(keepParam([12, 5, 12]), '&keep=5,12')
+test('what was asked for already is not asked for again', () => {
+  for (const status of ['requested', 'waiting'] as const) {
+    assert.equal(cardActions({ titleId: 7, state: 'not_on_disk', status }, false).request, false, status)
+  }
+  assert.equal(cardActions({ titleId: 7, state: 'not_on_disk', status: 'none' }, false).request, true)
 })

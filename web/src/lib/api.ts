@@ -404,6 +404,8 @@ export interface SearchResult {
   rating: number | null
   titleId: number | null
   state: ItemState | null
+  /** In Discover: how it stands with it here. */
+  status?: 'in_library' | 'downloading' | 'requested' | 'waiting' | 'none'
 }
 
 /** A message for the person who is signed in. */
@@ -442,19 +444,20 @@ export interface Backup {
   at: number
 }
 
-export type BrowseList = 'trending' | 'popular' | 'upcoming' | 'recommended'
-export type BrowseSort = 'popular' | 'rated' | 'newest'
-
-export interface SearchPage {
+/** One page of Discover: a list, or what was found for words. */
+export interface DiscoverPage {
   results: SearchResult[]
-  configured: boolean
+  /** Null: that was all. Else the next page has at least one title. */
+  nextCursor: string | null
+  /** Null when it is not known. */
+  total: number | null
+  /** The filters were applied to the first so many titles only, as TMDB has more. */
+  among: number | null
+  /** How many titles that are here already were left out of this page. */
+  hidden: number
   /** For the recommended list: how many of the person's own titles it was made from. */
-  basedOn?: number
-  /** How many titles already in a library were left out of this page. */
-  hidden?: number
-  /** Not there for music, which has one page. */
-  page?: number
-  pages?: number
+  basedOn: number | null
+  configured: boolean
 }
 
 export interface PersonCredit {
@@ -1193,13 +1196,8 @@ export interface PlayPosition {
 }
 
 export const api = {
-  search: (kind: MediaKind, q: string, page = 1) => request<SearchPage>('GET', `/search?kind=${kind}&q=${encodeURIComponent(q)}&page=${page}`),
-  /** A list to browse when nothing is searched for. With a genre, every title of that genre in the order of `sort`. */
-  browse: (kind: MediaKind, list: BrowseList, page = 1, genre: number | null = null, sort: BrowseSort = 'popular', showOwned = false, keep = '') =>
-    request<SearchPage>(
-      'GET',
-      `/search?kind=${kind}&list=${list}&page=${page}${genre ? `&genre=${genre}&sort=${sort}` : ''}&owned=${showOwned ? 'show' : 'hide'}${keep}`,
-    ),
+  /** `query` as `discoverQuery` makes it. */
+  discover: (query: string, cursor: string) => request<DiscoverPage>('GET', `/discover?${query}${cursor && `&cursor=${cursor}`}`),
   /** Anime at AniDB whose names hold the words. */
   searchAnidb: (q: string) => request<{ results: AnidbResult[] }>('GET', `/anidb/search?q=${encodeURIComponent(q)}`),
   /** Add an anime found at AniDB; it is read in the background. */
@@ -1207,7 +1205,7 @@ export const api = {
   /** How the add of an anime from AniDB went. */
   anidbAdded: (job: number) =>
     request<{ state: 'adding' } | { state: 'added'; titleId: number } | { state: 'failed'; reason: string }>('GET', `/anidb/added/${job}`),
-  genres: (kind: MediaKind) => request<{ genres: { id: number; name: string }[] }>('GET', `/genres?kind=${kind}`),
+  discoverFilters: (kind: MediaKind) => request<{ genres: { id: number; name: string }[] }>('GET', `/discover/filters?kind=${kind}`),
   notices: () => request<{ notices: Notice[]; unread: number }>('GET', '/notices'),
   readNotices: () => request<{ ok: boolean }>('POST', '/notices/read'),
   notifyAddress: () => request<{ kind: NotifyKind | null; host: string | null }>('GET', '/account/notify'),
@@ -1336,10 +1334,10 @@ export const api = {
     request<{ tiles: HomeTile[]; total: number }>('GET', `/play/library?${query}&limit=${limit}&cursor=${from}`),
   /** Where each letter begins in the list by name. */
   playLibraryLetters: (query: string) => request<{ letters: { letter: string; at: string; count: number }[] }>('GET', `/play/library/letters?${query}`),
-  playLibraryFilters: (library: number | null) =>
-    request<{ genres: { name: string; count: number }[]; decades: { from: number; count: number }[] }>(
+  playLibraryFilters: (query: string) =>
+    request<{ kinds: { kind: LibraryKind; count: number }[]; genres: { name: string; count: number }[]; decades: { from: number; count: number }[] }>(
       'GET',
-      `/play/library/filters${library === null ? '' : `?library=${library}`}`,
+      `/play/library/filters?${query}`,
     ),
   previews: () => request<PreviewStatus>('GET', '/previews'),
   setLibraryPreviews: (library: number, on: boolean) => request<{ on: boolean }>('PUT', `/libraries/${library}/previews`, { on }),

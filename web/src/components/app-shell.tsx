@@ -10,6 +10,7 @@ import {
   CalendarDaysIcon,
   LibraryIcon,
   LogOutIcon,
+  SearchIcon,
   SettingsIcon,
   UserRoundCogIcon,
   UsersRoundIcon,
@@ -60,12 +61,13 @@ interface NavItem {
 
 const MAIN: NavItem[] = [
   { to: '/', label: 'Home', icon: HomeIcon },
+  { to: '/search', label: 'Search', icon: SearchIcon },
   { to: '/discover', label: 'Discover', icon: CompassIcon },
   { to: '/library', label: 'Library', icon: LibraryIcon },
   { to: '/calendar', label: 'Calendar', icon: CalendarDaysIcon },
 ]
 
-const CHILD: NavItem[] = MAIN.filter((item) => item.to === '/' || item.to === '/library')
+const CHILD: NavItem[] = MAIN.filter((item) => ['/', '/search', '/library'].includes(item.to))
 
 // Only with watching switched on: before that there is nothing in it.
 const WATCHED: NavItem = { to: '/history', label: 'Watch history', icon: HistoryIcon }
@@ -164,6 +166,7 @@ function UserMenu({ user }: { user: User }) {
 
 const TITLES: Record<string, string> = {
   '/': 'Home',
+  '/search': 'Search',
   '/discover': 'Discover',
   '/library': 'Library',
   '/titles': 'Library',

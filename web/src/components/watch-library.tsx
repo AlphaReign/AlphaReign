@@ -1,7 +1,7 @@
 import { type InfiniteData, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronUpIcon, LibraryIcon, SearchIcon, XIcon } from 'lucide-react'
+import { ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronUpIcon, CompassIcon, LibraryIcon, SearchIcon, XIcon } from 'lucide-react'
 import { useDeferredValue, useEffect, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 
 import { HomeTileCard } from '@/components/home-tile'
 import { LibrarySelector } from '@/components/library-selector'
@@ -9,28 +9,65 @@ import { EmptyState } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { YearRange } from '@/components/year-range'
 import { useSavePreferences } from '@/hooks/use-preferences'
+import { useStreaming } from '@/hooks/use-streaming'
 import { api, type Library } from '@/lib/api'
 import { chipsOf, goesDown, listQuery, readWatchView, SORTS, tidyView, turned, WATCHED, withWatchView, type WatchView } from '@/lib/library-view'
+import { discoverParams } from '@/lib/discover-view'
 import { selectClass } from '@/lib/styles'
 import { cn } from '@/lib/utils'
 
 const PAGE = 60
 
+const KIND = { movie: 'Movies', series: 'Series', anime: 'Anime', music: 'Music' }
+
 /**
  * What is here to watch, sorted and filtered by the server and read in pages as one scrolls. The choice is in the address
  * and is remembered for each library and person. For everybody who watches, a child's profile too.
+ *
+ * `searching`: the Search page. It also asks for the kind and for what is not downloaded, and remembers nothing.
+ * `discover`: when nothing is found, it leads to Discover with the same words.
  */
-export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library[]; chosen: Library | null; choose: (id: number | null) => void }) {
+export function WatchLibrary({
+  libraries,
+  chosen,
+  choose,
+  searching = false,
+  discover = false,
+}: {
+  libraries: Library[]
+  chosen: Library | null
+  choose: (id: number | null) => void
+  searching?: boolean
+  discover?: boolean
+}) {
+  const streaming = useStreaming()
   const [params, setParams] = useSearchParams()
   const queryClient = useQueryClient()
   const preferences = useQuery({ queryKey: ['preferences'], queryFn: api.preferences, staleTime: Infinity })
   const save = useSavePreferences()
   const key = chosen ? String(chosen.id) : 'all'
   const library = chosen?.id ?? null
-  const view = readWatchView(params) ?? tidyView({ ...preferences.data?.preferences.libraryViews?.[key] })
+  const view = readWatchView(params) ?? tidyView(searching ? {} : { ...preferences.data?.preferences.libraryViews?.[key] })
   const words = params.get('q') ?? ''
-  const query = listQuery(library, view, useDeferredValue(words))
+  // Only the Search page has these two.
+  const only = new URLSearchParams()
+  const kind = (['movie', 'series', 'anime'] as const).find((k) => searching && k === params.get('kind'))
+  const show = (['all', 'missing'] as const).find((s) => searching && s === params.get('show'))
+  if (kind) only.set('kind', kind)
+  if (show) only.set('show', show)
+  const query = [listQuery(library, view, useDeferredValue(words)), only.toString()].filter(Boolean).join('&')
+  const setOnly = (name: 'kind' | 'show' | 'q', value: string) =>
+    setParams(
+      (before) => {
+        const next = new URLSearchParams(before)
+        if (value === '') next.delete(name)
+        else next.set(name, value)
+        return next
+      },
+      { replace: true },
+    )
   // Where the list begins: at a letter that was chosen, else at its start. It belongs to one list.
   const [jump, setJump] = useState<{ query: string; from: number; seq: number } | null>(null)
   const from = jump?.query === query ? jump.from : 0
@@ -39,10 +76,11 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
   const change = (next: WatchView) => {
     const tidy = tidyView({ ...next })
     setParams((before) => withWatchView(before, tidy), { replace: true })
-    save.mutate({ libraryViews: { [key]: Object.keys(tidy).length > 0 ? tidy : null } })
+    if (!searching) save.mutate({ libraryViews: { [key]: Object.keys(tidy).length > 0 ? tidy : null } })
   }
 
-  const filters = useQuery({ queryKey: ['watch-home', 'library-filters', library], queryFn: () => api.playLibraryFilters(library) })
+  const inIt = [listQuery(library, {}, ''), only.toString()].filter(Boolean).join('&')
+  const filters = useQuery({ queryKey: ['watch-home', 'library-filters', inIt], queryFn: () => api.playLibraryFilters(inIt), placeholderData: keepPreviousData })
   const byName = (view.sort ?? 'name') === 'name' && !goesDown(view)
   const letters = useQuery({
     queryKey: ['watch-home', 'library-letters', query],
@@ -60,7 +98,8 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
     enabled: !preferences.isPending,
     placeholderData: keepPreviousData,
   })
-  const tiles = list.data?.pages.flatMap((page) => page.tiles) ?? []
+  // Without watching switched on, a tile opens its title.
+  const tiles = (list.data?.pages.flatMap((page) => page.tiles) ?? []).map((tile) => (streaming ? tile : { ...tile, playable: false, itemId: null }))
   const total = list.data?.pages.at(-1)?.total ?? 0
 
   // The next page loads by itself when the end comes near. The button stays for the keyboard.
@@ -129,26 +168,27 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
           <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             type="search"
-            aria-label="Find in the library"
-            placeholder={chosen ? `Find in ${chosen.name}…` : 'Find in the library…'}
+            aria-label="Search your library"
+            placeholder={chosen && !searching ? `Search ${chosen.name}` : 'Search your library'}
+            autoFocus={searching}
             className="pl-9"
             value={words}
-            onChange={(e) =>
-              setParams(
-                (before) => {
-                  const next = new URLSearchParams(before)
-                  if (e.target.value === '') next.delete('q')
-                  else next.set('q', e.target.value)
-                  return next
-                },
-                { replace: true },
-              )
-            }
+            onChange={(e) => setOnly('q', e.target.value)}
           />
         </div>
         <LibrarySelector libraries={libraries} chosen={chosen} choose={choose} />
       </div>
       <div role="group" aria-label="Sort and filter" className="mb-3 flex flex-wrap items-center gap-2">
+        {searching && ((filters.data?.kinds.length ?? 0) > 1 || kind) && (
+          <select aria-label="Kind" className={selectClass} value={kind ?? ''} onChange={(e) => setOnly('kind', e.target.value)}>
+            <option value="">Every kind</option>
+            {(['movie', 'series', 'anime'] as const).map((k) => (
+              <option key={k} value={k}>
+                {KIND[k]} ({filters.data?.kinds.find((f) => f.kind === k)?.count ?? 0})
+              </option>
+            ))}
+          </select>
+        )}
         <select aria-label="Sort by" className={selectClass} value={view.sort ?? 'name'} onChange={(e) => change({ ...view, sort: e.target.value as WatchView['sort'], order: undefined })}>
           {SORTS.map((sort) => (
             <option key={sort.value} value={sort.value}>
@@ -174,14 +214,18 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
               </option>
             ))}
         </select>
-        <select aria-label="Year" className={selectClass} value="" onChange={(e) => change({ ...view, year: e.target.value })}>
-          <option value="">Year</option>
-          {filters.data?.decades.map((decade) => (
-            <option key={decade.from} value={`${decade.from}-${decade.from + 9}`}>
-              {decade.from}s ({decade.count})
-            </option>
-          ))}
-        </select>
+        {searching ? (
+          <YearRange value={view.year} onChange={(year) => change({ ...view, year })} />
+        ) : (
+          <select aria-label="Year" className={selectClass} value="" onChange={(e) => change({ ...view, year: e.target.value })}>
+            <option value="">Year</option>
+            {filters.data?.decades.map((decade) => (
+              <option key={decade.from} value={`${decade.from}-${decade.from + 9}`}>
+                {decade.from}s ({decade.count})
+              </option>
+            ))}
+          </select>
+        )}
         <select aria-label="Rating" className={selectClass} value="" onChange={(e) => change({ ...view, rating: e.target.value })}>
           <option value="">Rating</option>
           {[9, 8, 7, 6, 5].map((rating) => (
@@ -198,6 +242,13 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
             </option>
           ))}
         </select>
+        {searching && (
+          <select aria-label="Downloaded" className={selectClass} value={show ?? ''} onChange={(e) => setOnly('show', e.target.value)}>
+            <option value="">Downloaded</option>
+            <option value="missing">Not downloaded</option>
+            <option value="all">Downloaded or not</option>
+          </select>
+        )}
         {alphabet.length > 0 && (
           <Button size="sm" variant="outline" className="md:hidden" aria-expanded={lettersOpen} onClick={() => setLettersOpen(!lettersOpen)}>
             <CaseSensitiveIcon /> Letters
@@ -229,8 +280,16 @@ export function WatchLibrary({ libraries, chosen, choose }: { libraries: Library
       {list.isPending && <Skeleton className="h-64 w-full" />}
       {list.isError && <p className="text-sm text-destructive">Could not load the library: {list.error.message}</p>}
       {nothing && (
-        <EmptyState icon={LibraryIcon} title={words.trim() !== '' ? 'Nothing with that name' : chips.length > 0 ? 'Nothing matches this filter' : 'Nothing here yet'}>
-          {words.trim() !== '' ? 'Try another word.' : chips.length > 0 ? 'Take a filter away to see more.' : 'What can be watched appears here.'}
+        <EmptyState icon={LibraryIcon} title={words.trim() !== '' ? (chips.length > 0 ? 'Nothing with that name fits these filters' : 'Nothing with that name') : chips.length > 0 ? 'Nothing matches this filter' : 'Nothing here yet'}>
+          {words.trim() === '' && (chips.length > 0 ? 'Take a filter away to see more.' : 'What can be watched appears here.')}
+          {words.trim() !== '' && (discover ? 'It is not in your library.' : 'Try another word.')}
+          {words.trim() !== '' && discover && (
+            <div className="mt-4">
+              <Button render={<Link to={`/discover?${discoverParams({ kind: kind ?? chosen?.kind ?? 'movie', words, list: 'trending' })}`} />}>
+                <CompassIcon /> Look in Discover
+              </Button>
+            </div>
+          )}
         </EmptyState>
       )}
       {tiles.length > 0 && (

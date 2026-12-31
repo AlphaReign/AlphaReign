@@ -1,20 +1,22 @@
-import type { ItemState, SearchPage, SearchResult } from './api.ts'
+import type { ItemState, SearchResult } from './api.ts'
 
 /** States in which a title in the library can still be requested. */
 const REQUESTABLE: (ItemState | null)[] = [null, 'not_on_disk', 'deleted', 'unavailable']
 
 /** What a Discover card offers: a link to the title once it is in the library, Request while
  *  a request is still possible, and Add (admins) while it is not in the library. */
-export function cardActions(result: Pick<SearchResult, 'titleId' | 'state'>, isAdmin: boolean) {
+export function cardActions(result: Pick<SearchResult, 'titleId' | 'state' | 'status'>, isAdmin: boolean) {
+  // Asked for already, also while an admin has not allowed it yet.
+  const asked = result.status === 'requested' || result.status === 'waiting'
   if (result.titleId) {
-    return { view: `/titles/${result.titleId}`, request: REQUESTABLE.includes(result.state), add: false }
+    return { view: `/titles/${result.titleId}`, request: !asked && REQUESTABLE.includes(result.state), add: false }
   }
   return { view: null, request: true, add: isAdmin }
 }
 
 /** The pages of a list with one card marked as added: in the library, not on disk. The pages
  *  are patched, not loaded again, so the card stays where it is. */
-export function markAdded<T extends { pages: SearchPage[] }>(data: T | undefined, kind: string, tmdbId: number, titleId: number): T | undefined {
+export function markAdded<T extends { pages: { results: SearchResult[] }[] }>(data: T | undefined, kind: string, tmdbId: number, titleId: number): T | undefined {
   if (!data) return data
   let changed = false
   const pages = data.pages.map((page) => ({
@@ -26,11 +28,4 @@ export function markAdded<T extends { pages: SearchPage[] }>(data: T | undefined
     }),
   }))
   return changed ? { ...data, pages } : data
-}
-
-/** The `keep` part of a list address: titles added during this visit stay in the list even
- *  when titles already in the library are hidden, so a card does not vanish under the hand. */
-export function keepParam(kept: Iterable<number>): string {
-  const ids = [...new Set(kept)].filter((id) => Number.isInteger(id) && id > 0).sort((a, b) => a - b)
-  return ids.length === 0 ? '' : `&keep=${ids.join(',')}`
 }

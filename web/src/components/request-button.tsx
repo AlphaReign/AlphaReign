@@ -8,7 +8,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem,
 import { LibrarySelect } from '@/components/library-select'
 import { useLibraryChoice } from '@/hooks/use-library-choice'
 import { useRequestTitle } from '@/hooks/use-request'
-import { api, type LibraryKind, type SearchPage, type SearchResult } from '@/lib/api'
+import { api, type DiscoverPage, type LibraryKind, type SearchResult } from '@/lib/api'
 import { cardActions, markAdded } from '@/lib/discover-card'
 
 /**
@@ -19,12 +19,9 @@ import { cardActions, markAdded } from '@/lib/discover-card'
 export function RequestButton({
   result,
   isAdmin,
-  onAdded,
 }: {
   result: SearchResult
   isAdmin: boolean
-  /** Told the TMDB id of a title once it is added, so the list keeps it. */
-  onAdded?: (tmdbId: number) => void
 }) {
   const request = useRequestTitle()
   const queryClient = useQueryClient()
@@ -39,15 +36,14 @@ export function RequestButton({
       if (result.tmdbId) {
         const tmdbId = result.tmdbId
         // The cards of the lists are marked in place, not loaded again: the card stays where it is.
-        queryClient.setQueriesData<InfiniteData<SearchPage>>({ queryKey: ['search'] }, (data) => markAdded(data, result.kind, tmdbId, title.id))
-        onAdded?.(tmdbId)
+        queryClient.setQueriesData<InfiniteData<DiscoverPage>>({ queryKey: ['search'] }, (data) => markAdded(data, result.kind, tmdbId, title.id))
       }
       for (const queryKey of [['titles'], ['home'], ['watch-home']]) void queryClient.invalidateQueries({ queryKey })
       toast.success(where ? `Added ${result.name} to ${where}` : `Added ${result.name}`)
     },
   })
   const titleId = result.titleId ?? added?.titleId ?? null
-  const actions = cardActions({ titleId, state: result.state ?? (titleId ? 'not_on_disk' : null) }, isAdmin)
+  const actions = cardActions({ titleId, state: result.state ?? (titleId ? 'not_on_disk' : null), status: result.status }, isAdmin)
   if (add.isPending) {
     return (
       <p className="flex h-8 items-center justify-center gap-1.5 text-sm text-muted-foreground" role="status">
@@ -79,7 +75,6 @@ export function RequestButton({
           className="min-w-fit flex-1"
           disabled={working}
           onClick={() => {
-            if (result.tmdbId) onAdded?.(result.tmdbId)
             request.mutate(target)
           }}
         >
@@ -101,7 +96,6 @@ export function RequestButton({
               <DropdownMenuLabel>Request {result.name}</DropdownMenuLabel>
               <DropdownMenuItem
                 onClick={() => {
-                  if (result.tmdbId) onAdded?.(result.tmdbId)
                   request.mutate(target)
                 }}
               >
@@ -109,7 +103,6 @@ export function RequestButton({
               </DropdownMenuItem>
               <DropdownMenuItem
                 onClick={() => {
-                  if (result.tmdbId) onAdded?.(result.tmdbId)
                   request.mutate({ ...target, scope: { onlyNew: true } })
                 }}
               >

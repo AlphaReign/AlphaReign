@@ -122,6 +122,7 @@ export function LibraryPage({ isAdmin }: { isAdmin: boolean }) {
     <>
       <PageHeader title="Library" description={chosen ? `What there is to watch in ${chosen.name}.` : 'What there is to watch.'} actions={views} />
       <WatchLibrary
+        discover
         libraries={libraries}
         chosen={chosen}
         choose={(id) => {

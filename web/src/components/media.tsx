@@ -2,7 +2,7 @@ import { CheckIcon, FilmIcon } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
-import { imageUrl, type ItemState } from '@/lib/api'
+import { imageUrl, type ItemState, type SearchResult } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 const STATE: Record<ItemState, { label: string; className: string }> = {
@@ -42,11 +42,20 @@ export function Poster({ path, name, className }: { path: string | null; name: s
   )
 }
 
+const STATUS = {
+  in_library: { label: 'In library', className: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' },
+  downloading: { label: 'Downloading', className: 'bg-primary/15 text-primary' },
+  requested: { label: 'Requested', className: 'bg-amber-500/15 text-amber-600 dark:text-amber-400' },
+  waiting: { label: 'Waiting for an admin', className: 'bg-muted text-muted-foreground' },
+}
+
 interface CardProps {
   name: string
   year: number | null
   posterPath: string | null
   state: ItemState | null
+  /** In Discover: how it stands with it here, in place of the state of its file. */
+  status?: SearchResult['status']
   // A second line under the name, in place of the year alone.
   detail?: string
   to?: string
@@ -57,7 +66,7 @@ interface CardProps {
 }
 
 /** A poster with its name, year and state. Links to the title page when `to` is given. */
-export function MediaCard({ name, year, posterPath, state, detail, to, action, onSelect, selected }: CardProps) {
+export function MediaCard({ name, year, posterPath, state, status, detail, to, action, onSelect, selected }: CardProps) {
   const body = (
     <>
       <div className="relative">
@@ -80,7 +89,12 @@ export function MediaCard({ name, year, posterPath, state, detail, to, action, o
             <CheckIcon className="size-4" />
           </span>
         )}
-        {state && state !== 'not_on_disk' && <StateBadge state={state} className="absolute left-2 top-2 backdrop-blur-md" />}
+        {status && status !== 'none' && (
+          <Badge variant="secondary" className={cn(STATUS[status].className, 'absolute left-2 top-2 bg-background/85 backdrop-blur-md')}>
+            {STATUS[status].label}
+          </Badge>
+        )}
+        {!status && state && state !== 'not_on_disk' && <StateBadge state={state} className="absolute left-2 top-2 backdrop-blur-md" />}
       </div>
       <div className="mt-2 min-w-0">
         <p className="truncate text-sm font-medium">{name}</p>

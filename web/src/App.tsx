@@ -18,6 +18,7 @@ import { sessionIdentity, shouldPurgeSessionCache, subscribeSessionChange } from
 import { ChildLibraryPage, ChildTitlePage } from '@/pages/child'
 import { HomePage } from '@/pages/home'
 import { LibraryPage } from '@/pages/library'
+import { SearchPage } from '@/pages/search'
 import { WatchHomePage } from '@/pages/watch-home'
 import { WhoPage } from '@/pages/who'
 
@@ -177,6 +178,7 @@ function Gate() {
           <Route path="who" element={<WhoPage />} />
           <Route element={<AppShell user={user} instanceName={instanceName} />}>
             <Route index element={<WatchHomePage user={user} />} />
+            <Route path="search" element={<SearchPage child />} />
             <Route path="library" element={<ChildLibraryPage />} />
             <Route path="titles/:id" element={<ChildTitlePage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
@@ -195,6 +197,7 @@ function Gate() {
         {watch}
         <Route element={<AppShell user={user} instanceName={instanceName} />}>
           <Route index element={<Home user={user} admin={admin} />} />
+          <Route path="search" element={<SearchPage child={false} />} />
           <Route path="discover" element={lazyRoute(<DiscoverPage isAdmin={admin} />)} />
           <Route path="discover/:kind/:tmdbId" element={lazyRoute(<DiscoverTitlePage isAdmin={admin} />)} />
           <Route path="people/:id" element={lazyRoute(<PersonPage />)} />
