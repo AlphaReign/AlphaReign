@@ -960,7 +960,9 @@ async fn events(
         Device(String),
         ApiKey,
     }
-    let cred = if let Some(bearer) = headers
+    let cred = if headers.contains_key("x-api-key") {
+        Cred::ApiKey
+    } else if let Some(bearer) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))

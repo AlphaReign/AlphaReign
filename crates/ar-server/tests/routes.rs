@@ -1719,3 +1719,19 @@ async fn pictures_while_seeking_reach_players_devices_and_the_admin() {
     assert_eq!((&told["files"], &told["done"], &told["bytes"]), (&json!(0), &json!(0), &json!(0)), "{told}");
     assert_eq!(fetch(list).await.0, 404);
 }
+
+#[tokio::test]
+async fn the_api_key_opens_the_event_stream_whatever_else_comes_with_it() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.settings.set("general.api_key", json!("a-made-up-key")).unwrap();
+    let ask = async |key: &str, other: (&'static str, &'static str)| {
+        let url = format!("{}/api/v1/events", server.base);
+        let request = server.http.get(url).header("x-api-key", key).header(other.0, other.1);
+        request.send().await.unwrap().status().as_u16()
+    };
+    for other in [("authorization", "Bearer nobody"), ("cookie", "alphareign_session=nobody")] {
+        assert_eq!(ask("a-made-up-key", other).await, 200, "{other:?}");
+        assert_eq!(ask("another", other).await, 401, "{other:?}");
+    }
+}

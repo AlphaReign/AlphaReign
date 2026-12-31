@@ -361,7 +361,8 @@ pub fn page(conn: &Connection, v: &Viewer, q: &ListQuery) -> ApiResult<Page> {
 fn letter(sort_name: &str) -> char {
     match sort_name.chars().next() {
         Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
-        Some(c) if !c.is_alphabetic() => '#',
+        // As the list is sorted: a sign or a digit after the letters belongs to the end, not to a second '#'.
+        Some(c) if c < 'a' => '#',
         None => '#',
         Some(_) => '…',
     }
@@ -658,9 +659,16 @@ mod tests {
         let (db, v) = (fixture(), viewer(None));
         {
             let conn = db.write();
-            for (id, name) in
-                [(11, "Émile"), (12, "12 Rooms"), (13, "...and so"), (14, "Eaten"), (15, "Жук"), (16, "Über all")]
-            {
+            for (id, name) in [
+                (11, "Émile"),
+                (12, "12 Rooms"),
+                (13, "...and so"),
+                (14, "Eaten"),
+                (15, "Жук"),
+                (16, "Über all"),
+                (17, "「Made up」"),
+                (18, "{Curly}"),
+            ] {
                 conn.execute(
                     "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (?1, 'movie', 1, ?2, ?3, 0)",
                     ar_db::rusqlite::params![id, name, ar_catalog::sort_name(name)],
@@ -677,7 +685,9 @@ mod tests {
         let of = |q: &ListQuery| letters_of(&conn, &v, q).unwrap_or_else(|_| panic!("letters"));
         let all = of(&ListQuery::default());
         let told: String = all.iter().map(|(l, at, count)| format!("{l}{at}:{count} ")).collect();
-        assert_eq!(told, "#0:2 A2:1 B3:1 C4:1 D5:1 E6:2 U8:1 …9:1 ");
+        assert_eq!(told, "#0:2 A2:1 B3:1 C4:1 D5:1 E6:2 U8:1 …9:3 ");
+        let back: String = of(&ListQuery { order: some("desc"), ..Default::default() }).iter().map(|l| l.0).collect();
+        assert_eq!(back, "…UEDCBA#");
         // Each leads to its own first title.
         for (l, at, _) in all {
             let q = ListQuery { cursor: Some(at.to_string()), limit: Some(1), ..Default::default() };

@@ -1137,3 +1137,107 @@ async fn a_pack_is_judged_by_its_first_episodes_and_goes_on_when_a_person_takes_
     assert!([2, 3, 4].into_iter().all(|n| w.file_of(n) == new) && w.file_of(1) == std::fs::read(&plain).unwrap());
     assert!([2, 3, 4].into_iter().all(|n| w.of(n).0 == "solved"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_while_a_new_file_is_read_refuses_nothing() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    w.first(&film(&w, "vision", "3840x2160", VISION_5)).await;
+    w.has(&["Made.Up.Film.2020.2160p.WEB-DL.H.265-TWO"]);
+    let (download, _) = w.search().await.unwrap();
+    w.arrived(download, &film(&w, "plain", "3840x2160", "x"));
+    let file = w.state.usenet.folder_of(download).unwrap().unwrap().join("film.mp4");
+    let waiting = "SELECT count(*) FROM job WHERE kind = 'prove_replacement' AND state = 'queued'";
+    let before = w.number(waiting);
+    w.state.streaming.stop_background();
+    assert_eq!(w.state.file_rules.prove(download, &[(file, vec![1])], None).await.unwrap(), 0);
+    assert_eq!(w.number(waiting), before + 1, "it is read after the start");
+    assert_eq!(w.number("SELECT count(*) FROM file_case WHERE proven_path IS NOT NULL"), 0);
+    assert_eq!(w.case().unwrap().state, "downloading");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_episode_is_replaced_from_a_pack_and_stays_watched() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let (vision, plain) = (film(&w, "vision", "1920x1080", VISION_5), film(&w, "plain", "1920x1080", "x"));
+    let new = film(&w, "new", "1920x1080", "new");
+    w.series(&[&plain, &vision, &plain]).await;
+    w.has(&[PACK]);
+    w.search().await;
+    // Somebody watches it while the pack comes.
+    w.state.lifecycle.transition(12, ItemState::Watched, None).unwrap();
+    let pack = w.number("SELECT max(id) FROM download WHERE for_rule = 2");
+    w.pack_arrived(pack, &[("S01E01", &new), ("S01E02", &new), ("S01E03", &new)]);
+    w.import(pack).await.unwrap();
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert!(w.file_of(2) == bytes(&new) && w.file_of(1) == bytes(&plain) && w.file_of(3) == bytes(&plain));
+    assert_eq!(w.state.lifecycle.item_state(12).unwrap(), ItemState::Watched);
+    assert_eq!(w.of(2).0, "solved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_with_two_episodes_in_one_file_is_read_once_and_comes_to_an_end() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "1920x1080", VISION_5);
+    let new = film(&w, "new", "1920x1080", "new");
+    w.series(&[&vision, &vision, &vision]).await;
+    // Both were met by the rule. The release of the one holds the other too.
+    let download = w.download("Made.Up.Show.S01E02E03.1080p.WEB-DL.H.265-TWO", "");
+    w.db()
+        .write()
+        .execute_batch(&format!(
+            "UPDATE download SET item_id = 12, for_rule = 1 WHERE id = {download};
+             UPDATE file_case SET state = 'downloading', download_id = {download} WHERE item_id = 12;"
+        ))
+        .unwrap();
+    w.pack_arrived(download, &[("S01E02E03", &new)]);
+    // The third is not to be replaced by it, so nothing is; the helper gives up when the same file is to be
+    // read again and again.
+    assert_eq!(w.import(download).await, Err("not wanted".into()));
+    // Taken for both, it replaces both.
+    let both = w.download("Made.Up.Show.S01E02E03.2160p.WEB-DL.H.265-THREE", "");
+    w.db()
+        .write()
+        .execute_batch(&format!(
+            "UPDATE download SET item_id = 12, for_rule = 2 WHERE id = {both};
+             UPDATE file_case SET state = 'downloading', download_id = {both} WHERE item_id IN (12, 13);"
+        ))
+        .unwrap();
+    w.pack_arrived(both, &[("S01E02E03", &new)]);
+    w.import(both).await.unwrap();
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert!(w.file_of(1) == bytes(&vision) && w.file_of(2) == bytes(&new) && w.file_of(3) == bytes(&new));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_a_missing_episode_and_one_a_rule_met_is_read_once() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.switch(RULE, true, "replace").await;
+    let vision = film(&w, "vision", "1920x1080", VISION_5);
+    let new = film(&w, "new", "3840x2160", "new");
+    w.series(&[&vision, &vision, &vision]).await;
+    w.state.lifecycle.transition(14, ItemState::Wanted, None).unwrap();
+    w.state.lifecycle.transition(14, ItemState::Downloading, None).unwrap();
+    // An ordinary search took it for the fourth, which is not there yet.
+    let download = w.download("Made.Up.Show.S01E03E04.2160p.BluRay.H.265-TWO", "");
+    w.db().write().execute("UPDATE download SET item_id = 14 WHERE id = ?1", [download]).unwrap();
+    w.pack_arrived(download, &[("S01E03E04", &new)]);
+    // The helper gives up when the file is read again and again.
+    w.import(download).await.unwrap();
+    let bytes = |path: &Path| std::fs::read(path).unwrap();
+    assert!(w.file_of(3) == bytes(&new) && w.file_of(4) == bytes(&new) && w.file_of(2) == bytes(&vision));
+}

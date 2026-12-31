@@ -937,7 +937,14 @@ impl FileRules {
             }
             let error = match given_up {
                 Some(why) => Some(why.to_string()),
-                None => self.read_on(path, &items).await?,
+                None => match self.read_on(path, &items).await {
+                    // The server stops. That is no try: the job begins anew after the start.
+                    Err(RuleError::Stream(ar_stream::Error::Stopped)) => {
+                        self.prove_first(download_id, files)?;
+                        return Ok(wrong);
+                    }
+                    read => read?,
+                },
             };
             wrong += usize::from(error.is_some());
             self.db.write().execute(
@@ -1216,29 +1223,6 @@ impl FileRules {
                 self.db.write().execute("DELETE FROM file_case WHERE id = ?1", [id])?;
                 self.stop(file, download)?;
             }
-        }
-        // Converting cases whose rule-driven version is ready are solved.
-        let converted: Vec<(i64, i64, String, String)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT c.id, c.item_id, c.rule_name, v.name
-                   FROM file_case c
-                   JOIN media_version v ON v.media_file_id = c.media_file_id AND v.for_rule = 1 AND v.state = 'ready'
-                  WHERE c.state = 'converting'",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        for (id, item_id, rule, version_name) in converted {
-            let note = format!("Converted ({version_name}).");
-            self.db.write().execute(
-                "UPDATE file_case SET state = 'solved', note = ?1, next_at = NULL, updated_at = ?2 WHERE id = ?3",
-                params![note, now(), id],
-            )?;
-            let title: i64 =
-                self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
-            let message = format!("The rule \u{201c}{rule}\u{201d} is satisfied. {note}");
-            self.lifecycle.record("file_rule", Some(title), Some(item_id), None, &message)?;
         }
         // It failed on the way, which says nothing about the picture: the next release, in an hour.
         let failed: Vec<(i64, i64, Option<i64>)> = {
