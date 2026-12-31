@@ -1485,3 +1485,62 @@ fn offline_downloads_fetch_all_missing_episodes_past_keep_ahead_and_hold_files_u
     assert_eq!(report.deleted_files, 1);
     assert_eq!(w.lifecycle.item_state(e[0]).unwrap(), ItemState::Deleted);
 }
+
+/// A kept version of the file of an item: its row, and its folder with one file in it.
+fn kept_version(w: &World, item: i64, library: i64, folder: &str, bytes: i64) -> PathBuf {
+    let made = w.data_dir.join("libraries").join(folder).join(".alphareign-versions/7-1");
+    std::fs::create_dir_all(&made).unwrap();
+    std::fs::write(made.join("film.mp4"), "a version").unwrap();
+    w.db.write()
+        .execute(
+            "INSERT INTO media_version (media_file_id, item_id, library_id, name, state, folder, size_bytes, created_at, updated_at)
+             SELECT id, item_id, ?2, 'Devices', 'ready', '.alphareign-versions/7-1', ?3, 1, 1 FROM media_file WHERE item_id = ?1",
+            params![item, library, bytes],
+        )
+        .unwrap();
+    made
+}
+
+#[test]
+fn a_kept_version_does_not_have_an_original_deleted() {
+    let w = world(true);
+    w.settings.set("storage.budget_gb", json!(1)).unwrap();
+    let ana = w.user("ana", "user");
+    let library = w.library("Movies", "jit");
+    let (title, item) = w.movie("Watched", library);
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    let path = w.import(item, "Movies", library, "Watched.mkv");
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    w.db.write().execute("UPDATE media_file SET size_bytes = 600 * 1024 * 1024", []).unwrap();
+    kept_version(&w, item, library, "Movies", 900 * 1024 * 1024);
+
+    assert_eq!(w.lifecycle.space_needed().unwrap(), 0);
+    assert_eq!(w.lifecycle.sweep().unwrap().deleted_files, 0);
+    assert!(path.is_file());
+}
+
+#[test]
+fn a_kept_version_goes_with_its_title_to_another_library() {
+    let w = world(false);
+    let admin = w.user("admin", "admin");
+    let (movies, kids) = (w.library("Movies", "keep"), w.library("Kids Movies", "keep"));
+    let (title, item) = w.movie("Bluey", movies);
+    w.lifecycle.transition(item, ItemState::Wanted, None).unwrap();
+    w.import(item, "Movies", movies, "Bluey (2024)/Bluey (2024).mkv");
+    let old = kept_version(&w, item, movies, "Movies", 9);
+    let new = w.data_dir.join("libraries/Kids Movies/.alphareign-versions/7-1");
+    let library =
+        || -> i64 { w.db.read().unwrap().query_row("SELECT library_id FROM media_version", [], |r| r.get(0)).unwrap() };
+
+    // It cannot go there: the film stays where it is too.
+    std::fs::create_dir_all(new.parent().unwrap().parent().unwrap()).unwrap();
+    std::fs::write(new.parent().unwrap(), "a file in the way").unwrap();
+    w.lifecycle.move_title(title, kids, admin).unwrap_err();
+    assert!(old.join("film.mp4").is_file() && library() == movies);
+    assert!(w.data_dir.join("libraries/Movies/Bluey (2024)/Bluey (2024).mkv").is_file());
+
+    std::fs::remove_file(new.parent().unwrap()).unwrap();
+    w.lifecycle.move_title(title, kids, admin).unwrap();
+    assert!(new.join("film.mp4").is_file() && !old.exists());
+    assert_eq!(library(), kids);
+}

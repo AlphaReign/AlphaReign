@@ -296,6 +296,13 @@ async fn an_anime_episode_becomes_a_file_every_device_plays_and_nothing_of_it_is
     let sound: Vec<_> = made.audio().map(|a| (a.codec.as_str(), a.channels, a.language.as_deref())).collect();
     let (japanese, english) = (Some("jpn"), Some("eng"));
     assert_eq!(sound, [("eac3", Some(6), japanese), ("aac", Some(2), japanese), ("aac", Some(2), english)]);
+    // The styled one stands before the plain one in the original, and behind it here: only the plain one is
+    // named after the original's track.
+    let told: facts::MediaFacts = serde_json::from_str(&server.text("SELECT facts FROM media_version")).unwrap();
+    let plain: Vec<_> = told.subtitles().filter(|s| s.codec == "mov_text").map(|s| s.source_index).collect();
+    assert_eq!(plain, [Some(5)]);
+    let first = made.subtitles().next().unwrap();
+    assert!(told.subtitles().any(|s| s.index == first.index && s.language.as_deref() == Some("ger")));
     let texts: Vec<_> = made.subtitles().map(|s| (s.codec.as_str(), s.language.as_deref())).collect();
     assert_eq!(texts, [("mov_text", Some("ger")), ("mov_text", Some("eng"))]);
     assert_eq!(
@@ -1091,4 +1098,112 @@ async fn a_new_file_is_read_to_its_end_in_pieces_and_goes_on_after_a_stop() {
     ffmpeg(&["-i", film.to_str().unwrap(), "-map", "0:v", "-map", "0:a", "-c", "copy"], &stream);
     assert_eq!(read(&stream, None).await.0, None);
     assert!(server.streaming.reading().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_does_not_fit_keeps_no_smaller_one_waiting() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    for id in [1, 2] {
+        simple(&server.root, &format!("{id}.mkv"), 4);
+        server.add(id, &format!("{id}.mkv"), 1);
+        server.streaming.read_facts(id, false).await.unwrap();
+    }
+    // The first takes more room than any disk has. Nothing of it is written: it only says so,
+    // and is so long that its picture is taken over as it is.
+    let large = server.root.join("1.mkv");
+    std::fs::File::options().write(true).open(&large).unwrap().set_len(4 << 50).unwrap();
+    let (size, modified) = facts::file_stamp(&large).unwrap();
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "UPDATE media_facts SET size_bytes = {size}, modified_at = {modified},
+                    facts = json_set(facts, '$.duration', 1e11) WHERE media_file_id = 1;
+             UPDATE media_file SET size_bytes = {size} WHERE id = 1;"
+        ))
+        .unwrap();
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    for id in [1, 2] {
+        server.streaming.make_existing(Files::Title(id), DEVICES).unwrap();
+    }
+    assert!(!server.streaming.make_next_version().await.unwrap());
+    assert!(server.streaming.versions_need_room());
+    server.make_all().await;
+    let state = |file: i64| server.text(&format!("SELECT state FROM media_version WHERE media_file_id = {file}"));
+    assert_eq!((state(1).as_str(), state(2).as_str()), ("waiting", "ready"));
+    assert!(server.streaming.versions_need_room(), "the first still waits for room");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_gets_full_gets_its_room_back() {
+    if !have_tools() {
+        return;
+    }
+    let mut server = Server::new();
+    hard_to_cut(&server.root.join("1.mkv"), &OPEN_H264, "yuv420p10le", 40);
+    server.add(1, "1.mkv", 1);
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.make_existing(Files::Title(1), DEVICES).unwrap();
+    server.streaming.work_in_pieces_of(10.0);
+    let working = server.root.join(FOLDER).join(".making-1");
+    let making = tokio::spawn({
+        let streaming = server.streaming.clone();
+        async move { streaming.make_next_version().await }
+    });
+    let since = Instant::now();
+    while !working.join(".piece-000.mp4").exists() {
+        assert!(since.elapsed() < Duration::from_secs(120) && !making.is_finished(), "no piece");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    making.abort();
+    let _ = making.await;
+    server.restart();
+    // Meanwhile others filled the disk.
+    server.settings.set("storage.min_free_gb", serde_json::json!(100_000)).unwrap();
+    assert!(!server.streaming.make_next_version().await.unwrap());
+    assert!(server.streaming.versions_need_room());
+    assert_eq!(server.text("SELECT state FROM media_version"), "waiting");
+    let names: Vec<_> = std::fs::read_dir(&working).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names, [".plan.json"], "what is as large as a film would have originals deleted");
+    // With room again it is made.
+    server.settings.set("storage.min_free_gb", serde_json::json!(0)).unwrap();
+    server.make_all().await;
+    assert_eq!(server.text("SELECT state FROM media_version"), "ready");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_that_moves_while_its_version_is_made_leaves_none_behind() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    simple(&server.root, "1.mkv", 6);
+    server.add(1, "1.mkv", 1);
+    server
+        .db
+        .write()
+        .execute_batch(
+            "INSERT INTO library (id, name, kind, folder, quality_profile_id, created_at)
+           SELECT 2, 'Others', 'movie', 'others', id, 0 FROM quality_profile LIMIT 1;",
+        )
+        .unwrap();
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    server.streaming.make_existing(Files::Title(1), DEVICES).unwrap();
+    server.change_ffmpeg("*film.mp4*", "-i", "-readrate 2");
+    let making = tokio::spawn({
+        let streaming = server.streaming.clone();
+        async move { streaming.make_next_version().await }
+    });
+    let since = Instant::now();
+    while server.streaming.making().is_none_or(|m| m.step != "convert") {
+        assert!(since.elapsed() < Duration::from_secs(60) && !making.is_finished());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.db.write().execute("UPDATE media_version SET library_id = 2", []).unwrap();
+    making.await.unwrap().unwrap();
+    assert_eq!(server.text("SELECT state FROM media_version"), "waiting");
+    assert!(!made_in(&server.root, 1, DEVICES).exists(), "it would lie in the old library, and nobody would find it");
 }

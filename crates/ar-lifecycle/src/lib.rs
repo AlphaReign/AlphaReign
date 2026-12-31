@@ -2149,9 +2149,8 @@ impl Lifecycle {
         // A disk that cannot be measured (a folder that is not there yet) is not seen as full.
         let short = fs4::available_space(&root).map(|free| reserve.saturating_sub(free)).unwrap_or(0);
         let used: i64 = self.db.read()?.query_row(
-            "SELECT coalesce(sum(size), 0)
-                    + (SELECT coalesce(sum(size_bytes), 0) FROM media_version WHERE state = 'ready')
-               FROM (SELECT max(size_bytes) AS size FROM media_file WHERE deleted_at IS NULL GROUP BY library_id, path)",
+            // Kept versions are not counted: else making one would delete an original before its time.
+            "SELECT coalesce(sum(size), 0) FROM (SELECT max(size_bytes) AS size FROM media_file WHERE deleted_at IS NULL GROUP BY library_id, path)",
             [],
             |r| r.get(0),
         )?;

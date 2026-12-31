@@ -88,6 +88,23 @@ pub(crate) fn size_of_pieces(working: &Path) -> u64 {
     pieces.filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
 }
 
+/// Take away the pieces and the film, which are large, and keep what the samples said.
+pub(crate) fn drop_pieces(working: &Path) {
+    for entry in std::fs::read_dir(working).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy() != PLAN {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let kept = std::fs::read(working.join(PLAN)).ok().and_then(|text| serde_json::from_slice::<Plan>(&text).ok());
+    if let Some(plan) = kept {
+        let plan = Plan { made_by: String::new(), worked: 0.0, made: false, read: ReadTo::default(), ..plan };
+        if plan.save(working).is_ok() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir_all(working);
+}
+
 /// Take away everything that was only needed while it was made.
 pub(crate) fn tidy(working: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(working)?.flatten() {

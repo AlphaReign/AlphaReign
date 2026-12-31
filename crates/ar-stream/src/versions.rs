@@ -56,6 +56,10 @@ const PLACES: usize = 20;
 const TOO_LONG_HOURS: f64 = 24.0;
 /// A deleted original may come back (a disk that was away): its versions stay for a day.
 const GRACE: i64 = 86_400;
+/// One that did not fit is tried again when there is so much more room.
+const MORE_ROOM: u64 = 128 << 20;
+/// The same for one that filled the disk while it was made.
+const MORE_AFTER_FULL: u64 = 1 << 30;
 
 /// How many versions of existing files the profile `p` made as it is now.
 const FIRST_MADE: &str = "(SELECT count(*) FROM media_version r WHERE r.profile_id = p.id AND r.existing = 1
@@ -1035,10 +1039,11 @@ impl Streaming {
             mapped.collect::<rusqlite::Result<_>>().map_err(DbError::from)?
         };
         if rows.is_empty() {
-            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            self.versions_without_room().clear();
             self.inner.versions_need_room.store(false, Ordering::Relaxed);
             return Ok(false);
         }
+        self.versions_without_room().retain(|id, _| rows.iter().any(|r| r.id == *id));
         // An empty folder is a disk that is not there now. Skip offline libraries and versions that
         // already did not fit on disk until free space grows so smaller versions are never starved.
         let is_there = |root: &PathBuf| std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
@@ -1048,15 +1053,10 @@ impl Streaming {
         for candidate in rows {
             let Some(root) = self.library_root(candidate.library_id).filter(is_there) else { continue };
             let headroom = fs4::available_space(&root).unwrap_or(u64::MAX).saturating_sub(reserve);
-            let mut no_room = self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(&failed_headroom) = no_room.get(&candidate.id) {
-                if headroom <= failed_headroom {
-                    skipped_for_room = true;
-                    continue;
-                }
-                no_room.remove(&candidate.id);
+            if self.versions_without_room().get(&candidate.id).is_some_and(|enough| headroom < *enough) {
+                skipped_for_room = true;
+                continue;
             }
-            drop(no_room);
             chosen = Some((candidate, root));
             break;
         }
@@ -1068,21 +1068,35 @@ impl Streaming {
         let working = root.join(FOLDER).join(format!("{MAKING}{}", row.id));
         let _guard = MakingGuard(self);
         self.step(row.id, "sample");
-        let made = self.make_version(&row, &root, &working).await;
-        // Told to stop, out of room, or no ffmpeg now: keep samples and completed pieces for next time.
-        if !matches!(made, Err(Error::Stopped | Error::Tool(_) | Error::NoRoom | Error::DiskFull)) {
-            let _ = std::fs::remove_dir_all(&working);
+        let mut made = self.make_version(&row, &root, &working).await;
+        // Its title went to another library meanwhile, and the files with it: that says nothing about the film.
+        if matches!(made, Err(Error::NotFound | Error::Io(_) | Error::Ffmpeg(_) | Error::Unreadable(_)))
+            && self.library_of_version(row.id)? != Some(row.library_id)
+        {
+            made = Ok(Outcome::Later);
+        }
+        match made {
+            // Told to stop, or no ffmpeg now: what is done is used the next time.
+            Err(Error::Stopped | Error::Tool(_)) => {}
+            // The pieces of a film are as large as the film. Left on a full disk, they would have originals
+            // deleted to make room.
+            Err(Error::NoRoom | Error::DiskFull) => pieces::drop_pieces(&working),
+            _ => {
+                let _ = std::fs::remove_dir_all(&working);
+            }
         }
         // Not before: a library that cannot be written to is told of by the making itself.
         ar_db::hide_folder(&root.join(FOLDER));
         let no_room = matches!(made, Err(Error::NoRoom | Error::DiskFull));
         if no_room {
             let headroom = fs4::available_space(&root).unwrap_or(0).saturating_sub(self.reserve());
-            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).insert(row.id, headroom);
+            // A disk is never quite still. One that filled up while it was made cost hours: it waits for more.
+            let more = if matches!(made, Err(Error::DiskFull)) { MORE_AFTER_FULL } else { MORE_ROOM };
+            self.versions_without_room().insert(row.id, headroom.saturating_add(more));
         } else {
-            self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).remove(&row.id);
+            self.versions_without_room().remove(&row.id);
         }
-        let any_no_room = no_room || !self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
+        let any_no_room = !self.versions_without_room().is_empty();
         self.inner.versions_need_room.store(any_no_room, Ordering::Relaxed);
         match made {
             Ok(Outcome::Ready) => {}
@@ -1103,6 +1117,16 @@ impl Streaming {
             }
         }
         Ok(true)
+    }
+
+    fn versions_without_room(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<i64, u64>> {
+        self.inner.versions_no_room.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn library_of_version(&self, id: i64) -> Result<Option<i64>> {
+        let conn = self.db().read()?;
+        let library = conn.query_row("SELECT library_id FROM media_version WHERE id = ?1", [id], |r| r.get(0));
+        Ok(library.optional().map_err(DbError::from)?)
     }
 
     /// It is being made now, or it waits again.
@@ -1312,7 +1336,8 @@ impl Streaming {
             .locate(row.media_file_id)
             .and_then(|(path, _)| facts::file_stamp(&path).ok())
             .is_some_and(|now| now == stamp);
-        if !same {
+        // Or its title went to another library, and this folder is in the old one.
+        if !same || self.library_of_version(row.id)? != Some(row.library_id) {
             return Ok(Outcome::Later);
         }
         pieces::tidy(working).map_err(io)?;
