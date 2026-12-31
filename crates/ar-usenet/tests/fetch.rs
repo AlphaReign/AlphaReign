@@ -262,3 +262,26 @@ async fn a_download_stopped_halfway_and_started_again_ends_with_the_same_files_a
     let _ = std::fs::remove_dir_all(whole);
     let _ = std::fs::remove_dir_all(cut);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn servers_of_the_same_rank_fill_in_for_each_other() {
+    let (mut one, mut two) = (FakeServer::default(), FakeServer::default());
+    let posted = one.post("film.mkv", &data(200_000, 9), 20_000);
+    two.post("film.mkv", &data(200_000, 9), 20_000);
+    // Each lacks what the other has.
+    for (n, id) in posted.message_ids.iter().enumerate() {
+        if n % 2 == 0 {
+            one.articles.remove(id)
+        } else {
+            two.articles.remove(id)
+        };
+    }
+    let ((_one, a), (_two, b)) = (one.start().await, two.start().await);
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+    let dir = folder("same-rank");
+    let (_stop, cancel) = watch::channel(false);
+    let servers = [server(a, 0), Server { id: 9, ..server(b, 0) }];
+    let report = fetch(&nzb.files, &servers, &dir, &AtomicU64::new(0), cancel).await.unwrap();
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), posted.data);
+}

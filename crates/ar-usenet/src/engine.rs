@@ -18,6 +18,8 @@ use crate::nzb::{self, Nzb, NzbFile, safe_file_name};
 use crate::{UsenetError, post};
 
 const MAX_NZB_BYTES: usize = 200 * 1024 * 1024;
+/// So often a download that came incomplete waits for a server that does not answer: about an hour.
+const SHORT_TRIES: u32 = 6;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +142,8 @@ pub struct Usenet {
     /// Downloads that went on from a run cut off by a stop of AlphaReign. A fault found after
     /// such a download may be AlphaReign's and not the release's.
     resumed: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// How often a download came incomplete while a server did not answer. See [`Usenet::later_or_lost`].
+    short: Arc<Mutex<HashMap<i64, u32>>>,
     files_known: Option<FilesKnown>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
@@ -185,6 +189,7 @@ impl Usenet {
             speeds: Arc::default(),
             live: Arc::default(),
             resumed: Arc::default(),
+            short: Arc::default(),
             files_known: None,
             events,
             fetch_slot: Arc::default(),
@@ -647,6 +652,10 @@ impl Usenet {
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
 
+        if !matches!(result, Err(UsenetError::ServersDown(_) | UsenetError::NoSpace { .. })) {
+            self.short.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        }
+
         match result {
             Ok(folder) => {
                 self.set_state(id, "importing", None)?;
@@ -783,6 +792,18 @@ impl Usenet {
         outcome.map(|()| folder)
     }
 
+    /// It came incomplete. When a server did not answer, that one may have the rest, so it waits for it, but
+    /// not for ever: one that is always away would keep a release nobody has from giving way to the next.
+    fn later_or_lost(&self, id: i64, reports: &[&FetchReport], lost: String) -> UsenetError {
+        let Some(error) = reports.iter().find_map(|r| r.server_errors.first()) else {
+            return UsenetError::Incomplete(lost);
+        };
+        let mut short = self.short.lock().unwrap_or_else(|p| p.into_inner());
+        let tries = short.entry(id).or_default();
+        *tries += 1;
+        if *tries < SHORT_TRIES { UsenetError::ServersDown(error.clone()) } else { UsenetError::Incomplete(lost) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finish(
         &self,
@@ -831,22 +852,19 @@ impl Usenet {
             if post::main_par2(folder).is_none() && recovery.is_empty() {
                 if only_par2_bad {
                     // All payload files arrived intact; only the .par2 index was missing.
-                } else if let Some(error) = report.server_errors.first() {
-                    return Err(UsenetError::ServersDown(error.clone()));
                 } else {
-                    return Err(UsenetError::Incomplete(format!(
+                    let lost = format!(
                         "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
-                    )));
+                    );
+                    return Err(self.later_or_lost(id, &[&report], lost));
                 }
             } else if recovery.is_empty() && !missing.is_empty() {
-                if let Some(error) = report.server_errors.first() {
-                    return Err(UsenetError::ServersDown(error.clone()));
-                }
-                return Err(UsenetError::Incomplete(format!(
+                let lost = format!(
                     "the post lacks {} and has no recovery volumes to make {} again",
                     name_list(&missing),
                     if missing.len() == 1 { "it" } else { "them" }
-                )));
+                );
+                return Err(self.later_or_lost(id, &[&report], lost));
             } else {
                 self.set_state(id, "repairing", None)?;
                 // The recovery files need the connections too: they wait for the download that has them.
@@ -859,27 +877,23 @@ impl Usenet {
                 }
                 if post::main_par2(folder).is_none() {
                     if !only_par2_bad {
-                        if let Some(error) = report.server_errors.first().or_else(|| recovered.server_errors.first()) {
-                            return Err(UsenetError::ServersDown(error.clone()));
-                        }
-                        return Err(UsenetError::Incomplete(format!(
+                        let lost = format!(
                             "{bad} of {total} articles are missing or damaged and it cannot be repaired (the post has no par2 files)"
-                        )));
+                        );
+                        return Err(self.later_or_lost(id, &[&report, &recovered], lost));
                     }
                 } else {
                     tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
                     post::repair(folder).await.map_err(|e| {
-                        if let Some(error) = report.server_errors.first().or_else(|| recovered.server_errors.first()) {
-                            return UsenetError::ServersDown(error.clone());
-                        }
-                        UsenetError::Incomplete(if missing.is_empty() {
+                        let lost = if missing.is_empty() {
                             e
                         } else {
                             format!(
                                 "the post lacks {} and the repair could not make it again: {e}",
                                 name_list(&missing)
                             )
-                        })
+                        };
+                        self.later_or_lost(id, &[&report, &recovered], lost)
                     })?;
                     repaired = true;
                 }

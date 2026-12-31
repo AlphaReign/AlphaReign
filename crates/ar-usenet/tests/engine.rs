@@ -364,3 +364,59 @@ async fn a_long_line_does_not_hide_the_download_at_work_and_the_summary_counts_a
     assert_eq!(summary.usenet_bytes_a_second, Some(5_000_000));
     assert_eq!(summary.usenet_seconds_left, Some(30_000));
 }
+
+/// A second server, behind the first one, that never answers.
+fn a_dead_backup(w: &World) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let backup = ServerInput {
+        name: "Backup".into(),
+        host: "127.0.0.1".into(),
+        port,
+        tls: false,
+        username: String::new(),
+        password: None,
+        connections: 2,
+        priority: 1,
+        enabled: true,
+    };
+    w.usenet.save_server(None, &backup).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_post_waits_for_a_dead_server_but_not_for_ever() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Heat.mkv", &data(200_000, 1), 20_000);
+    fake.articles.remove(&movie.message_ids[3]);
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
+    a_dead_backup(&w);
+    let mut waits = 0;
+    let reason = loop {
+        match w.usenet.run(id).await.unwrap() {
+            Outcome::Waiting { .. } => waits += 1,
+            Outcome::Failed { reason, .. } => break reason,
+            other => panic!("{other:?}"),
+        }
+        assert!(waits < 20, "the next release never gets its turn");
+    };
+    assert!(waits >= 3, "a server may be away for a while");
+    assert!(reason.contains("1 of 10 articles are missing or damaged"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_without_its_par2_index_is_repaired_from_the_recovery_volumes() {
+    let set = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/par2-missing");
+    let read = |name: &str| std::fs::read(set.join(name)).unwrap();
+    let mut fake = FakeServer::default();
+    let first = fake.post("show.part1.bin", &read("show.part1.bin"), 4_000);
+    let index = fake.post("show.par2", &read("show.par2"), 8_000);
+    let volume = fake.post("show.vol0+8.par2", &read("show.vol0+8.par2"), 8_000);
+    for lost in [&first.message_ids[0], &index.message_ids[0]] {
+        fake.articles.remove(lost);
+    }
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&first.nzb_entry, &index.nzb_entry, &volume.nzb_entry], None), news).await;
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+    assert_eq!(std::fs::read(folder.join("show.part1.bin")).unwrap(), read("show.part1.bin"));
+}
