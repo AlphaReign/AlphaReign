@@ -415,9 +415,10 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views` |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover) |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
+| `GET /api/v1/discover` | anyone, not a child's profile | Lists and search beyond the library, with filters: see Search and Discover. An app that knows `discover` uses this and no longer `GET /search`, which stays as it is |
 | `GET /api/v1/discover/{kind}/{tmdbId}` | anyone | One result in full |
 | `GET /api/v1/titles/{id}` | anyone | A title with its `items`: `state`, `airDate`, and `progress` (0 to 1, null when not known) while `state` is `downloading` |
 | `POST /api/v1/requests` | anyone | Ask for a title: see below |
@@ -460,6 +461,86 @@ With `avatars` in `capabilities`. `user.avatar` in `GET /api/v1/auth/me` and in 
   upright and encodes it anew, so the place it was taken does not stay in it. 415 `not_a_picture` for
   anything else, HEIC as well: an app sends a JPEG. 413 when the file is too large.
 - `DELETE /api/v1/auth/avatar`: no picture.
+
+### Search and Discover (0.2.0-pre.17)
+
+With `discover` in `capabilities`. Two pages, with these names in every client: **Search** finds only what is in the person's libraries and never asks
+anything outside; **Discover** is everything else. Everything here is added; the older calls stay as they were.
+
+**Search: `GET /api/v1/play/library`**, as described above, with what is new marked:
+
+| Filter | Parameter |
+|---|---|
+| Words | `q` |
+| Kind | `kind`: `movie`, `series` or `anime`. **New.** Anime is a series in a library for anime. Artists are not in this list |
+| Library | `library` |
+| Genre | `genre`: names from the filters, `Comedy\|Drama` for both |
+| Year from, to | `year`: `1990-1999`, `2020-`, `-1950`, `1999` |
+| Watched | `watched`: `yes`, `started`, `no` |
+| Downloaded | nothing: only what is here; `show=missing`: only what is not; `show=all`: both |
+| Order | `sort` and `order` |
+| Pages | `cursor` and `limit`; `total` is exact |
+
+- `GET /play/library/filters` and `GET /play/library/letters` take `kind` and `show` too (**new**), so that they fit the list. The filters also have
+  `"kinds": [{"kind": "movie", "count": 120}, ...]` (**new**): only the kinds that have titles, counted without regard to `kind` itself.
+- The field says "Search your library". When nothing is found, one button "Look in Discover" opens Discover with the same words and, when one is
+  chosen, the same kind. A child's profile has Search, without that button.
+
+**Discover: `GET /api/v1/discover`**. All optional:
+
+| Parameter | |
+|---|---|
+| `kind` | `movie` (the default), `series`, `anime` (animation made in Japan) or `music` |
+| `q` | Words. With words everything is searched, and `list` is not looked at |
+| `list` | `trending` (this week, the default), `popular` (everything, the most popular first), `upcoming` (coming soon: from tomorrow on), `on_the_air` (only series and anime: an episode within 7 days before or after today), `recommended` (from what the person watched and requested) |
+| `genre` | The number of a genre, `35\|18` for both. The numbers of films and series differ |
+| `year` | As in the library: `1990-1999`, `2020-`, `-1950`, `1999`. By the first day of the film or the series |
+| `rating` | At least so much, 0 to 10. Titles with fewer than 10 votes are left out then |
+| `sort` | `popular`, `rated` (the best first) or `newest` (the latest first; in `upcoming` the next to come first). Left out: the list's own order; with words the best match first |
+| `owned` | `hide` or `show` what is here already (`status` `in_library`). Left out: `hide` in the lists, `show` with words |
+| `cursor` | The last `nextCursor`; keep the other parameters. A page has at most 20 titles |
+
+```json
+{
+  "results": [
+    { "kind": "movie", "tmdbId": 101, "name": "A Made Film", "year": 2020, "overview": "...", "posterPath": "/a.jpg",
+      "rating": 7.4, "titleId": 12, "state": "downloading", "status": "downloading" }
+  ],
+  "nextCursor": "2.4",
+  "total": 57,
+  "among": null,
+  "hidden": 3,
+  "basedOn": null,
+  "configured": true
+}
+```
+
+- `status`, always one of: `in_library` (at least one file is here), `downloading`, `requested` (asked for or searched for), `waiting` (the request waits
+  for an admin; seen by who asked and by admins) or `none`. The first that fits, in this order: a series with some episodes here is `in_library` also while others
+  are downloaded. `titleId` is there whenever the title is in the catalogue: it opens the title. It can be there with `none`, when a title was added without
+  being asked for, or its files were deleted. A title in a library the person may not see is `none` without `titleId`. `state` is the older, finer word.
+- **Pages are honest.** `nextCursor` null: that was all. Otherwise the next page has at least one title. A page may have fewer than 20. `cursor` is not a number to count with.
+  A title may come twice when TMDB's list moves in between: a client leaves the second one out by `kind` and `tmdbId`.
+- `total`: how many titles there are in all, or null when it is not known (a long list from which titles that are here are left out). Show no number then.
+- `hidden`: how many titles were left out of this page because they are here.
+- **Who applies the filters.** TMDB does for `popular`, `upcoming`, `on_the_air` and every list of anime except `recommended`: they are complete, up to the first 10,000
+  titles. TMDB's search by words, its trending list and its recommendations take no filters (the search only a single year). There the server
+  applies kind `anime`, `genre`, `year`, `rating`, `sort` and `owned=hide` itself, to the first 200 titles TMDB gives. When TMDB had more than those,
+  `among` is `200`: the client may say "Among the first 200". Otherwise `among` is null. Without any of these filters words and trending go on past 200.
+- `rated` leaves out titles with fewer than 200 votes in the lists TMDB filters, and `newest` those with fewer than 5 and those to come. Where the server sorts,
+  nothing is left out; titles with fewer than 10 votes come last in `rated`.
+- `basedOn`: only for `recommended`: from how many of the person's titles the list was made. 0: "Watch or request something first". There `hide` leaves out all
+  that is in the catalogue.
+- **Music:** `kind=music` with `q` gives artists as today, on one page: `mbid` instead of `tmdbId`. The other parameters are not looked at, and without `q` it is empty.
+- When a list with filters is empty and it is not `popular`, offer to look in `popular`: that is everything.
+- The server keeps TMDB's answers for an hour, so a filter that is changed back and forth costs no new call there. An app need not keep them itself.
+- Errors: 400 for a value that is not listed here; `not_configured` when there is no TMDB key (as for `GET /search`); 403 `child_profile` in a child's profile.
+
+**`GET /api/v1/discover/filters?kind=`**: what there is to choose from:
+`{"lists": ["trending", "popular", "upcoming", "recommended"], "sorts": ["popular", "rated", "newest"], "genres": [{"id": 35, "name": "Comedy"}]}`. For `music` all
+three are empty. An unknown list or order in it is left out by the client. 403 in a child's profile.
+
+Asking for a title stays `POST /requests`.
 
 ### Children's profiles: **built**
 
