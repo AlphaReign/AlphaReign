@@ -886,3 +886,26 @@ async fn what_was_watched_offline_is_kept_when_the_library_was_taken_away_meanwh
     home.ask("POST", "/play/offline/sync", json!({"plays": [play("p1", a)]})).await;
     assert_eq!(home.number("SELECT count(*) FROM play"), 1);
 }
+
+#[tokio::test]
+async fn what_is_prepared_outlives_its_original_and_gives_way_to_a_new_file() {
+    let home = Home::new(1).await;
+    home.ffmpeg(MAKES);
+    home.want(json!({"scope": "season", "seasonNumber": 1})).await;
+    home.prepare().await;
+    let before = home.list().await.remove(0);
+    assert_eq!(before["state"], "ready");
+    // The episode was watched on the television, and its file is gone. The phone has not fetched it yet.
+    home.sql("UPDATE media_file SET deleted_at = 5");
+    std::fs::remove_file(home.root.join("Horizon/E1.mkv")).unwrap();
+    for _ in 0..2 {
+        let now = home.list().await.remove(0);
+        assert_eq!((&now["state"], &now["urls"]), (&before["state"], &before["urls"]));
+    }
+    assert_eq!(prepared(&home), 1);
+    // A better file came: that one is prepared.
+    home.add_file(home.episodes[0], "Horizon/E1 better.mkv", 300);
+    assert_eq!(home.list().await.remove(0)["state"], "preparing");
+    home.prepare().await;
+    assert_eq!((home.list().await.remove(0)["state"].as_str(), home.runs()), (Some("ready"), 2));
+}

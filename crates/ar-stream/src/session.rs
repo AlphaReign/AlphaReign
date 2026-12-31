@@ -680,7 +680,8 @@ impl Rendition {
         // poison the cache with 0-byte segments.
         if !stale(self) {
             let last = grid.len() - 1;
-            let near_end = grid.end <= 10.0 || last_end + 15.0 >= grid.end || start == last;
+            // A sound track may end long before the picture: ffmpeg has nothing to complain about then.
+            let near_end = errors.trim().is_empty() || grid.end <= 10.0 || last_end + 15.0 >= grid.end || start == last;
             if !near_end && made_this_run.load(Ordering::SeqCst) == 0 {
                 return Err(Error::Ffmpeg("ffmpeg stopped before producing any segments".into()));
             }
@@ -845,7 +846,8 @@ pub struct Session {
     /// Since when the viewer has it paused.
     pub paused: Mutex<Option<Instant>>,
     pub position: Mutex<f64>,
-    pub watched_marked: Mutex<bool>,
+    /// Where it was when the item was marked as watched.
+    pub watched_marked: Mutex<Option<f64>>,
     /// The last report said that the viewer is through with it.
     pub done: std::sync::atomic::AtomicBool,
     /// What it costs the machine, in 1080p conversions (see `cost`).

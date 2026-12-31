@@ -531,3 +531,57 @@ exec ffmpeg \"$@\"
     assert_eq!(next.decision.video.as_ref().unwrap().height, Some(480), "720p was too slow");
     assert!(next.decision.reasons.contains(&"server_slow"));
 }
+
+/// Asked for pieces behind the last sound, the server says that they are empty: the film goes on to its end.
+/// A file that is cut off is not the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sound_track_that_ends_early_does_not_end_the_film() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        return;
+    }
+    let dir = dir("short-sound");
+    let film = dir.join("film.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=80"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=30", "-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-g", "48", "-c:a", "aac"])
+        .arg(&film)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let index = keyframes::read_index(&film).unwrap();
+    let grid = Arc::new(Grid::from_keyframes(&index.times, 80.0, 4.0));
+    let whole = std::fs::read(&film).unwrap();
+    let cut = dir.join("cut.mkv");
+    std::fs::write(&cut, &whole[..whole.len() / 3]).unwrap();
+    let sound = |input: &Path, name: &str| {
+        let spec = Spec {
+            input: input.to_path_buf(),
+            ffmpeg: PathBuf::from("ffmpeg"),
+            grid: grid.clone(),
+            map: Map::Audio { index: 1, op: AudioOp::Copy, default: true },
+            fallback: None,
+            ahead: 100,
+            ahead_idle: 100,
+            max_runs: 1,
+            load: ar_stream::session::Load::new(4),
+            cost: 100,
+        };
+        Arc::new(Rendition::new(name.into(), dir.join(name), spec))
+    };
+    let behind = grid.segment_at(50.0);
+    // A jump behind the end of the sound, and a play from the beginning to the end.
+    for (name, first) in [("jump", behind), ("play", 0)] {
+        let r = sound(&film, name);
+        r.attach();
+        for n in first..grid.len() {
+            r.segment(n).await.unwrap_or_else(|e| panic!("{name}, piece {n}: {e}"));
+        }
+        r.detach();
+    }
+    let r = sound(&cut, "cut");
+    r.attach();
+    assert!(r.segment(behind).await.is_err(), "what is missing is not empty");
+    r.detach();
+    let _ = std::fs::remove_dir_all(&dir);
+}

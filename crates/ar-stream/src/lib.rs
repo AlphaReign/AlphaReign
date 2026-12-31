@@ -170,6 +170,9 @@ fn large_dovi(video: Option<&facts::Stream>) -> Option<u64> {
 /// library folders.
 pub type Resolver = Arc<dyn Fn(i64) -> Option<(PathBuf, i64)> + Send + Sync>;
 
+/// Seconds before the place where an item was marked as watched from which on its place counts again.
+const WELL_BACK: f64 = 120.0;
+
 #[derive(Clone)]
 pub struct Streaming {
     inner: Arc<Inner>,
@@ -212,7 +215,7 @@ struct Inner {
     /// The version being made now.
     making: Mutex<Option<versions::Making>>,
     versions_need_room: std::sync::atomic::AtomicBool,
-    /// Waiting versions that did not fit on disk at the last check: version_id -> free bytes then.
+    /// Waiting versions that did not fit on the disk, and how much room there has to be before the next try.
     versions_no_room: Mutex<HashMap<i64, u64>>,
     reading: Mutex<Option<reading::Reading>>,
     piece_length: std::sync::OnceLock<f64>,
@@ -1161,7 +1164,7 @@ impl Streaming {
             last_seen: Mutex::new(Instant::now()),
             paused: Mutex::new(None),
             position: Mutex::new(start),
-            watched_marked: Mutex::new(false),
+            watched_marked: Mutex::new(None),
             done: Default::default(),
             cost: self.cost(&facts, &decision, metadata),
             large_dovi: large,
@@ -1761,8 +1764,10 @@ impl Streaming {
         let finished = session.duration > 0.0 && position >= session.duration * percent;
         // Who goes on from the credits has seen it, however long they are.
         let finished = finished || (ended && skips::in_the_credits(&session.marks, position));
-        let already_marked = *session.watched_marked.lock().unwrap_or_else(|p| p.into_inner());
-        if finished || already_marked {
+        let marked_at = *session.watched_marked.lock().unwrap_or_else(|p| p.into_inner());
+        // A late report from the credits does not bring it back. Who went well back, after a jump to the
+        // end by mistake or to see it again, finds the place next time.
+        if finished || marked_at.is_some_and(|at| position + WELL_BACK > at) {
             self.clear_position(session.user_id, session.item_id)?;
         } else if !already_done {
             self.save_position(session.user_id, session.item_id, position, Some(session.duration))?;
@@ -1773,8 +1778,8 @@ impl Streaming {
         }
         if finished {
             let mut marked = session.watched_marked.lock().unwrap_or_else(|p| p.into_inner());
-            if !*marked {
-                *marked = true;
+            if marked.is_none() {
+                *marked = Some(position);
                 return Ok(true);
             }
         }

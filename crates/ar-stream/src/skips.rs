@@ -280,11 +280,11 @@ impl Streaming {
         let file = season[own].file;
         let Some((own_path, _)) = self.locate(file) else {
             self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
-            return Ok(false);
+            return Ok(true);
         };
         if !own_path.is_file() {
             self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
-            return Ok(false);
+            return Ok(true);
         }
         // Never compare two files of the exact same episode against each other.
         let mut others: Vec<usize> =
@@ -307,7 +307,7 @@ impl Streaming {
         }
         if compared.is_empty() && offline_other {
             self.inner.skips_away.lock().unwrap_or_else(|p| p.into_inner()).insert(file);
-            return Ok(false);
+            return Ok(true);
         }
         let found = tokio::task::spawn_blocking(move || found_in(&ends, &compared, duration))
             .await

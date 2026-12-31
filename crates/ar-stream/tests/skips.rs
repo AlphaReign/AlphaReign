@@ -1,7 +1,7 @@
 //! The opening and the credits of a season found by their sound, with the real ffmpeg on short invented
 //! episodes, and what a player is told of them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -90,12 +90,8 @@ impl Server {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
-    if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
-        eprintln!("ffmpeg is not installed; skipped");
-        return;
-    }
+/// A server with a series that has no episode yet, and the folder for them.
+fn series() -> (Server, PathBuf) {
     let db = Db::open_temp().unwrap();
     let settings = Settings::load(db.clone()).unwrap();
     settings.set("streaming.enabled", serde_json::json!(true)).unwrap();
@@ -121,7 +117,16 @@ async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
     };
     let data = db.path().parent().unwrap().to_path_buf();
     let streaming = Streaming::new(db.clone(), settings.clone(), data, Arc::new(resolve));
-    let server = Server { db, settings, streaming };
+    (Server { db, settings, streaming }, root)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
+    if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let (server, root) = series();
 
     server.add(&root, 1, 20).await;
     assert!(!server.streaming.listen_now().await.unwrap(), "one alone has nothing to be compared with");
@@ -175,6 +180,17 @@ async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
     assert!(server.streaming.progress(&session, 118.0, false, true).unwrap());
     server.streaming.end_all();
 
+    // At the end by mistake, and back: the place counts again. A late report from the credits does not.
+    let started = server.play(2).await;
+    let session = server.streaming.by_id(&started.session_id).unwrap();
+    let place = || server.streaming.position(1, 2).unwrap().map(|p| p.position);
+    assert!(server.streaming.progress(&session, 149.0, false, false).unwrap());
+    assert!(!server.streaming.progress(&session, 131.0, false, false).unwrap());
+    assert_eq!(place(), None);
+    assert!(!server.streaming.progress(&session, 12.0, false, false).unwrap());
+    assert_eq!(place(), Some(12.0));
+    server.streaming.end_all();
+
     // The person's choice, and what nobody chose.
     let sql = r#"UPDATE user SET preferences = '{"skip": {"intro": "always", "recap": "sometimes"}}'"#;
     server.db.write().execute(sql, []).unwrap();
@@ -207,4 +223,29 @@ async fn the_opening_and_the_credits_of_a_season_are_found_by_their_sound() {
     episode(&root.join("1.mkv"), 500, 9);
     server.streaming.read_facts(1, false).await.unwrap();
     assert_eq!(server.number("SELECT sound_marks IS NULL FROM media_facts WHERE media_file_id = 1"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_away_holds_up_no_other() {
+    if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let (server, root) = series();
+    for (id, at) in [(1, 20), (2, 4), (3, 27), (4, 11)] {
+        server.add(&root, id, at).await;
+    }
+    let hour = chrono::Timelike::hour(&chrono::Local::now());
+    server.settings.set("streaming.night_from_hour", hour.into()).unwrap();
+    server.settings.set("streaming.night_to_hour", ((hour + 2) % 24).into()).unwrap();
+    for away in [1, 4] {
+        std::fs::remove_file(root.join(format!("{away}.mkv"))).unwrap();
+    }
+    let mut looks = 0;
+    while server.streaming.listen_to_next().await.unwrap() {
+        looks += 1;
+        assert!(looks < 10, "it never ends");
+    }
+    let heard = "SELECT count(*) FROM media_facts WHERE sound_marks IS NOT NULL AND media_file_id IN (2, 3)";
+    assert_eq!(server.number(heard), 2);
 }

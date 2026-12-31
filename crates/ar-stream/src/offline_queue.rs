@@ -228,6 +228,8 @@ impl Streaming {
                 }
                 // Not a failure: it waits until others are fetched or removed.
                 Err(Error::NoRoom) => {}
+                // The server stops, which is no failure either: it goes on after the start.
+                Err(Error::Stopped) => return Ok(out),
                 Err(e) => {
                     let Some(over) = self.download_failed(id, Some(&quality), &e)? else { continue };
                     changed(id, if over { "failed" } else { "preparing" });

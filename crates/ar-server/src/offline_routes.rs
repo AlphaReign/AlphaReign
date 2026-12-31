@@ -411,7 +411,13 @@ pub async fn advance_download_row(
         // soft-deleted the old original, re-place so the client receives the upgraded file.
         let has_live_file =
             file_id.and_then(|file| state.streaming.resolve_file(file)).is_some_and(|(_, item)| item == item_id);
-        if has_live_file {
+        // What was prepared is whole by itself: without another file in its place, the device still gets it.
+        let has_other: bool = state.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL)",
+            [item_id],
+            |r| r.get(0),
+        )?;
+        if has_live_file || (cur_key.is_some() && !has_other) {
             return Ok(());
         }
     }
