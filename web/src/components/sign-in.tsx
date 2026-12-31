@@ -5,6 +5,7 @@ import { AuthCard } from '@/components/auth-card'
 import { Button } from '@/components/ui/button'
 import { fetchSessionMe } from '@/hooks/use-streaming'
 import { api, type SignInProvider } from '@/lib/api'
+import { startSession } from '@/lib/session-sync'
 
 /** Sign in with a Plex account: a plex.tv page opens, and AlphaReign waits until it is approved there. */
 function PlexButton({ provider }: { provider: SignInProvider }) {
@@ -22,8 +23,7 @@ function PlexButton({ provider }: { provider: SignInProvider }) {
         const answer = await api.plexSignInCheck(ticket)
         if (answer.approved && answer.user && !stopped) {
           clearInterval(timer)
-          client.clear()
-          await client.fetchQuery({ queryKey: ['me'], queryFn: fetchSessionMe })
+          await startSession(client, fetchSessionMe)
         }
       } catch (e) {
         clearInterval(timer)
@@ -94,8 +94,7 @@ export function SignIn({ instanceName }: { instanceName: string }) {
       usernameLabel={chosen ? 'Jellyfin user name' : undefined}
       onSubmit={async (username, password) => {
         await (chosen ? api.jellyfinSignIn(chosen.id, username, password) : api.login(username, password))
-        client.clear()
-        await client.fetchQuery({ queryKey: ['me'], queryFn: fetchSessionMe })
+        await startSession(client, fetchSessionMe)
       }}
       below={
         (others.length > 0 || chosen) && (

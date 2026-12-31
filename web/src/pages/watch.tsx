@@ -725,7 +725,8 @@ function WatchPlayer({
 
   const restartWith = (change: Partial<typeof choice>) => {
     const element = video.current
-    heldPaused.current = Boolean(element?.paused)
+    // One that never began to play was not paused by anybody.
+    if (goingOn.begun) heldPaused.current = Boolean(element?.paused)
     live.current = null
     keepPicture()
     element?.pause()
