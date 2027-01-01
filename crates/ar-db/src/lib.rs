@@ -288,6 +288,7 @@ impl Db {
         let mut writer = Connection::open(path)?;
         configure(&writer)?;
         migrate::run(&mut writer, path)?;
+        closed::close_beside(path);
         // The writer never copies the log into the database itself: left to SQLite, the commit
         // that fills the log does it, with the disk syncs, while it holds the one writer. On a
         // busy disk that took seconds, and every write of the page waited. A thread of its own

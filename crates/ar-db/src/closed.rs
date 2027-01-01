@@ -3,6 +3,10 @@
 //! New ones are made so from their first byte. What an older version left open is closed at the start, before SQLite
 //! opens anything: opening and closing a database file beside SQLite would drop its locks.
 //!
+//! Asking for the rights when a file is made is not enough. Where the folder hands an access list down to what is made
+//! in it, as on a Synology and where somebody set that up on a Mac, the list counts and not what was asked for. So the
+//! rights are set once more on the open file, which takes the list away, before anything is written into it.
+//!
 //! On Windows nothing is done here: there a file has the rights of the folder it is in.
 
 use std::fs::{File, OpenOptions};
@@ -15,7 +19,32 @@ pub fn create_file(path: &Path) -> io::Result<File> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    unix::only_mine(&file, 0o600);
+    Ok(file)
+}
+
+/// Make a file that only its owner can read, for somebody else to write into. One that is there is closed. It never
+/// fails: where it cannot be made, the one who writes into it says why.
+pub fn ready_file(path: &Path) {
+    if create_file(path).is_err() {
+        #[cfg(unix)]
+        let _ = unix::close(path, unix::me(), &unix::set_rights);
+    }
+}
+
+/// What SQLite keeps beside a database gets the rights of the database from SQLite. On a Mac that leaves an access list
+/// of the folder in place, and this takes it away. By the name: to open the files here would drop SQLite's locks.
+pub(crate) fn close_beside(database: &Path) {
+    #[cfg(target_os = "macos")]
+    for ending in ["-wal", "-shm"] {
+        let mut name = database.as_os_str().to_owned();
+        name.push(ending);
+        unix::drop_access_list(Path::new(&name));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = database;
 }
 
 /// Make a folder that only its owner can look into. One that is there keeps its rights.
@@ -29,7 +58,15 @@ pub fn create_folder(path: &Path) -> io::Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(path) {
         Err(_) if path.is_dir() => Ok(()),
-        made => made,
+        Err(error) => Err(error),
+        Ok(()) => {
+            // What is made in it later gets no access list from it either.
+            #[cfg(unix)]
+            if let Ok(folder) = File::open(path) {
+                unix::only_mine(&folder, 0o700);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -123,6 +160,64 @@ mod unix {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     }
 
+    /// Set the rights on an open file or folder that was just made, and take away the access list it got from its folder.
+    /// A disk or share that cannot is no reason to fail: what stays open is said at the start.
+    pub fn only_mine(file: &File, mode: u32) {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        #[cfg(target_os = "macos")]
+        mac::drop_access_list(file);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub use mac::drop_access_list_at as drop_access_list;
+
+    /// Elsewhere the rights and the access list are one thing. On a Mac the list stays when the rights are set.
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::fs::File;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        /// `ACL_TYPE_EXTENDED` of sys/acl.h, the only kind a Mac has.
+        const EXTENDED: c_int = 0x100;
+
+        unsafe extern "C" {
+            fn acl_init(count: c_int) -> *mut c_void;
+            fn acl_free(list: *mut c_void) -> c_int;
+            fn acl_set_fd_np(fd: c_int, list: *mut c_void, kind: c_int) -> c_int;
+            fn acl_set_link_np(path: *const c_char, kind: c_int, list: *mut c_void) -> c_int;
+        }
+
+        /// Hand an empty access list to `set`.
+        fn with_empty_list(set: impl FnOnce(*mut c_void)) {
+            // SAFETY: the list is made here, given to one call that only reads it, and freed once.
+            unsafe {
+                let list = acl_init(1);
+                if !list.is_null() {
+                    set(list);
+                    acl_free(list);
+                }
+            }
+        }
+
+        pub fn drop_access_list(file: &File) {
+            // SAFETY: the file is open for as long as the call takes.
+            with_empty_list(|list| unsafe {
+                acl_set_fd_np(file.as_raw_fd(), list, EXTENDED);
+            });
+        }
+
+        pub fn drop_access_list_at(path: &Path) {
+            let Ok(path) = CString::new(path.as_os_str().as_bytes()) else { return };
+            // SAFETY: the path ends with a zero and lives as long as the call takes.
+            with_empty_list(|list| unsafe {
+                acl_set_link_np(path.as_ptr(), EXTENDED, list);
+            });
+        }
+    }
+
     /// The account AlphaReign runs as.
     pub fn me() -> u32 {
         // SAFETY: it only returns a number, and cannot fail.
@@ -210,6 +305,7 @@ mod unix {
 mod tests {
     use super::*;
     use crate::{Db, TempFolder};
+    use rusqlite::Connection;
     use std::os::unix::fs::PermissionsExt;
 
     fn rights(path: &Path) -> u32 {
@@ -364,6 +460,79 @@ mod tests {
         unix::set_rights(&path, 0o644).unwrap();
         let second = db.backup(&backups, 3, 0).unwrap().unwrap();
         assert_eq!(rights(&second), 0o600);
+    }
+
+    /// Let a folder hand down that everybody may read, as a shared folder of a NAS does. False when that cannot be
+    /// done here.
+    fn hands_down_an_access_list(folder: &Path) -> bool {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("/bin/chmod");
+            command.args(["+a", "everyone allow read,write,execute,file_inherit,directory_inherit"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("setfacl");
+            command.args(["-d", "-m", "u::rwx,g::rwx,o::rwx"]);
+            command
+        };
+        command.arg(folder).status().is_ok_and(|status| status.success())
+    }
+
+    /// What `ls` shows before the name: with a `+` where there is an access list.
+    fn shown(path: &Path) -> String {
+        let out = std::process::Command::new("ls").arg("-lde").arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(|line| line.trim().to_string()).collect::<Vec<_>>().join("; ")
+    }
+
+    #[test]
+    fn nothing_new_takes_over_the_access_list_of_its_folder() {
+        let dir = TempFolder::new();
+        if !hands_down_an_access_list(dir.path()) {
+            eprintln!("no folder here hands down an access list: not tested");
+            return;
+        }
+        let open =
+            |path: &Path| rights(path) & 0o077 != 0 || (cfg!(target_os = "macos") && shown(path).contains("everyone"));
+        // So it is without the care taken here.
+        let bare = dir.path().join("bare");
+        std::fs::write(&bare, "").unwrap();
+        assert!(open(&bare), "{}", shown(&bare));
+
+        let file = dir.path().join("empty");
+        drop(create_file(&file).unwrap());
+        let log = dir.path().join("today.log");
+        ready_file(&log);
+        let copy = dir.path().join("copy");
+        copy_file(&bare, &copy).unwrap();
+        // The notes on torrents are written by another library into the folder that is made for them.
+        let notes = dir.path().join("torrent-state");
+        create_folder(&notes).unwrap();
+        std::fs::write(notes.join("session.json"), "{}").unwrap();
+
+        let path = dir.path().join("alphareign.db");
+        let db = Db::open(&path).unwrap();
+        db.write().execute("CREATE TABLE made_up (x)", []).unwrap();
+        let backups = dir.path().join("backups");
+        let backup = db.backup(&backups, 3, 0).unwrap().unwrap();
+        let [wal, shm] = ["-wal", "-shm"].map(|ending| dir.path().join(format!("alphareign.db{ending}")));
+        for path in [&file, &log, &copy, &notes, &path, &wal, &shm, &backups, &backup] {
+            assert!(!open(path), "{}: {}", path.display(), shown(path));
+        }
+        // By a library that asks for nothing: no list, and nobody gets into the folder.
+        assert!(!shown(&notes.join("session.json")).contains("everyone"), "{}", shown(&notes.join("session.json")));
+    }
+
+    #[test]
+    fn a_copy_before_a_migration_is_closed_from_its_first_byte() {
+        let dir = TempFolder::new();
+        let handed = hands_down_an_access_list(dir.path());
+        let path = dir.path().join("alphareign.db");
+        drop(Db::open(&path).unwrap());
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 81).unwrap();
+        // The newest migration cannot run again; the copy is made before it is tried.
+        let _ = Db::open(&path);
+        let copy = dir.path().join("alphareign.v81.bak");
+        assert_eq!(rights(&copy), 0o600, "{}", shown(&copy));
+        assert!(!handed || !shown(&copy).contains("everyone"), "{}", shown(&copy));
     }
 
     #[test]

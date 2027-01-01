@@ -3,6 +3,7 @@
 
 mod announce;
 mod config;
+mod log_file;
 mod log_lines;
 mod restore;
 mod seed;
@@ -1773,13 +1774,7 @@ fn log_filter(level: &str) -> Result<EnvFilter> {
 }
 
 fn init_logging(config: &Config) -> Result<tracing_appender::non_blocking::WorkerGuard> {
-    let file = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("alphareign")
-        .filename_suffix("log")
-        .max_log_files(14)
-        .build(config.logs_dir())
-        .context("cannot open the log folder")?;
+    let file = log_file::ClosedLog::open(config.logs_dir()).context("cannot open the log folder")?;
     let (file, guard) = tracing_appender::non_blocking(file);
     tracing_subscriber::registry()
         .with(log_filter(&config.log_level)?)
