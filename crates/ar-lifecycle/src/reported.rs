@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Why the release of such a file is on the blocklist.
+/// Why the release of such a file is on the blocklist. **Found again by these words**, see [`Replacing::resolution`].
 pub const REPORTED: &str = "Somebody reported a problem with it";
 
 /// How far it is, as the report says it.
@@ -18,6 +18,10 @@ pub enum Replacing {
 }
 
 impl Replacing {
+    /// What the report says. **The words of `Looking` and `Nothing` are how an open case is found again in the database**
+    /// (`problem.resolution`), and so is [`REPORTED`] in `blocklist.reason`. Whoever changes one of them has to add a migration that
+    /// writes the new words over the old ones in those columns, or every open case is forgotten without a sign: nothing
+    /// is looked for any more, and nobody is told. The test `the_words_an_open_case_is_found_by` holds them.
     pub fn resolution(self) -> &'static str {
         match self {
             Replacing::Looking => "AlphaReign is looking for another release. The file stays until the new one is here",
@@ -160,5 +164,27 @@ impl Lifecycle {
             params![detail, item_id],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_words_an_open_case_is_found_by() {
+        let change = "these words are in databases: add a migration that writes the new ones over the old ones \
+                      (problem.resolution, blocklist.reason), and only then change them here";
+        assert_eq!(
+            Replacing::Looking.resolution(),
+            "AlphaReign is looking for another release. The file stays until the new one is here",
+            "{change}"
+        );
+        assert_eq!(
+            Replacing::Nothing.resolution(),
+            "No other release was found. The file stays, and AlphaReign looks again once a day",
+            "{change}"
+        );
+        assert_eq!(REPORTED, "Somebody reported a problem with it", "{change}");
     }
 }
