@@ -2435,7 +2435,7 @@ impl Indexers {
             format_score,
         )
         + if whole_season && verdict.rejected.is_none() { preferences::PACK_FIRST } else { 0 }
-        - if behind.av1 { preferences::AV1_LAST } else { 0 }
+        - behind.places() * preferences::PLACE_BEHIND
         - if behind.small { preferences::MUCH_SMALLER } else { 0 }
         // The last word between releases that are equal in everything else: the exact count.
         + release.seeders.unwrap_or(0).clamp(0, 500);
@@ -3240,7 +3240,6 @@ impl Indexers {
         let liking = |name: &str, group: Option<&str>| {
             codec::liking(&entries, season.as_deref(), name, group, beside.av1_is_asked_for)
         };
-        let may_be_av1 = beside.av1_is_asked_for || beside.there.as_ref().is_some_and(codec::Present::is_av1);
         let file_liking = liking(file_name.as_deref().unwrap_or(""), file_group.as_deref());
         // The best allowed release that was not tried before and is a better quality than the file,
         // or is of the season's group at a quality that is not worse.
@@ -3254,12 +3253,11 @@ impl Indexers {
                 return false;
             }
             let right_group = wanted_group.as_deref().is_some_and(|wanted| {
-                // The group is no reason to put AV1 in the place of another codec.
-                (may_be_av1 || codec::Codec::said(&r.title) != Some(codec::Codec::Av1))
-                    && r.release_group.as_deref().is_some_and(|got| preferences::same_group(got, wanted))
+                r.release_group.as_deref().is_some_and(|got| preferences::same_group(got, wanted))
             });
             r.rejected_reason.is_none()
                 && r.grabbed_at.is_none()
+                && beside.may_better_quality(&r.title, r.quality.as_deref())
                 && (release_rank < current_rank || (right_group && release_rank <= current_rank))
         });
         let Some(release) = better else { return Ok(None) };

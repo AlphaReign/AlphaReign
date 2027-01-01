@@ -53,6 +53,12 @@ fn is_av1(m: &Media) -> bool {
     m.facts.as_ref().and_then(MediaFacts::video).is_some_and(|video| video.codec == "av1")
 }
 
+/// The lines of the picture: as it was read, or by the name of its quality.
+fn lines_there(m: &Media) -> u32 {
+    let read = m.facts.as_ref().and_then(MediaFacts::video).map(condition::size_of);
+    read.unwrap_or_else(|| ar_indexers::lines_of(m.quality.as_deref().unwrap_or("")))
+}
+
 /// The languages that count as a dub of a title.
 struct DubLanguages {
     /// None: any but the original.
@@ -149,6 +155,9 @@ pub struct NightItem {
     pub failed: Vec<FailedRelease>,
 }
 
+/// Why a file is not put in the place of another for its quality or its name.
+pub(super) const AV1_FOR_ANOTHER: &str =
+    "Its picture is in AV1, which most Apple TVs cannot play, and the file there is not.";
 const WATCHED_NOW: &str = "Somebody is watching it.";
 
 fn enough_for_one_night(most: i64) -> String {
@@ -653,6 +662,12 @@ impl FileRules {
                     return refuse("Its picture is not in H.265 or H.264, whatever its name says.".into());
                 }
             }
+            let for_this = meant.contains(&old.item_id);
+            if (!for_this || matches!(wish, Wish::Words | Wish::Quality | Wish::Group))
+                && self.is_av1_for_another(old, &facts, wish != Wish::Words)?
+            {
+                return if for_this { refuse(AV1_FOR_ANOTHER.into()) } else { Ok(Verdict::NotWanted) };
+            }
             if wish == Wish::Dub && meant.contains(&old.item_id) {
                 if has == Dub::Has {
                     return Ok(Verdict::NotWanted);
@@ -701,6 +716,16 @@ impl FileRules {
             }
         }
         Ok(Verdict::Take { keep_replaced: true })
+    }
+
+    /// Whether a file in AV1 came for one in another codec, which only the dub or a report is a reason for. `low_may`: one of fewer
+    /// than 720 lines may give way to AV1 with more.
+    pub(super) fn is_av1_for_another(&self, old: &Media, new: &MediaFacts, low_may: bool) -> RuleResult<bool> {
+        let Some(new) = new.video().filter(|video| video.codec == "av1") else { return Ok(false) };
+        Ok(old.facts.is_some()
+            && !is_av1(old)
+            && !(low_may && lines_there(old) < 720 && condition::size_of(new) >= 720)
+            && !self.indexers.wants_av1(old.title_id)?)
     }
 
     fn proofs(&self, download_id: i64) -> RuleResult<BTreeMap<String, String>> {

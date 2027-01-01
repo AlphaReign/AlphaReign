@@ -78,7 +78,10 @@ async fn av1_comes_last_and_a_much_smaller_file_after_the_others_of_its_quality(
         order[0].1,
         "Comes after the others of its quality: it has 300 MB and the file here 1.6 GB, so its picture is likely worse."
     );
-    assert_eq!(order[3].1, "Comes after every release in H.265 or H.264: it is AV1, which most Apple TVs cannot play.");
+    assert_eq!(
+        order[3].1,
+        "Comes after every other release of 720 lines or more: it is AV1, which most Apple TVs cannot play."
+    );
     assert!(order[4].1.contains("it is AV1") && order[4].1.ends_with("so its picture is likely worse."), "{order:?}");
 
     // Quality goes before size.
@@ -108,7 +111,7 @@ async fn av1_is_taken_when_nothing_else_has_the_dub() {
     w.has_sized(&[("Made.Up.Film.2020.1080p.WEB-DL.H.265-NODUB", 1500), (&small, 250)]);
     let night = w.night().await;
     assert_eq!(w.open(), std::slice::from_ref(&small));
-    let why = "It is AV1: no release in H.265 or H.264 that may be taken has the dub.";
+    let why = "It is AV1: no other release of 720 lines or more that may be taken has the dub.";
     assert_eq!((night[0].1.as_str(), night[0].2.as_str()), ("coming", why));
     let told = w.text("SELECT message FROM history WHERE kind = 'grabbed' ORDER BY id DESC LIMIT 1");
     assert_eq!(told, format!("Grabbed {small} for its dub. {why}"));
@@ -239,4 +242,126 @@ async fn a_pack_in_av1_waits_for_the_episodes_that_have_another_release() {
     w.has(&[&av1, &single(3), &single(4)]);
     w.night().await;
     assert_eq!(w.open(), [single(3), single(4)]);
+}
+
+/// The profile allows everything, the low resolutions last.
+const ANY: &str = "UPDATE quality_profile SET cutoff = NULL, qualities =
+    '[\"Bluray-2160p\",\"WEB-2160p\",\"Bluray-1080p\",\"WEB-1080p\",\"WEB-720p\",\"WEB-480p\",\"DVD\",\"SDTV\"]'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_below_720_lines_does_not_go_before_av1() {
+    if !have_tools() {
+        return;
+    }
+    let (av1, low_av1) = (dual("AV1", "ONE"), "Made.Up.Film.2020.480p.WEB-DL.Dual-Audio.AV1-LOW");
+    let (dvd, hd) =
+        ("Made.Up.Film.2020.DVDRip.Dual-Audio.x264-DISC", "Made.Up.Film.2020.720p.WEB-DL.Dual-Audio.x264-HD");
+    let sizes = [(low_av1, 300), (dvd, 1200), (hd, 900), (&*av1, 900)];
+    // The same for a dub, where each of them is a lower quality than the file there, and for what is missing.
+    for missing in [false, true] {
+        let w = World::new().await;
+        w.run(ANY);
+        if missing {
+            w.run("UPDATE title SET original_language = 'ja', preferences = '[\"Dual Audio\"]' WHERE id = 1");
+        } else {
+            w.japanese().await;
+            w.files_are(1600, "h264");
+            w.run("UPDATE media_file SET quality = 'Bluray-1080p'");
+        }
+        w.has_sized(&sizes);
+        w.state.indexers.search_only(1).await.unwrap();
+        let order = w.order(1);
+        let by_name: Vec<&str> = order.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(by_name, [hd, &*av1, dvd, low_av1], "missing: {missing}");
+        assert!(order[1].1.starts_with("Comes after every other release of 720 lines or more: it is AV1"), "{order:?}");
+        assert!(order[3].1.starts_with("Comes after every other release: it is AV1"), "{order:?}");
+        // Without the one in 720p it is AV1 and not the disc.
+        w.run("DELETE FROM release");
+        w.has_sized(&[sizes[0], sizes[1], sizes[3]]);
+        w.night().await;
+        assert_eq!(w.open(), std::slice::from_ref(&av1), "missing: {missing}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_low_release_of_one_episode_does_not_hold_a_pack_in_av1() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(4).await;
+    w.run(ANY);
+    let av1 = PACK.replace("H.265", "AV1");
+    let low = [3, 4].map(|n| format!("Made.Up.Show.S01E0{n}.480p.WEB-DL.Dual-Audio.H.264-LOW"));
+    w.has(&[&av1, &low[0], &low[1]]);
+    w.night().await;
+    assert_eq!(w.open(), [av1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_better_quality_alone_is_no_reason_for_av1() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = film(&w, "plain", "1920x1080", "x");
+    let file = w.first(&there).await;
+    w.state.streaming.read_facts(file, true).await.unwrap();
+    w.run(ANY);
+    w.run("UPDATE media_file SET quality = 'WEB-1080p'");
+    const AV1: &str = "Made.Up.Film.2020.2160p.WEB-DL.AV1-LARGE";
+    let again = async |sql: &str| {
+        w.run(
+            "UPDATE item SET night_at = NULL; UPDATE download SET state = 'cancelled' WHERE state = 'queued';
+               UPDATE download SET created_at = 1; DELETE FROM release;",
+        );
+        w.run(sql);
+        w.night().await
+    };
+    w.has(&[AV1]);
+    let night = again("").await;
+    assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "nothing"), "{night:?}");
+    // Asked for by name, in the place of AV1, and in the place of a picture of fewer than 720 lines.
+    for (sql, back) in [
+        ("UPDATE title SET preferences = '[\"AV1\"]' WHERE id = 1", "UPDATE title SET preferences = '[]' WHERE id = 1"),
+        (
+            "UPDATE media_facts SET facts = replace(facts, '\"codec\":\"h264\"', '\"codec\":\"av1\"')",
+            "UPDATE media_facts SET facts = replace(facts, '\"codec\":\"av1\"', '\"codec\":\"h264\"')",
+        ),
+        ("UPDATE media_file SET quality = 'DVD'", "UPDATE media_file SET quality = 'WEB-1080p'"),
+    ] {
+        again(sql).await;
+        assert_eq!(w.open(), [AV1], "{sql}");
+        w.run(back);
+    }
+    // One that is AV1 and does not say so is found out by its picture.
+    let Some(new) = in_av1(&film(&w, "other", "1920x1080", "y")) else { return };
+    w.has(&["Made.Up.Film.2020.1080p.BluRay-SILENT"]);
+    assert_eq!(again("").await[0].1, "coming");
+    w.arrived(w.last_download(), &new);
+    let why = w.import(w.last_download()).await.unwrap_err();
+    assert_eq!(why, "Its picture is in AV1, which most Apple TVs cannot play, and the file there is not.");
+    assert!(same(&w.there(), &there));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_in_av1_for_a_missing_episode_leaves_the_others_alone() {
+    if !have_tools() {
+        return;
+    }
+    for by_hand in [false, true] {
+        let w = World::new().await;
+        let there = w.japanese_show(1).await;
+        w.run("UPDATE title SET preferences = '[]' WHERE id = 2");
+        let Some(new) = in_av1(&there) else { return };
+        w.state.lifecycle.transition(12, ItemState::Wanted, None).unwrap();
+        w.state.lifecycle.transition(12, ItemState::Downloading, None).unwrap();
+        let download = w.download("Made.Up.Show.S01.1080p.BluRay.AV1-PACK", "");
+        w.run(&format!("UPDATE download SET item_id = 12, by_hand = {by_hand} WHERE id = {download}"));
+        w.pack_arrived(download, &[("S01E01", &new), ("S01E02", &new)]);
+        w.import(download).await.unwrap();
+        assert!(same(&w.file_of(2), &new), "better than none");
+        // Who takes the pack by hand wants it.
+        assert!(same(&w.file_of(1), if by_hand { &new } else { &there }), "by hand: {by_hand}");
+    }
 }

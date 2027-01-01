@@ -141,8 +141,15 @@ wherever releases are put in an order: at night, for season packs, for what is m
 **The order of releases that may be taken**
 
 1. What the title and its library prefer, such as the dub.
-2. **Every release in H.265 or H.264, and one that does not say its codec, before every one in AV1**, whatever their qualities are. So AV1 is taken when
-   nothing else has the dub, and only then. A preferred release group or word other than the dub does not bring AV1 forward.
+2. **Its place**, whatever its quality is otherwise:
+   1. every release of 720 lines or more that does not say that it is AV1,
+   2. AV1 of 720 lines or more,
+   3. what has fewer than 720 lines, or does not say how many, such as a DVD,
+   4. AV1 with fewer lines.
+
+   So AV1 is taken when nothing else of at least 720 lines fits as well, and a DVD does not go before AV1 in 1080p. This holds also where a dub brings a
+   lower quality than the file there. A low quality that a person put before one of 720 lines or more in the quality profile counts as the first place: that
+   order is theirs. A preferred release group or word other than the dub does not bring AV1 forward.
    Who wants AV1 writes `AV1` into the preferred or required list: then it is as good as any.
 3. The quality.
 4. **One that is much smaller than the file there after the others of its quality**: after single episodes, season packs and every indexer.
@@ -163,17 +170,24 @@ counts with its share. Nothing is refused for its size: where there is nothing e
 **A dub that is here in AV1** may be replaced: the night looks for a release that says it has both sounds and H.265 or H.264, whose quality is not lower, and which
 matches no less of what is preferred. It is not looked for every night, but like `quality` after 7, 14 and 30 nights, and only as a single release, not as a
 season pack. The import reads the new file: when it is in AV1 after all, or has no dub, the old one stays. The old file is kept for 30 days as always.
-For a word or the group of its season, AV1 never takes the place of a file in another codec, so that no file goes back and forth.
+**For a better quality, a word or the group of its season alone, AV1 does not take the place of a file in another codec**: 1080p in H.264 stays when there is
+only 2160p in AV1, which the server would have to convert each time. So no file goes back and forth either. It may when AV1 is asked for by name, when the file there
+is AV1 already, and, for a better quality, when the file there has fewer than 720 lines and the new one 720 or more. The import looks at the
+picture itself, so a release that does not say that it is AV1 is found out. It holds too for a season pack that came for a missing episode: the episodes that are there keep
+their files. Who takes a release by hand gets it.
 
-**A season pack in AV1** waits while one of the episodes it is for has a release of its own in another codec.
+**A season pack in AV1** waits while one of the episodes it is for has a release of its own of 720 lines or more in another codec.
 
 **The page says why** in one sentence: at a release in the list of a title, why it stands behind others; in the report of the night and in the history, why this
 one was taken and how many in AV1 were left.
 
 Tests: `av1_comes_last_and_a_much_smaller_file_after_the_others_of_its_quality`, `av1_is_taken_when_nothing_else_has_the_dub`,
 `a_dub_in_av1_gives_way_to_one_in_h265_and_is_kept`, `a_release_group_or_a_word_never_puts_av1_in_the_place_of_another_codec`,
-`a_pack_in_av1_waits_for_the_episodes_that_have_another_release`, and in `codec.rs` of ar-indexers
-`how_much_smaller_is_much_depends_on_the_codec_and_the_picture`.
+`a_pack_in_av1_waits_for_the_episodes_that_have_another_release`, `a_release_below_720_lines_does_not_go_before_av1`,
+`a_low_release_of_one_episode_does_not_hold_a_pack_in_av1`, `a_better_quality_alone_is_no_reason_for_av1`,
+`a_pack_in_av1_for_a_missing_episode_leaves_the_others_alone`, and in `codec.rs` of ar-indexers
+`how_much_smaller_is_much_depends_on_the_codec_and_the_picture`, `av1_stands_behind_720_lines_and_before_fewer`,
+`for_a_better_quality_av1_only_takes_the_place_of_av1_or_of_a_low_picture`.
 
 ## A file that was reported
 

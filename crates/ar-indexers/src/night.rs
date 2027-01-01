@@ -355,7 +355,7 @@ impl Indexers {
         let why = match (wish, codec) {
             (Wish::Dub, _) if wants_av1 => None,
             (Wish::Dub, Some(Codec::Av1)) => {
-                Some("It is AV1: no release in H.265 or H.264 that may be taken has the dub.".to_string())
+                Some("It is AV1: no other release of 720 lines or more that may be taken has the dub.".to_string())
             }
             (Wish::Dub, _) if left > 0 => Some(format!(
                 "{} {left} in AV1 with the dub {} left, as most Apple TVs cannot play that.",

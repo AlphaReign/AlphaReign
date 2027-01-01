@@ -107,13 +107,14 @@ impl Indexers {
             && self.lifecycle.fits_beside_kept_files(season.library_id, bytes, protocol == "usenet")?)
     }
 
-    /// Whether a pack is in AV1, and one of the episodes it is for has a release of its own in another codec: then that one
-    /// goes first.
+    /// Whether a pack is in AV1, and one of the episodes it is for has a release of its own in another codec that goes before
+    /// AV1: then that one goes first.
     fn av1_pack_waits(&self, season: &DubSeason, name: &str) -> IndexerResult<bool> {
         if Codec::said(name) != Some(Codec::Av1) {
             return Ok(false);
         }
         for id in &season.lacking {
+            let beside = self.beside(*id)?;
             let of_its_own = |r: &Release| {
                 !r.pack
                     && !r.other_episode
@@ -121,8 +122,9 @@ impl Indexers {
                     && r.grabbed_at.is_none()
                     && says_both(&r.title)
                     && Codec::said(&r.title) != Some(Codec::Av1)
+                    && !beside.is_low(r.quality.as_deref())
             };
-            if !self.beside(*id)?.av1_is_asked_for && self.releases(*id)?.iter().any(of_its_own) {
+            if !beside.av1_is_asked_for && self.releases(*id)?.iter().any(of_its_own) {
                 return Ok(true);
             }
         }

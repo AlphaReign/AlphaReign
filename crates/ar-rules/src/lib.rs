@@ -794,7 +794,13 @@ impl FileRules {
         if cases.is_empty()
             && let Ok(facts) = self.streaming.probe_file(&new.source).await
         {
+            // What a person chose, and what the night wanted, was looked at already.
+            let sql = "SELECT by_hand = 0 AND wish IS NULL FROM download WHERE id = ?1";
+            let for_missing: bool = self.db.read()?.query_row(sql, [new.download_id], |r| r.get(0))?;
             for old in &there {
+                if for_missing && self.is_av1_for_another(old, &facts, true)? {
+                    return Ok(Verdict::Refuse(night::AV1_FOR_ANOTHER.into()));
+                }
                 if let Some(code) = self.missing_sound(old, &facts)? {
                     let name = ar_parser::language::language_name(&code);
                     return Ok(Verdict::Refuse(format!("It has no sound in {name}, which the file there has.")));

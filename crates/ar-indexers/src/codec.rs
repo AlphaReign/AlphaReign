@@ -1,5 +1,5 @@
-//! The codec of a picture, and how large a release is beside the file that is there (docs/nightly-search.md). H.265 and
-//! H.264 go before AV1, which most Apple TVs cannot play, so that the server has to convert it each time. And a release
+//! The codec of a picture, and how large a release is beside the file that is there (docs/nightly-search.md). Everything else
+//! of 720 lines or more goes before AV1, which most Apple TVs cannot play, so that the server has to convert it each time. And a release
 //! that is much smaller than the file there is most likely a worse picture, whatever quality its name says.
 
 use super::*;
@@ -62,6 +62,9 @@ impl Codec {
     }
 }
 
+/// A picture with fewer lines than this is no reason to leave AV1.
+const LOW: u32 = 720;
+
 /// A release is much smaller than the file there when it has less than so many hundredths of the room that the same picture
 /// would take in its codec.
 const MUCH_SMALLER: i64 = 50;
@@ -95,7 +98,17 @@ fn is_much_smaller(name: &str, quality: Option<&str>, bytes: i64, there: &Presen
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Behind {
     pub av1: bool,
+    /// Fewer than 720 lines.
+    pub low: bool,
     pub small: bool,
+}
+
+impl Behind {
+    /// How many places it stands behind, whatever its quality is: what has 720 lines or more, then the same in AV1, then what
+    /// has fewer lines, and AV1 with fewer lines last.
+    pub fn places(self) -> i64 {
+        i64::from(self.av1) + 2 * i64::from(self.low)
+    }
 }
 
 /// What the releases for an item are held against.
@@ -104,13 +117,34 @@ pub(super) struct Beside {
     pub there: Option<Present>,
     /// The title or its library asks for AV1 by name: then it is as good as any.
     pub av1_is_asked_for: bool,
+    /// The quality profile, the best first.
+    qualities: Vec<String>,
 }
 
 impl Beside {
+    /// Whether a quality has fewer than 720 lines, or does not say how many. Not one that a person put before a
+    /// quality of 720 lines or more in the profile: that order is theirs.
+    pub fn is_low(&self, quality: Option<&str>) -> bool {
+        let Some(quality) = quality else { return true };
+        let place = self.qualities.iter().position(|known| known == quality).unwrap_or(self.qualities.len());
+        lines_of(quality) < LOW && !self.qualities.iter().skip(place).any(|after| lines_of(after) >= LOW)
+    }
+
+    /// Whether a release may come for a better quality alone: AV1 not in the place of another codec, unless it is asked for
+    /// by name, or the file there has fewer than 720 lines and the release more.
+    pub fn may_better_quality(&self, name: &str, quality: Option<&str>) -> bool {
+        Codec::said(name) != Some(Codec::Av1)
+            || self.av1_is_asked_for
+            || self.there.as_ref().is_some_and(|there| {
+                there.is_av1() || (there.lines < LOW && quality.is_some_and(|quality| lines_of(quality) >= LOW))
+            })
+    }
+
     /// `bytes`: what it has for this one item. None for a release of some episodes, of which that is not known.
     pub fn behind(&self, name: &str, quality: Option<&str>, bytes: Option<i64>) -> Behind {
         Behind {
             av1: !self.av1_is_asked_for && Codec::said(name) == Some(Codec::Av1),
+            low: self.is_low(quality),
             small: match (&self.there, bytes) {
                 (Some(there), Some(bytes)) => is_much_smaller(name, quality, bytes, there),
                 _ => false,
@@ -127,26 +161,29 @@ impl Beside {
         let small = self.there.as_ref().zip(bytes).filter(|_| behind.small).map(|(there, bytes)| {
             format!("it has {} and the file here {}, so its picture is likely worse", size(bytes), size(there.bytes))
         });
+        let others = if behind.low { AFTER_ALL } else { AFTER_LARGE };
         match (behind.av1, small) {
-            (true, None) => {
-                Some("Comes after every release in H.265 or H.264: it is AV1, which most Apple TVs cannot play.".into())
-            }
-            (true, Some(small)) => Some(format!(
-                "Comes after every release in H.265 or H.264: it is AV1, which most Apple TVs cannot play, and {small}."
-            )),
-            (false, Some(small)) => Some(format!("Comes after the others of its quality: {small}.")),
+            (true, None) => Some(format!("{others}: it is AV1, which most Apple TVs cannot play.")),
+            (true, Some(small)) => Some(format!("{others}: it is AV1, which most Apple TVs cannot play, and {small}.")),
+            (false, Some(small)) => Some(format!("{AFTER_ITS_QUALITY}: {small}.")),
             (false, None) => None,
         }
     }
 }
 
+const AFTER_LARGE: &str = "Comes after every other release of 720 lines or more";
+const AFTER_ALL: &str = "Comes after every other release";
+const AFTER_ITS_QUALITY: &str = "Comes after the others of its quality";
+
 /// The sentence of a release that stands behind others and was taken all the same.
 pub(super) fn taken_although(behind: &str) -> String {
-    behind.replacen("Comes after every release in H.265 or H.264", "There was none in H.265 or H.264", 1).replacen(
-        "Comes after the others of its quality",
-        "There was no other of its quality",
-        1,
-    )
+    let taken = [
+        (AFTER_LARGE, "No other of 720 lines or more fits as well"),
+        (AFTER_ITS_QUALITY, "There was no other of its quality"),
+        (AFTER_ALL, "No other fits as well"),
+    ];
+    let said = taken.iter().find_map(|(after, none)| Some(format!("{none}{}", behind.strip_prefix(after)?)));
+    said.unwrap_or_else(|| behind.to_string())
 }
 
 /// How much a release is preferred. For one in AV1 only the entries count that ask for the dub: a release group or another
@@ -209,7 +246,11 @@ impl Indexers {
         let title_id: Option<i64> = self.db.read()?.query_row(sql, [item_id], |r| r.get(0)).optional()?;
         let Some(title_id) = title_id else { return Ok(Beside::default()) };
         let (preferred, required) = self.words_of(title_id)?;
-        Ok(Beside { there: self.present(item_id)?, av1_is_asked_for: asks_for_av1(preferred.iter().chain(&required)) })
+        Ok(Beside {
+            there: self.present(item_id)?,
+            av1_is_asked_for: asks_for_av1(preferred.iter().chain(&required)),
+            qualities: self.catalog.effective_quality_profile(title_id).map(|p| p.qualities).unwrap_or_default(),
+        })
     }
 
     /// Whether a title or its library asks for AV1 by name.
@@ -261,6 +302,55 @@ mod tests {
         assert!(!small("x265", "WEB-1080p", 300, &there(250 * MB, Codec::Av1)));
         // A size nobody knows says nothing.
         assert!(!small("x264", "WEB-1080p", 0, &of_h264));
+    }
+
+    fn beside(qualities: &[&str], there: Option<(&str, Codec)>) -> Beside {
+        Beside {
+            there: there.map(|(quality, codec)| Present { bytes: GB, lines: lines_of(quality), codec: Some(codec) }),
+            av1_is_asked_for: false,
+            qualities: qualities.iter().map(|q| q.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn av1_stands_behind_720_lines_and_before_fewer() {
+        let any = beside(&["WEB-1080p", "WEB-720p", "WEB-2160p", "WEB-480p", "DVD"], None);
+        let places = |beside: &Beside, codec: &str, quality: &str| beside.behind(codec, Some(quality), None).places();
+        let in_order = [
+            places(&any, "x264", "WEB-720p"),
+            places(&any, "AV1", "WEB-1080p"),
+            places(&any, "x264", "DVD"),
+            places(&any, "AV1", "WEB-480p"),
+        ];
+        assert_eq!(in_order, [0, 1, 2, 3]);
+        assert_eq!(places(&any, "AV1", "WEB-2160p"), places(&any, "AV1", "WEB-720p"));
+        // Who puts a low quality before a high one wants it so.
+        let odd = beside(&["DVD", "WEB-1080p", "WEB-480p"], None);
+        assert_eq!([places(&odd, "x264", "DVD"), places(&odd, "x264", "WEB-480p")], [0, 2]);
+        // What the page says, and what the history says when it was taken.
+        for (quality, after, taken) in [
+            (
+                "WEB-1080p",
+                "Comes after every other release of 720 lines or more: ",
+                "No other of 720 lines or more fits as well: ",
+            ),
+            ("DVD", "Comes after every other release: ", "No other fits as well: "),
+        ] {
+            let said = any.sentence(any.behind("AV1", Some(quality), None), None).unwrap();
+            assert!(said.starts_with(after) && taken_although(&said).starts_with(taken), "{said}");
+        }
+    }
+
+    #[test]
+    fn for_a_better_quality_av1_only_takes_the_place_of_av1_or_of_a_low_picture() {
+        let may = |there, name: &str, quality: &str| beside(&[], Some(there)).may_better_quality(name, Some(quality));
+        assert!(!may(("WEB-1080p", Codec::H264), "AV1", "WEB-2160p"));
+        assert!(!may(("WEB-720p", Codec::H265), "AV1", "WEB-1080p"));
+        assert!(may(("WEB-1080p", Codec::H264), "x265", "WEB-2160p"));
+        assert!(may(("WEB-1080p", Codec::Av1), "AV1", "WEB-2160p"));
+        assert!(may(("DVD", Codec::Older), "AV1", "WEB-720p") && !may(("SDTV", Codec::H264), "AV1", "WEB-480p"));
+        let asked = Beside { av1_is_asked_for: true, ..beside(&[], Some(("WEB-1080p", Codec::H264))) };
+        assert!(asked.may_better_quality("AV1", Some("WEB-2160p")));
     }
 
     #[test]

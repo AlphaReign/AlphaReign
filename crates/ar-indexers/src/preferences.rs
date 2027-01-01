@@ -94,7 +94,7 @@ pub const WHOLE_SEASON: &str = "Whole season";
 
 /// One step of preference in the final score. Larger than every step of quality together:
 /// what the library or the title prefers is taken before a better quality.
-pub const PREFERENCE_STEP: i64 = 10_000_000_000;
+pub const PREFERENCE_STEP: i64 = 16_000_000_000;
 /// One step of quality in the final score. Larger than a whole-season pack's place and every
 /// indexer rank together.
 pub const QUALITY_STEP: i64 = 160_000_000;
@@ -105,9 +105,9 @@ pub const PACK_FIRST: i64 = 40_000_000;
 /// What a release loses that is much smaller than the file there: less than a step of quality, more than everything below it
 /// together, also more than a whole-season pack gains.
 pub const MUCH_SMALLER: i64 = 80_000_000;
-/// What a release in AV1 loses: more than all qualities of a profile together, less than a step of preference. So every
-/// release in H.265 or H.264 that may be taken goes before it, unless only the one in AV1 has what is preferred.
-pub const AV1_LAST: i64 = 5_000_000_000;
+/// What a release loses for each place it stands behind (see `codec::Behind::places`): more than all qualities of a profile
+/// together. Three of them are less than a step of preference.
+pub const PLACE_BEHIND: i64 = 4_000_000_000;
 /// What a pack that is not asked for loses: more than every preference together, so that it
 /// stays below every release of the one episode.
 const PACK_STEP: i64 = 100_000_000_000_000_000;
@@ -281,13 +281,13 @@ mod tests {
         assert!(
             final_score(2000 - 250, 0, 0, -900_000) - MUCH_SMALLER > final_score(1100, 0, most, 900_000) + PACK_FIRST
         );
-        // AV1 loses to every quality there is, and only what is preferred brings it forward.
+        // One place behind loses to every quality there is, and only what is preferred brings it forward.
         let all_qualities = ar_parser::QUALITIES.len() as i64 * 1000;
         let (worst, best) =
             (final_score(1000 - 250, 1, 0, -900_000), final_score(all_qualities + 100, 1, most, 900_000));
-        assert!(worst - MUCH_SMALLER > best + PACK_FIRST - AV1_LAST);
+        assert!(worst - MUCH_SMALLER > best + PACK_FIRST - PLACE_BEHIND);
         let without = final_score(all_qualities + 100, 0, most, 900_000) + PACK_FIRST;
-        assert!(worst - MUCH_SMALLER - AV1_LAST > without);
+        assert!(worst - MUCH_SMALLER - 3 * PLACE_BEHIND > without);
     }
 
     #[test]
