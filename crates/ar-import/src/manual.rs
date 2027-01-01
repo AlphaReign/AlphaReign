@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ar_db::rusqlite::{self, params};
+use ar_lifecycle::JOB_LIBRARY_CHANGED;
 pub use ar_lifecycle::replaced::{KEEP_REPLACED_DAYS, clear_replaced, day_name};
-use ar_lifecycle::{ItemState, JOB_LIBRARY_CHANGED};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -359,19 +359,11 @@ impl Importer {
             unjudged: false,
             keep_replaced: Some(root.join(REPLACED_FOLDER).join(day_name(ar_db::now()))),
         };
-        let (placed_as, _, new_name) = self.place_file(&place, &source, &choice.item_ids).await.map_err(fail)?;
+        let (placed_as, _, new_name) = self.place_file(&place, &source, &choice.item_ids, None).await.map_err(fail)?;
 
         // The items are on disk now; a download on its way for one of them is to be stopped.
         let mut stop = Vec::new();
         for episode in &chosen {
-            self.db
-                .write()
-                .execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [episode.id])
-                .map_err(|e| e.to_string())?;
-            let state = self.lifecycle.item_state(episode.id).map_err(|e| e.to_string())?;
-            if !matches!(state, ItemState::OnDisk | ItemState::Watched) && state.can_become(ItemState::OnDisk) {
-                self.lifecycle.transition(episode.id, ItemState::OnDisk, None).map_err(|e| e.to_string())?;
-            }
             if episode.state == "downloading" {
                 let conn = self.db.read().map_err(|e| e.to_string())?;
                 let mut stmt = conn

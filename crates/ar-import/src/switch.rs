@@ -6,12 +6,17 @@
 //! the new file gets its name, and the database follows in one transaction. If a step fails, the original is back in its
 //! place at once. If the server is killed, its next start looks at the files and goes to the end, or back. An import
 //! always goes back: it is done again then.
+//!
+//! Also a file of a download that gets a name nothing has, and what follows when the database knows it: its subtitles,
+//! and the old file with another name. Each is written down before, and nothing here writes over a file that is kept.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
+use ar_db::names::rename_new;
 use ar_db::now;
 use ar_db::rusqlite::{self, params};
 use ar_lifecycle::JOB_LIBRARY_CHANGED;
@@ -38,6 +43,12 @@ pub enum At {
     Placed,
     /// The original is gone from the folder, where the new file has another name.
     OldGone,
+    /// The database knows the file an import brought.
+    Known,
+    /// A file it replaced under another name is about to go to the kept ones.
+    Leaving,
+    /// It is there.
+    Left,
 }
 
 /// What a test does at a step.
@@ -58,7 +69,8 @@ pub type Turns = Arc<dyn Fn(At) -> Turn + Send + Sync>;
 /// One switch of two files. Two at once could be at the same file.
 static ONE: Mutex<()> = Mutex::new(());
 
-fn one() -> MutexGuard<'static, ()> {
+/// The names of kept files are chosen, and files put there, by one alone.
+pub(crate) fn one() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -142,10 +154,63 @@ fn at_work<T>(what: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
     what(AT_WORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_default())
 }
 
+/// What is written down of a file that comes into a library. Paths are inside it.
+#[derive(Debug, Clone)]
+struct Line {
+    id: i64,
+    library: i64,
+    /// The hidden name it may have first.
+    hidden: String,
+    /// The name it gets, which nothing has. None: a switch answers for that.
+    becomes: Option<String>,
+    /// The file of the download it is made of.
+    source: PathBuf,
+    of: Mark,
+}
+
 /// A hidden name in a library that is written down, as long as it is worked at.
 pub(crate) struct Part {
-    id: i64,
+    line: Line,
     pub path: PathBuf,
+}
+
+/// A file of a download that gets a name nothing has.
+pub(crate) struct Put<'a> {
+    pub library: i64,
+    pub root: &'a Path,
+    pub source: &'a Path,
+    pub target: &'a Path,
+}
+
+/// A file that a new one with another name has replaced, and that is to go.
+#[derive(Debug)]
+pub(crate) struct Old {
+    id: i64,
+    library: i64,
+    path: String,
+    new: String,
+    of: Mark,
+    keeps: bool,
+    /// The name it gets among the kept files, once that is chosen.
+    kept: Option<String>,
+}
+
+impl Old {
+    /// The file that is at `path` now. None: there is none, or it is not inside the library.
+    pub fn of(library: i64, root: &Path, path: &str, new: &str, keeps: bool) -> Option<Self> {
+        let file = crate::manual::inside(root, path)?;
+        let of = mark(&file).filter(|_| file.is_file())?;
+        Some(Self { id: 0, library, path: path.into(), new: new.into(), of, keeps, kept: None })
+    }
+
+    /// In the transaction that tells the database of the new one.
+    pub fn write_down(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO file_old (library_id, path, new_path, size, modified, keeps, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![self.library, self.path, self.new, self.of.0, self.of.1, self.keeps, now()],
+        )?;
+        Ok(())
+    }
 }
 
 impl Drop for Part {
@@ -181,41 +246,40 @@ fn is_link(path: &Path) -> bool {
 
 /// The name a copy has until it is whole. Always the same for a file, so that what a kill leaves is found by it.
 fn part_of(to: &Path) -> PathBuf {
-    let name = to.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    to.with_file_name(format!(".{name}.alphareign-kept.part"))
+    to.with_file_name(format!(".{}.alphareign-kept.part", crate::hidden_stem(to)))
 }
 
-/// A copy with the rights and the date of the file, whole and on the disk before it has its name.
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy with the rights and the date of the file, whole and on the disk before it has its name, which nothing has.
+pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     let part = part_of(to);
     let _ = std::fs::remove_file(&part);
-    let done = (|| {
-        std::fs::copy(from, &part)?;
-        let file = std::fs::File::options().write(true).open(&part)?;
-        if let Ok(at) = std::fs::metadata(from)?.modified() {
-            file.set_modified(at)?;
-        }
-        file.sync_all()?;
-        std::fs::rename(&part, to)
-    })();
+    let done = copy_whole(from, &part).and_then(|()| rename_new(&part, to));
     if done.is_err() {
         let _ = std::fs::remove_file(&part);
     }
     done
 }
 
-/// Give a file that stands at no other name its old one back. What stands there is never written over.
-fn bring_back(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::ErrorKind::AlreadyExists.into());
+/// The same under the name it is given.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    crate::readable_by_all(to);
+    let file = std::fs::File::options().write(true).open(to)?;
+    if let Ok(at) = std::fs::metadata(from)?.modified() {
+        file.set_modified(at)?;
     }
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy(from, to)?;
-            std::fs::remove_file(from)
+    file.sync_all()
+}
+
+/// The folders that are empty now that a kept file left them go too.
+pub(crate) fn remove_kept_folders(kept: &Path, root: &Path) {
+    let top = root.join(REPLACED_FOLDER);
+    for folder in kept.ancestors().skip(1).take_while(|folder| **folder != top) {
+        if std::fs::remove_dir(folder).is_err() {
+            break;
         }
     }
+    ar_db::remove_hidden_folder(&top);
 }
 
 /// The subtitles beside a file go, as far as the same lie beside another one.
@@ -277,24 +341,27 @@ impl Importer {
         why.map_or(Ok(()), |why| Err(ImportError::Unusable(why)))
     }
 
-    /// Write down a hidden name beside where a file of a download goes, before it is made.
-    fn part(&self, library: i64, root: &Path, source: &Path, target: &Path) -> ImportResult<Part> {
+    /// Write down a hidden name beside where a file of a download goes, before it is made; and with `places` also that
+    /// the file gets the name `target`.
+    fn part(&self, library: i64, root: &Path, source: &Path, target: &Path, places: bool) -> ImportResult<Part> {
         if let Err(error) = self.settle_parts() {
             tracing::warn!(%error, "what an import left that was broken off could not be looked at");
         }
         let path = crate::temp_part_path(target);
-        let inside = path
-            .strip_prefix(root)
-            .map_err(|_| ImportError::Unusable("the file is not in its library".into()))?
-            .to_string_lossy()
-            .into_owned();
+        let inside = |path: &Path| {
+            let inside = path.strip_prefix(root).map(|path| path.to_string_lossy().into_owned());
+            inside.map_err(|_| ImportError::Unusable("the file is not in its library".into()))
+        };
         let of = mark(source).ok_or_else(|| ImportError::Unusable("the file is not there now".into()))?;
+        let becomes = places.then(|| inside(target)).transpose()?;
+        let line = Line { id: 0, library, hidden: inside(&path)?, becomes, source: source.into(), of };
         at_work(|parts| parts.insert(path.clone()));
-        let mut part = Part { id: 0, path };
-        part.id = self.db.write_through(|tx| {
+        let mut part = Part { line, path };
+        let line = &part.line;
+        part.line.id = self.db.write_through(|tx| {
             tx.execute(
-                "INSERT INTO file_part (library_id, path, source, size, modified, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![library, inside, source.to_string_lossy(), of.0, of.1, now()],
+                "INSERT INTO file_part (library_id, path, becomes, source, size, modified, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![library, line.hidden, line.becomes, source.to_string_lossy(), of.0, of.1, now()],
             )?;
             Ok(tx.last_insert_rowid())
         })?;
@@ -307,7 +374,7 @@ impl Importer {
             Ok(()) => true,
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
-        if gone && let Err(error) = self.forget_part(part.id) {
+        if gone && let Err(error) = self.forget_part(part.line.id) {
             tracing::warn!(%error, "a hidden name could not be forgotten yet; the next start does it");
         }
     }
@@ -315,7 +382,7 @@ impl Importer {
     /// The same, when no switch was written down that answers for the name.
     pub(crate) fn end_unused(&self, part: &Part) {
         let open = self.db.read().ok().and_then(|conn| {
-            conn.query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [part.id], |r| r.get(0)).ok()
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [part.line.id], |r| r.get(0)).ok()
         });
         if open == Some(true) {
             self.end_part(part);
@@ -339,7 +406,7 @@ impl Importer {
             if !stays && error.kind() != std::io::ErrorKind::CrossesDevices {
                 return Ok(false);
             }
-            std::fs::copy(source, part).map_err(ImportError::from)?;
+            copy_whole(source, part).map_err(ImportError::from)?;
         }
         self.turn(At::Brought)?;
         Ok(true)
@@ -354,7 +421,7 @@ impl Importer {
         target: &Path,
         stays: bool,
     ) -> ImportResult<Ready> {
-        let part = self.part(library, root, source, target)?;
+        let part = self.part(library, root, source, target, false)?;
         match self.fill(source, &part.path, stays) {
             Ok(true) => Ok(Ready::Part(part)),
             Ok(false) => {
@@ -369,67 +436,287 @@ impl Importer {
         }
     }
 
-    /// Put the file of a download where no other is that is kept. `stays`: it is needed where it lies, too. What is at
-    /// `target` stays until the new file is whole.
-    pub(crate) fn put(&self, library: i64, root: &Path, source: &Path, target: &Path, stays: bool) -> ImportResult<()> {
-        if !stays && crate::rename_to(source, target)? {
-            return Ok(());
-        }
-        let part = self.part(library, root, source, target)?;
-        let done = match self.fill(source, &part.path, true) {
-            Ok(_) => std::fs::rename(&part.path, target).map_err(ImportError::from),
-            Err(Broken::Error(error)) => Err(error),
-            Err(Broken::Killed) => return Err(broken_off()),
+    /// Give the file of a download a name in its library that nothing has. `stays`: it is needed where it lies, too.
+    /// `note` writes what the database then knows, in the transaction that ends it. An error says that nothing is in the
+    /// library, or will be after the next look, and that the download has its file.
+    pub(crate) fn put(
+        &self,
+        new: Put<'_>,
+        stays: bool,
+        note: impl Fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+    ) -> ImportResult<()> {
+        let Put { library, root, source, target } = new;
+        let part = self.part(library, root, source, target, true)?;
+        // Until the database has followed, no look at the disk takes the file for gone.
+        let mut names = None;
+        let mut place = || -> Result<(), Broken> {
+            let hidden = self.fill(source, &part.path, stays)?;
+            names = Some(self.lifecycle.hold_names());
+            self.turn(At::Placing)?;
+            match rename_new(if hidden { &part.path } else { source }, target) {
+                // The download lies on another disk, and that showed only now.
+                Err(error) if !hidden && !matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {
+                    names = None;
+                    self.fill(source, &part.path, true)?;
+                    names = Some(self.lifecycle.hold_names());
+                    rename_new(&part.path, target)?;
+                }
+                done => done?,
+            }
+            self.turn(At::Placed)?;
+            crate::readable_by_all(target);
+            self.db.write_through(|tx| {
+                note(tx)?;
+                tx.execute("DELETE FROM file_part WHERE id = ?1", [part.line.id])?;
+                Ok(())
+            })?;
+            Ok(())
         };
-        // When `target` is this very file already, renaming one name onto the other leaves both.
-        self.end_part(&part);
-        done?;
-        if !stays {
+        match place() {
+            Ok(()) => {}
+            Err(Broken::Killed) => return Err(broken_off()),
+            Err(Broken::Error(error)) => {
+                if let Err(error) = self.take_back(&part.line, root) {
+                    tracing::error!(file = %target.display(), %error, "a new file could not be taken back yet; it is tried again");
+                }
+                return Err(error);
+            }
+        }
+        drop(names);
+        self.known_now()?;
+        if !stays && source.exists() {
             std::fs::remove_file(source)?;
         }
-        crate::readable_by_all(target);
         Ok(())
     }
 
-    /// Remove what a kill left under a hidden name. Only one that was written down, and only beside the file it was made
-    /// of: else it may be the last copy there is.
+    /// The database knows the new file.
+    pub(crate) fn known_now(&self) -> ImportResult<()> {
+        self.turn(At::Known).map_err(ended)
+    }
+
+    /// Take back what a kill left of files that came into a library: what is under a hidden name, and what has its name
+    /// already and is not known to the database.
     pub(crate) fn settle_parts(&self) -> ImportResult<()> {
-        type Line = (i64, i64, String, String, Mark);
-        let parts: Vec<Line> = {
+        let lines: Vec<Line> = {
             let conn = self.db.read()?;
-            let mut stmt =
-                conn.prepare("SELECT id, library_id, path, source, size, modified FROM file_part ORDER BY id")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, (r.get(4)?, r.get(5)?))))?
-                .collect::<rusqlite::Result<_>>()?
+            let mut stmt = conn
+                .prepare("SELECT id, library_id, path, becomes, source, size, modified FROM file_part ORDER BY id")?;
+            stmt.query_map([], |r| {
+                Ok(Line {
+                    id: r.get(0)?,
+                    library: r.get(1)?,
+                    hidden: r.get(2)?,
+                    becomes: r.get(3)?,
+                    source: r.get::<_, String>(4)?.into(),
+                    of: (r.get(5)?, r.get(6)?),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
-        for (id, library, path, source, of) in parts {
-            let root = self.catalog.library_path(&self.catalog.library(library)?);
-            let (part, source) = (root.join(&path), PathBuf::from(source));
-            if at_work(|parts| parts.contains(&part)) {
+        for line in lines {
+            let root = self.catalog.library_path(&self.catalog.library(line.library)?);
+            if at_work(|parts| parts.contains(&root.join(&line.hidden))) {
                 continue;
             }
             // Its work ended since the lines were read: the name is another's matter now.
             let open: bool =
                 self.db
                     .read()?
-                    .query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [id], |r| r.get(0))?;
-            if !open || !is_there(&root) {
-                continue;
+                    .query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [line.id], |r| r.get(0))?;
+            if open && let Err(error) = self.take_back(&line, &root) {
+                tracing::warn!(file = %line.hidden, %error, "what a broken off import left could not be taken back yet");
             }
-            if std::fs::symlink_metadata(&part).is_ok() {
-                if !is(mark(&source), of) {
-                    tracing::warn!(file = %path, "an import was broken off, and the file of its download is not there; what came of it stays");
-                    continue;
-                }
-                if let Err(error) = std::fs::remove_file(&part) {
-                    tracing::warn!(file = %path, %error, "what a broken off import left could not be removed yet");
-                    continue;
-                }
-                tracing::info!(file = %path, "removed what a broken off import left");
-            }
-            self.forget_part(id)?;
         }
         Ok(())
+    }
+
+    /// Take back one file that did not come to its end. Only what was written down, and only beside the file it was made
+    /// of, or by giving that its place back: else it may be the last copy there is, and stays.
+    fn take_back(&self, line: &Line, root: &Path) -> ImportResult<()> {
+        if !is_there(root) {
+            return Ok(());
+        }
+        let Line { source, of, .. } = line;
+        let stays = |path: &str| {
+            tracing::warn!(file = %path, "an import was broken off, and the file of its download is not there; what came of it stays");
+            Ok(())
+        };
+        if let Some(becomes) = &line.becomes {
+            let target = root.join(becomes);
+            if crate::is_one_file(source, &target) || is(mark(&target), *of) {
+                if is(mark(source), *of) {
+                    std::fs::remove_file(&target)?;
+                } else if std::fs::symlink_metadata(source).is_err() && source.parent().is_some_and(Path::is_dir) {
+                    crate::move_new(&target, source)?;
+                } else {
+                    return stays(becomes);
+                }
+                tracing::info!(file = %becomes, "took back what a broken off import had put in place");
+            }
+        }
+        let hidden = root.join(&line.hidden);
+        if std::fs::symlink_metadata(&hidden).is_ok() {
+            if !is(mark(source), *of) {
+                return stays(&line.hidden);
+            }
+            std::fs::remove_file(&hidden)?;
+            tracing::info!(file = %line.hidden, "removed what a broken off import left");
+        }
+        self.forget_part(line.id)
+    }
+
+    /// Before the import of the download in `folder`: what was broken off is settled, and its files are in it again.
+    pub(crate) async fn settle_before(&self, folder: &Path) -> ImportResult<()> {
+        let open = |conn: &rusqlite::Connection| -> rusqlite::Result<bool> {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM file_part) OR EXISTS (SELECT 1 FROM file_switch)
+                     OR EXISTS (SELECT 1 FROM file_old) OR EXISTS (SELECT 1 FROM file_beside)",
+                [],
+                |r| r.get(0),
+            )
+        };
+        if !open(&*self.db.read()?)? {
+            return Ok(());
+        }
+        self.settle_switches().await?;
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT source FROM file_part WHERE becomes IS NOT NULL
+             UNION SELECT working FROM file_switch WHERE brought = 'itself'",
+        )?;
+        let files = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // It is in a library that is not there now. Without it the import would take the download for a bad one.
+        if files.iter().map(Path::new).any(|file| file.starts_with(folder) && !file.exists()) {
+            return Err(std::io::Error::other("the library a file of this download went to is not there now").into());
+        }
+        Ok(())
+    }
+
+    /// Lay the subtitles that came with a video beside it.
+    pub(crate) fn settle_beside(&self) -> ImportResult<()> {
+        let _one = one();
+        let open: Vec<(i64, i64, String, String, bool)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare("SELECT id, library_id, path, source, stays FROM file_beside ORDER BY id")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, library, path, source, stays) in open {
+            let root = self.catalog.library_path(&self.catalog.library(library)?);
+            if !is_there(&root) {
+                continue;
+            }
+            let (source, beside) = (Path::new(&source), root.join(&path));
+            // It can be there already, and a kill came before the line went. The hidden name is always the same, so that
+            // what a kill leaves of it is written on.
+            if crate::rename::same_entry(source, &beside) {
+                // At most other letters.
+                if let Err(error) = rename_new(source, &beside) {
+                    tracing::debug!(file = %source.display(), %error, "a subtitle file keeps its name");
+                }
+            } else if source.exists() {
+                let part = part_of(&beside);
+                let placed = copy_whole(source, &part).and_then(|()| std::fs::rename(&part, &beside));
+                match placed {
+                    Ok(()) if !stays => drop(std::fs::remove_file(source)),
+                    Ok(()) => {}
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&part);
+                        tracing::warn!(file = %source.display(), %error, "a subtitle file could not be put in the library");
+                    }
+                }
+            }
+            self.db.write().execute("DELETE FROM file_beside WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Take the files from a library that new ones under other names have replaced: to the kept ones, or for good.
+    pub(crate) fn settle_old(&self) -> ImportResult<()> {
+        let _one = one();
+        let open: Vec<Old> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, library_id, path, new_path, size, modified, keeps, kept FROM file_old ORDER BY id",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(Old {
+                    id: r.get(0)?,
+                    library: r.get(1)?,
+                    path: r.get(2)?,
+                    new: r.get(3)?,
+                    of: (r.get(4)?, r.get(5)?),
+                    keeps: r.get(6)?,
+                    kept: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        for old in open {
+            match self.put_away(&old) {
+                Ok(()) => {}
+                Err(Broken::Error(error)) => {
+                    tracing::warn!(file = %old.path, %error, "a replaced file could not be put away; it stays where it is, and is tried again");
+                }
+                Err(killed) => return Err(ended(killed)),
+            }
+        }
+        Ok(())
+    }
+
+    fn put_away(&self, old: &Old) -> Result<(), Broken> {
+        let root = self.catalog.library_path(&self.catalog.library(old.library).map_err(ImportError::from)?);
+        if !is_there(&root) {
+            return Ok(());
+        }
+        let (file, new) = (root.join(&old.path), root.join(&old.new));
+        let known = |kept: &str| {
+            self.db.write_through(|tx| {
+                crate::kept::note_kept(tx, old.library, &old.path, kept)?;
+                tx.execute("DELETE FROM file_old WHERE id = ?1", [old.id])?;
+                Ok(())
+            })
+        };
+        // It was moved, and the records do not say so yet.
+        if let Some(kept) = &old.kept
+            && is(mark(&root.join(kept)), old.of)
+            && mark(&file).is_none()
+        {
+            return Ok(known(kept)?);
+        }
+        // It holds another episode too, which has no other file; it is another file by now; or it is the new one with
+        // other letters, on a disk that does not tell them apart. Then it stays.
+        let used: bool = self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL)",
+            params![old.library, old.path],
+            |r| r.get(0),
+        )?;
+        let stays = used || !is(mark(&file), old.of) || !new.is_file() || crate::rename::same_entry(&file, &new);
+        if stays || !old.keeps {
+            if !stays {
+                crate::remove_with_subtitles(&file);
+            }
+            self.db.write().execute("DELETE FROM file_old WHERE id = ?1", [old.id])?;
+            return Ok(());
+        }
+        let kept = match &old.kept {
+            // Its subtitles may be there already.
+            Some(kept) if std::fs::symlink_metadata(root.join(kept)).is_err() => kept.clone(),
+            _ => {
+                let day = root.join(REPLACED_FOLDER).join(crate::manual::day_name(now()));
+                let kept = self.kept_name(&root, &old.path, &day)?;
+                let kept = kept.strip_prefix(&root).unwrap_or(&kept).to_string_lossy().into_owned();
+                self.db.write_through(|tx| {
+                    tx.execute("UPDATE file_old SET kept = ?1 WHERE id = ?2", params![kept, old.id])
+                })?;
+                kept
+            }
+        };
+        self.turn(At::Leaving)?;
+        crate::move_with_subtitles(&file, &root.join(&kept))?;
+        self.turn(At::Left)?;
+        Ok(known(&kept)?)
     }
 
     /// Write down what is meant.
@@ -442,7 +729,7 @@ impl Importer {
         let kept = match new.keep {
             true => {
                 let day = new.root.join(REPLACED_FOLDER).join(crate::manual::day_name(now()));
-                Some(crate::place_aside(new.root, new.path, &day)?)
+                Some(self.kept_name(new.root, new.path, &day)?)
             }
             false => None,
         };
@@ -481,10 +768,10 @@ impl Importer {
     fn carry(&self, new: New<'_>, finish: impl Fn(&Meant) -> ImportResult<()>) -> ImportResult<Option<String>> {
         let _one = one();
         let source = new.root.join(new.path);
-        let meant = self.begin(&new, &source)?;
+        let mut meant = self.begin(&new, &source)?;
         // From the moment a name changes until the database has followed, no look at the disk takes a file for gone.
         let mut names = None;
-        let why = match self.steps(&meant, new.root, &mut names) {
+        let why = match self.steps(&mut meant, new.root, &mut names) {
             Ok(None) => match finish(&meant) {
                 Ok(()) => return Ok(None),
                 Err(error) => Err(error),
@@ -511,12 +798,17 @@ impl Importer {
     /// The steps on the disk. Some: why nothing was done.
     fn steps<'a>(
         &'a self,
-        meant: &Meant,
+        meant: &mut Meant,
         root: &Path,
         names: &mut Option<MutexGuard<'a, ()>>,
     ) -> Result<Option<String>, Broken> {
         let (source, target, working) = (root.join(&meant.path), root.join(&meant.becomes), root.join(&meant.working));
         let kept = meant.kept.as_ref().map(|kept| root.join(kept));
+        // Somebody else put a file there since the name was chosen: it is not ours, and nothing is done.
+        let mut taken = |error: std::io::Error| {
+            meant.kept = None;
+            Broken::from(error)
+        };
         self.turn(At::Written)?;
         // Where the disk can do it, the original has both names until the new file takes its place. A file that is only
         // a link is kept as the file it leads to.
@@ -530,14 +822,22 @@ impl Importer {
             if is_link(&source) {
                 self.copied(&source, kept)?;
                 safe = true;
-            } else {
-                safe = !refuses && std::fs::hard_link(&source, kept).is_ok();
+            } else if !refuses {
+                safe = match std::fs::hard_link(&source, kept) {
+                    Ok(()) => true,
+                    // Never by the other way then: that is for disks without second names.
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(taken(error)),
+                    Err(_) => false,
+                };
             }
         }
         *names = Some(self.lifecycle.hold_names());
         if let Some(kept) = kept.as_ref().filter(|_| !safe)
-            && std::fs::rename(&source, kept).is_err()
+            && let Err(error) = rename_new(&source, kept)
         {
+            if error.kind() == ErrorKind::AlreadyExists {
+                return Err(taken(error));
+            }
             // To another disk it is copied, and stays where it is meanwhile. Nobody waits for that.
             *names = None;
             self.copied(&source, kept)?;
@@ -553,10 +853,14 @@ impl Importer {
             return Ok(Some(why));
         }
         self.turn(At::Placing)?;
-        if target != source && target.exists() && !crate::rename::same_entry(&source, &target) {
-            return Ok(Some("another file has the name it would get, so it was left as it is".into()));
+        if target == source || crate::rename::same_entry(&source, &target) {
+            std::fs::rename(&working, &target)?;
+        } else if let Err(error) = rename_new(&working, &target) {
+            if error.kind() == ErrorKind::AlreadyExists {
+                return Ok(Some("another file has the name it would get, so it was left as it is".into()));
+            }
+            return Err(error.into());
         }
-        std::fs::rename(&working, &target).map_err(ImportError::from)?;
         self.turn(At::Placed)?;
         remove_old(&source, &target, meant)?;
         self.turn(At::OldGone)?;
@@ -641,7 +945,7 @@ impl Importer {
         // The new file has its name when it has no other any more.
         let is_placed = is(mark(&target), meant.new) && mark(&working).is_none() && is_kept;
         if is_placed && meant.brought.is_some() {
-            std::fs::rename(&target, &working)?;
+            rename_new(&target, &working)?;
         } else if is_placed {
             remove_old(&source, &target, meant)?;
             self.note(meant, None)?;
@@ -656,18 +960,12 @@ impl Importer {
             }
             let there = mark(&source);
             if there.is_none() && is(mark(kept), meant.old) {
-                bring_back(kept, &source)?;
-            } else if is(there, meant.old) && std::fs::symlink_metadata(kept).is_ok() {
+                crate::move_new(kept, &source)?;
+            } else if is(there, meant.old) && (crate::is_one_file(&source, kept) || is(mark(kept), meant.old)) {
                 std::fs::remove_file(kept)?;
             }
             drop_subtitles(kept, &source);
-            let top = root.join(REPLACED_FOLDER);
-            for folder in kept.ancestors().skip(1).take_while(|folder| **folder != top) {
-                if std::fs::remove_dir(folder).is_err() {
-                    break;
-                }
-            }
-            ar_db::remove_hidden_folder(&top);
+            remove_kept_folders(kept, root);
         }
         // Only beside the original. Else it may be the last one there is.
         if meant.brought != Some(Brought::Itself) && source.is_file() && is(mark(&working), meant.new) {
@@ -682,6 +980,12 @@ impl Importer {
     pub async fn settle_switches(&self) -> ImportResult<()> {
         if let Err(error) = self.settle_parts() {
             tracing::error!(%error, "what an import left that was broken off could not be looked at");
+        }
+        if let Err(error) = self.settle_beside() {
+            tracing::error!(%error, "subtitles that came with a video could not be laid beside it");
+        }
+        if let Err(error) = self.settle_old() {
+            tracing::error!(%error, "the files that new ones have replaced could not be looked at");
         }
         let mut placed = Vec::new();
         {
@@ -756,6 +1060,13 @@ fn remove_old(source: &PathBuf, target: &PathBuf, meant: &Meant) -> ImportResult
 enum Broken {
     Error(ImportError),
     Killed,
+}
+
+fn ended(broken: Broken) -> ImportError {
+    match broken {
+        Broken::Error(error) => error,
+        Broken::Killed => broken_off(),
+    }
 }
 
 impl<E: Into<ImportError>> From<E> for Broken {

@@ -214,6 +214,21 @@ Tests: `an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_aga
 `a_kill_before_the_switch_is_written_down_leaves_nothing`, `a_kill_while_a_file_comes_in_beside_another_name_leaves_nothing`,
 `the_last_copy_of_a_new_file_stays_also_under_a_hidden_name`.
 
+**A kept file is never written over.** Its name is free when it is chosen: on the disk, with every ending and its subtitles, and in the records, as a file can be away
+for the moment. And the step that lays the file there fails when something is there. That failure is never taken for a disk without second names. The same holds for
+every new name a file gets in a library: by a rename, by putting one back, by a move to another library and by a conversion. Files of one day with one name get the
+time added, and a number in the same second.
+Tests: `quick_rounds_keep_every_file_and_never_leave_none`, `a_name_that_is_taken_among_the_kept_files_is_never_written_over`,
+`a_very_long_name_is_kept_as_often_as_any_other`, `a_file_nobody_knew_is_kept_when_a_new_one_gets_its_name`.
+
+**A file that gets a name nothing has** is written down with that name before (`file_part`), and the line goes in the transaction in which the database learns of the
+file, its episodes, and, with the last file, the end of the download. After a kill before that, the next start takes the file back to the download, and the import is
+done again for what is not in place yet. After a kill behind it, the next start does what is left: the subtitles go beside the video (`file_beside`), and an old file
+with another name goes to the kept ones (`file_old`). When the library is away just then, the download waits for it.
+Tests: `a_new_film_survives_a_kill_at_every_step`, `a_pack_survives_a_kill_at_every_step_of_every_file`,
+`a_better_film_with_another_name_survives_a_kill_at_every_step`, `a_better_film_with_the_same_name_survives_a_kill_also_when_nothing_is_kept`,
+`a_file_imported_by_hand_is_where_it_was_after_a_kill`, `a_download_waits_when_its_file_is_in_a_library_that_is_away`.
+
 ## What keeping the old files costs
 
 For 30 days a replaced file takes its room **beside** the new one. So the room it costs is the size of everything that was replaced in the last

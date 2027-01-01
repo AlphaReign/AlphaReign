@@ -26,13 +26,41 @@ CREATE TABLE file_switch (
 
 -- The hidden name under which a file comes into a library, from before it is made until it has its place, or is written
 -- down in file_switch. What a kill leaves is removed by it, as long as the file it was made of (source) is there.
+-- becomes: the name it gets in the library, where nothing has that name. The line goes with the transaction in which the
+-- database learns of the file. Until then it is taken back: removed, or given back to the download as source.
 CREATE TABLE file_part (
     id         INTEGER PRIMARY KEY,
     library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
     path       TEXT NOT NULL,
+    becomes    TEXT,
     source     TEXT NOT NULL,
     size       INTEGER NOT NULL,
     modified   INTEGER NOT NULL,
+    at         INTEGER NOT NULL
+) STRICT;
+
+-- A subtitle file of a download that goes beside its video, from the moment the database knows the video until it is there.
+CREATE TABLE file_beside (
+    id         INTEGER PRIMARY KEY,
+    library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    -- The download needs it where it lies, too.
+    stays      INTEGER NOT NULL
+) STRICT;
+
+-- A file that another one under another name has replaced, from the moment the database knows that until it is gone from
+-- its place: to the kept files (kept: the name it gets there), or for good.
+CREATE TABLE file_old (
+    id         INTEGER PRIMARY KEY,
+    library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    -- The new one. The old file goes only while that is there.
+    new_path   TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    modified   INTEGER NOT NULL,
+    keeps      INTEGER NOT NULL,
+    kept       TEXT,
     at         INTEGER NOT NULL
 ) STRICT;
 

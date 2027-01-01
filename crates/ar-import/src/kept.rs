@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use ar_db::hands_off::{self, Keeps};
 use ar_db::now;
@@ -12,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::manual::{KEEP_REPLACED_DAYS, day_name};
-use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER, put_back, set_aside};
+use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER, move_with_subtitles, put_back};
 
 const DAY: i64 = 86_400;
 
@@ -138,9 +137,8 @@ impl Importer {
     /// Put a replaced file back in its place, for every item it was the file of. The file that is there now is kept in
     /// turn, and can come back the same way. Returns the media files that are there again, each with its item.
     pub fn put_back_kept(&self, media_file_id: i64) -> ImportResult<Vec<(i64, i64)>> {
-        // Two at once could move the same file.
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
+        // Two at once could move the same file, or give two files one name among the kept ones.
+        let _one = crate::switch::one();
 
         let gone = || ImportError::Refused("The old file is not kept any more.".into());
         let (library_id, path, kept): (i64, String, String) = self
@@ -216,6 +214,8 @@ impl Importer {
         }
 
         // First the files there now go aside, then the old one comes. What does not work is undone.
+        // Until the database has followed, no look at the disk takes a file for gone.
+        let names = self.lifecycle.hold_names();
         let mut moved: Vec<(i64, &str, PathBuf, PathBuf)> = Vec::new();
         let undo = |moved: &[(i64, &str, PathBuf, PathBuf)]| {
             for (_, path, root, aside) in moved {
@@ -228,11 +228,16 @@ impl Importer {
             if !root.join(path).is_file() {
                 continue;
             }
-            match set_aside(root, path, &root.join(REPLACED_FOLDER).join(day_name(now()))) {
+            let aside =
+                self.kept_name(root, path, &root.join(REPLACED_FOLDER).join(day_name(now()))).and_then(|aside| {
+                    move_with_subtitles(&root.join(path), &aside)?;
+                    Ok(aside)
+                });
+            match aside {
                 Ok(aside) => moved.push((*library, path, root.clone(), aside)),
                 Err(error) => {
                     undo(&moved);
-                    return Err(error.into());
+                    return Err(error);
                 }
             }
         }
@@ -259,6 +264,7 @@ impl Importer {
         for (library, path, root, aside) in &moved {
             self.note_kept(*library, root, path, aside)?;
         }
+        drop(names);
         let name = named(None, &path);
         for item in &items {
             let title: i64 =

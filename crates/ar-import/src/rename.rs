@@ -15,7 +15,7 @@ use ar_lifecycle::JOB_LIBRARY_CHANGED;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{ImportError, ImportResult, Importer, folder_name, library_name, move_file};
+use crate::{ImportError, ImportResult, Importer, folder_name, library_name, move_new};
 
 /// One move of a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -277,7 +277,7 @@ impl Importer {
         if new.exists() && !same_entry(&old, &new) {
             return Err("A folder with the new name is there already.".into());
         }
-        std::fs::rename(&old, &new).map_err(|e| format!("The folder could not be renamed: {e}"))?;
+        ar_db::names::rename_new(&old, &new).map_err(|e| format!("The folder could not be renamed: {e}"))?;
         let prefix = format!("{from}/");
         self.db
             .write()
@@ -306,16 +306,12 @@ impl Importer {
         let old_stem = old.with_extension("").to_string_lossy().into_owned();
         let new_stem = new.with_extension("").to_string_lossy().into_owned();
         let subtitles = ar_catalog::subtitle_siblings(&old);
-        std::fs::rename(&old, &new)
-            .or_else(|_| move_file(&old, &new))
-            .map_err(|e| format!("The file could not be renamed: {e}"))?;
+        move_new(&old, &new).map_err(|e| format!("The file could not be renamed: {e}"))?;
         for subtitle in subtitles {
             let name = subtitle.to_string_lossy().into_owned();
             if let Some(ending) = name.strip_prefix(&old_stem) {
                 let target = std::path::PathBuf::from(format!("{new_stem}{ending}"));
-                if !target.exists() {
-                    let _ = std::fs::rename(&subtitle, &target);
-                }
+                let _ = move_new(&subtitle, &target);
             }
         }
         self.db

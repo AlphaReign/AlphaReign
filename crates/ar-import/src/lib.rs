@@ -338,9 +338,17 @@ impl Importer {
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         let title = self.catalog.title(title_id)?;
         let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
+        // The server was killed between the last file and what comes after it.
+        if let Some(imported) = self.imported_before(download_id, item_id, title_id, &release_name)? {
+            return Ok(imported);
+        }
+        self.settle_before(folder).await?;
 
-        let for_dub = dub_pack_items(&self.db, download_id)?;
+        let mut for_dub = dub_pack_items(&self.db, download_id)?;
         if !for_dub.is_empty() {
+            // Those that got their file before the import was broken off have it.
+            let done = self.brought_by(download_id, title_id, &release_name)?;
+            for_dub.retain(|item| !done.iter().any(|file| file.item == *item));
             let torrent = protocol == "torrent";
             return self
                 .import_pack_for_dub(download_id, folder, &for_dub, &title, &library, &release_name, torrent)
@@ -572,24 +580,20 @@ impl Importer {
         }
 
         self.nobody_watches(plan.iter().flat_map(|(_, items, _)| items))?;
+        // Its own item goes last, and the download ends in the same moment: after a kill before that, the import is done
+        // again for what is not in place yet.
+        plan.sort_by_key(|(_, items, _)| items.contains(&item_id));
         let mut own: Option<Imported> = None;
         let mut all_item_ids: Vec<i64> = Vec::new();
         let mut names = Vec::new();
         for (source, item_ids, keep_replaced) in &plan {
             place.keep_replaced =
                 keep_replaced.then(|| place.library_root.join(REPLACED_FOLDER).join(manual::day_name(ar_db::now())));
-            let (relative, size_bytes, file_name) = self.place_file(&place, source, item_ids).await?;
+            let ends = item_ids.contains(&item_id).then_some(download_id);
+            let (relative, size_bytes, file_name) = self.place_file(&place, source, item_ids, ends).await?;
             for placed in item_ids {
                 if !all_item_ids.contains(placed) {
                     all_item_ids.push(*placed);
-                }
-                // The download's own item is moved on below, with the download itself.
-                if *placed != item_id {
-                    self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [placed])?;
-                    // An episode on disk whose file the pack replaced stays as it was, watched or not.
-                    if !matches!(self.lifecycle.item_state(*placed)?, ItemState::OnDisk | ItemState::Watched) {
-                        self.lifecycle.transition(*placed, ItemState::OnDisk, None)?;
-                    }
                 }
             }
             if item_ids.contains(&item_id) {
@@ -608,11 +612,7 @@ impl Importer {
         }
         let mut own = own.ok_or_else(|| ImportError::Unusable("The download has no file for the item.".into()))?;
         own.item_ids = all_item_ids;
-
-        self.db.write().execute(
-            "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
-            params![now(), download_id],
-        )?;
+        self.add_placed_before(download_id, title_id, &release_name, &mut own.item_ids)?;
         self.lifecycle.transition(item_id, ItemState::OnDisk, None)?;
         let what = if is_upgrade { "Upgraded to" } else { "Imported" };
         let message = match names.as_slice() {
@@ -1016,14 +1016,15 @@ impl Importer {
         };
         self.nobody_watches(ready.iter().flat_map(|(_, items)| items))?;
         let mut first: Option<Imported> = None;
-        for (source, items) in ready {
-            let (path, size_bytes, file_name) = self.place_file(&place, source, items).await?;
+        for (at, (source, items)) in ready.iter().enumerate() {
+            let mut had = Vec::new();
             for item in items {
-                self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [item])?;
-                let had_file = matches!(self.lifecycle.item_state(*item)?, ItemState::OnDisk | ItemState::Watched);
-                if !had_file {
-                    self.lifecycle.transition(*item, ItemState::OnDisk, None)?;
-                }
+                had.push(matches!(self.lifecycle.item_state(*item)?, ItemState::OnDisk | ItemState::Watched));
+            }
+            // The download ends in the same moment as its last file is known.
+            let ends = (at + 1 == ready.len()).then_some(download_id);
+            let (path, size_bytes, file_name) = self.place_file(&place, source, items, ends).await?;
+            for (item, had_file) in items.iter().zip(had) {
                 let what = if had_file { "Upgraded to" } else { "Imported" };
                 let message = format!("{what} {file_name} from {release_name}");
                 self.lifecycle.record("imported", Some(title.id), Some(*item), None, &message)?;
@@ -1042,11 +1043,8 @@ impl Importer {
                 .item_ids
                 .extend(items);
         }
-        let imported = first.ok_or(ImportError::NotWanted)?;
-        self.db.write().execute(
-            "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
-            params![now(), download_id],
-        )?;
+        let mut imported = first.ok_or(ImportError::NotWanted)?;
+        self.add_placed_before(download_id, title.id, release_name, &mut imported.item_ids)?;
         self.jobs
             .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title.id}), 15)
             .map_err(ImportError::Db)?;
@@ -1254,9 +1252,16 @@ impl Importer {
         Ok(plan)
     }
 
-    /// Move one video file into the library and record it for each item it holds.
+    /// Move one video file into the library and record it for each item it holds, which is on disk then. `ends`: the
+    /// download this is the last file of. All the database learns of it, it learns at once.
     /// Returns its path relative to the library, its size and its file name.
-    async fn place_file(&self, place: &Place, source: &Path, item_ids: &[i64]) -> ImportResult<(String, u64, String)> {
+    async fn place_file(
+        &self,
+        place: &Place,
+        source: &Path,
+        item_ids: &[i64],
+        ends: Option<i64>,
+    ) -> ImportResult<(String, u64, String)> {
         // The only way a video gets into a library: none comes to what is left alone until its takeover.
         for item_id in item_ids {
             if let Some(why) = hands_off::reason_for_item(&*self.db.read()?, *item_id)? {
@@ -1317,6 +1322,15 @@ impl Importer {
             let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
             replaced.extend(stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?);
         }
+        replaced.sort();
+        replaced.dedup();
+        let old: Vec<switch::Old> = replaced
+            .iter()
+            .filter(|old| **old != relative)
+            .filter_map(|old| {
+                switch::Old::of(place.library_id, &place.library_root, old, &relative, place.keep_replaced.is_some())
+            })
+            .collect();
         // Subtitles the download brought go beside the video, under its new name.
         let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
         let same_file = source == target.as_path();
@@ -1343,76 +1357,62 @@ impl Importer {
                         place.unjudged
                     ],
                 )?;
+                // An episode on disk whose file is replaced stays as it was, watched or not.
+                tx.execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [item_id])?;
+                tx.execute(
+                    "UPDATE item SET state = 'on_disk', state_changed_at = ?1, state_detail = NULL
+                      WHERE id = ?2 AND state NOT IN ('on_disk', 'watched')",
+                    params![now(), item_id],
+                )?;
+            }
+            for (subtitle, ending) in &subtitles {
+                let stem = relative.rsplit_once('.').map_or(relative.as_str(), |(stem, _)| stem);
+                tx.execute(
+                    "INSERT INTO file_beside (library_id, path, source, stays) VALUES (?1, ?2, ?3, ?4)",
+                    params![place.library_id, format!("{stem}{ending}"), subtitle.to_string_lossy(), place.keep_source],
+                )?;
+            }
+            for old in &old {
+                old.write_down(tx)?;
+            }
+            if let Some(download) = ends {
+                tx.execute(
+                    "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
+                    params![now(), download],
+                )?;
             }
             Ok(())
         };
-        // Another file already where this one goes is kept aside, when files are kept. The two change places so that a
-        // stop at any moment leaves one of them there.
-        if place.keep_replaced.is_some() && !same_file && target.is_file() && !is_one_file(source, &target) {
-            self.change_places(place, source, &relative, &note)?;
+        let same_letters = !same_file && crate::rename::same_entry(source, &target);
+        if same_file || same_letters || is_one_file(source, &target) {
+            // It is there already, maybe with other letters, or under a second name.
+            if same_letters {
+                ar_db::names::rename_new(source, &target)?;
+            }
+            self.db.write_through(note)?;
+            if !same_file && !same_letters && !place.keep_source {
+                std::fs::remove_file(source)?;
+            }
+        } else if target.is_file() {
+            // The two change places so that a stop at any moment leaves one of them there.
+            self.change_places(place, source, &relative, replaced.contains(&relative), &note)?;
         } else {
-            if same_file {
-                // Named as AlphaReign names it already: it stays where it is.
-            } else {
-                self.put(place.library_id, &place.library_root, source, &target, place.keep_source)?;
-            }
-            let mut conn = self.db.write();
-            let tx = conn.transaction()?;
-            note(&tx)?;
-            tx.commit()?;
+            let put = switch::Put { library: place.library_id, root: &place.library_root, source, target: &target };
+            self.put(put, place.keep_source, note)?;
         }
-        let target_stem = target.with_extension("");
-        for (subtitle, ending) in subtitles {
-            let beside = PathBuf::from(format!("{}{ending}", target_stem.display()));
-            let placed =
-                if place.keep_source { link_or_copy(&subtitle, &beside) } else { move_file(&subtitle, &beside) };
-            if let Err(error) = placed {
-                tracing::warn!(file = %subtitle.display(), %error, "a subtitle file could not be put in the library");
-            }
-        }
-        for old in replaced.iter().filter(|old| **old != relative) {
-            // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
-            if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
-                // It holds another episode too, which has no other file: it stays for that one.
-                let used: bool = self.db.read()?.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL)",
-                    params![place.library_id, old],
-                    |r| r.get(0),
-                )?;
-                if used {
-                    continue;
-                }
-                let old_file = place.library_root.join(old);
-                // The same name in other letters, on a disk that does not tell case apart.
-                if crate::rename::same_entry(&old_file, &target) {
-                    continue;
-                }
-                if let Some(aside) = &place.keep_replaced {
-                    if old_file.is_file() {
-                        match set_aside(&place.library_root, old, aside) {
-                            Ok(to) => self.note_kept(place.library_id, &place.library_root, old, &to)?,
-                            Err(error) => {
-                                tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
-                            }
-                        }
-                    }
-                    continue;
-                }
-                for subtitle in ar_catalog::subtitle_siblings(&old_file) {
-                    let _ = std::fs::remove_file(subtitle);
-                }
-                let _ = std::fs::remove_file(old_file);
-            }
-        }
+        self.settle_beside()?;
+        self.settle_old()?;
         Ok((relative, size_bytes, file_name))
     }
 
-    /// Put the file of a download in the place of the one that has its name, which is kept with its subtitles.
+    /// Put the file of a download in the place of the one that has its name, which is kept with its subtitles. Where
+    /// nothing is kept, one that is `known` goes when the new one is there.
     fn change_places(
         &self,
         place: &Place,
         source: &Path,
         relative: &str,
+        known: bool,
         note: &dyn Fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
     ) -> ImportResult<()> {
         let target = place.library_root.join(relative);
@@ -1430,7 +1430,9 @@ impl Importer {
             };
             self.replace(new, |tx, kept| {
                 note(tx)?;
-                kept::note_kept(tx, place.library_id, relative, kept)?;
+                if place.keep_replaced.is_some() {
+                    kept::note_kept(tx, place.library_id, relative, kept)?;
+                }
                 *kept_at.borrow_mut() = kept.to_string();
                 Ok(())
             })
@@ -1452,8 +1454,15 @@ impl Importer {
             }
             done => done?,
         }
-        // The subtitles from before lie beside the kept file now.
-        switch::drop_subtitles(&target, &place.library_root.join(kept_at.into_inner()));
+        self.known_now()?;
+        let kept = place.library_root.join(kept_at.into_inner());
+        if place.keep_replaced.is_some() || !known {
+            // The subtitles from before lie beside the kept file now.
+            switch::drop_subtitles(&target, &kept);
+        } else {
+            remove_with_subtitles(&kept);
+            switch::remove_kept_folders(&kept, &place.library_root);
+        }
         if !place.keep_source
             && source.exists()
             && let Err(error) = std::fs::remove_file(source)
@@ -1461,6 +1470,103 @@ impl Importer {
             tracing::warn!(file = %source.display(), %error, "a file that came into the library could not be removed from its old place");
         }
         Ok(())
+    }
+}
+
+/// A file that a download brought, as the records have it.
+struct Brought {
+    item: i64,
+    library: i64,
+    path: String,
+    size: i64,
+    quality: Option<String>,
+}
+
+impl Importer {
+    /// The files a download has put in place, each for its item.
+    fn brought_by(&self, download_id: i64, title_id: i64, release_name: &str) -> ImportResult<Vec<Brought>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.item_id, f.library_id, f.path, f.size_bytes, f.quality FROM media_file f JOIN item i ON i.id = f.item_id
+              WHERE i.title_id = ?1 AND f.release_name = ?2 AND f.deleted_at IS NULL
+                AND f.added_at >= (SELECT created_at FROM download WHERE id = ?3) ORDER BY f.id",
+        )?;
+        let rows = stmt.query_map(params![title_id, release_name, download_id], |r| {
+            Ok(Brought { item: r.get(0)?, library: r.get(1)?, path: r.get(2)?, size: r.get(3)?, quality: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The episodes an import that was broken off had put in place before this one went on with it.
+    fn add_placed_before(
+        &self,
+        download_id: i64,
+        title_id: i64,
+        release_name: &str,
+        items: &mut Vec<i64>,
+    ) -> ImportResult<()> {
+        for file in self.brought_by(download_id, title_id, release_name)? {
+            if !items.contains(&file.item) {
+                items.push(file.item);
+            }
+        }
+        Ok(())
+    }
+
+    /// What an import did that came to its end but for what follows it: the history, and what the caller does then. None:
+    /// the download is not imported.
+    fn imported_before(
+        &self,
+        download_id: i64,
+        item_id: i64,
+        title_id: i64,
+        release_name: &str,
+    ) -> ImportResult<Option<Imported>> {
+        let ended: Option<i64> = self
+            .db
+            .read()?
+            .query_row("SELECT finished_at FROM download WHERE id = ?1 AND state = 'imported'", [download_id], |r| {
+                Ok(r.get::<_, Option<i64>>(0)?.unwrap_or(0))
+            })
+            .optional()?;
+        let Some(ended) = ended else { return Ok(None) };
+        self.settle_beside()?;
+        self.settle_old()?;
+        let files = self.brought_by(download_id, title_id, release_name)?;
+        let Some(own) = files.iter().find(|file| file.item == item_id).or(files.first()) else {
+            return Err(ImportError::NotWanted);
+        };
+        if self.lifecycle.item_state(own.item)? == ItemState::Downloading {
+            self.lifecycle.transition(own.item, ItemState::OnDisk, None)?;
+        }
+        let said: bool = self.db.read()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history WHERE kind = 'imported' AND title_id = ?1 AND at >= ?2)",
+            params![title_id, ended],
+            |r| r.get(0),
+        )?;
+        if !said {
+            let name = own.path.rsplit('/').next().unwrap_or(&own.path);
+            self.lifecycle.record("imported", Some(title_id), Some(own.item), None, &format!("Imported {name}"))?;
+        }
+        self.jobs
+            .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": own.library, "titleId": title_id}), 15)
+            .map_err(ImportError::Db)?;
+        let mut item_ids = Vec::new();
+        for file in &files {
+            if !item_ids.contains(&file.item) {
+                item_ids.push(file.item);
+            }
+        }
+        Ok(Some(Imported {
+            item_id: own.item,
+            item_ids,
+            title_id,
+            library_id: own.library,
+            path: own.path.clone(),
+            size_bytes: own.size.max(0) as u64,
+            quality: own.quality.clone(),
+            refused: Vec::new(),
+        }))
     }
 }
 
@@ -1766,11 +1872,23 @@ fn disc_album(path: &str) -> Option<String> {
     (parts.len() == 4 && is_disc_folder(parts[2])).then(|| parts[..2].join("/"))
 }
 
+/// The name of a file as a part of a hidden one, which has to fit on the disk too. Two long names stay two.
+fn hidden_stem(file: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    if name.len() <= 200 {
+        return name;
+    }
+    let mut hash = std::hash::DefaultHasher::new();
+    name.hash(&mut hash);
+    format!("{} {:016x}", cut_to_bytes(&name, 180), hash.finish())
+}
+
 /// A hidden name beside a file that nothing has. One that a kill left can be a second name of the file of a download: a
 /// copy on it would empty both. The process can have the same number again, in a container it always has.
 fn temp_part_path(to: &Path) -> PathBuf {
     static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let name = hidden_stem(to);
     loop {
         let seq = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let part = to.with_file_name(format!(".{name}.{}.{seq}.part", std::process::id()));
@@ -1818,56 +1936,119 @@ fn readable_by_all(path: &Path) {
     let _ = path;
 }
 
-/// Move the library file at `relative`, and the subtitles beside it, into `aside` under the same
-/// path, instead of deleting it. A name already taken there gets the time added. Returns where it is.
-fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<PathBuf> {
-    let to = place_aside(library_root, relative, aside)?;
-    move_with_subtitles(&library_root.join(relative), &to)?;
-    Ok(to)
+/// Whether a folder has a file of this name, or one that goes with it: with another ending, or its subtitles.
+fn has_named(folder: &Path, stem: &str) -> std::io::Result<bool> {
+    let start = format!("{}.", stem.to_lowercase());
+    match std::fs::read_dir(folder) {
+        Ok(mut entries) => entries.try_fold(false, |found, entry| {
+            Ok(found || entry?.file_name().to_string_lossy().to_lowercase().starts_with(&start))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-/// A free place for a file in the folder for kept ones, which is made.
-fn place_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<PathBuf> {
-    let mut to = aside.join(relative);
-    if to.exists() {
-        let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let extension = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        to.set_file_name(format!("{stem} (replaced {}){extension}", now()));
+impl Importer {
+    /// A name for the library file at `relative` in the folder of a day for kept ones, which is made. Nothing has the
+    /// name, on the disk or in the records: a file can be away for the moment. Only for one who holds [`switch::one`]
+    /// until the name is written down or taken; and the step that lays the file there never writes over another.
+    fn kept_name(&self, library_root: &Path, relative: &str, day: &Path) -> ImportResult<PathBuf> {
+        let wanted = day.join(relative);
+        let folder = wanted.parent().unwrap_or(day);
+        let stem = wanted.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let extension = wanted.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        std::fs::create_dir_all(folder)?;
+        ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
+        let time = now();
+        let with = |what: String| {
+            let most = MAX_NAME_BYTES.saturating_sub(what.len() + extension.len());
+            format!("{}{what}", cut_to_bytes(&stem, most))
+        };
+        let mut names = std::iter::once(stem.clone())
+            .chain(std::iter::once(with(format!(" (replaced {time})"))))
+            .chain((2..).map(|n| with(format!(" (replaced {time} {n})"))));
+        loop {
+            let name = names.next().unwrap_or_default();
+            if !has_named(folder, &name)? && !self.is_kept_name(library_root, &folder.join(&name))? {
+                return Ok(folder.join(format!("{name}{extension}")));
+            }
+        }
     }
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
+
+    /// Whether a record has a kept file of this name, which is without its ending. In any library: a title can have moved
+    /// to another one, and its kept files stay.
+    fn is_kept_name(&self, library_root: &Path, name: &Path) -> ImportResult<bool> {
+        let Ok(inside) = name.strip_prefix(library_root) else { return Ok(false) };
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM media_file WHERE substr(kept_path, 1, length(?1)) = ?1 COLLATE NOCASE)
+                 OR EXISTS (SELECT 1 FROM file_switch WHERE substr(kept, 1, length(?1)) = ?1 COLLATE NOCASE)
+                 OR EXISTS (SELECT 1 FROM file_old WHERE substr(kept, 1, length(?1)) = ?1 COLLATE NOCASE)",
+            [format!("{}.", inside.to_string_lossy())],
+            |r| r.get(0),
+        )?)
     }
-    ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
-    Ok(to)
 }
 
-/// Lay a copy of the subtitles beside a video beside another.
+/// Lay a copy of the subtitles beside a video beside another. What is there already stays.
 fn copy_subtitles(file: &Path, to: &Path) {
     let (from, to) = (file.with_extension(""), to.with_extension(""));
     for subtitle in ar_catalog::subtitle_siblings(file) {
         let name = subtitle.to_string_lossy().into_owned();
-        if let Some(ending) = name.strip_prefix(&*from.to_string_lossy()) {
-            let _ = std::fs::copy(&subtitle, format!("{}{ending}", to.display()));
+        let Some(ending) = name.strip_prefix(&*from.to_string_lossy()) else { continue };
+        let copy = PathBuf::from(format!("{}{ending}", to.display()));
+        let Ok(mut new) = std::fs::File::create_new(&copy) else { continue };
+        let copied = std::fs::File::open(&subtitle).and_then(|mut old| std::io::copy(&mut old, &mut new));
+        if let Err(error) = copied {
+            tracing::warn!(file = %subtitle.display(), %error, "a subtitle file could not be kept with its video");
+            let _ = std::fs::remove_file(&copy);
         }
     }
 }
 
-/// Move a video and the subtitles named like it.
+/// Move a video and the subtitles named like it. Nothing is written over: a subtitle whose name is taken stays.
 fn move_with_subtitles(file: &Path, to: &Path) -> std::io::Result<()> {
     let file_stem = file.with_extension("");
     let to_stem = to.with_extension("");
     for subtitle in ar_catalog::subtitle_siblings(file) {
         let name = subtitle.to_string_lossy().into_owned();
-        if let Some(ending) = name.strip_prefix(&*file_stem.to_string_lossy()) {
-            let _ = move_file(&subtitle, &PathBuf::from(format!("{}{ending}", to_stem.display())));
+        if let Some(ending) = name.strip_prefix(&*file_stem.to_string_lossy())
+            && let Err(error) = move_new(&subtitle, &PathBuf::from(format!("{}{ending}", to_stem.display())))
+        {
+            tracing::warn!(file = %name, %error, "a subtitle file could not go with its video");
         }
     }
-    move_file(file, to)
+    move_new(file, to)
+}
+
+/// Delete a video and the subtitles named like it.
+fn remove_with_subtitles(file: &Path) {
+    for subtitle in ar_catalog::subtitle_siblings(file) {
+        let _ = std::fs::remove_file(subtitle);
+    }
+    if let Err(error) = std::fs::remove_file(file) {
+        tracing::warn!(file = %file.display(), %error, "a replaced file could not be deleted");
+    }
 }
 
 /// Put a file that was set aside back to where it was.
 fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
     move_with_subtitles(aside, to)
+}
+
+/// Move a file to a name that nothing has. What is there is never written over.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    match ar_db::names::rename_new(from, to) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), AlreadyExists | NotFound) => return Err(error),
+        // To another disk.
+        Err(_) => {
+            switch::copy(from, to)?;
+            std::fs::remove_file(from)?;
+        }
+    }
+    readable_by_all(to);
+    Ok(())
 }
 
 /// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
