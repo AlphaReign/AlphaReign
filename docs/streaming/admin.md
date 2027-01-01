@@ -359,7 +359,7 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
     `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted`. `GET /takeover-list/{id}/titles/{title}?what=`: `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path",
     "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
   - `GET /takeover-list/{id}/titles/{title}/beside`: `{"beside": [{"path", "becomes", "bytes"}]}`: subtitles and pictures beside the files. `becomes`: where one goes along to, null when it stays.
-- **Go** carries out the list. It is the one question of the takeover; nothing asks after it. So show before the button what it answers:
+- **Go** carries out the list (from 0.2.0-pre.22 on). It is the one question of the takeover; nothing asks after it. So show before the button what it answers:
   - `GET /takeover-go/check?listId=&libraryId=&titleId=`: `{"ahead", "apps"}`, for a library, a title, or without both for everything. The old apps are asked now, so it can take seconds. `ahead`:
     `titles`, `deleted` and `deletedBytes` (files that go because just-in-time was chosen: **say it beside the button**), `held` (held back before with this list: better make a new one). `apps`: those
     in the way, each `sourceId`, `name`, `kind`, `answers`, `titles`, `some` (names of a few). One that `answers` still looks after them, and must be told to stop there first. One that does not can be said to be switched off.
@@ -372,7 +372,7 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
   - `GET /takeover-go/{id}/titles?state=&after=&limit=`: `{"titles": [{"id", "titleId", "title", "state", "why", "canUndo"}], "next"}`. Show `held` first, with its `why`.
   - `POST /takeover-go/{id}/pause` and `POST /takeover-go/{id}/stop`: after the title it is at. `{"go"}`. `POST /takeover-go/{id}/resume` with `{"off"}`: answers as Go does, as the apps are asked again.
   - `POST /takeover-go/{id}/undo` with `{"titleId"}`, or `{}` for all of it (**asks first**): the old names and folders come back. `{"titles"}`: how many.
-- **Done**: `GET /takeover-done`: `{"state", "since", "left", "stays", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
+- **Done** (from 0.2.0-pre.22 on): `GET /takeover-done`: `{"state", "since", "left", "stays", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
   - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so. `waitsForRoom`: a sentence, or null: why files are not converted now.
   - `apps`: `sourceId`, `name`, `kind`, `needed`, `says` (sentences), `off` (how to switch it off, or null). `players`: `name`, `kind`, `says`.
   - `report` (null before the first Go): `begun`, `pressed`, `finished`, `titles`, `states`, `files`: `[{"what", "planned", "done", "bytes"}]`. `told`: the reports as they were when it was said, `[{"id", "at", "report"}]`.

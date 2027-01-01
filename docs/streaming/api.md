@@ -791,7 +791,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   `{"putBack", "failed": [{"itemId", "why"}], "undone"}`, 400 with the reason when none did. `PUT` and `DELETE
   /api/v1/items/{id}/good-enough`: nothing better is looked for, or again. The event `night_search` says that it changed.
 
-- **Moving over from Plex, Jellyfin, Sonarr and Radarr: built** (0.2.0-pre.19; the list of what will happen to each file: 0.2.0-pre.20; [takeover.md](../takeover.md)). Admins only. Apps need nothing of this but
+- **Moving over from Plex, Jellyfin, Sonarr and Radarr: built** (0.2.0-pre.19; the list of what will happen to each file: 0.2.0-pre.20; the Go, which carries it out, and when it is done: 0.2.0-pre.22; [takeover.md](../takeover.md)). Admins only. Apps need nothing of this but
   `handsOff`.
 
 | Call | What |
