@@ -16,7 +16,8 @@ does not meet a wish of its library or title. This page was written before it wa
 - **The time** is a setting (`nightly.hour`, 2 o'clock; the quiet hours are 1 to 5). A server that was off then catches up within
   six hours. Six hours after the start the run ends; what was not reached is first in line the next night.
 - **Limits:** one search at a time, each indexer with its usual pause. The night uses **at most half** of an indexer's searches
-  for the day, so that the day has the rest. Of missing items and files on disk, two and one are taken in turn.
+  for the day, so that the day has the rest. Of missing items and files on disk, two and one are taken in turn. At most 20
+  better files are fetched in one night (`nightly.most_files`), so that a new wish does not fetch a whole library at once.
 - **Newest releases** are read every 15 minutes as before, and now also bring a dub for a file on disk. That costs no search.
 - **Films that are not out** have their details refreshed once a day (was every two days).
 
@@ -46,6 +47,7 @@ place where a file is replaced, and all of this must hold there, looked at again
 | 8 | It is as long as the file there (95 %) | `a_shorter_file_does_not_replace_a_whole_one` |
 | 9 | No file rule is against it | as before (`file_rules.rs`) |
 | 10 | The person did not say "good enough" meanwhile, and the file there still misses what was looked for | `good_enough_ends_the_search_and_stops_a_download` |
+| 11 | The old file holds no other episode that still needs it. Else it stays for that one. This holds for every import | `a_file_with_two_episodes_stays_for_the_other_and_one_night_has_a_limit` |
 
 Then the new file is put in its place and recorded, **and only then** the old one goes: in a library that keeps its files it is kept
 for 30 days in `.alphareign-replaced` after a `dub` or `words`, as with file rules. In a just-in-time library, and after `quality` and

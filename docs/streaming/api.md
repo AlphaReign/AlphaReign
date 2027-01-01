@@ -730,6 +730,13 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   `testing` (`{"done", "of"}`, null when no test runs) and `waitsFor`. A profile has `older`: how many versions were made
   before it was changed. A version has `failedOn`: the devices that could not play it.
 
+- **The search of the night: built** (0.2.0-pre.17; what it may replace: [nightly-search.md](../nightly-search.md)).
+  `GET /api/v1/night-search?run=`: `{"enabled", "hour", "run", "nights": [{"id", "startedAt", "finishedAt", "ended", "planned",
+  "looked", "found"}], "items": [{"itemId", "titleId", "titleName", "kind", "season", "episode", "name", "why", "state", "detail", "release",
+  "goodEnough"}]}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`. `state`: `planned`, `nothing`,
+  `skipped`, `coming`, `here`, `refused`. `POST` to the same begins one: `{"started"}`, false when one is going on. `PUT` and `DELETE
+  /api/v1/items/{id}/good-enough`: nothing better is looked for, or again. The event `night_search` says that it changed.
+
 ## Media: `/stream/{token}/...` **built**
 
 The token is random (128 bits), belongs to one session, and stops working when the session ends.

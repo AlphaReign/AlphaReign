@@ -14,6 +14,7 @@
 //!   are left alone.
 
 pub mod condition;
+pub mod night;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -732,6 +733,24 @@ impl FileRules {
     }
 
     async fn judge_now(&self, new: &Candidate) -> RuleResult<Verdict> {
+        let Some(wish) = self.wish_of(new.download_id)? else { return self.judge_by_rules(new).await };
+        // A release of the night: what it has to have comes first, then the rules, and the long reading last.
+        let keep = match self.judge_wish(new, wish).await? {
+            Verdict::Take { keep_replaced } => keep_replaced,
+            other => return Ok(other),
+        };
+        let keep = match self.judge_by_rules(new).await? {
+            Verdict::Take { keep_replaced } => keep || keep_replaced,
+            other => return Ok(other),
+        };
+        Ok(match self.proof_of_wish(new.download_id, &new.source)? {
+            None => Verdict::NotProven,
+            Some(wrong) if !wrong.is_empty() => Verdict::Refuse(format!("The new file is not right: {wrong}.")),
+            Some(_) => Verdict::Take { keep_replaced: keep },
+        })
+    }
+
+    async fn judge_by_rules(&self, new: &Candidate) -> RuleResult<Verdict> {
         let rules = self.rules_in_use()?;
         let (for_rule, own_item): (i64, i64) = self.db.read()?.query_row(
             "SELECT for_rule, item_id FROM download WHERE id = ?1",
@@ -921,6 +940,9 @@ impl FileRules {
         files: &[(PathBuf, Vec<i64>)],
         given_up: Option<&str>,
     ) -> RuleResult<usize> {
+        if self.wish_of(download_id)?.is_some() {
+            return self.prove_wish(download_id, files, given_up).await;
+        }
         let mut wrong = 0;
         for (path, items) in files {
             let path_text = path.to_string_lossy();

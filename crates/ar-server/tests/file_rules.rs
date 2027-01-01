@@ -4,6 +4,9 @@
 #[path = "../../ar-torrent/tests/seeder/mod.rs"]
 mod seeder;
 
+#[path = "night/mod.rs"]
+mod night;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,6 +186,7 @@ impl World {
                     return Err(why);
                 }
                 Err(ImportError::NotWanted) => return Err("not wanted".into()),
+                Err(ImportError::Watched) => return Err("somebody watches".into()),
                 Err(other) => panic!("{other}"),
             }
         }

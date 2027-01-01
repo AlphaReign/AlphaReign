@@ -3,6 +3,7 @@
 pub mod decision;
 pub mod formats;
 pub mod newznab;
+pub mod night;
 pub mod nyaa;
 pub mod preferences;
 
@@ -11,6 +12,7 @@ use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError};
+use night::Wish;
 use serde::Serialize;
 use serde_json::json;
 
@@ -264,6 +266,16 @@ pub enum SearchOutcome {
     WaitingForSeason { retry_in_secs: i64 },
 }
 
+/// What one search for an item came to.
+enum Searched {
+    Over(SearchOutcome),
+    /// No release was taken, and why.
+    Nothing {
+        found: usize,
+        detail: String,
+    },
+}
+
 /// What an episode's search does about its season as one pack.
 enum SeasonTurn {
     /// This search looks for the pack; the season is marked as searched.
@@ -384,6 +396,8 @@ pub struct Indexers {
     seen_in_feeds: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Each indexer's turn: one search at a time on it, whatever number of searches run.
     turns: IndexerTurns,
+    /// Set for the searches of a night: when it began. They take at most half of an indexer's day.
+    night_since: Option<i64>,
 }
 
 /// One lane per indexer, holding when its last search started.
@@ -407,6 +421,8 @@ pub struct FeedReport {
     /// Wanted items a new release could be for.
     pub items: usize,
     pub grabbed: usize,
+    /// A dub that came for a file on disk.
+    pub dubs: usize,
 }
 
 /// What a torrent gains for its seeders: nothing for none or one, more for each doubling, at
@@ -508,6 +524,7 @@ impl Indexers {
             definitions: None,
             seen_in_feeds: Default::default(),
             turns: Default::default(),
+            night_since: None,
         }
     }
 
@@ -1271,71 +1288,9 @@ impl Indexers {
     }
 
     async fn search_item_now(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<SearchOutcome> {
-        match self.lifecycle.item_state(item_id)? {
-            ItemState::Wanted | ItemState::Unavailable => {}
-            _ => return Ok(SearchOutcome::NotWanted),
-        }
-        if !by_hand && let Some(until) = self.grabs_paused_until(item_id)? {
-            return self.hold_for_pause(item_id, until, attempt);
-        }
-        // A download of its own is on its way: nothing to search for, and the item must not be
-        // called unavailable meanwhile.
-        if self.has_download_on_its_way(item_id)? {
-            return Ok(SearchOutcome::NotWanted);
-        }
-        // A season pack that is on its way for another episode brings this one too.
-        if let Some(outcome) = self.join_running_pack(item_id)? {
-            return Ok(outcome);
-        }
-        // A season that has aired is first searched for as one pack, once for all its episodes.
-        // The pack and the single episodes are then judged together: quality first, and at the
-        // same quality the pack. No pack, or a worse one: the single episode is taken at once.
-        let claimed = match self.claim_season_search(item_id)? {
-            SeasonTurn::Search(info) => {
-                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &[]).await {
-                    self.season_search_done(&info)?;
-                    return Err(error);
-                }
-                Some(info)
-            }
-            SeasonTurn::Wait => {
-                let retry_in_secs = 60;
-                self.jobs.enqueue_at(
-                    JOB_SEARCH_ITEM,
-                    json!({"itemId": item_id, "attempt": attempt}),
-                    10,
-                    now() + retry_in_secs,
-                )?;
-                return Ok(SearchOutcome::WaitingForSeason { retry_in_secs });
-            }
-            SeasonTurn::Skip => None,
-        };
-        let searched = match self.find_and_store(item_id, None, None, &[]).await {
-            Ok(counts) => self.grab_best(item_id).map(|grabbed| (counts, grabbed)),
-            Err(error) => Err(error),
-        };
-        if let Some(info) = &claimed {
-            self.season_search_done(info)?;
-        }
-        let ((found, asked), grabbed) = searched?;
-        if let Some(outcome) = grabbed {
-            return Ok(outcome);
-        }
-        // Counted as the title page counts them: the releases stored for this episode, not the
-        // ones a wider search brought for other episodes.
-        let of_this = self.releases(item_id)?.iter().filter(|r| !r.other_episode).count();
-        let detail = if asked == 0 {
-            "No indexer is set up or all are backing off after errors.".to_string()
-        } else if found == 0 {
-            "The indexers have no release for this title yet.".to_string()
-        } else if of_this == 0 {
-            "Releases were found, but none is this episode. Open the title to see them.".to_string()
-        } else {
-            format!(
-                "{of_this} {} of this episode {} found, but none is allowed. Open the title to see why.",
-                if of_this == 1 { "release" } else { "releases" },
-                if of_this == 1 { "was" } else { "were" }
-            )
+        let (found, detail) = match self.search_once(item_id, attempt, by_hand).await? {
+            Searched::Over(outcome) => return Ok(outcome),
+            Searched::Nothing { found, detail } => (found, detail),
         };
         // Said once, at the first try, and not again at each retry.
         if attempt == 0 {
@@ -1369,10 +1324,90 @@ impl Indexers {
         Ok(SearchOutcome::NothingFound { found, retry_in_secs })
     }
 
+    /// Search for an item once and take the best release. When there is none, why; what follows from that is the
+    /// caller's: a search of the night leaves the item, and its next retry, as they are.
+    async fn search_once(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<Searched> {
+        let over = |outcome| Ok(Searched::Over(outcome));
+        let by_night = self.night_since.is_some();
+        match self.lifecycle.item_state(item_id)? {
+            ItemState::Wanted | ItemState::Unavailable => {}
+            _ => return over(SearchOutcome::NotWanted),
+        }
+        if !by_hand && let Some(until) = self.grabs_paused_until(item_id)? {
+            if by_night {
+                let detail = "Two downloads failed within an hour; it waits for some hours.".to_string();
+                return Ok(Searched::Nothing { found: 0, detail });
+            }
+            return over(self.hold_for_pause(item_id, until, attempt)?);
+        }
+        // A download of its own is on its way: nothing to search for, and the item must not be
+        // called unavailable meanwhile.
+        if self.has_download_on_its_way(item_id)? {
+            return over(SearchOutcome::NotWanted);
+        }
+        // A season pack that is on its way for another episode brings this one too.
+        if let Some(outcome) = self.join_running_pack(item_id)? {
+            return over(outcome);
+        }
+        // A season that has aired is first searched for as one pack, once for all its episodes.
+        // The pack and the single episodes are then judged together: quality first, and at the
+        // same quality the pack. No pack, or a worse one: the single episode is taken at once.
+        let claimed = match self.claim_season_search(item_id)? {
+            SeasonTurn::Search(info) => {
+                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &[]).await {
+                    self.season_search_done(&info)?;
+                    return Err(error);
+                }
+                Some(info)
+            }
+            SeasonTurn::Wait if by_night => None,
+            SeasonTurn::Wait => {
+                let retry_in_secs = 60;
+                self.jobs.enqueue_at(
+                    JOB_SEARCH_ITEM,
+                    json!({"itemId": item_id, "attempt": attempt}),
+                    10,
+                    now() + retry_in_secs,
+                )?;
+                return over(SearchOutcome::WaitingForSeason { retry_in_secs });
+            }
+            SeasonTurn::Skip => None,
+        };
+        let searched = match self.find_and_store(item_id, None, None, &[]).await {
+            Ok(counts) => self.grab_best(item_id).map(|grabbed| (counts, grabbed)),
+            Err(error) => Err(error),
+        };
+        if let Some(info) = &claimed {
+            self.season_search_done(info)?;
+        }
+        let ((found, asked), grabbed) = searched?;
+        if let Some(outcome) = grabbed {
+            return over(outcome);
+        }
+        // Counted as the title page counts them: the releases stored for this episode, not the
+        // ones a wider search brought for other episodes.
+        let of_this = self.releases(item_id)?.iter().filter(|r| !r.other_episode).count();
+        let detail = if asked == 0 {
+            "No indexer is set up or all are backing off after errors.".to_string()
+        } else if found == 0 {
+            "The indexers have no release for this title yet.".to_string()
+        } else if of_this == 0 {
+            "Releases were found, but none is this episode. Open the title to see them.".to_string()
+        } else {
+            format!(
+                "{of_this} {} of this episode {} found, but none is allowed. Open the title to see why.",
+                if of_this == 1 { "release" } else { "releases" },
+                if of_this == 1 { "was" } else { "were" }
+            )
+        };
+        Ok(Searched::Nothing { found, detail })
+    }
+
     /// Look at the newest releases of every indexer, once for all wanted items, and take what
     /// is wanted. A new release is found this way within minutes, and it costs each indexer one
-    /// call however many items wait.
-    pub async fn poll_feeds(&self) -> IndexerResult<FeedReport> {
+    /// call however many items wait. `lacking`: items on disk whose file waits for a dub; one that is there
+    /// now is taken for them too.
+    pub async fn poll_feeds(&self, lacking: &[i64]) -> IndexerResult<FeedReport> {
         let mut report = FeedReport::default();
         let mut feeds = Feeds::new();
         let categories = [MOVIE_CATEGORIES, TV_CATEGORIES, MUSIC_CATEGORIES].join(",");
@@ -1427,15 +1462,24 @@ impl Indexers {
         }
         let names: Vec<String> = feeds.values().flatten().map(|r| loose(&r.title)).collect();
         // The items that wait for a release, with every name their title goes by.
-        let waiting: Vec<(i64, i64)> = {
+        let waiting: Vec<(i64, i64, bool)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT id, title_id FROM item WHERE state IN ('wanted', 'unavailable') ORDER BY title_id LIMIT 2000",
+                "SELECT id, title_id, 0 FROM item WHERE state IN ('wanted', 'unavailable') ORDER BY title_id LIMIT 2000",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+            let mut waiting: Vec<(i64, i64, bool)> =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, title_id, 1 FROM item WHERE id IN (SELECT value FROM json_each(?1)) AND state = 'on_disk'",
+            )?;
+            waiting.extend(
+                stmt.query_map([json!(lacking).to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+            waiting
         };
         let mut could_be: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
-        for (item_id, title_id) in waiting {
+        for (item_id, title_id, lacks_dub) in waiting {
             let hit = match could_be.get(&title_id) {
                 Some(hit) => *hit,
                 None => {
@@ -1454,6 +1498,16 @@ impl Indexers {
                 continue;
             }
             report.items += 1;
+            if lacks_dub {
+                if self.may_better(item_id)?.is_some() {
+                    continue;
+                }
+                self.find_and_store(item_id, Some(&feeds), None, &[]).await?;
+                if self.take_better(item_id, Wish::Dub, false)?.is_some() {
+                    report.dubs += 1;
+                }
+                continue;
+            }
             if !matches!(self.lifecycle.item_state(item_id), Ok(ItemState::Wanted | ItemState::Unavailable)) {
                 continue;
             }
@@ -1642,7 +1696,7 @@ impl Indexers {
                 (Target::Episode(e), _) if e.absolute.is_some() => 1 + words_to_search(&names, 4).len() as i64,
                 _ => 1,
             };
-            if indexer.daily_limit.is_some_and(|limit| indexer.calls_today + calls > limit) {
+            if self.is_used_up(&indexer, calls)? {
                 tracing::debug!(indexer = %indexer.name, "the day's searches are used up; the indexer is left out");
                 continue;
             }
@@ -1658,7 +1712,7 @@ impl Indexers {
                 let turn = self.indexer_turn(indexer.id).await;
                 // Another search may have used the day's calls while this one waited its turn.
                 let fresh = self.get(indexer.id).ok();
-                if fresh.is_some_and(|fresh| fresh.daily_limit.is_some_and(|limit| fresh.calls_today + calls > limit)) {
+                if fresh.is_some_and(|fresh| self.is_used_up(&fresh, calls).unwrap_or(true)) {
                     return (indexer, None);
                 }
                 let started = std::time::Instant::now();
@@ -2939,18 +2993,16 @@ impl Indexers {
     /// The file on disk stays in place until the new one is imported.
     pub async fn search_upgrade(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
-        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
+        if self.may_better(item_id)?.is_some() {
             return Ok(None);
         }
-        // Three better ones were not wanted by a file rule: the next would most likely not be either.
-        let refused: i64 = self.db.read()?.query_row(
-            "SELECT count(*) FROM blocklist WHERE item_id = ?1 AND rule_key IS NOT NULL",
-            [item_id],
-            |r| r.get(0),
-        )?;
-        if refused >= REFUSED_BY_RULES {
-            return Ok(None);
-        }
+        self.find_and_store(item_id, None, None, &[]).await?;
+        self.take_upgrade(item_id, false)
+    }
+
+    /// Take the best stored release that is a better quality than the file, or of the group of its season.
+    /// `has_dub`: the file has the dub that is wanted, so only a release that says it has it too.
+    fn take_upgrade(&self, item_id: i64, has_dub: bool) -> IndexerResult<Option<SearchOutcome>> {
         let (current, qualities, file_name, file_group, same_group): (
             Option<String>,
             String,
@@ -2973,7 +3025,6 @@ impl Indexers {
         let wanted_group = if same_group { self.season_group(item_id)? } else { None }
             .filter(|wanted| !file_group.as_deref().is_some_and(|have| preferences::same_group(have, wanted)));
 
-        self.find_and_store(item_id, None, None, &[]).await?;
         // What is preferred goes before quality: a file is not replaced by a better quality that
         // matches less of what the title and its library prefer.
         let entries: Vec<String> = {
@@ -2994,6 +3045,9 @@ impl Indexers {
         // or is of the season's group at a quality that is not worse.
         let better = self.releases(item_id)?.into_iter().find(|r| {
             let Some(release_rank) = r.quality.as_deref().and_then(rank) else { return false };
+            if has_dub && !night::says_both(&r.title) {
+                return false;
+            }
             if liking(&r.title, r.release_group.as_deref()) < file_liking {
                 return false;
             }
@@ -3005,15 +3059,33 @@ impl Indexers {
                 && (release_rank < current_rank || (right_group && release_rank <= current_rank))
         });
         let Some(release) = better else { return Ok(None) };
+        let same = release.quality.as_deref() == current.as_deref();
+        let (wish, message) = match &wanted_group {
+            Some(group) if same => {
+                (Wish::Group, format!("Grabbed {} to keep the season with the release group {group}", release.title))
+            }
+            _ => (
+                Wish::Quality,
+                format!(
+                    "Grabbed {} as an upgrade from {}",
+                    release.title,
+                    current.as_deref().unwrap_or("an unknown quality")
+                ),
+            ),
+        };
+        self.start_better(item_id, &release, wish, &message).map(Some)
+    }
 
+    /// Start the download of a release that is to better the file there. The file stays until it is imported.
+    fn start_better(&self, item_id: i64, release: &Release, wish: Wish, message: &str) -> IndexerResult<SearchOutcome> {
         let download_id = {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
             tx.execute("UPDATE release SET grabbed_at = ?1 WHERE id = ?2", params![now(), release.id])?;
             tx.execute(
-                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade)
-                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1)",
-                params![item_id, release.id, release.title, release.size_bytes, now()],
+                "INSERT INTO download (item_id, release_id, protocol, name, state, total_bytes, created_at, is_upgrade, wish)
+                 VALUES (?1, ?2, (SELECT protocol FROM release WHERE id = ?2), ?3, 'queued', ?4, ?5, 1, ?6)",
+                params![item_id, release.id, release.title, release.size_bytes, now(), wish.as_str()],
             )?;
             let id = tx.last_insert_rowid();
             tx.commit()?;
@@ -3021,24 +3093,9 @@ impl Indexers {
         };
         let title_id: i64 =
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
-        self.lifecycle.record(
-            "grabbed",
-            Some(title_id),
-            Some(item_id),
-            None,
-            &match (&wanted_group, release.quality.as_deref() == current.as_deref()) {
-                (Some(group), true) => {
-                    format!("Grabbed {} to keep the season with the release group {group}", release.title)
-                }
-                _ => format!(
-                    "Grabbed {} as an upgrade from {}",
-                    release.title,
-                    current.as_deref().unwrap_or("an unknown quality")
-                ),
-            },
-        )?;
+        self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, message)?;
         self.queue_download(download_id, 0)?;
-        Ok(Some(SearchOutcome::Grabbed { download_id, release_title: release.title }))
+        Ok(SearchOutcome::Grabbed { download_id, release_title: release.title.clone() })
     }
 
     /// Whether another release may be taken now for an item whose file a rule does not want.

@@ -331,6 +331,9 @@ impl Importer {
             chosen.push(episode);
         }
 
+        if self.nobody_watches(&choice.item_ids).is_err() {
+            return Err("Somebody is watching the file that is there. Import this one later.".into());
+        }
         let file_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let facts::VideoCheck::Unreadable(why) = (self.check_video)(source.clone()).await {
             return Err(format!("It cannot be read as a video: {why}."));

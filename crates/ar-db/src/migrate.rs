@@ -84,6 +84,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (72, include_str!("../migrations/0072_reading_on.sql")),
     (73, include_str!("../migrations/0073_pre_launch_indexes.sql")),
     (74, include_str!("../migrations/0074_track_choices.sql")),
+    (75, include_str!("../migrations/0075_nightly_search.sql")),
 ];
 
 pub fn latest_version() -> i64 {

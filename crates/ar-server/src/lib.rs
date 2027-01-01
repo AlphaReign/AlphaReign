@@ -17,6 +17,7 @@ mod indexer_routes;
 mod library_list;
 pub mod login_guard;
 mod media_server_routes;
+mod night_routes;
 mod notice_routes;
 pub mod notify;
 pub mod offline_routes;

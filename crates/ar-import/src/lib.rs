@@ -66,6 +66,9 @@ pub enum ImportError {
     /// items it is for.
     #[error("the new file has to be read to its end first")]
     NotProven(FilesForItems),
+    /// Somebody watches the file that is to be replaced. The import is to be tried again later.
+    #[error("somebody is watching the file that is there")]
+    Watched,
     /// What a person asked for cannot be done, with the reason.
     #[error("{0}")]
     Refused(String),
@@ -149,6 +152,11 @@ pub struct Importer {
     check_video: facts::CheckVideo,
     /// What the file rules say to a video; none: everything goes in.
     judge: Option<Judge>,
+}
+
+/// Whether subtitle files of its own lie beside a video of a download.
+pub fn has_subtitles_beside(video: &Path) -> bool {
+    !ar_catalog::downloaded_subtitles(video, false).is_empty()
 }
 
 /// The job that imports a finished download; its payload is `{"downloadId": id}`.
@@ -545,6 +553,7 @@ impl Importer {
             return Err(ImportError::NotProven(not_proven));
         }
 
+        self.nobody_watches(plan.iter().flat_map(|(_, items, _)| items))?;
         let mut own: Option<Imported> = None;
         let mut all_item_ids: Vec<i64> = Vec::new();
         let mut names = Vec::new();
@@ -883,6 +892,7 @@ impl Importer {
             only_video: false,
             season_folders: library.season_folders,
         };
+        self.nobody_watches(ready.iter().flat_map(|(_, items)| items))?;
         let mut first: Option<Imported> = None;
         for (source, items) in &ready {
             let (path, size_bytes, file_name) = self.place_file(&place, source, items).await?;
@@ -921,6 +931,14 @@ impl Importer {
             let _ = std::fs::remove_dir_all(folder);
         }
         Ok(imported)
+    }
+
+    /// No file goes while somebody watches it or a device fetches it.
+    fn nobody_watches<'a>(&self, items: impl IntoIterator<Item = &'a i64>) -> ImportResult<()> {
+        if items.into_iter().any(|item| self.lifecycle.is_item_active(*item)) {
+            return Err(ImportError::Watched);
+        }
+        Ok(())
     }
 
     /// The episodes a pack of the file rules is for, first to last. One that is there no more, or that a person
@@ -1135,6 +1153,16 @@ impl Importer {
             library_name(&place.title_name, place.season_folders, &episodes, place.quality.as_deref(), &extension);
         let relative = format!("{base}/{file_name}");
         let target = place.library_root.join(&base).join(&file_name);
+        // A file of this name that serves another episode is not written over.
+        let of_another: bool = self.db.read()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL
+                            AND item_id NOT IN (SELECT value FROM json_each(?3)))",
+            params![place.library_id, relative, json!(item_ids).to_string()],
+            |r| r.get(0),
+        )?;
+        if of_another && source != target.as_path() {
+            return Err(ImportError::Refused(format!("{relative} is the file of another episode too; it stays.")));
+        }
         std::fs::create_dir_all(place.library_root.join(&base))?;
 
         let media_info = (self.read_facts)(source.to_path_buf()).await.map(|facts| facts.to_json());
@@ -1210,6 +1238,15 @@ impl Importer {
         for old in replaced.iter().filter(|old| **old != relative) {
             // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
             if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
+                // It holds another episode too, which has no other file: it stays for that one.
+                let used: bool = self.db.read()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL)",
+                    params![place.library_id, old],
+                    |r| r.get(0),
+                )?;
+                if used {
+                    continue;
+                }
                 let old_file = place.library_root.join(old);
                 // The same name in other letters, on a disk that does not tell case apart.
                 if crate::rename::same_entry(&old_file, &target) {

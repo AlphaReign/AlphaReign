@@ -1,0 +1,284 @@
+//! The searches of the night, and the release that betters a file on disk (docs/nightly-search.md).
+
+use super::*;
+
+/// What a file on disk lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    /// The dub beside the original sound.
+    Dub,
+    /// Something of the preferred list, or a required word.
+    Words,
+    Quality,
+    /// It is of another release group than its season.
+    Group,
+}
+
+impl Wish {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Wish::Dub => "dub",
+            Wish::Words => "words",
+            Wish::Quality => "quality",
+            Wish::Group => "group",
+        }
+    }
+
+    pub fn of(text: &str) -> Option<Wish> {
+        [Wish::Dub, Wish::Words, Wish::Quality, Wish::Group].into_iter().find(|w| w.as_str() == text)
+    }
+}
+
+/// Downloads that may come to better one file, and within how long.
+const MOST_DOWNLOADS: i64 = 3;
+const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
+
+/// Whether a release says by its name that it has the original sound and another. One that only says it is
+/// dubbed does not: the original may be gone.
+pub fn says_both(name: &str) -> bool {
+    preferences::matches("Dual Audio | Multi Audio", name) || ar_parser::language::spoken(name, None).several
+}
+
+/// Whether a file came from a release that has something of the preferred list and every required word. The dub
+/// is not asked for here: a file's own sound tracks say that better than its name.
+fn has_the_words(preferred: &[String], required: &[String], name: &str) -> bool {
+    let other = |entry: &&String| !ar_catalog::asks_for_dub(entry);
+    let mut liked = preferred.iter().filter(other).peekable();
+    let none_asked = liked.peek().is_none();
+    (none_asked || liked.any(|entry| preferences::matches(entry, name)))
+        && required.iter().filter(other).all(|entry| preferences::matches(entry, name))
+}
+
+impl Indexers {
+    /// The same indexers for the searches of a night that began at `since`.
+    pub fn at_night(&self, since: i64) -> Self {
+        Self { night_since: Some(since), ..self.clone() }
+    }
+
+    /// Whether so many more calls are more than an indexer may be sent today, or than a night may take of them.
+    pub(super) fn is_used_up(&self, indexer: &Indexer, calls: i64) -> IndexerResult<bool> {
+        let Some(limit) = indexer.daily_limit else { return Ok(false) };
+        if indexer.calls_today + calls > limit {
+            return Ok(true);
+        }
+        let Some(since) = self.night_since else { return Ok(false) };
+        let tonight: i64 = self.db.read()?.query_row(
+            "SELECT coalesce(sum(calls), 0) FROM indexer_query WHERE indexer_id = ?1 AND at >= ?2",
+            params![indexer.id, since],
+            |r| r.get(0),
+        )?;
+        Ok(tonight + calls > limit / 2)
+    }
+
+    /// Why no indexer can be asked now: none is set up (`indexers`), or each used its searches (`limits`).
+    pub fn why_nobody_can_be_asked(&self) -> IndexerResult<Option<&'static str>> {
+        let mut why = Some("indexers");
+        for indexer in self.list()?.into_iter().filter(|i| i.enabled) {
+            if indexer.disabled_until.is_some_and(|until| until > now()) {
+                continue;
+            }
+            if !self.is_used_up(&indexer, 1)? {
+                return Ok(None);
+            }
+            why = Some("limits");
+        }
+        Ok(why)
+    }
+
+    /// Search once for an item that is missing. Its state, its next retry and the history stay as they are when
+    /// nothing is found; then why.
+    pub async fn search_missing(&self, item_id: i64) -> IndexerResult<Result<SearchOutcome, String>> {
+        Ok(match self.search_once(item_id, 1, false).await? {
+            Searched::Over(outcome) => Ok(outcome),
+            Searched::Nothing { detail, .. } => Err(detail),
+        })
+    }
+
+    /// Why no release is to be taken now to better the file of an item; none when one may be.
+    pub fn may_better(&self, item_id: i64) -> IndexerResult<Option<&'static str>> {
+        if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
+            return Ok(Some("It is not on disk, or was watched."));
+        }
+        let (enough, refused, tried): (bool, i64, i64) = self.db.read()?.query_row(
+            "SELECT i.good_enough,
+                    (SELECT count(*) FROM blocklist b WHERE b.item_id = i.id AND b.rule_key IS NOT NULL),
+                    (SELECT count(*) FROM download d WHERE d.item_id = i.id AND d.wish IS NOT NULL AND d.created_at > ?2)
+               FROM item i WHERE i.id = ?1",
+            params![item_id, now() - DOWNLOADS_WITHIN_SECS],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(if enough {
+            Some("Somebody said that the file is good enough.")
+        } else if self.has_open_download(item_id)? {
+            Some("A download is on its way.")
+        } else if refused >= REFUSED_BY_RULES {
+            // The next would most likely not be right either.
+            Some("Three releases were not right. Clear them from the blocklist to go on.")
+        } else if tried >= MOST_DOWNLOADS {
+            Some("Three downloads in 30 days are enough; it waits.")
+        } else if self.grabs_paused_until(item_id)?.is_some() {
+            Some("Two downloads failed within an hour; it waits for some hours.")
+        } else if self.lifecycle.everybody_has_watched(item_id)? {
+            Some("Everybody who asked for it has watched it.")
+        } else {
+            None
+        })
+    }
+
+    /// Search for a release that has what the file of an item lacks, and take it. `has_dub`: the file has the dub
+    /// that is wanted, and must not lose it.
+    pub async fn search_better(
+        &self,
+        item_id: i64,
+        wish: Wish,
+        has_dub: bool,
+    ) -> IndexerResult<Result<SearchOutcome, String>> {
+        if let Some(why) = self.may_better(item_id)? {
+            return Ok(Err(why.into()));
+        }
+        self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
+        let (found, asked) = self.find_and_store(item_id, None, None, &[]).await?;
+        if let Some(outcome) = self.take_better(item_id, wish, has_dub)? {
+            return Ok(Ok(outcome));
+        }
+        Ok(Err(if asked == 0 {
+            "No indexer could be asked.".into()
+        } else if found == 0 {
+            "The indexers have no release for it.".into()
+        } else {
+            match wish {
+                Wish::Dub => "No release that may be taken says that it has the dub.",
+                Wish::Words => "No release that may be taken has what is preferred or required.",
+                Wish::Quality => "No release that may be taken has a better quality.",
+                Wish::Group => "No release that may be taken is of the group of its season.",
+            }
+            .into()
+        }))
+    }
+
+    /// Take the best stored release that has what the file lacks and was not tried before.
+    pub(super) fn take_better(&self, item_id: i64, wish: Wish, has_dub: bool) -> IndexerResult<Option<SearchOutcome>> {
+        if matches!(wish, Wish::Quality | Wish::Group) {
+            return self.take_upgrade(item_id, has_dub);
+        }
+        let (title_id, current, name): (i64, Option<String>, Option<String>) = self.db.read()?.query_row(
+            "SELECT i.title_id, f.quality, f.release_name FROM item i
+               JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL WHERE i.id = ?1 ORDER BY f.id DESC LIMIT 1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
+        let place = |quality: Option<&str>| quality.and_then(|q| qualities.iter().position(|known| known == q));
+        let (preferred, required) = self.words_of(title_id)?;
+        let liking = |name: &str| preferences::score(&preferred, None, name, None).0;
+        let now_liked = liking(name.as_deref().unwrap_or(""));
+        let fits = |r: &Release| {
+            let Some(rank) = place(r.quality.as_deref()) else { return false };
+            r.rejected_reason.is_none()
+                && r.grabbed_at.is_none()
+                && !r.pack
+                && !r.other_episode
+                && match wish {
+                    Wish::Dub => says_both(&r.title),
+                    _ => {
+                        place(current.as_deref()).is_some_and(|now| rank <= now)
+                            && liking(&r.title) >= now_liked
+                            && has_the_words(&preferred, &required, &r.title)
+                            && (!has_dub || says_both(&r.title))
+                    }
+                }
+        };
+        let Some(release) = self.releases(item_id)?.into_iter().find(fits) else { return Ok(None) };
+        let message = match wish {
+            Wish::Dub => format!("Grabbed {} for its dub", release.title),
+            _ => format!("Grabbed {} because it has what is preferred", release.title),
+        };
+        self.start_better(item_id, &release, wish, &message).map(Some)
+    }
+
+    /// What a title and its library prefer, and what they require.
+    fn words_of(&self, title_id: i64) -> IndexerResult<(Vec<String>, Vec<String>)> {
+        let title = self.catalog.title(title_id)?;
+        let library = title.library_id.map(|id| self.catalog.library(id)).transpose()?;
+        let of_library = library.map(|l| (l.release_preferences(), l.release_required())).unwrap_or_default();
+        Ok((
+            title.preferences.into_iter().chain(of_library.0).collect(),
+            title.required.into_iter().chain(of_library.1).collect(),
+        ))
+    }
+
+    /// Whether a title or its library prefers or requires the dub.
+    pub fn wants_dub(&self, title_id: i64) -> IndexerResult<bool> {
+        let (preferred, required) = self.words_of(title_id)?;
+        Ok(preferred.iter().chain(&required).any(|entry| ar_catalog::asks_for_dub(entry)))
+    }
+
+    /// Items whose file came from a release that has nothing of what is preferred, or lacks a required word. Only
+    /// where files are kept, the quality profile allows upgrades, and the name of the release is known.
+    pub fn words_candidates(&self) -> IndexerResult<Vec<i64>> {
+        let jit_on = self.lifecycle_settings_jit()?;
+        let rows: Vec<(i64, i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.id, i.title_id, f.release_name
+                   FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
+                   JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
+                   JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
+                  WHERE i.state = 'on_disk' AND i.kind IN ('movie', 'episode') AND p.upgrades_allowed = 1
+                    AND f.release_name IS NOT NULL AND f.quality IS NOT NULL
+                    AND (coalesce(t.retention, l.retention, 'keep') != 'jit' OR NOT ?1)
+                  ORDER BY i.id",
+            )?;
+            stmt.query_map([jit_on], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut words = std::collections::HashMap::new();
+        let mut lacking = Vec::new();
+        for (item_id, title_id, name) in rows {
+            if let std::collections::hash_map::Entry::Vacant(place) = words.entry(title_id) {
+                place.insert(self.words_of(title_id)?);
+            }
+            let (preferred, required) = &words[&title_id];
+            if !has_the_words(preferred, required, &name) {
+                lacking.push(item_id);
+            }
+        }
+        Ok(lacking)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_name_that_says_both_sounds_is_taken_for_a_dub() {
+        for name in [
+            "Made.Up.Show.S01E02.1080p.WEB-DL.Dual-Audio.H.264-ONE",
+            "Made.Up.Show.S01E02.DUAL.1080p.WEB.H264-ONE",
+            "[Group] Made Up Show - 02 [1080p][Multi-Audio]",
+            "[Group] Made Up Show - 02 (Dual Audio) [1080p]",
+        ] {
+            assert!(says_both(name), "{name}");
+        }
+        for name in [
+            "[Group] Made Up Show - 02 [1080p][Multi-Subs]",
+            "[Group] Made Up Show - 02 (English Dub) [1080p]",
+            "Made.Up.Show.S01E02.DUBBED.1080p.WEB.H264-ONE",
+            "Made.Up.Show.S01E02.1080p.WEB-DL.H.264-ONE",
+        ] {
+            assert!(!says_both(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn one_preferred_word_is_enough_and_every_required_one_must_be_there() {
+        let list = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let (liked, none) = (list(&["ONE", "TWO"]), list(&[]));
+        assert!(has_the_words(&liked, &none, "Show.S01E01.1080p-TWO"));
+        assert!(!has_the_words(&liked, &none, "Show.S01E01.1080p-THREE"));
+        assert!(has_the_words(&none, &none, "Show.S01E01.1080p-THREE"));
+        assert!(!has_the_words(&none, &list(&["HEVC"]), "Show.S01E01.1080p-ONE"));
+        // The dub is told by the sound tracks of the file.
+        assert!(has_the_words(&list(&["Dual Audio"]), &list(&["Dubbed | Dual"]), "Show.S01E01.1080p-ONE"));
+    }
+}

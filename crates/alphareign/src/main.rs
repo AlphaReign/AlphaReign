@@ -122,6 +122,7 @@ impl JobHandler for ResumeDownloads {
 /// Looks at the indexers' feeds for releases of what is wanted.
 struct PollFeeds {
     indexers: ar_indexers::Indexers,
+    rules: ar_rules::FileRules,
     settings: Settings,
 }
 
@@ -131,7 +132,8 @@ impl JobHandler for PollFeeds {
         if !self.settings.get_bool("indexers.poll_feeds") {
             return Ok(json!({"outcome": "off"}));
         }
-        let report = self.indexers.poll_feeds().await.map_err(|e| e.to_string())?;
+        let lacking = self.rules.files_without_dub().map_err(|e| e.to_string())?;
+        let report = self.indexers.poll_feeds(&lacking).await.map_err(|e| e.to_string())?;
         serde_json::to_value(report).map_err(|e| e.to_string())
     }
 }
@@ -175,6 +177,9 @@ impl JobHandler for SearchItem {
 
 /// Job that moves a finished download into its library.
 const JOB_IMPORT: &str = ar_import::JOB_IMPORT;
+
+/// When an import is tried again that waits for somebody who is watching.
+const WATCHED_AGAIN_SECS: i64 = 600;
 
 /// Job that runs one torrent download. Torrents can take hours, so they have their own job
 /// and do not hold up the Usenet queue.
@@ -1038,6 +1043,13 @@ impl JobHandler for ImportDownload {
                 self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "unusable", "reason": reason}))
             }
+            // The file there stays as long as somebody watches it; the download waits whole.
+            Err(ar_import::ImportError::Watched) => {
+                self.jobs
+                    .enqueue_at(JOB_IMPORT, json!({"downloadId": id}), 15, ar_db::now() + WATCHED_AGAIN_SECS)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "somebody watches the file there; it is tried again in ten minutes"}))
+            }
             // It is to take the place of a file a rule does not want: first it is read to its end.
             Err(ar_import::ImportError::NotProven(files)) => {
                 self.rules.prove_first(id, &files).map_err(|e| e.to_string())?;
@@ -1207,11 +1219,14 @@ impl JobHandler for RefreshSeries {
 }
 
 /// Looks for better releases of kept files that are below their profile's cutoff.
-struct UpgradeSearch(ar_indexers::Indexers);
+struct UpgradeSearch(ar_indexers::Indexers, Settings);
 
 #[async_trait]
 impl JobHandler for UpgradeSearch {
     async fn run(&self, _payload: Value) -> Result<Value, String> {
+        if self.1.get_bool("nightly.enabled") && self.1.get_bool("nightly.files") {
+            return Ok(json!({"outcome": "the night search does it"}));
+        }
         // A few items each run keeps the load on indexers low; the least recently checked go first.
         let (mut checked, mut grabbed) = (0, 0);
         let mut items = self.0.upgrade_candidates(10).map_err(|e| e.to_string())?;
@@ -1230,6 +1245,20 @@ impl JobHandler for UpgradeSearch {
             }
         }
         Ok(json!({"checked": checked, "grabbed": grabbed}))
+    }
+}
+
+/// Goes on with the search of the night, or begins it when it is time.
+struct NightSearch(ar_server::AppState);
+
+#[async_trait]
+impl JobHandler for NightSearch {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let looked = self.0.file_rules.night_work().await.map_err(|e| e.to_string())?;
+        if looked.looked > 0 {
+            let _ = self.0.events.send(json!({"type": "night_search", "data": {}}));
+        }
+        serde_json::to_value(looked).map_err(|e| e.to_string())
     }
 }
 
@@ -1821,7 +1850,11 @@ async fn run(
     jobs.schedule(ar_lifecycle::JOB_SWEEP, 300)?;
     jobs.register(
         ar_indexers::JOB_POLL_FEEDS,
-        PollFeeds { indexers: state.indexers.clone(), settings: state.settings.clone() },
+        PollFeeds {
+            indexers: state.indexers.clone(),
+            rules: state.file_rules.clone(),
+            settings: state.settings.clone(),
+        },
     );
     jobs.schedule_with_delay(ar_indexers::JOB_POLL_FEEDS, 900, 15)?;
     jobs.register(ar_server::download_routes::JOB_RESUME, ResumeDownloads(state.settings.clone()));
@@ -1971,7 +2004,9 @@ async fn run(
     jobs.register(ar_import::JOB_FILL_QUALITIES, FillQualities(make_importer()));
     // Every hour, before the search for upgrades needs them: 100 files a run.
     jobs.schedule(ar_import::JOB_FILL_QUALITIES, 3600)?;
-    jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone()));
+    jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone(), state.settings.clone()));
+    jobs.register(ar_rules::night::JOB_NIGHT, NightSearch(state.clone()));
+    jobs.schedule(ar_rules::night::JOB_NIGHT, 300)?;
     jobs.schedule("upgrade_search", 6 * 3600)?;
     jobs.register(
         "refresh_series",

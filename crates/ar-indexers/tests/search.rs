@@ -876,13 +876,13 @@ async fn a_release_that_shows_up_in_the_feed_is_taken_without_a_search() {
     let w = world().await;
     w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
     // The feed is empty: nothing happens, and it cost one call.
-    let report = w.indexers.poll_feeds().await.unwrap();
+    let report = w.indexers.poll_feeds(&[]).await.unwrap();
     assert_eq!((report.indexers, report.new_releases, report.grabbed), (1, 0, 0));
     assert_eq!(w.fake.calls.load(Ordering::SeqCst), 1);
 
     // The release is posted. The next look takes it for the movie that waits.
     w.fake.late.store(true, Ordering::SeqCst);
-    let report = w.indexers.poll_feeds().await.unwrap();
+    let report = w.indexers.poll_feeds(&[]).await.unwrap();
     assert_eq!((report.new_releases, report.items, report.grabbed), (2, 1, 1));
     assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
     let taken: String =
@@ -895,7 +895,7 @@ async fn a_release_that_shows_up_in_the_feed_is_taken_without_a_search() {
     assert_eq!(w.indexers.releases(w.item).unwrap().len(), 1);
 
     // What was seen is not looked at again.
-    assert_eq!(w.indexers.poll_feeds().await.unwrap().new_releases, 0);
+    assert_eq!(w.indexers.poll_feeds(&[]).await.unwrap().new_releases, 0);
 }
 
 #[tokio::test]

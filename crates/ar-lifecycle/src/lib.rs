@@ -1522,6 +1522,25 @@ impl Lifecycle {
         Ok(requests)
     }
 
+    /// True when nobody needs the file of an item any more: everybody who asked for it has watched it. When
+    /// nobody asked for it, somebody has watched it.
+    pub fn everybody_has_watched(&self, item_id: i64) -> LifecycleResult<bool> {
+        if self.item(item_id)?.state == ItemState::Watched {
+            return Ok(true);
+        }
+        let requesters = self.active_requesters_of(item_id)?;
+        if requesters.is_empty() {
+            let sql = "SELECT EXISTS(SELECT 1 FROM watch_state WHERE item_id = ?1)";
+            return Ok(self.db.read()?.query_row(sql, [item_id], |r| r.get(0))?);
+        }
+        for request in &requesters {
+            if !self.watched_for(request)?.contains(&item_id) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Recompute whether a just-in-time item on disk should be `Watched` (every active requester
     /// has watched it) or `OnDisk` (at least one active requester still needs to watch it).
     fn sync_jit_watch_state(&self, item_id: i64, played_at_hint: Option<i64>) -> LifecycleResult<()> {

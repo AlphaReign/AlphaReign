@@ -219,6 +219,19 @@ pub struct Library {
 /// What a release name says when it has the sound in more than one language, the dub among them.
 pub const DUAL_AUDIO: &str = "Dual Audio | Multi Audio | Dual | Dubbed | Dub | English Dub";
 
+/// Whether an entry of what is preferred or required asks for the dub: one of its words is one of [`DUAL_AUDIO`].
+pub fn asks_for_dub(entry: &str) -> bool {
+    let plain = |text: &str| {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let known: Vec<String> = DUAL_AUDIO.split('|').map(plain).collect();
+    entry.split('|').map(plain).any(|part| known.contains(&part))
+}
+
 /// The settings that only one type of library has. Each type uses its own part and the rest
 /// stays at its default. `None` takes the setting made for the whole app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -1542,7 +1555,7 @@ impl Catalog {
     }
 
     /// Titles whose details are due to be fetched again, the longest ago first. A running series
-    /// is looked at once a day, a movie that is not out yet every two days, an artist once a
+    /// is looked at once a day, a movie that is not out yet too, an artist once a
     /// week, an ended series every two weeks and a released movie once a month.
     pub fn titles_due_for_refresh(&self) -> CatalogResult<Vec<i64>> {
         let conn = self.db.read()?;
@@ -1551,7 +1564,7 @@ impl Catalog {
               WHERE coalesce(refreshed_at, 0) < ?1 - 86400 * CASE
                       WHEN kind = 'series' AND coalesce(status, '') NOT IN ('Ended', 'Canceled') THEN 1
                       WHEN kind = 'series' THEN 14
-                      WHEN kind = 'movie' AND coalesce(status, '') != 'Released' THEN 2
+                      WHEN kind = 'movie' AND coalesce(status, '') != 'Released' THEN 1
                       WHEN kind = 'movie' THEN 30
                       ELSE 7 END
               ORDER BY coalesce(refreshed_at, 0) LIMIT 50",
