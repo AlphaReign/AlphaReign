@@ -51,7 +51,6 @@ pub const ADVANCED: &[&str] = &[
     "network.proxy_url",
     "indexers.poll_feeds",
     "indexers.searches_at_once",
-    "nightly.hour",
     "nightly.most_files",
     "usenet.slow_kbps",
     "usenet.slow_from_hour",

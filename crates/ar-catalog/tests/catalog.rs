@@ -415,3 +415,20 @@ async fn tvdb_and_imdb_ids_are_found_at_tmdb() {
     assert_eq!(tmdb.find("tvdb", " ").await.unwrap(), (vec![], vec![]));
     assert!(tmdb.find("anidb", "1").await.is_err());
 }
+
+#[test]
+fn a_film_that_is_not_out_is_refreshed_every_day_and_one_that_is_once_a_month() {
+    let db = ar_db::Db::open_temp().unwrap();
+    let settings = ar_db::Settings::load(db.clone()).unwrap();
+    let catalog = ar_catalog::Catalog::new(db.clone(), settings, db.path().parent().unwrap());
+    db.write()
+        .execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, status, added_at, refreshed_at) VALUES
+               (1, 'movie', 'Made Up One', 'one', 'In Production', 1, unixepoch() - 90000),
+               (2, 'movie', 'Made Up Two', 'two', 'In Production', 1, unixepoch() - 80000),
+               (3, 'movie', 'Made Up Three', 'three', 'Released', 1, unixepoch() - 90000),
+               (4, 'movie', 'Made Up Four', 'four', 'Released', 1, unixepoch() - 31 * 86400);",
+        )
+        .unwrap();
+    assert_eq!(catalog.titles_due_for_refresh().unwrap(), [4, 1]);
+}

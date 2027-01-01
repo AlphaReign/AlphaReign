@@ -435,7 +435,8 @@ async fn a_file_with_two_episodes_stays_for_the_other_and_one_night_has_a_limit(
         "UPDATE media_file SET deleted_at = 1 WHERE item_id = 12;
          INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
            SELECT 12, library_id, path, size_bytes, quality, release_name, added_at FROM media_file WHERE item_id = 11;
-         UPDATE title SET original_language = 'ja', preferences = '[\"Dual Audio\"]' WHERE id = 2;
+         UPDATE title SET original_language = 'ja' WHERE id = 2;
+         UPDATE library SET kind = 'anime', type_settings = '{\"dualAudio\": \"require\"}' WHERE id = 2;
          UPDATE item SET state = 'not_on_disk' WHERE id = 1;",
     );
     for file in [1, 3, 4] {

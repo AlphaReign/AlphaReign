@@ -1392,10 +1392,10 @@ impl Indexers {
         } else if found == 0 {
             "The indexers have no release for this title yet.".to_string()
         } else if of_this == 0 {
-            "Releases were found, but none is this episode. Open the title to see them.".to_string()
+            "Releases were found, but none is the right one. Open the title to see them.".to_string()
         } else {
             format!(
-                "{of_this} {} of this episode {} found, but none is allowed. Open the title to see why.",
+                "{of_this} {} for it {} found, but none is allowed. Open the title to see why.",
                 if of_this == 1 { "release" } else { "releases" },
                 if of_this == 1 { "was" } else { "were" }
             )
