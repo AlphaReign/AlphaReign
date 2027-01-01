@@ -161,16 +161,19 @@ impl Stand {
 
     /// As the server opens it when it starts.
     pub fn open(dir: &Path) -> Self {
-        let db = Db::open(&dir.join("alphareign.db")).unwrap();
-        let root = dir.join("media");
+        Self::open_at(&dir.join("alphareign.db"), &dir.join("media"))
+    }
+
+    pub fn open_at(db: &Path, root: &Path) -> Self {
+        let (dir, db) = (db.parent().unwrap(), Db::open(db).unwrap());
         let (list, sam) = {
             let conn = db.read().unwrap();
             let newest = "SELECT coalesce(max(id), 0) FROM takeover_list WHERE state = 'ready'";
             let sam = "SELECT id FROM user WHERE username = 'sam'";
             (conn.query_row(newest, [], |r| r.get(0)).unwrap(), conn.query_row(sam, [], |r| r.get(0)).unwrap())
         };
-        let services = Services::without_workers(db, dir, &root).unwrap();
-        Self { dir: dir.to_path_buf(), root, services, sam, list, remove: false }
+        let services = Services::without_workers(db, dir, root).unwrap();
+        Self { dir: dir.to_path_buf(), root: root.to_path_buf(), services, sam, list, remove: false }
     }
 
     pub fn db(&self) -> &Db {

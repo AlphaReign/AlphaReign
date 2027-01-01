@@ -1463,15 +1463,17 @@ impl Lifecycle {
     pub fn top_up_all(&self, title_id: Option<i64>) -> LifecycleResult<usize> {
         let ids: Vec<i64> = {
             let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
+            // For one title only its own rows are read: the takeover asks for thousands, one after the other.
+            let of = if title_id.is_some() { "r.title_id = ?1 AND +r.state" } else { "?1 IS NULL AND r.state" };
+            let mut stmt = conn.prepare(&format!(
                 // A movie request is looked at again only while its movie waits to come out.
                 "SELECT r.id FROM request r JOIN title t ON t.id = r.title_id
-                 WHERE r.state = 'active' AND (?1 IS NULL OR r.title_id = ?1)
+                 WHERE {of} = 'active'
                    AND (t.kind = 'series'
                         OR (t.kind = 'movie'
-                            AND EXISTS (SELECT 1 FROM item i WHERE i.title_id = t.id AND i.state = 'not_on_disk')))
+                            AND EXISTS (SELECT 1 FROM item i WHERE i.title_id = t.id AND +i.state = 'not_on_disk')))
                  ORDER BY r.id",
-            )?;
+            ))?;
             stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         let mut total = 0;
@@ -2042,13 +2044,14 @@ impl Lifecycle {
     pub fn settle_watched(&self, title_id: Option<i64>) -> LifecycleResult<()> {
         let items: Vec<i64> = {
             let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
+            // For one title only its own rows are read.
+            let of = if title_id.is_some() { "i.title_id = ?1 AND +i.state" } else { "?1 IS NULL AND i.state" };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT i.id FROM item i JOIN title t ON t.id = i.title_id LEFT JOIN library l ON l.id = t.library_id
-                  WHERE i.state IN ('on_disk', 'watched') AND coalesce(t.retention, l.retention, 'keep') = 'jit'
-                    AND (?1 IS NULL OR t.id = ?1)
+                  WHERE {of} IN ('on_disk', 'watched') AND coalesce(t.retention, l.retention, 'keep') = 'jit'
                     AND EXISTS (SELECT 1 FROM request_item ri JOIN request r ON r.id = ri.request_id
                                  WHERE ri.item_id = i.id AND r.state = 'active')",
-            )?;
+            ))?;
             stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         for item_id in items {

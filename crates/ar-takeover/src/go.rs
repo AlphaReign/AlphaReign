@@ -1307,6 +1307,10 @@ impl Go {
     fn backwards(&self, title: &mut Title, library: i64, root: &Path) -> Result<Vec<String>, Halt> {
         let mut steps = self.steps(title.id)?;
         steps.reverse();
+        // Folders that were made for it, the deepest first, as far as nothing is in them.
+        let mut made = title.before.as_ref().map(|before| before.made.clone()).unwrap_or_default();
+        made.sort_by_key(|folder| std::cmp::Reverse(folder.len()));
+        let remove_made = || made.iter().for_each(|folder| drop(std::fs::remove_dir(root.join(folder))));
         let mut passed = Vec::new();
         for step in &steps {
             let (old, new) = (root.join(&step.path), root.join(&step.becomes));
@@ -1327,6 +1331,10 @@ impl Go {
                     self.second_half(library, step, &new, &old, true)?;
                 }
                 Stands::New if step.folder || hands::is_it(&new, step.size, step.modified) => {
+                    if step.folder {
+                        // The folders that were made in it: under its old name nobody would find them again.
+                        remove_made();
+                    }
                     if let Some(folder) = old.parent().filter(|folder| !folder.is_dir()) {
                         hands::make_folder(folder, new.parent().unwrap_or(root))?;
                     }
@@ -1353,12 +1361,7 @@ impl Go {
             }
         }
         self.at(Point::AllSteps)?;
-        // Folders that were made for it, the deepest first.
-        let mut made = title.before.as_ref().map(|before| before.made.clone()).unwrap_or_default();
-        made.sort_by_key(|folder| std::cmp::Reverse(folder.len()));
-        for folder in made {
-            let _ = std::fs::remove_dir(root.join(folder));
-        }
+        remove_made();
         self.tidy(root, &steps, |step| &step.becomes, |step| &step.path);
         Ok(passed)
     }
