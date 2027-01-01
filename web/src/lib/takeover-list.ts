@@ -18,7 +18,13 @@ export const WHATS: { what: ListWhat; name: string; one: string; many: string; m
     many: 'get another name',
     means: 'The folder stays, the file inside it is named as AlphaReign names files.',
   },
-  { what: 'converted', name: 'Converted', one: 'is converted', many: 'are converted', means: 'Its library asks for another format. The original is not kept.' },
+  {
+    what: 'converted',
+    name: 'Converted',
+    one: 'is converted',
+    many: 'are converted',
+    means: 'Its library asks for another format. The original is kept until the takeover is done, and 30 days more.',
+  },
   {
     what: 'better',
     name: 'Looked for better',

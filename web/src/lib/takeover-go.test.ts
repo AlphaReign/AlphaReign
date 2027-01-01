@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import type { AppInTheWay, TakeoverGo } from './api.ts'
+import { folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, openText, progress, stateName } from './takeover-go.ts'
+
+const go = (more: Partial<TakeoverGo>): TakeoverGo => ({
+  id: 1,
+  listId: 2,
+  onlyFor: null,
+  state: 'going',
+  step: null,
+  why: null,
+  createdAt: 1,
+  finishedAt: null,
+  titles: {},
+  renamed: 0,
+  ...more,
+})
+const app = (more: Partial<AppInTheWay>): AppInTheWay => ({ sourceId: 1, name: 'Radarr', kind: 'radarr', answers: true, titles: 1, some: ['One'], ...more })
+
+test('progress counts what is through, also what was held back', () => {
+  assert.deepEqual(progress(go({ titles: { free: 3, held: 1, moving: 1, waits: 5 } })), { through: 4, all: 10, percent: 40 })
+  assert.deepEqual(progress(go({})), { through: 0, all: 0, percent: 0 })
+})
+
+test('a Go says where it is, and why it waits', () => {
+  assert.equal(goText(go({ step: 'Made Up Film', titles: { free: 1, moving: 1, waits: 2 } })), '1 of 4 titles moved, now Made Up Film.')
+  assert.match(goText(go({ titles: { free: 4 } })), /what is missing is asked for/)
+  assert.equal(goText(go({ why: 'Radarr does not answer.', titles: { waits: 2 } })), 'Radarr does not answer.')
+  assert.equal(goText(go({ state: 'paused', why: 'The disk is full.', titles: { free: 1, waits: 1 } })), 'Paused after 1 of 2 titles. The disk is full.')
+  assert.equal(goText(go({ state: 'done', titles: { done: 7, held: 2, undone: 1 } })), '7 titles taken over, 2 held back, 1 undone.')
+  assert.equal(goText(go({ state: 'stopped', titles: { done: 1, left: 9 } })), '1 title taken over, 9 not begun. It was stopped.')
+  assert.equal(goText(go({ state: 'done', titles: { undoing: 1, done: 4 } })), '1 title gets its old names back.')
+})
+
+test('it is at work until the last title is through, also after a stop', () => {
+  assert.equal(isAtWork(go({ titles: { waits: 1 } })), true)
+  assert.equal(isAtWork(go({ state: 'paused', titles: { waits: 1 } })), false)
+  assert.equal(isAtWork(go({ state: 'done', titles: { done: 1, undoing: 1 } })), true)
+  assert.equal(isAtWork(go({ state: 'done', titles: { done: 1, undone: 1, held: 1 } })), false)
+  assert.equal(isAtWork(null), false)
+})
+
+test('an old app that still looks after titles has to let go, and one that is off needs a word', () => {
+  assert.match(inTheWayText(app({ titles: 7, some: ['One', 'Two'] })), /still looks after 7 titles: One, Two and 5 more/)
+  assert.match(inTheWayText(app({ answers: false, titles: 3, some: [] })), /does not answer.*Is it switched off/)
+  const apps = [app({}), app({ sourceId: 2, answers: false })]
+  assert.deepEqual(
+    mustLetGo(apps, [1, 2]).map((one) => one.sourceId),
+    [1],
+  )
+  assert.equal(mustLetGo(apps, []).length, 2)
+  assert.match(howToLetGo('sonarr').join(' '), /Select Series.*Unmonitored.*Do not press Delete/)
+  assert.match(howToLetGo('radarr').join(' '), /Select Movies/)
+})
+
+test('a media server is told which folder it must have, and never to go', () => {
+  const folder = { library: 'Films', folder: 'Films', theirs: 'Movies', reads: ['/data/Films'], fits: true }
+  assert.match(folderText({ name: 'Den' }, folder), /That is right/)
+  assert.match(folderText({ name: 'Den' }, { ...folder, reads: ['/old'], fits: false }), /Add the folder Films/)
+  assert.match(folderText({ name: 'Den' }, { ...folder, theirs: null, reads: [], fits: false }), /No library there/)
+})
+
+test('the report says what is open, and what it waits for', () => {
+  assert.equal(openText({ what: 'renamed', planned: 4, done: 4 }), '')
+  assert.equal(openText({ what: 'fetched', planned: 4, done: 1 }), '3 still looked for')
+  assert.equal(stateName('held'), 'Held back')
+})

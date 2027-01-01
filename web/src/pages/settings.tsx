@@ -17,6 +17,8 @@ import { LibrariesCard } from '@/components/libraries-card'
 import { MediaServersCard } from '@/components/media-servers-card'
 import { ImportAppsCard } from '@/components/import-card'
 import { TakeoverCard } from '@/components/takeover-card'
+import { TakeoverDoneCard } from '@/components/takeover-done-card'
+import { TakeoverGoCard } from '@/components/takeover-go-card'
 import { TakeoverListCard } from '@/components/takeover-list-card'
 import { PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
@@ -344,6 +346,8 @@ export function SettingsPage({ user }: { user: User }) {
           <>
             <TakeoverCard />
             <TakeoverListCard />
+            <TakeoverGoCard />
+            <TakeoverDoneCard />
             <ImportAppsCard />
           </>
         )}

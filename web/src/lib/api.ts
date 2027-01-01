@@ -1125,6 +1125,96 @@ export interface TakeoverListPage {
   outdated: boolean
 }
 
+export type GoTitleState = 'waits' | 'moving' | 'moved' | 'free' | 'done' | 'held' | 'backing' | 'undoing' | 'undone' | 'left'
+
+/** One Go: carries out a list, for everything, a library or a title (docs/takeover.md, part 3). */
+export interface TakeoverGo {
+  id: number
+  listId: number
+  /** The library or title it is for. Null: everything. */
+  onlyFor: string | null
+  state: 'going' | 'paused' | 'stopped' | 'done'
+  /** The title it is at. */
+  step: string | null
+  why: string | null
+  createdAt: number
+  finishedAt: number | null
+  titles: Partial<Record<GoTitleState, number>>
+  renamed: number
+}
+
+export interface GoTitle {
+  id: number
+  titleId: number
+  title: string
+  state: GoTitleState
+  why: string | null
+  canUndo: boolean
+}
+
+/** An old app that still looks after some of the titles, or does not answer. */
+export interface AppInTheWay {
+  sourceId: number
+  name: string
+  kind: string
+  answers: boolean
+  titles: number
+  some: string[]
+}
+
+export type GoPressed = { outcome: 'begun'; id: number } | { outcome: 'refused'; apps: AppInTheWay[] }
+
+/** What a Go is for. Neither: everything. */
+export interface GoScope {
+  libraryId?: number
+  titleId?: number
+}
+
+export interface TakeoverGoPage {
+  goes: TakeoverGo[]
+  /** Titles that wait, by library. */
+  waiting: { id: number; name: string; titles: number }[]
+}
+
+/** Which folders a Plex or Jellyfin must have, so that it finds the files again. */
+export interface TakeoverPlayer {
+  id: number
+  kind: string
+  name: string
+  error: string | null
+  folders: { library: string; folder: string; theirs: string | null; reads: string[]; fits: boolean }[]
+}
+
+export interface ListBeside {
+  path: string
+  /** Null: it stays where it is. */
+  becomes: string | null
+  bytes: number
+}
+
+/** What was planned, beside what was done. */
+export interface TakeoverReport {
+  begun: number
+  pressed: number
+  finished: number | null
+  titles: number
+  states: Partial<Record<GoTitleState, number>>
+  files: { what: ListWhat; planned: number; done: number; bytes: number }[]
+}
+
+/** Whether the old apps are still needed (docs/takeover.md, part 4). */
+export interface TakeoverDone {
+  state: 'none' | 'almost' | 'done'
+  since: number | null
+  left: { kind: string; many: number; what: string; todo: string; some: string[]; mayStay: boolean }[]
+  /** Files that stay left alone, as it was chosen. */
+  stays: number
+  apps: { sourceId: number; name: string; kind: string; needed: boolean; says: string[]; off: string | null }[]
+  players: { name: string; kind: string; says: string }[]
+  report: TakeoverReport | null
+  told: { id: number; at: number; report: TakeoverReport }[]
+}
+
 /** A Sonarr, Radarr or Shoko that titles are imported from. The API key is never sent back. */
 export interface ImportSource {
   id: number
@@ -1662,6 +1752,23 @@ export const api = {
     request<{ titles: ListTitle[]; next: number | null }>('GET', `/takeover-list/${id}/titles?after=${after}${what ? `&what=${what}` : ''}`),
   takeoverListFiles: (id: number, title: number, what: ListWhat | null) =>
     request<{ files: ListFile[] }>('GET', `/takeover-list/${id}/titles/${title}${what ? `?what=${what}` : ''}`),
+  takeoverListBeside: (id: number, title: number) => request<{ beside: ListBeside[] }>('GET', `/takeover-list/${id}/titles/${title}/beside`),
+  takeoverGo: () => request<TakeoverGoPage>('GET', '/takeover-go'),
+  checkTakeoverGo: (listId: number, scope: GoScope) =>
+    request<{ apps: AppInTheWay[] }>(
+      'GET',
+      `/takeover-go/check?listId=${listId}${scope.libraryId ? `&libraryId=${scope.libraryId}` : ''}${scope.titleId ? `&titleId=${scope.titleId}` : ''}`,
+    ),
+  takeoverPlayers: () => request<{ players: TakeoverPlayer[] }>('GET', '/takeover-go/players'),
+  pressTakeoverGo: (listId: number, scope: GoScope, off: number[]) => request<GoPressed>('POST', '/takeover-go', { listId, ...scope, off }),
+  resumeTakeoverGo: (id: number, off: number[]) => request<GoPressed>('POST', `/takeover-go/${id}/resume`, { off }),
+  pauseTakeoverGo: (id: number) => request<{ go: TakeoverGo }>('POST', `/takeover-go/${id}/pause`),
+  stopTakeoverGo: (id: number) => request<{ go: TakeoverGo }>('POST', `/takeover-go/${id}/stop`),
+  undoTakeoverGo: (id: number, titleId?: number) => request<{ titles: number }>('POST', `/takeover-go/${id}/undo`, { titleId }),
+  takeoverGoTitles: (id: number, state: GoTitleState | null, after: number) =>
+    request<{ titles: GoTitle[]; next: number | null }>('GET', `/takeover-go/${id}/titles?after=${after}${state ? `&state=${state}` : ''}`),
+  takeoverDone: () => request<TakeoverDone>('GET', '/takeover-done'),
+  takeoverMayStay: () => request<TakeoverDone>('POST', '/takeover-done/may-stay'),
   importRuns: () => request<{ apps: Record<string, ImportRun> }>('GET', '/import/runs'),
   testMediaServer: (body: MediaServerInput) => request<{ server: MediaServerInfo }>('POST', '/media-servers/test', body),
   createMediaServer: (body: MediaServerInput) => request<{ mediaServer: MediaServer }>('POST', '/media-servers', body),

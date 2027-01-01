@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type ListSummary, type ListTitle, type ListWhat, type RuleSide, type TakeoverList, type TakeoverRule } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
+import { TryTitle } from '@/components/takeover-go-card'
 import { WHATS, changedRules, choicesToSend, deletesText, inShort, nameOf, roomText, searchText } from '@/lib/takeover-list'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -143,7 +144,44 @@ function Files({ list, title, what }: { list: number; title: number; what: ListW
   )
 }
 
-function TitleRow({ list, title, what }: { list: number; title: ListTitle; what: ListWhat | null }) {
+/** What lies beside the videos of a title: what goes along, and what stays. */
+function Beside({ list, title }: { list: number; title: number }) {
+  const beside = useQuery({ queryKey: ['takeover-list-beside', list, title], queryFn: () => api.takeoverListBeside(list, title) })
+  if (!beside.data || beside.data.beside.length === 0) return null
+  const along = beside.data.beside.filter((file) => file.becomes !== null)
+  const stays = beside.data.beside.filter((file) => file.becomes === null)
+  return (
+    <div className="grid gap-2 border-l border-border/60 pb-2 pl-3 text-xs">
+      <p className="font-medium">What lies beside them</p>
+      {along.length > 0 && (
+        <div>
+          <p className="text-muted-foreground">Goes along:</p>
+          <ul className="font-mono text-[0.7rem] leading-snug break-all">
+            {along.map((file) => (
+              <li key={file.path} className="mt-1">
+                <span className="text-muted-foreground">{file.path}</span> <ArrowRightIcon className="inline size-3" aria-label="becomes" /> {file.becomes}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {stays.length > 0 && (
+        <div>
+          <p className="text-muted-foreground">Stays where it is:</p>
+          <ul className="font-mono text-[0.7rem] leading-snug break-all text-muted-foreground">
+            {stays.map((file) => (
+              <li key={file.path} className="mt-1">
+                {file.path}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function TitleRow({ list, title, what, canGo }: { list: number; title: ListTitle; what: ListWhat | null; canGo: boolean }) {
   const [open, setOpen] = useState(false)
   const words = WHATS.filter((one) => title.counts[one.what]).map((one) => `${title.counts[one.what]?.files.toLocaleString()} ${one.name.toLowerCase()}`)
   return (
@@ -160,7 +198,13 @@ function TitleRow({ list, title, what }: { list: number; title: ListTitle; what:
           <span className="block text-xs text-muted-foreground">{words.join(', ')}</span>
         </span>
       </button>
-      {open && <Files list={list} title={title.titleId} what={what} />}
+      {open && (
+        <>
+          <Files list={list} title={title.titleId} what={what} />
+          <Beside list={list} title={title.titleId} />
+          {canGo && <TryTitle list={list} title={title} />}
+        </>
+      )}
     </li>
   )
 }
@@ -206,7 +250,7 @@ function Titles({ list, summary }: { list: number; summary: ListSummary }) {
               {title.library}
             </li>
           ),
-          <TitleRow key={title.titleId} list={list} title={title} what={what} />,
+          <TitleRow key={title.titleId} list={list} title={title} what={what} canGo={!summary.onlyLooking} />,
         ])}
       </ul>
       {titles.hasNextPage && (
@@ -321,7 +365,7 @@ export function TakeoverListCard() {
         <CardDescription>
           {page.data && !waits
             ? 'Nothing waits to be taken over. This shows what AlphaReign does with your files by the rules of today. It is only for looking: nothing is started here.'
-            : 'For every file that came in from the old apps: whether it stays as it is, or is renamed, moved, replaced or deleted once AlphaReign looks after it. It is only a list. Nothing is started here; carrying it out is the next step, and is not there yet.'}
+            : 'For every file that came in from the old apps: whether it stays as it is, or is renamed, moved, replaced or deleted once AlphaReign looks after it. It is only a list. Nothing happens before you press Go below.'}
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
