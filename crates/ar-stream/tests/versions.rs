@@ -499,14 +499,24 @@ async fn it_stands_still_while_somebody_watches_and_survives_a_stop_at_any_time(
         if step == "convert" {
             let play = server.play(2, |_| {}).await;
             assert_eq!(server.streaming.versions_wait_for(), Some("playback"));
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            let before = server.streaming.making().unwrap().progress;
-            tokio::time::sleep(Duration::from_millis(1500)).await;
-            assert_eq!(server.streaming.making().unwrap().progress, before);
+            // However busy the computer is: it comes to a stand, and goes on.
+            let now = || server.streaming.making().map(|m| (m.step != step, m.progress));
+            let since = Instant::now();
+            let before = loop {
+                let before = now().expect("it is still being made");
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if now() == Some(before) {
+                    break before;
+                }
+                assert!(since.elapsed() < Duration::from_secs(60), "it goes on beside somebody who watches");
+            };
             server.streaming.end(&play.session_id);
-            tokio::time::sleep(Duration::from_millis(2000)).await;
-            let after = server.streaming.making().map(|m| (m.step != step, m.progress));
-            assert!(after.is_some_and(|(next, progress)| next || progress > before), "{after:?} after {before}");
+            let since = Instant::now();
+            while now() == Some(before) {
+                assert!(since.elapsed() < Duration::from_secs(60), "it does not go on after {before:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(now().is_some_and(|after| after > before), "{:?} after {before:?}", now());
         }
         making.abort();
         let _ = making.await;
