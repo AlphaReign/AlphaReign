@@ -230,38 +230,130 @@ its limit for weeks. So the list says what will be *looked for*, and why, and ab
 
 ---
 
-# Part 3: Go (not built)
+# Part 3: Go
 
-Carries out the list that was approved: all of it, or one library or title. It is the one yes of the takeover. Everyday work has none.
+Carries out the list, and nothing else. One yes for everything, or for one library or one title to try it first. After it nothing asks again: everyday work has no approvals.
 
-| Way something could be lost | What prevents it | Test, to be written with it |
+**What the list keeps for it.** When the list is made, it writes down for each title everything that lies in its folders, with size and date, what each becomes, and the single steps on the disk. The Go carries out those steps. It works out none of its own.
+The list also keeps what the old apps said and the rules it was made with.
+
+**Order.** First every title is moved and renamed, one after the other. Each leaves *hands off* as soon as its own files have their names. When all are through, what the old apps waited for is asked for, and from then on the search by day and at night goes on by its limits.
+A title that has left *hands off* may be looked for while others still move: its own files are in place.
+
+## What is held back
+
+Before the first step of a title everything in its folders is compared with the list: names, sizes, dates. If anything differs, nothing of the title is done. It stays as it is and left alone, says what is different, and a new list shows it again. The others go on.
+
+| Held back | Test |
+|---|---|
+| A file that is larger, newer, gone or new since the list, also one beside the video | `what_changed_is_held_back` |
+| The rules were changed since: a library, a quality profile, a rule for files, just-in-time. Then the Go stops, and asks for a new list | `changed_rules_stop_the_go` |
+| The new name is taken, by a file or folder nobody knew of. Nothing is ever written over | `nothing_is_written_over` |
+| Two names that the disk takes for one: capitals, or an accent written in two ways | `names_that_differ_in_letters_or_accents_lose_nothing` |
+| Two titles that would get one folder, or a folder in which files of another title lie | `two_titles_never_share_a_folder_by_the_go` |
+| A folder without rights, or any other error of the disk. What was done of the title is taken back | `a_folder_without_rights_is_held_back` |
+| Somebody is watching it: it waits, and is tried again at the end and then every few minutes | `a_file_somebody_watches_waits` |
+
+## What lies beside a file
+
+| What | What becomes of it |
+|---|---|
+| The folder of the title is renamed | Everything in it goes along, also pictures, extras and folders |
+| Only the video gets another name or folder | What has the video's name goes with it: `Name.en.srt`, `Name.nfo`, `Name-poster.jpg` |
+| Anything else in that folder, such as `season.nfo` or `folder.jpg` | Stays where it is |
+| A folder that is empty after that | Is removed. One that was empty before stays |
+
+The list says for each title which goes and which stays (`the_list_says_what_goes_along_and_what_stays`). Files that systems make for themselves (`.DS_Store`, `Thumbs.db`, `@eaDir`) are not compared and not listed.
+
+## Every step, and what happens when the server is killed there
+
+A file is moved by renaming it, in one step that refuses a name that exists. So it is under the old name or under the new one, at every moment. Only on another disk it is copied. The database says what was intended before the disk is touched, and that is on the disk itself first
+(`synchronous = FULL`), so that a power cut cannot forget it. At the start of the server, before any job runs, whatever was open is compared with the disk. Each line is one point at which a test breaks off: `every_point_survives_a_kill`.
+
+| # | After this | On the disk | In the database | The next start |
+|---|---|---|---|---|
+| 1 | Go was pressed | All old | The Go with its titles, all waiting | Begins with the first |
+| 2 | The title was compared, its steps are written down | All old | Title *moving*, steps *open*, file at its old path | Does the first step |
+| 3 | The folder for the new name was made | All old, and an empty folder | The same | Does the step |
+| 4 | The file or folder was renamed | New name | Step *open*, file at its old path | Sees that the old name is gone and the new one is the file that was meant, and writes that down. Before any other job could miss the file |
+| 5 | That was written down | New name | Step *done*, file at its new path, in one transaction | Does the next step |
+| 6 | All steps are done | New names, perhaps empty folders | Title *moving*, all steps *done* | Compares once more with the list, removes the empty folders |
+| 7 | The title is moved | Finished | Title *moved*, left alone | Gives it its rules |
+| 8 | It has its rules | Finished | Profile and *kept* are written, still left alone | Once more, which changes nothing |
+| 9 | Hands off has ended | Finished | Not left alone, title still *moved* | The same, then marks it *free* |
+| 10 | All titles are free | Finished | What was waited for is not asked for yet | Asks for it |
+| 11 | A title was asked for | Finished | A request, title still *free* | Sees the request, makes no second one |
+| 12 | The last title is through | Finished | The Go is *going*, all titles *done* | Asks the media servers to look again, and ends it |
+
+On another disk step 4 is:
+
+| # | After this | On the disk | In the database | The next start |
+|---|---|---|---|---|
+| 4a | A part was copied | Old, and a part under a hidden name | Step *open* | Deletes the part, copies again |
+| 4b | The copy is whole, was flushed, and is the same byte by byte | Old, and the copy under the hidden name | Step *open* | The same |
+| 4c | It has its name | Old and new | Step *open*, old path | Compares both byte by byte, and goes on |
+| 4d | The database knows the new one | Old and new | Step *copied*, new path | Compares both byte by byte, and removes the old one |
+| 4e | The old one is removed | New | Step *copied* | Step *done* |
+
+Taking back (an error in a title, or *Undo*) goes the same way from the last step to the first, and can be killed at the same points. A title that is being taken back is taken back to the end by the next start, never forwards again.
+
+## Undo
+
+- Of one title, or of all of it, as long as the files are there. The names and folders are the old ones again, byte for byte, with their dates (`undo_gives_every_name_back`).
+- The title is left alone again, has the quality profile from before, and what the Go asked for is not asked for any more. So nothing else happens to it, and the next list shows it again.
+- A file that was replaced, renamed or deleted since is passed over, and it says so (`undo_passes_over_what_is_not_there`). What was fetched stays. A replaced one is undone with *Put back*.
+- If the old name is taken meanwhile, nothing of the title is undone.
+
+## Nothing is deleted
+
+| Way a file could go | What prevents it | Test |
 |---|---|---|
-| The list is not what is there any more | Each line keeps the size and date of its file. What differs is held back and shown again | `what_changed_is_held_back` |
-| Something not in the list happens | Hands off ends for each title on its own, after its lines are done. Until then every guard of part 1 holds | `hands_off_ends_title_by_title` |
-| A move breaks off | On the same disk a rename. On another a copy, compared byte by byte, and only then is the old one removed. The step is written down first, and the next start finishes or undoes it | `a_move_that_was_broken_off_loses_nothing` |
-| A file is replaced by a worse one | The checks of the night search. The old one goes to `.alphareign-replaced` | `an_upgrade_passes_the_checks_of_the_night` |
-| A replaced file is deleted after 30 days before anybody looked | Those of the takeover stay until *Done* and 30 days more, unless the disk is full. Then the Go pauses first | `kept_files_of_the_takeover_outlive_it` |
-| Somebody is watching | That file waits | `a_file_somebody_watches_waits` |
-| The disk fills up, or an indexer is asked too much | The limits that exist, and moves before downloads | `the_go_keeps_to_space_and_limits` |
-| The old app changes the same files | No Go for a folder the old app still watches over | `no_go_while_the_old_app_is_at_work` |
-| Plex shows nothing any more after a move | The page says first which folder Plex must look at. Then Plex is asked to look again. A mark is not taken back because the item is gone | `marks_stay_while_plex_finds_the_files_again` |
-| A wrong decision | Moves and renames can be undone. A fetched file is undone with *Put back* | `a_move_can_be_undone` |
+| The everyday rules delete it once hands off ends | The title is set to *kept* before, unless just-in-time was chosen in the list, which said the number | `nothing_goes_after_the_go_unless_it_was_chosen` |
+| Its library converts files, which today replaces the original | The original of a file of the takeover goes to `.alphareign-replaced`, and can be put back | `a_converted_file_of_the_takeover_keeps_its_original` |
+| A better file replaces it | As every night: it was checked, and the old one goes to `.alphareign-replaced` | `an_upgrade_passes_the_checks_of_the_night` |
+| The replaced ones are deleted after 30 days, before anybody looked | Those of a library of the takeover stay until *Done* and 30 days more. Only a full disk deletes the oldest earlier, as everywhere | `kept_files_of_the_takeover_outlive_it` |
+| The look for files that are gone meets a file between two names | Both take the same lock for a step | `the_look_for_gone_files_waits_for_a_step` |
+| A torrent still seeds it | A rename does not touch the other name of a hard link. A copy to another disk leaves it, and takes room, which is asked for first | `hard_links_stay_linked` |
 
-It runs in the background with progress, *Pause* and *Stop*, and goes on after a restart.
+## The old apps
 
-**Where a proposal of #257 needs more:** an app that does not answer may be switched off, or the network is down. AlphaReign cannot tell. So an app counts as out of the way when it
-answers that the titles are not monitored, or when the person says that it is switched off. AlphaReign never switches it off itself.
+There is no Go for a title that Sonarr or Radarr still looks after: both would change the same files. The app is asked when Go is pressed, and again each time it goes on.
+
+- It answers, and the titles are not monitored: fine.
+- It answers, and some are: no Go for these folders, and the page says how to unmonitor them without deleting a file (`no_go_while_the_old_app_is_at_work`).
+- It does not answer: it may be off, or the network is down. AlphaReign cannot tell, so the person says that it is off.
+
+What the app looked out for would be lost that way, so AlphaReign remembers it from the first list on. A later list still has it (`what_was_monitored_is_remembered`). Nothing is ever written to the apps.
+
+## Plex and Jellyfin
+
+They may stay for good. The files stay in the same library folder, so a server that reads that folder finds them again. The page says for each server and library which folder it must have, before the Go. After the moves each is asked to look again, once for a library.
+Watch marks in AlphaReign stay: one is not taken back because the item is gone for a while (`marks_stay_while_plex_finds_the_files_again`).
+
+## Going on, pause and stop
+
+It runs in the background and says at which title it is. *Pause* and *Stop* let the title it is at be finished. After a pause or a restart it goes on with the next one. After *Stop* the rest waits, and can be begun later with the same list. One Go at a time; no list is made and no import runs meanwhile
+(`pause_stop_and_going_on`, `one_go_at_a_time`).
+
+It pauses by itself, and says why, when the folder of a library is not there or a disk has no room for a copy (`a_full_disk_pauses_the_go`).
+
+What was there before the import, other libraries, requests and files found by *Find files* are not touched (`what_was_there_before_is_not_touched`).
 
 ---
 
-# Part 4: done (not built)
+# Part 4: done
 
-| Rule | Test, to be written with it |
+Said when it is true, once, in the app and by the notifications that exist. The page keeps the report: what was planned beside what was done.
+
+| Rule | Test |
 |---|---|
-| *Done* is said only when every line of the list is done, nothing waits or failed, every linked person's marks are in, and each folder of the old apps is covered | `done_is_said_only_when_it_is_true` |
+| *Done* is said only when nothing is left alone any more except what was chosen to stay so, no title is held back, no Go is open, the marks of every linked person came in, and every file of the old apps is known | `done_is_said_only_when_it_is_true` |
 | Else it says *almost done*, with what is left and what to do about it | `almost_done_says_what_is_left` |
 | Files that could not be matched count as left, until somebody says that they may stay as they are | `unmatched_files_are_named_before_done` |
 | For Sonarr, Radarr and Shoko each: not needed any more, or what only it still does | `each_old_app_gets_its_own_answer` |
 | Plex and Jellyfin may stay for good. Nothing tells people to remove them | `plex_may_stay` |
 | AlphaReign removes nothing. It says how to switch the app off so that it does not delete the files | `done_removes_nothing` |
 | The report stays readable: what was planned beside what was done | `the_report_stays` |
+| It is told once. After another import that is taken over, once more | `done_is_told_once` |
+
+What is fetched or looked for in better quality is everyday work once it is asked for. It can take months, and some is never found. So *Done* does not wait for it, and the report says how much of it is there by now.
