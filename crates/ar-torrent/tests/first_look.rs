@@ -38,7 +38,7 @@ impl World {
         let db = Db::open_temp().unwrap();
         let data = db.path().parent().unwrap().to_path_buf();
         let settings = Settings::load(db.clone()).unwrap();
-        let port = 47_000 + (std::process::id() % 1000) as i64;
+        let port = seeder::free_port();
         settings.set("torrents.listen_port", json!(port)).unwrap();
         settings.set("torrents.upnp", json!(false)).unwrap();
         settings.set("torrents.trackers", json!("")).unwrap();

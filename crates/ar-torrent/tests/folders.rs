@@ -66,7 +66,8 @@ async fn the_downloader_keeps_its_notes_in_the_data_folder_and_waits_when_it_can
     let data_dir = db.path().parent().unwrap().to_path_buf();
     let settings = Settings::load(db.clone()).unwrap();
     // A port of its own, and no DHT traffic beyond this machine is needed for the test.
-    settings.set("torrents.listen_port", json!(46_000 + (std::process::id() % 1000) as i64)).unwrap();
+    let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    settings.set("torrents.listen_port", json!(port)).unwrap();
 
     // The media folder cannot be written: the downloader cannot start.
     let media = data_dir.join("media-read-only");

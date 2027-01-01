@@ -1097,8 +1097,7 @@ async fn a_pack_is_judged_by_its_first_episodes_and_goes_on_when_a_person_takes_
         return;
     }
     let w = World::new().await;
-    let port = 48_000 + (std::process::id() % 1000) as i64;
-    for (key, value) in [("torrents.listen_port", json!(port)), ("torrents.upnp", json!(false))] {
+    for (key, value) in [("torrents.listen_port", json!(seeder::free_port())), ("torrents.upnp", json!(false))] {
         w.state.settings.set(key, value).unwrap();
     }
     w.state.settings.set("torrents.trackers", json!("")).unwrap();
@@ -1132,8 +1131,9 @@ async fn a_pack_is_judged_by_its_first_episodes_and_goes_on_when_a_person_takes_
     w.has(&["Made.Up.Show.S01.2160p.BluRay.H.265-AGAIN"]);
     w.search().await;
     let id = as_torrent(&seeder.torrent);
-    let ar_torrent::Outcome::Stopped { reason, offer: false } = w.state.torrents.run(id).await.unwrap() else {
-        panic!()
+    let outcome = w.state.torrents.run(id).await.unwrap();
+    let ar_torrent::Outcome::Stopped { reason, offer: false } = outcome else {
+        panic!("{outcome:?}, {} bytes fetched\n  {}", seeder.given(), w.all_there_is())
     };
     assert!(reason.starts_with("Dolby Vision 5: "), "{reason}");
     assert!((seeder.given() as f64) < one * 1.5, "one episode of five was fetched");

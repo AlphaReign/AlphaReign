@@ -12,6 +12,11 @@ use librqbit::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// A port nobody listens on. One made from the number of the process was taken now and then, when the tests ran several times at once.
+pub fn free_port() -> i64 {
+    i64::from(std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port())
+}
+
 pub struct Seeder {
     pub torrent: Vec<u8>,
     handle: Arc<ManagedTorrent>,
