@@ -121,3 +121,122 @@ async fn a_switch_that_goes_well_on_every_kind_of_disk() {
         assert_eq!((w.everything().len(), w.number("SELECT count(*) FROM file_switch")), (3, 0));
     }
 }
+
+/// Hidden names that are written down.
+const PARTS: &str = "SELECT count(*) FROM file_part";
+
+impl World {
+    /// The hidden names in the library.
+    fn parts(&self) -> Vec<String> {
+        self.everything().into_iter().filter(|name| name.ends_with(".part")).collect()
+    }
+
+    /// The file of the download is needed where it lies, as one that is still shared is.
+    fn stays(&self, download: i64) {
+        self.run(&format!("UPDATE download SET protocol = 'torrent' WHERE id = {download}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_before_the_switch_is_written_down_leaves_nothing() {
+    if !have_tools() {
+        return;
+    }
+    // A second name of the download, for one that is moved and one that stays; and a copy of it.
+    for (stays, bring) in [(false, Turn::Go), (true, Turn::Go), (true, Turn::Fail)] {
+        for (step, parts) in [(At::Bringing, 0), (At::Brought, 1)] {
+            // The next start removes it, or the import that is done again.
+            for start in [true, false] {
+                let (w, there, dub, download) = to_replace().await;
+                if stays {
+                    w.stays(download);
+                }
+                let when = format!("{stays} {bring:?} {step:?} {start}");
+                // Somebody else's file with such a name.
+                let folder = w.films().0[0].parent().unwrap().to_path_buf();
+                let foreign = folder.join(format!(".film.mp4.{}.1.part", std::process::id()));
+                std::fs::write(&foreign, "not ours").unwrap();
+                let turns = goes_wrong(&[(step, Turn::Kill), (At::Bringing, bring)]);
+                assert!(w.import_with(&w.importer.clone().with_turns(turns), download).await.is_err(), "{when}");
+                assert_eq!(w.number("SELECT count(*) FROM file_switch"), 0, "{when}");
+                assert_eq!((w.number(PARTS), w.parts().len()), (1, parts + 1), "{when}: {:?}", w.parts());
+                let left = w.parts().into_iter().find(|name| !foreign.ends_with(name));
+                if let (Some(left), Turn::Fail) = (&left, bring) {
+                    // The copy was not whole yet.
+                    std::fs::File::options().write(true).open(folder.join(left)).unwrap().set_len(10).unwrap();
+                }
+                if start {
+                    w.importer.settle_switches().await.unwrap();
+                    assert_eq!((w.number(PARTS), w.parts().len()), (0, 1), "{when}: {:?}", w.parts());
+                }
+                assert!(same(&w.there(), &there), "{when}");
+                let source = w.state.usenet.folder_of(download).unwrap().unwrap().join("film.mp4");
+                assert!(same(&std::fs::read(&source).unwrap(), &dub), "{when}");
+
+                w.import_with(&w.importer, download).await.unwrap();
+                assert!(same(&w.there(), &dub), "{when}");
+                assert_eq!((w.number(PARTS), w.parts().len()), (0, 1), "{when}: {:?}", w.parts());
+                assert_eq!(source.is_file() && same(&std::fs::read(&source).unwrap(), &dub), stays, "{when}");
+                assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "not ours", "{when}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_copy_of_a_new_file_stays_also_under_a_hidden_name() {
+    if !have_tools() {
+        return;
+    }
+    let (w, _, dub, download) = to_replace().await;
+    let turns = goes_wrong(&[(At::Brought, Turn::Kill)]);
+    assert!(w.import_with(&w.importer.clone().with_turns(turns), download).await.is_err());
+    let source = w.state.usenet.folder_of(download).unwrap().unwrap().join("film.mp4");
+    let left = w.films().0[0].parent().unwrap().join(w.parts().remove(0));
+    // Its library is not there now: that says nothing.
+    let root = w.state.catalog.library_path(&w.state.catalog.library(1).unwrap());
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    w.importer.settle_switches().await.unwrap();
+    assert_eq!(w.number(PARTS), 1);
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    // The download is gone, or another file has its name.
+    std::fs::rename(&source, source.with_extension("away")).unwrap();
+    w.importer.settle_switches().await.unwrap();
+    std::fs::write(&source, "another").unwrap();
+    w.importer.settle_switches().await.unwrap();
+    assert!(same(&std::fs::read(&left).unwrap(), &dub));
+    assert_eq!(w.number(PARTS), 1);
+    // It is there again.
+    std::fs::rename(source.with_extension("away"), &source).unwrap();
+    w.importer.settle_switches().await.unwrap();
+    assert!(!left.exists() && same(&std::fs::read(&source).unwrap(), &dub));
+    assert_eq!(w.number(PARTS), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_while_a_file_comes_in_beside_another_name_leaves_nothing() {
+    if !have_tools() {
+        return;
+    }
+    for bring in [Turn::Go, Turn::Fail] {
+        let w = World::new().await;
+        let there = w.japanese().await;
+        let download = w.taken(DUAL).await;
+        let dub = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn", "eng"]);
+        w.arrived(download, &dub);
+        w.stays(download);
+        let turns = goes_wrong(&[(At::Brought, Turn::Kill), (At::Bringing, bring)]);
+        assert!(w.import_with(&w.importer.clone().with_turns(turns), download).await.is_err());
+        assert_eq!((w.number(PARTS), w.parts().len()), (1, 1), "{bring:?}");
+        assert!(same(&w.there(), &there), "{bring:?}");
+        w.importer.settle_switches().await.unwrap();
+        assert_eq!((w.number(PARTS), w.parts().len()), (0, 0), "{bring:?}");
+        let importer = w.importer.clone().with_turns(goes_wrong(&[(At::Bringing, bring)]));
+        w.import_with(&importer, download).await.unwrap();
+        assert!(same(&w.there(), &dub), "{bring:?}");
+        assert_eq!((w.number(PARTS), w.parts().len()), (0, 0), "{bring:?}");
+    }
+}

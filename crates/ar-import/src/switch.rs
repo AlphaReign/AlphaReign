@@ -7,6 +7,7 @@
 //! place at once. If the server is killed, its next start looks at the files and goes to the end, or back. An import
 //! always goes back: it is done again then.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
@@ -23,6 +24,8 @@ use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER};
 pub enum At {
     /// The file of a download gets a second name in the library. Many network disks refuse that.
     Bringing,
+    /// It has it, or is copied there.
+    Brought,
     /// It is written down what is meant.
     Written,
     /// The original gets a second name in the folder for kept files. Many network disks refuse that.
@@ -132,17 +135,60 @@ enum Settled {
     Later,
 }
 
+/// The hidden names this process works at now. What is written down and is not here was left by a kill.
+static AT_WORK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+fn at_work<T>(what: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
+    what(AT_WORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_default())
+}
+
+/// A hidden name in a library that is written down, as long as it is worked at.
+pub(crate) struct Part {
+    id: i64,
+    pub path: PathBuf,
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        at_work(|parts| parts.remove(&self.path));
+    }
+}
+
+/// The file of a download, ready to take its place.
+pub(crate) enum Ready {
+    /// Itself, where it lies.
+    Itself,
+    /// Under a second name in the library, or as a copy there.
+    Part(Part),
+}
+
 fn refused() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused")
+}
+
+fn broken_off() -> ImportError {
+    ImportError::Unusable("it was broken off".into())
+}
+
+/// A disk that is not connected says nothing about its files.
+fn is_there(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
 }
 
+/// The name a copy has until it is whole. Always the same for a file, so that what a kill leaves is found by it.
+fn part_of(to: &Path) -> PathBuf {
+    let name = to.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    to.with_file_name(format!(".{name}.alphareign-kept.part"))
+}
+
 /// A copy with the rights and the date of the file, whole and on the disk before it has its name.
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    let part = crate::temp_part_path(to);
+    let part = part_of(to);
+    let _ = std::fs::remove_file(&part);
     let done = (|| {
         std::fs::copy(from, &part)?;
         let file = std::fs::File::options().write(true).open(&part)?;
@@ -231,28 +277,157 @@ impl Importer {
         why.map_or(Ok(()), |why| Err(ImportError::Unusable(why)))
     }
 
-    /// The file of a download, ready to take a place in a library on the same disk: under a second name, as a copy from
-    /// another disk, or itself where the disk knows no second names and nobody else needs it.
-    pub(crate) fn bring(&self, source: &Path, target: &Path, stays: bool) -> ImportResult<(PathBuf, Brought)> {
-        let part = crate::temp_part_path(target);
+    /// Write down a hidden name beside where a file of a download goes, before it is made.
+    fn part(&self, library: i64, root: &Path, source: &Path, target: &Path) -> ImportResult<Part> {
+        if let Err(error) = self.settle_parts() {
+            tracing::warn!(%error, "what an import left that was broken off could not be looked at");
+        }
+        let path = crate::temp_part_path(target);
+        let inside = path
+            .strip_prefix(root)
+            .map_err(|_| ImportError::Unusable("the file is not in its library".into()))?
+            .to_string_lossy()
+            .into_owned();
+        let of = mark(source).ok_or_else(|| ImportError::Unusable("the file is not there now".into()))?;
+        at_work(|parts| parts.insert(path.clone()));
+        let mut part = Part { id: 0, path };
+        part.id = self.db.write_through(|tx| {
+            tx.execute(
+                "INSERT INTO file_part (library_id, path, source, size, modified, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![library, inside, source.to_string_lossy(), of.0, of.1, now()],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })?;
+        Ok(part)
+    }
+
+    /// Nothing is under the hidden name any more, or nothing shall be.
+    fn end_part(&self, part: &Part) {
+        let gone = match std::fs::remove_file(&part.path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone && let Err(error) = self.forget_part(part.id) {
+            tracing::warn!(%error, "a hidden name could not be forgotten yet; the next start does it");
+        }
+    }
+
+    /// The same, when no switch was written down that answers for the name.
+    pub(crate) fn end_unused(&self, part: &Part) {
+        let open = self.db.read().ok().and_then(|conn| {
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [part.id], |r| r.get(0)).ok()
+        });
+        if open == Some(true) {
+            self.end_part(part);
+        }
+    }
+
+    fn forget_part(&self, id: i64) -> ImportResult<()> {
+        self.db.write().execute("DELETE FROM file_part WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Make the file of a download under its hidden name: as a second name of it, or as a copy. None: it is itself
+    /// what takes the place, as the disk knows no second names and nobody else needs it.
+    fn fill(&self, source: &Path, part: &Path, stays: bool) -> Result<bool, Broken> {
         let linked = match self.turn(At::Bringing) {
-            Ok(()) => std::fs::hard_link(source, &part),
-            Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+            Ok(()) => std::fs::hard_link(source, part),
+            Err(Broken::Error(_)) => Err(std::io::ErrorKind::Unsupported.into()),
+            Err(killed) => return Err(killed),
         };
         if let Err(error) = linked {
             if !stays && error.kind() != std::io::ErrorKind::CrossesDevices {
-                return Ok((source.to_path_buf(), Brought::Itself));
+                return Ok(false);
             }
-            self.copy_in(source, &part)?;
+            std::fs::copy(source, part).map_err(ImportError::from)?;
         }
-        Ok((part, Brought::Copy))
+        self.turn(At::Brought)?;
+        Ok(true)
     }
 
-    /// A copy of the file of a download on the disk of the library.
-    pub(crate) fn copy_in(&self, source: &Path, part: &Path) -> ImportResult<()> {
-        if let Err(error) = std::fs::copy(source, part) {
-            let _ = std::fs::remove_file(part);
-            return Err(error.into());
+    /// The file of a download, ready to take the place of another.
+    pub(crate) fn bring(
+        &self,
+        library: i64,
+        root: &Path,
+        source: &Path,
+        target: &Path,
+        stays: bool,
+    ) -> ImportResult<Ready> {
+        let part = self.part(library, root, source, target)?;
+        match self.fill(source, &part.path, stays) {
+            Ok(true) => Ok(Ready::Part(part)),
+            Ok(false) => {
+                self.end_part(&part);
+                Ok(Ready::Itself)
+            }
+            Err(Broken::Error(error)) => {
+                self.end_part(&part);
+                Err(error)
+            }
+            Err(Broken::Killed) => Err(broken_off()),
+        }
+    }
+
+    /// Put the file of a download where no other is that is kept. `stays`: it is needed where it lies, too. What is at
+    /// `target` stays until the new file is whole.
+    pub(crate) fn put(&self, library: i64, root: &Path, source: &Path, target: &Path, stays: bool) -> ImportResult<()> {
+        if !stays && crate::rename_to(source, target)? {
+            return Ok(());
+        }
+        let part = self.part(library, root, source, target)?;
+        let done = match self.fill(source, &part.path, true) {
+            Ok(_) => std::fs::rename(&part.path, target).map_err(ImportError::from),
+            Err(Broken::Error(error)) => Err(error),
+            Err(Broken::Killed) => return Err(broken_off()),
+        };
+        // When `target` is this very file already, renaming one name onto the other leaves both.
+        self.end_part(&part);
+        done?;
+        if !stays {
+            std::fs::remove_file(source)?;
+        }
+        crate::readable_by_all(target);
+        Ok(())
+    }
+
+    /// Remove what a kill left under a hidden name. Only one that was written down, and only beside the file it was made
+    /// of: else it may be the last copy there is.
+    pub(crate) fn settle_parts(&self) -> ImportResult<()> {
+        type Line = (i64, i64, String, String, Mark);
+        let parts: Vec<Line> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT id, library_id, path, source, size, modified FROM file_part ORDER BY id")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, (r.get(4)?, r.get(5)?))))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, library, path, source, of) in parts {
+            let root = self.catalog.library_path(&self.catalog.library(library)?);
+            let (part, source) = (root.join(&path), PathBuf::from(source));
+            if at_work(|parts| parts.contains(&part)) {
+                continue;
+            }
+            // Its work ended since the lines were read: the name is another's matter now.
+            let open: bool =
+                self.db
+                    .read()?
+                    .query_row("SELECT EXISTS (SELECT 1 FROM file_part WHERE id = ?1)", [id], |r| r.get(0))?;
+            if !open || !is_there(&root) {
+                continue;
+            }
+            if std::fs::symlink_metadata(&part).is_ok() {
+                if !is(mark(&source), of) {
+                    tracing::warn!(file = %path, "an import was broken off, and the file of its download is not there; what came of it stays");
+                    continue;
+                }
+                if let Err(error) = std::fs::remove_file(&part) {
+                    tracing::warn!(file = %path, %error, "what a broken off import left could not be removed yet");
+                    continue;
+                }
+                tracing::info!(file = %path, "removed what a broken off import left");
+            }
+            self.forget_part(id)?;
         }
         Ok(())
     }
@@ -295,7 +470,10 @@ impl Importer {
                     meant.old.0, meant.old.1, meant.new.0, meant.new.1, meant.brought.map(Brought::as_str), now()
                 ],
             )?;
-            Ok(tx.last_insert_rowid())
+            let id = tx.last_insert_rowid();
+            // From here on this line answers for its name.
+            tx.execute("DELETE FROM file_part WHERE library_id = ?1 AND path = ?2", params![meant.library, meant.working])?;
+            Ok(id)
         })?;
         Ok(meant)
     }
@@ -303,11 +481,7 @@ impl Importer {
     fn carry(&self, new: New<'_>, finish: impl Fn(&Meant) -> ImportResult<()>) -> ImportResult<Option<String>> {
         let _one = one();
         let source = new.root.join(new.path);
-        let meant = self.begin(&new, &source).inspect_err(|_| {
-            if new.brought == Some(Brought::Copy) {
-                let _ = std::fs::remove_file(new.working);
-            }
-        })?;
+        let meant = self.begin(&new, &source)?;
         // From the moment a name changes until the database has followed, no look at the disk takes a file for gone.
         let mut names = None;
         let why = match self.steps(&meant, new.root, &mut names) {
@@ -316,7 +490,7 @@ impl Importer {
                 Err(error) => Err(error),
             },
             Ok(Some(why)) => Ok(Some(why)),
-            Err(Broken::Killed) => return Err(ImportError::Unusable("it was broken off".into())),
+            Err(Broken::Killed) => return Err(broken_off()),
             Err(Broken::Error(error)) => Err(error),
         };
         let _names = names.unwrap_or_else(|| self.lifecycle.hold_names());
@@ -458,8 +632,7 @@ impl Importer {
 
     /// Look where the files are, and go to the end when the new one is in place, else back to the original.
     fn settle(&self, meant: &Meant, root: &Path) -> ImportResult<Settled> {
-        // A disk that is not connected says nothing about its files.
-        if std::fs::read_dir(root).map_or(true, |mut entries| entries.next().is_none()) {
+        if !is_there(root) {
             return Ok(Settled::Later);
         }
         let (source, target, working) = (root.join(&meant.path), root.join(&meant.becomes), root.join(&meant.working));
@@ -475,6 +648,12 @@ impl Importer {
             return Ok(Settled::Forward);
         }
         if let Some(kept) = &kept {
+            // A copy that did not get whole: the file it was made of is still there.
+            for (of, to) in [(&source, kept), (kept, &source)] {
+                if of.is_file() {
+                    let _ = std::fs::remove_file(part_of(to));
+                }
+            }
             let there = mark(&source);
             if there.is_none() && is(mark(kept), meant.old) {
                 bring_back(kept, &source)?;
@@ -501,6 +680,9 @@ impl Importer {
     /// Settle what a stop of the server left between two names. Before anything looks for files, and before each run of
     /// the converter.
     pub async fn settle_switches(&self) -> ImportResult<()> {
+        if let Err(error) = self.settle_parts() {
+            tracing::error!(%error, "what an import left that was broken off could not be looked at");
+        }
         let mut placed = Vec::new();
         {
             let _one = one();

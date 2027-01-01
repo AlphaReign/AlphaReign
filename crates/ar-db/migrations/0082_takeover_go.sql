@@ -24,6 +24,18 @@ CREATE TABLE file_switch (
     at           INTEGER NOT NULL
 ) STRICT;
 
+-- The hidden name under which a file comes into a library, from before it is made until it has its place, or is written
+-- down in file_switch. What a kill leaves is removed by it, as long as the file it was made of (source) is there.
+CREATE TABLE file_part (
+    id         INTEGER PRIMARY KEY,
+    library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    modified   INTEGER NOT NULL,
+    at         INTEGER NOT NULL
+) STRICT;
+
 -- Every title a list is about, also one without a file.
 CREATE TABLE takeover_list_title (
     list_id    INTEGER NOT NULL REFERENCES takeover_list(id) ON DELETE CASCADE,

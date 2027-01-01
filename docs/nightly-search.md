@@ -207,7 +207,12 @@ Tests: `an_old_file_is_put_back_and_the_search_for_it_ends`, `a_title_is_put_bac
 **A file that has the name of the new one** changes places with it: it gets a second name among the kept files, and the new one takes its name in one step. If
 something fails, or the server is killed in between, the old file is there, the download has its own again, and the import is done anew. Only on a disk that knows
 no second names is there a moment without a file, which the next start mends. Where the two have different names, the new file is there before the old one goes.
-Tests: `an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_again`, `a_switch_that_goes_well_on_every_kind_of_disk`.
+The new file comes into the library under a hidden name, which is written down before it is made. What a kill leaves there is removed by the next start, or by the
+import that is done again: only a name that was written down, and only while the file of the download it was made of is there, by its size and date. If that is gone, the
+hidden file is the last copy, and stays.
+Tests: `an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_again`, `a_switch_that_goes_well_on_every_kind_of_disk`,
+`a_kill_before_the_switch_is_written_down_leaves_nothing`, `a_kill_while_a_file_comes_in_beside_another_name_leaves_nothing`,
+`the_last_copy_of_a_new_file_stays_also_under_a_hidden_name`.
 
 ## What keeping the old files costs
 

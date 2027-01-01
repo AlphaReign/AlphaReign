@@ -1353,10 +1353,8 @@ impl Importer {
         } else {
             if same_file {
                 // Named as AlphaReign names it already: it stays where it is.
-            } else if place.keep_source {
-                link_or_copy(source, &target)?;
             } else {
-                move_file(source, &target)?;
+                self.put(place.library_id, &place.library_root, source, &target, place.keep_source)?;
             }
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
@@ -1437,14 +1435,20 @@ impl Importer {
                 Ok(())
             })
         };
-        let (working, brought) = self.bring(source, &target, place.keep_source)?;
-        match change(&working, brought) {
+        let bring = |stays| self.bring(place.library_id, &place.library_root, source, &target, stays);
+        let change_part = |ready: switch::Ready| match ready {
+            switch::Ready::Part(part) => {
+                change(&part.path, switch::Brought::Copy).inspect_err(|_| self.end_unused(&part))
+            }
+            switch::Ready::Itself => change(source, switch::Brought::Itself),
+        };
+        let ready = bring(place.keep_source)?;
+        let is_itself = matches!(ready, switch::Ready::Itself);
+        match change_part(ready) {
             // The download lies on another disk, and that showed only now.
-            Err(ImportError::Io(error)) if brought == switch::Brought::Itself && source.is_file() => {
+            Err(ImportError::Io(error)) if is_itself && source.is_file() => {
                 tracing::debug!(%error, "a download could not be moved into the library; it is copied");
-                let part = temp_part_path(&target);
-                self.copy_in(source, &part)?;
-                change(&part, switch::Brought::Copy)?;
+                change_part(bring(true)?)?;
             }
             done => done?,
         }
@@ -1762,11 +1766,18 @@ fn disc_album(path: &str) -> Option<String> {
     (parts.len() == 4 && is_disc_folder(parts[2])).then(|| parts[..2].join("/"))
 }
 
+/// A hidden name beside a file that nothing has. One that a kill left can be a second name of the file of a download: a
+/// copy on it would empty both. The process can have the same number again, in a container it always has.
 fn temp_part_path(to: &Path) -> PathBuf {
     static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-    to.with_file_name(format!(".{name}.{}.{seq}.part", std::process::id()))
+    loop {
+        let seq = NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = to.with_file_name(format!(".{name}.{}.{seq}.part", std::process::id()));
+        if std::fs::symlink_metadata(&part).is_err() {
+            return part;
+        }
+    }
 }
 
 /// Put a file in the library and leave the original where it is. On the same filesystem this
@@ -1862,21 +1873,29 @@ fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
 /// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
 /// What is at `to` is replaced, and stays until the new file is whole.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::rename(from, to).is_ok() {
-        // Two names of one file: the rename changed nothing, and the old name is still there.
-        if from.exists() && !crate::rename::same_entry(from, to) {
-            std::fs::remove_file(from)?;
-        }
-    } else {
+    if !rename_to(from, to)? {
         let partial = temp_part_path(to);
         if let Err(err) = std::fs::copy(from, &partial).and_then(|_| std::fs::rename(&partial, to)) {
             let _ = std::fs::remove_file(&partial);
             return Err(err);
         }
         std::fs::remove_file(from)?;
+        readable_by_all(to);
+    }
+    Ok(())
+}
+
+/// Move a file by its name alone. False: that does not go, as to another disk, and it is where it was.
+fn rename_to(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if std::fs::rename(from, to).is_err() {
+        return Ok(false);
+    }
+    // Two names of one file: the rename changed nothing, and the old name is still there.
+    if from.exists() && !crate::rename::same_entry(from, to) {
+        std::fs::remove_file(from)?;
     }
     readable_by_all(to);
-    Ok(())
+    Ok(true)
 }
 
 // ----- files that were there before AlphaReign ------------------------------------------------
@@ -2639,6 +2658,21 @@ enum ScanMiss {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_name_that_a_kill_left_is_not_taken_again() {
+        let dir = std::env::temp_dir().join(format!("ar-import-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("new.mkv"), dir.join("film.mkv"));
+        std::fs::write(&from, b"new").unwrap();
+        // Second names of the download, as a process with the same number left them.
+        for n in 1..200 {
+            std::fs::hard_link(&from, dir.join(format!(".film.mkv.{}.{n}.part", std::process::id()))).unwrap();
+        }
+        link_or_copy(&from, &to).unwrap();
+        assert_eq!((std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_replaced_file_is_there_until_the_new_one_is_whole() {
