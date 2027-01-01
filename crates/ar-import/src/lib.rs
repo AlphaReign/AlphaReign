@@ -7,6 +7,7 @@ pub mod kept;
 pub mod manual;
 pub mod rename;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ar_catalog::{Catalog, CatalogError, Found};
@@ -1156,7 +1157,7 @@ impl Importer {
     /// episodes nobody asked for. An episode on disk gets the pack's file when that is of a
     /// better quality than its own. With `only`, a file is taken for those episodes and no other, and is
     /// listed with every episode it holds. One deleted after it was watched stays deleted. Files are matched in the numbering
-    /// releases use: the other ordering of the series when it has one.
+    /// releases use: each episode by its number in the other ordering of the series, or by its own where it has none there.
     fn plan_pack(&self, videos: Vec<PathBuf>, title_id: i64, pack: &PackPlan) -> ImportResult<FilesForItems> {
         // (id, season, episode, state, pack download, number from the first, season and episode
         // as releases number them, quality of its file)
@@ -1177,7 +1178,8 @@ impl Importer {
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        let release_numbering = items.iter().any(|row| row.6.is_some());
+        // Only the episodes that are numbered otherwise have such a number: often the later seasons alone.
+        let numbered_otherwise: HashSet<(i64, i64)> = items.iter().filter_map(|row| row.6.zip(row.7)).collect();
         let rank = |quality: Option<&str>| quality.and_then(|q| pack.qualities.iter().position(|known| known == q));
         let pack_rank = rank(pack.quality);
         // Better than the file on disk: a quality higher in the profile, or one the profile has
@@ -1211,14 +1213,14 @@ impl Importer {
             }
             let held =
                 items.iter().filter(|(_, season, episode, _, _, absolute, alt_season, alt_episode, _)| match &named {
-                    Named::InSeason(s, numbers) => {
-                        let (own_season, own_episode) = if release_numbering {
-                            ((*alt_season).unwrap_or(-1), (*alt_episode).unwrap_or(-1))
-                        } else {
-                            (*season, *episode)
-                        };
-                        *s == own_season && numbers.contains(&own_episode)
-                    }
+                    Named::InSeason(s, numbers) => match (*alt_season).zip(*alt_episode) {
+                        Some((season, episode)) => *s == season && numbers.contains(&episode),
+                        None => {
+                            s == season
+                                && numbers.contains(episode)
+                                && !numbered_otherwise.contains(&(*season, *episode))
+                        }
+                    },
                     Named::FromFirst(numbers) => absolute.is_some_and(|n| numbers.contains(&n)),
                 });
             if let Some(only) = pack.only {

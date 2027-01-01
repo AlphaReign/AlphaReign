@@ -71,6 +71,7 @@ async fn api(
         ("701", "1", "Lesser.Pack.Show.S01.1080p.HDTV.x264-PACK", "Lesser.Pack.Show.S01E0{}.1080p.BluRay.x264-EP"),
         ("702", "1", "Better.Pack.Show.S01.1080p.BluRay.x264-PACK", "Better.Pack.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
         ("703", "1", "Airing.Show.S01.1080p.BluRay.x264-PACK", "Airing.Show.S01E0{}.1080p.WEB-DL.x264-EP"),
+        ("809", "1", "Made.Up.Number.S01.1080p.BluRay.x264-PACK", ""),
         ("808", "2", "Made.Up.Anime.S02.1080p.WEB-DL.x264-GRP", ""),
         // One episode named with its season after it, the way some anime groups do.
         (
@@ -1202,6 +1203,40 @@ async fn an_anime_that_tmdb_counts_as_one_long_season_takes_a_pack_in_release_nu
     assert_eq!(waits(episodes[3]), Some(download_id));
     assert_eq!(waits(episodes[0]), None);
     assert_eq!(w.lifecycle.item_state(episodes[0]).unwrap(), ItemState::Wanted);
+}
+
+#[tokio::test]
+async fn seasons_are_told_apart_where_only_the_later_ones_are_numbered_otherwise() {
+    let w = world().await;
+    w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
+    // One season of TMDB. Releases count its first three alike, and the next three as season 2.
+    let day = "2016-03-01";
+    let episodes = series(
+        &w,
+        "Made Up Number",
+        "809",
+        &[
+            (1, 1, None, day),
+            (1, 2, None, day),
+            (1, 3, None, day),
+            (1, 4, Some((2, 1)), day),
+            (1, 5, Some((2, 2)), day),
+            (1, 6, Some((2, 3)), day),
+        ],
+    );
+    let first = w.indexers.season_info(episodes[0]).unwrap().unwrap();
+    assert_eq!((first.season, &first.episodes[..], first.seasons_wanted), (1, &episodes[..3], 2));
+    let second = w.indexers.season_info(episodes[4]).unwrap().unwrap();
+    assert_eq!((second.season, &second.episodes[..], second.seasons_wanted), (2, &episodes[3..], 2));
+
+    // The pack of season 1 is for its three episodes, and no other waits for it.
+    let outcome = w.indexers.search_item(episodes[0], 0).await.unwrap();
+    assert_eq!(grabbed_name(&outcome), "Made.Up.Number.S01.1080p.BluRay.x264-PACK");
+    let waits = |item: &i64| -> bool {
+        let sql = "SELECT pack_download_id IS NOT NULL FROM item WHERE id = ?1";
+        w.db.read().unwrap().query_row(sql, [item], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(episodes.iter().map(waits).collect::<Vec<_>>(), [false, true, true, false, false, false]);
 }
 
 #[tokio::test]

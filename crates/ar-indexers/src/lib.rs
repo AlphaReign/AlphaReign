@@ -340,7 +340,8 @@ const SEASON_SEARCH_EVERY_SECS: i64 = 86_400;
 #[derive(Debug, Clone)]
 pub struct SeasonInfo {
     pub title_id: i64,
-    /// In the numbering releases use: the other ordering of the series when it has one.
+    /// In the numbering releases use: an episode counts with its place in the other ordering of the series, and with
+    /// its own number where it has none there.
     pub season: i64,
     /// Its episodes.
     pub episodes: Vec<i64>,
@@ -350,8 +351,6 @@ pub struct SeasonInfo {
     pub seasons_wanted: usize,
     /// How many episodes the series has, specials left out.
     pub series_episodes: i64,
-    /// The season is numbered the way releases number it, not as TMDB does.
-    pub release_numbering: bool,
 }
 
 /// A release as judged for an item, ready to be stored.
@@ -2576,17 +2575,15 @@ impl Indexers {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT id,
-                        CASE WHEN ?3 THEN alt_season ELSE season_number END,
-                        CASE WHEN ?3 THEN alt_episode ELSE episode_number END,
+                        coalesce(alt_season, season_number),
+                        coalesce(alt_episode, episode_number),
                         absolute_number
                    FROM item
                   WHERE title_id = ?1 AND id != ?2 AND kind = 'episode' AND state IN ('wanted', 'unavailable')
                     AND id NOT IN (SELECT item_id FROM hands_off)",
             )?;
-            stmt.query_map(params![info.title_id, item_id, info.release_numbering], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![info.title_id, item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
         };
         let mut tied = 0;
         for (id, season, episode, absolute) in waiting {
@@ -2777,10 +2774,10 @@ impl Indexers {
         let episodes: Vec<(i64, i64, Option<String>, String)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT id, CASE WHEN ?2 THEN alt_season ELSE season_number END, air_date, state FROM item
+                "SELECT id, coalesce(alt_season, season_number), air_date, state FROM item
                   WHERE title_id = ?1 AND kind = 'episode' AND season_number > 0",
             )?;
-            stmt.query_map(params![title_id, alt_season.is_some()], |r| {
+            stmt.query_map([title_id], |r| {
                 Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?
@@ -2807,7 +2804,6 @@ impl Indexers {
             fully_aired,
             seasons_wanted: waited.len(),
             series_episodes: episodes.len() as i64,
-            release_numbering: alt_season.is_some(),
         }))
     }
 

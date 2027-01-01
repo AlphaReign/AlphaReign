@@ -453,27 +453,20 @@ fn guess_episode(
     let stem = file_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(file_name);
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let in_season = |season: i64, numbers: &[i64]| -> Vec<i64> {
-        // In the numbering releases use when the series has one, else TMDB's; then the other.
-        let by_alt: Vec<i64> = episodes
-            .iter()
-            .filter(|e| e.alt.is_some_and(|(s, n)| s == season && numbers.contains(&n)))
-            .map(|e| e.id)
-            .collect();
-        let by_own: Vec<i64> = episodes
-            .iter()
-            .filter(|e| {
-                e.kind == "episode" && e.season == Some(season) && e.episode.is_some_and(|n| numbers.contains(&n))
-            })
-            .map(|e| e.id)
-            .collect();
-        let release_numbering = episodes.iter().any(|e| e.alt.is_some());
-        if release_numbering && !by_alt.is_empty() {
-            by_alt
-        } else if !by_own.is_empty() {
-            by_own
-        } else {
-            by_alt
+        // Each number in the numbering releases use: the episode that has it there, else the one that is numbered
+        // so and no other way, else the one that TMDB numbers so.
+        let mut found: Vec<i64> = Vec::new();
+        for number in numbers {
+            let place = Some((season, *number));
+            let own = |e: &&Episode| e.kind == "episode" && e.season.zip(e.episode) == place;
+            let held = episodes
+                .iter()
+                .find(|e| e.alt == place)
+                .or_else(|| episodes.iter().find(|e| own(e) && e.alt.is_none()))
+                .or_else(|| episodes.iter().find(own));
+            found.extend(held.map(|e| e.id).filter(|id| !found.contains(id)));
         }
+        found
     };
     let from_first = |numbers: &[i64]| -> Vec<i64> {
         episodes.iter().filter(|e| e.absolute.is_some_and(|n| numbers.contains(&n))).map(|e| e.id).collect()
@@ -568,5 +561,33 @@ fn fill_in_order(files: &mut [ManualFile], episodes: &[Episode]) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guess_takes_each_number_by_itself_where_only_some_are_counted_otherwise() {
+        // TMDB's S01E01 to E03; releases call the third S02E01.
+        let episodes: Vec<Episode> = [(1, 1, None), (2, 2, None), (3, 3, Some((2, 1)))]
+            .into_iter()
+            .map(|(id, number, alt)| Episode {
+                id,
+                kind: "episode".into(),
+                season: Some(1),
+                episode: Some(number),
+                absolute: None,
+                alt,
+                state: "wanted".into(),
+                file: None,
+            })
+            .collect();
+        let guess = |name: &str| guess_episode(name, &episodes, false, &["Made Up Number".to_string()]).0;
+        assert_eq!(guess("Season 1/Made Up Number - S01E01 - Name.mkv"), [1]);
+        assert_eq!(guess("Season 1/Made Up Number - S01E01-E02 - Name.mkv"), [1, 2]);
+        assert_eq!(guess("Season 2/Made Up Number - S02E01 - Name.mkv"), [3]);
+        assert_eq!(guess("Season 1/Made Up Number - S01E02-E03 - Name.mkv"), [2, 3], "as TMDB counts them");
     }
 }

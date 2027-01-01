@@ -792,6 +792,82 @@ async fn an_anime_pack_is_matched_in_the_numbering_releases_use() {
     assert_eq!(path(25), None);
 }
 
+/// "Made Up Number" as TMDB counts it: one season of 24. Releases count 13 to 24 as season 2; 1 to 12 are the same
+/// in both, so they have no other number. The download is for episode `own`; `rest` is how the others stand.
+fn half_renumbered(release: &str, own: i64, rest: &str) -> World {
+    let w = world("Heat", release);
+    let library = w.catalog.create_library("Anime", "anime", "keep", 1).unwrap().id;
+    let conn = w.db.write();
+    conn.execute(
+        "UPDATE title SET kind = 'series', name = 'Made Up Number', year = 2016, library_id = ?1 WHERE id = 1",
+        [library],
+    )
+    .unwrap();
+    let alt = |number: i64| (number > 12).then_some((2, number - 12));
+    conn.execute(
+        "UPDATE item SET kind = 'episode', season_number = 1, episode_number = ?1, absolute_number = ?1,
+                alt_season = ?2, alt_episode = ?3 WHERE id = 1",
+        params![own, alt(own).map(|a| a.0), alt(own).map(|a| a.1)],
+    )
+    .unwrap();
+    for number in (1..=24).filter(|n| *n != own) {
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, absolute_number, alt_season, alt_episode,
+                               state, state_changed_at)
+             VALUES (1, 'episode', 1, ?1, ?1, ?2, ?3, ?4, ?5)",
+            params![number, alt(number).map(|a| a.0), alt(number).map(|a| a.1), rest, now()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    w
+}
+
+fn on_disk(w: &World) -> Vec<i64> {
+    let conn = w.db.read().unwrap();
+    let mut stmt =
+        conn.prepare("SELECT episode_number FROM item WHERE title_id = 1 AND state = 'on_disk' ORDER BY 1").unwrap();
+    stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn episodes_without_another_number_count_with_their_own_beside_later_seasons_that_have_one() {
+    let w = half_renumbered("[Group] Made Up Number (S1) [BD][1080p][x265]", 1, "wanted");
+    for number in 1..=12 {
+        file(&w.folder.join(format!("Season 1/Made Up Number - S01E{number:02} - Name.mkv")), 40 * MB);
+    }
+    let imported = w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert!(imported.path.contains("S01E01"), "{}", imported.path);
+    assert_eq!(on_disk(&w), (1..=12).collect::<Vec<_>>());
+
+    // The season that is numbered otherwise is matched as before, and its episode 1 is not the first one.
+    let w = half_renumbered("[Group] Made Up Number (S2) [BD][1080p][x265]", 13, "wanted");
+    for number in 1..=12 {
+        file(&w.folder.join(format!("Season 2/Made Up Number - S02E{number:02} - Name.mkv")), 40 * MB);
+    }
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(on_disk(&w), (13..=24).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_number_that_releases_give_to_another_episode_does_not_count() {
+    // Releases call TMDB's S01E24 S03E01, and TMDB has an S03E01 of its own that they do not number.
+    let w = half_renumbered("[Group] Made Up Number (S3) [BD][1080p][x265]", 24, "wanted");
+    {
+        let conn = w.db.write();
+        conn.execute("UPDATE item SET alt_season = 3, alt_episode = 1 WHERE episode_number = 24", []).unwrap();
+        conn.execute(
+            "INSERT INTO item (title_id, kind, season_number, episode_number, state, state_changed_at)
+             VALUES (1, 'episode', 3, 1, 'wanted', ?1)",
+            [now()],
+        )
+        .unwrap();
+    }
+    file(&w.folder.join("Made Up Number - S03E01 - Name.mkv"), 40 * MB);
+    w.importer.import_download(w.download, &w.folder).await.unwrap();
+    assert_eq!(on_disk(&w), [24]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_episode_named_with_its_season_after_it_is_imported_as_that_episode() {
     let name = "[Moe-Raws] Made Up Show #05 S01 (AT-X 1920x1080 x264 AAC)";
