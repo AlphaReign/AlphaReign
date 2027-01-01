@@ -68,6 +68,42 @@ pub(super) fn same(a: &[u8], b: &Path) -> bool {
     a == std::fs::read(b).unwrap()
 }
 
+impl World {
+    /// All that tells why something is not as it should be: for the message of a test that fails once in a while.
+    pub(super) fn all_there_is(&self) -> String {
+        let rows = |sql: &str| -> String {
+            let conn = self.db().read().unwrap();
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|row| format!("\n    {}", row.unwrap())).collect()
+        };
+        let (films, kept) = self.films();
+        let sizes: String = films
+            .iter()
+            .chain(&kept)
+            .map(|f| format!("\n    {} {:?}", f.display(), std::fs::metadata(f).map(|m| m.len())))
+            .collect();
+        format!(
+            "files:{sizes}\n  known:{}\n  downloads:{}\n  item:{}\n  night:{}\n  releases:{}\n  history:{}\n  settings:{}\n  ended after {:?}",
+            rows(
+                "SELECT json_array(id, path, size_bytes, quality, added_at, deleted_at, kept_path) FROM media_file ORDER BY id"
+            ),
+            rows(
+                "SELECT json_array(id, name, state, wish, by_hand, error, proof, created_at, finished_at) FROM download ORDER BY id"
+            ),
+            rows("SELECT json_array(id, state, state_detail, good_enough, night_at) FROM item"),
+            rows("SELECT json_array(run_id, item_id, why, state, detail, download_id) FROM night_item"),
+            rows("SELECT json_array(title, quality, score, rejected_reason, grabbed_at) FROM release"),
+            rows("SELECT json_array(at, kind, message) FROM history ORDER BY id"),
+            rows("SELECT json_array(key, value) FROM setting"),
+            BEGAN.elapsed(),
+        )
+    }
+}
+
+/// When the tests began, to see one that took long.
+static BEGAN: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
 /// The same film with subtitles in it.
 fn subtitled(film: &Path) -> PathBuf {
     let (out, lines) = (film.with_extension("subtitled.mp4"), film.with_extension("srt"));
@@ -505,19 +541,26 @@ async fn a_better_quality_keeps_the_old_file_for_a_while_too() {
     if !have_tools() {
         return;
     }
+    std::sync::LazyLock::force(&BEGAN);
     let w = World::new().await;
     let (old, new) = (film(&w, "plain", "1920x1080", "x"), film(&w, "better", "1920x1080", "y"));
     w.first(&old).await;
     w.run("UPDATE media_file SET quality = 'WEB-1080p'");
     w.has(&["Made.Up.Film.2020.1080p.BluRay.H.265-UP"]);
     let night = w.night().await;
-    assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "coming"), "{night:?}");
+    // It failed once, and nobody knows why: every step says all there is.
+    let found = night.first().map(|n| (n.0.as_str(), n.1.as_str()));
+    assert_eq!(found, Some(("quality", "coming")), "{night:?}\n  {}", w.all_there_is());
     let download = w.number("SELECT max(id) FROM download");
     w.arrived(download, &new);
-    w.import(download).await.unwrap();
-    let kept = w.films().1;
-    assert!(same(&w.there(), &new) && kept.len() == 1, "{kept:?}");
-    assert!(same(&std::fs::read(&kept[0]).unwrap(), &old));
+    let imported = w.import(download).await;
+    assert!(imported.is_ok(), "{imported:?}\n  {}", w.all_there_is());
+    let (films, kept) = w.films();
+    assert!(films.len() == 1 && kept.len() == 1, "{}", w.all_there_is());
+    assert!(same(&w.there(), &new), "the new file is not there\n  {}", w.all_there_is());
+    assert!(same(&std::fs::read(&kept[0]).unwrap(), &old), "the old file is not kept\n  {}", w.all_there_is());
+    // So that the message itself can be made when it is needed.
+    assert!(w.all_there_is().contains("imported"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
