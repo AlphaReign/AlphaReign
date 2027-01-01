@@ -642,6 +642,8 @@ async fn reconcile_and_build(
 
     let mut rules_out = Vec::new();
     let mut obsolete_items: HashSet<i64> = HashSet::new();
+    // What a rule looked after needs no second look below.
+    let mut looked_at: HashSet<i64> = HashSet::new();
 
     for (rule_id, title_id, scope, season_number, keep_count, quality, profile_json, created_at, version_id) in
         raw_rules
@@ -667,7 +669,7 @@ async fn reconcile_and_build(
                     continue;
                 }
             }
-            let _ = upsert_download_row(
+            let row = upsert_download_row(
                 state,
                 UpsertDownload {
                     user_id: user.id,
@@ -684,6 +686,7 @@ async fn reconcile_and_build(
                 },
             )
             .await;
+            looked_at.extend(row.ok());
         }
 
         if scope == "unwatched" {
@@ -719,7 +722,7 @@ async fn reconcile_and_build(
     }
 
     let rows = raw_downloads(state, user.id, device_key)?;
-    for row in &rows {
+    for row in rows.iter().filter(|row| !looked_at.contains(&row.0)) {
         if !crate::access::may_see_title(&state.db, user, row.3)? {
             continue;
         }

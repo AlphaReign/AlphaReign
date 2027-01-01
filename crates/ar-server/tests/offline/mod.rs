@@ -1017,3 +1017,31 @@ async fn a_line_that_is_too_slow_is_measured_while_the_film_goes_out() {
         assert_eq!(next["method"] == "direct", !slow);
     }
 }
+
+/// A device with 300 episodes. `cargo test -p ar-server --test routes how_long_the_list -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn how_long_the_list_of_a_device_takes() {
+    let home = Home::new(300).await;
+    // What a server has done and keeps in its list.
+    home.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+         INSERT INTO job (kind, payload, state, priority, run_at, created_at)
+         SELECT 'made-up-kind', '{}', iif(i % 10 = 0, 'queued', 'done'), 0, 4000000000, 1 FROM n",
+    );
+    home.want(json!({"scope": "all"})).await;
+    let missing = "UPDATE offline_download SET state = 'waiting_for_server'; UPDATE item SET state = 'wanted';
+                   UPDATE media_file SET deleted_at = 1";
+    for (change, what) in [
+        ("SELECT 1", "waiting to be prepared"),
+        ("UPDATE offline_download SET state = 'downloaded'", "downloaded"),
+        (missing, "not on the server yet"),
+    ] {
+        home.sql(change);
+        for _ in 0..3 {
+            let begun = std::time::Instant::now();
+            assert_eq!(home.list().await.len(), 300);
+            println!("300 {what}: {:?}", begun.elapsed());
+        }
+    }
+}
