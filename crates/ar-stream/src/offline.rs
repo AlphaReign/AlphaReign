@@ -279,7 +279,7 @@ pub(crate) async fn run_fed(
             }
         });
     }
-    if let Some(stdout) = child.stdout.take() {
+    let progress = child.stdout.take().map(|stdout| {
         let done = done.clone();
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -288,8 +288,8 @@ pub(crate) async fn run_fed(
                     done.store(at, Ordering::Relaxed);
                 }
             }
-        });
-    }
+        })
+    });
     let mut stderr = child.stderr.take();
     let errors = tokio::spawn(async move {
         let mut text = Vec::new();
@@ -328,6 +328,10 @@ pub(crate) async fn run_fed(
         }
     };
     let errors = errors.await.unwrap_or_default();
+    // Its last line says how far it came. On a busy machine ffmpeg is gone before that is read.
+    if let Some(progress) = progress {
+        let _ = progress.await;
+    }
     if status.success() {
         return Ok(errors);
     }
@@ -955,6 +959,17 @@ mod tests {
         assert!(matches!(result, Err(Error::TooLong(_))), "{result:?}");
         assert!(since.elapsed() < Duration::from_millis(2800), "{:?}", since.elapsed());
         assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn how_far_it_came_is_known_when_it_has_ended() {
+        // The last line comes a moment after the end, as it does when the machine has much else to do.
+        let (dir, ffmpeg) = made_up_ffmpeg("last-line", "(sleep 0.5; echo out_time_us=6000000) 2>/dev/null &");
+        let (done, never) = (Arc::new(AtomicU64::new(0)), std::sync::atomic::AtomicBool::new(false));
+        let mut left = Duration::from_secs(60);
+        run_ffmpeg(&ffmpeg, &[], &mut left, &|| false, &done, &never).await.unwrap();
+        assert_eq!(done.load(Ordering::Relaxed), 6_000_000);
         let _ = std::fs::remove_dir_all(dir);
     }
 
