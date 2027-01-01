@@ -610,10 +610,11 @@ impl FileRules {
     }
 
     /// A person put replaced files back (each with its item): nothing better is looked for, and no rule is against them.
+    /// `undone`: it was the newer file that came again, and the search goes on as before.
     /// With `title_id` the search ends for every file of the title.
-    pub fn is_put_back(&self, files: &[(i64, i64)], title_id: Option<i64>) -> RuleResult<()> {
+    pub fn is_put_back(&self, files: &[(i64, i64)], title_id: Option<i64>, undone: bool) -> RuleResult<()> {
         for (media_file_id, item_id) in files {
-            self.set_good_enough(*item_id, true)?;
+            self.set_good_enough(*item_id, !undone)?;
             let sql = "SELECT EXISTS(SELECT 1 FROM file_case WHERE media_file_id = ?1 AND state != 'kept')";
             let had_case: bool = self.db.read()?.query_row(sql, [media_file_id], |r| r.get(0))?;
             if had_case {

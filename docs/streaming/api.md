@@ -736,9 +736,11 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   "goodEnough"}], "kept"}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`. `state`: `planned`, `nothing`,
   `skipped`, `coming`, `here`, `refused`. `POST` to the same begins one: `{"started"}`, false when one is going on.
   `kept`: the replaced files that can be put back: `{"mediaFileId", "itemId", "titleId", "titleName", "kind", "season", "episode", "name", "release",
-  "present", "sizeBytes", "replacedAt", "until", "goodEnough"}`; `present` is the release of the file there now. `POST
-  /api/v1/night-search/put-back` with `{"titleId": 1}`, or also `"itemId"` for one of its items: they go back, and nothing better is looked for:
-  `{"putBack", "failed": [{"itemId", "why"}]}`, 400 with the reason when none did. `PUT` and `DELETE
+  "present", "sizeBytes", "replacedAt", "until", "goodEnough", "newer"}`; `present` is the release of the file there now. `POST
+  /api/v1/night-search/put-back` with `{"titleId": 1}`, or also `"itemId"` for one of its items: they go back, and nothing better is looked for. `newer`: the old
+  file was put back and this is the other one; only its own `itemId` brings it again, and
+  then the search goes on (`undone`):
+  `{"putBack", "failed": [{"itemId", "why"}], "undone"}`, 400 with the reason when none did. `PUT` and `DELETE
   /api/v1/items/{id}/good-enough`: nothing better is looked for, or again. The event `night_search` says that it changed.
 
 ## Media: `/stream/{token}/...` **built**

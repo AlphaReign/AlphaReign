@@ -55,9 +55,9 @@ async fn begin(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PutBack {
-    /// Every kept file of a title,
+    /// Every kept old file of a title,
     title_id: i64,
-    /// or only that of one of its items.
+    /// or only that of one of its items, which also takes it back.
     item_id: Option<i64>,
 }
 
@@ -70,14 +70,18 @@ async fn put_back(
     let importer = importer(&state);
     let mut files: Vec<(i64, i64)> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
+    let mut undone = false;
     let kept = importer.kept_files(Some(which.title_id)).map_err(import_error)?;
-    for file in kept.iter().filter(|file| which.item_id.is_none_or(|item| item == file.item_id)) {
+    for file in kept.iter().filter(|file| which.item_id.map_or(!file.newer, |item| item == file.item_id)) {
         // It came back with another episode, whose file it is too.
         if files.iter().any(|(_, item)| *item == file.item_id) {
             continue;
         }
         match importer.put_back_kept(file.media_file_id) {
-            Ok(back) => files.extend(back),
+            Ok(back) => {
+                undone = file.newer;
+                files.extend(back);
+            }
             Err(error) => failed.push(json!({"itemId": file.item_id, "why": why_not(error)})),
         }
     }
@@ -85,11 +89,11 @@ async fn put_back(
         let why = failed.first().and_then(|f| f["why"].as_str()).unwrap_or("No old file is kept any more.");
         return Err(ApiError::bad_request(why));
     }
-    state.file_rules.is_put_back(&files, which.item_id.is_none().then_some(which.title_id))?;
+    state.file_rules.is_put_back(&files, which.item_id.is_none().then_some(which.title_id), undone)?;
     tracing::info!(title = which.title_id, files = files.len(), failed = failed.len(), by = %admin.username, "replaced files were put back");
     state.publish("titles", json!({"id": which.title_id}));
     state.publish("night_search", json!({}));
-    Ok(Json(json!({"putBack": files.len(), "failed": failed})))
+    Ok(Json(json!({"putBack": files.len(), "failed": failed, "undone": undone})))
 }
 
 fn why_not(error: ar_import::ImportError) -> String {

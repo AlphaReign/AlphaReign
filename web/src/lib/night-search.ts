@@ -52,7 +52,8 @@ export function byTitle(files: KeptFile[]): { titleId: number; titleName: string
 }
 
 /** What putting back did, in one or two sentences. */
-export function putBackText({ putBack, failed }: { putBack: number; failed: { why: string }[] }): string {
+export function putBackText({ putBack, failed, undone }: { putBack: number; failed: { why: string }[]; undone: boolean }): string {
+  if (undone) return 'The newer file is back, and the search goes on.'
   const done = putBack === 1 ? 'The old file is back.' : `${putBack} old files are back.`
   return failed.length > 0 ? `${done} ${failed.length} could not be put back: ${failed[0].why}` : `${done} Nothing better is looked for.`
 }

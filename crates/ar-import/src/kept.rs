@@ -36,6 +36,8 @@ pub struct KeptFile {
     /// It is deleted after this, or before when the disk is full.
     pub until: i64,
     pub good_enough: bool,
+    /// It is the newer one of the two: the old one was put back, and this takes that back.
+    pub newer: bool,
 }
 
 /// The name of a release, or of the file when it came by none.
@@ -68,10 +70,12 @@ impl Importer {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT f.id, i.id, t.id, t.name, i.kind, i.season_number, i.episode_number, i.name, f.release_name, f.path,
-                        n.release_name, n.path, f.size_bytes, f.deleted_at, i.good_enough, f.library_id, f.kept_path
+                        n.release_name, n.path, f.size_bytes, f.deleted_at, i.good_enough, f.library_id, f.kept_path, f.id > n.id
                    FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
                    JOIN media_file n ON n.item_id = i.id AND n.deleted_at IS NULL
                   WHERE f.kept_path IS NOT NULL AND f.deleted_at > ?1 AND (?2 IS NULL OR t.id = ?2)
+                    -- It would come back in the library the title has left.
+                    AND f.library_id = n.library_id
                   ORDER BY f.deleted_at DESC, t.sort_name, t.id, i.season_number, i.episode_number, f.id DESC",
             )?;
             stmt.query_map(params![now() - (KEEP_REPLACED_DAYS + 2) * DAY, title_id], |r| {
@@ -91,6 +95,7 @@ impl Importer {
                     replaced_at,
                     until: (replaced_at.div_euclid(DAY) + 1 + KEEP_REPLACED_DAYS) * DAY,
                     good_enough: r.get(14)?,
+                    newer: r.get(17)?,
                 };
                 Ok((file, r.get(15)?, r.get(16)?))
             })?
@@ -145,7 +150,8 @@ impl Importer {
             let mut stmt = conn.prepare(
                 "SELECT max(f.id), f.item_id FROM media_file f
                   WHERE f.library_id = ?1 AND f.kept_path = ?2 AND f.deleted_at IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM media_file n WHERE n.item_id = f.item_id AND n.deleted_at IS NULL)
+                    AND EXISTS (SELECT 1 FROM media_file n WHERE n.item_id = f.item_id AND n.deleted_at IS NULL
+                                   AND n.library_id = f.library_id)
                   GROUP BY f.item_id",
             )?;
             stmt.query_map(params![library_id, kept], |r| Ok((r.get(0)?, r.get(1)?)))?

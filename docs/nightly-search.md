@@ -121,13 +121,14 @@ replacement, a release or a file chosen by hand, a season pack with a better qua
 Activity, Night search lists the files that were replaced and are still kept, by title, whatever replaced them. For a title, or for one episode
 of it, the old file goes back to its place:
 
-- The file that is there now is kept for 30 days in turn, so this can be taken back too.
+- The file that is there now is kept for 30 days in turn, so this can be taken back too (*Undo*, for each episode by itself), and then the
+  search goes on as before.
 - **The search ends**: the file is "good enough" then, and a file rule leaves it alone. For a whole title this holds for every file it has now. What
   is missing is still looked for, and *Look again* starts the search again.
 - A season pack for other episodes does not replace it either, whatever its quality.
 - While somebody watches the file that is there, it is refused with that reason. So it is when another file is at its old place.
 - A file of two episodes comes back for both. When the file there now also serves an episode that had another one before, it stays for that one.
-- The list ends with the file: after 30 days, or earlier on a full disk.
+- The list ends with the file: after 30 days, or earlier on a full disk. A title that was moved to another library since is not in it.
 
 Files that were replaced before this version are in the same folder but not in the list: where they came from was not noted.
 

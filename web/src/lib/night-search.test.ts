@@ -51,6 +51,7 @@ test('lists the old files by title, the episodes in order, and says what putting
       ['Title 2', [9]],
     ],
   )
-  assert.equal(putBackText({ putBack: 1, failed: [] }), 'The old file is back. Nothing better is looked for.')
-  assert.equal(putBackText({ putBack: 2, failed: [{ why: 'It is gone.' }] }), '2 old files are back. 1 could not be put back: It is gone.')
+  assert.equal(putBackText({ putBack: 1, failed: [], undone: false }), 'The old file is back. Nothing better is looked for.')
+  assert.equal(putBackText({ putBack: 2, failed: [{ why: 'It is gone.' }], undone: false }), '2 old files are back. 1 could not be put back: It is gone.')
+  assert.ok(putBackText({ putBack: 1, failed: [], undone: true }).startsWith('The newer file'))
 })

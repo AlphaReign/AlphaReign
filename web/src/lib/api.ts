@@ -629,6 +629,8 @@ export interface KeptFile {
   /** It is deleted after this. */
   until: number
   goodEnough: boolean
+  /** The old file was put back, and this is the newer one: to put it back takes that back. */
+  newer: boolean
 }
 
 /** A movie, an episode or an album AlphaReign is looking for and does not have. */
@@ -1455,7 +1457,7 @@ export const api = {
     ),
   /** Put the kept old files of a title back, or only that of one item. Nothing better is looked for then. */
   putBack: (titleId: number, itemId?: number) =>
-    request<{ putBack: number; failed: { itemId: number; why: string }[] }>('POST', '/night-search/put-back', { titleId, itemId }),
+    request<{ putBack: number; failed: { itemId: number; why: string }[]; undone: boolean }>('POST', '/night-search/put-back', { titleId, itemId }),
   beginNightSearch: () => request<{ started: boolean }>('POST', '/night-search'),
   setGoodEnough: (itemId: number, enough: boolean) =>
     request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),

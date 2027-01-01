@@ -539,7 +539,7 @@ impl World {
 
     fn put_back(&self, file: &ar_import::kept::KeptFile, whole_title: bool) -> Result<Vec<i64>, String> {
         let back = self.importer.put_back_kept(file.media_file_id).map_err(|e| e.to_string())?;
-        self.state.file_rules.is_put_back(&back, whole_title.then_some(file.title_id)).unwrap();
+        self.state.file_rules.is_put_back(&back, whole_title.then_some(file.title_id), file.newer).unwrap();
         Ok(back.into_iter().map(|(_, item)| item).collect())
     }
 }
@@ -576,10 +576,11 @@ async fn an_old_file_is_put_back_and_the_search_for_it_ends() {
 
     // The new file is kept in turn: this can be taken back too.
     let kept = w.kept(1);
-    assert_eq!((kept.len(), kept[0].release.as_str()), (1, DUAL));
+    assert_eq!((kept.len(), kept[0].release.as_str(), kept[0].newer), (1, DUAL, true));
     w.put_back(&kept[0], false).unwrap();
     assert!(same(&w.there(), &dub));
-    assert_eq!(w.kept(1)[0].release, FIRST);
+    assert!(w.kept(1)[0].release == FIRST && !w.kept(1)[0].newer);
+    assert_eq!(w.number("SELECT good_enough FROM item WHERE id = 1"), 0, "the search goes on as before");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -611,6 +612,13 @@ async fn an_old_file_is_not_put_back_while_somebody_watches_or_when_it_is_gone()
         assert!(w.put_back(&kept, true).unwrap_err().starts_with("Another file is where it was"));
         std::fs::remove_file(&place).unwrap();
     }
+
+    // The title is in another library now.
+    w.state.catalog.create_library("More films", "movie", "keep", 2).unwrap();
+    w.run("UPDATE media_file SET library_id = 2 WHERE deleted_at IS NULL");
+    assert!(w.kept(1).is_empty() && w.put_back(&kept, true).is_err());
+    w.run("UPDATE media_file SET library_id = 1 WHERE deleted_at IS NULL");
+    assert_eq!(w.kept(1).len(), 1);
 
     // The disk was full, and it went before its time.
     std::fs::remove_file(&w.films().1[0]).unwrap();
