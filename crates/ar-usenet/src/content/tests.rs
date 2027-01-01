@@ -212,6 +212,36 @@ fn a_file_cut_into_pieces_is_put_together_and_videos_side_by_side_are_not() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn one_two_and_three_files_that_end_in_a_number_do_no_harm() {
+    for name in ["Made Up 2", "x.part01", "x.001", "1", "Made Up 18446744073709551615"] {
+        let dir = folder("one-piece");
+        std::fs::write(dir.join(name), matroska("")).unwrap();
+        name_files(&dir, &HashMap::new(), "Made.Up.Film.2020.1080p-ONE").unwrap();
+        assert_eq!(names(&dir), [format!("{name}.mkv")]);
+    }
+    // The same of a file that begins like nothing that is known, and with very high numbers.
+    let dir = folder("one-unknown");
+    std::fs::write(dir.join("x.part01"), [7; 50]).unwrap();
+    std::fs::write(dir.join("y.18446744073709551614"), [7; 50]).unwrap();
+    std::fs::write(dir.join("y.18446744073709551615"), [7; 50]).unwrap();
+    assert_eq!(name_files(&dir, &HashMap::new(), "x").unwrap(), 0);
+    for many in [2, 3] {
+        let dir = folder("some-pieces");
+        let video = matroska("");
+        std::fs::write(dir.join("x.001"), &video).unwrap();
+        for n in 2..=many {
+            // Only the last may be shorter.
+            let size = if n == many { video.len() / 2 } else { video.len() };
+            std::fs::write(dir.join(format!("x.{n:03}")), vec![7; size]).unwrap();
+        }
+        name_files(&dir, &HashMap::new(), "x").unwrap();
+        assert_eq!(names(&dir), ["x.mkv"]);
+        let size = std::fs::metadata(dir.join("x.mkv")).unwrap().len() as usize;
+        assert_eq!(size, video.len() * (many - 1) + video.len() / 2);
+    }
+}
+
 fn begins(dir: &Path, name: &str, bytes: Option<&[u8]>) -> Beginning {
     let path = bytes.map(|bytes| {
         std::fs::write(dir.join(name), bytes).unwrap();

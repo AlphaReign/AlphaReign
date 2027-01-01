@@ -555,3 +555,17 @@ async fn an_archive_without_an_ending_is_unpacked() {
     assert_eq!(names, ["film.mkv"]);
     assert!(std::fs::read(folder.join("film.mkv")).unwrap() == film);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_file_whose_name_ends_in_a_number_arrives() {
+    for name in ["Made Up 2", "x.part01"] {
+        let mut fake = FakeServer::default();
+        let whole = video(MATROSKA, 200_000, 7);
+        let entry = fake.post(name, &whole, 20_000).nzb_entry;
+        let (_fake, news) = fake.start().await;
+        let (w, id) = world(nzb_document(&[&entry], None), news).await;
+        let outcome = w.usenet.run(id).await.unwrap();
+        let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+        assert!(std::fs::read(folder.join(format!("{name}.mkv"))).unwrap() == whole, "{name}");
+    }
+}

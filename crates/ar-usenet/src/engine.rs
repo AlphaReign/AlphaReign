@@ -128,6 +128,29 @@ pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
 /// all other episodes than those it was taken for.
 pub type FilesCheck = Arc<dyn Fn(i64, &[String]) -> Option<String> + Send + Sync>;
 
+/// A task that ends when this is dropped, however that comes about.
+struct StopWithMe(tokio::task::JoinHandle<()>);
+
+impl Drop for StopWithMe {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What a future gives, or what a panic in it said.
+async fn or_fault<T>(work: impl Future<Output = T>) -> Result<T, String> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+        Ok(ready) => ready.map(Ok),
+        Err(panic) => {
+            let said = panic.downcast_ref::<String>().cloned();
+            let said = said.or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            std::task::Poll::Ready(Err(said.unwrap_or_else(|| "it did not say what".into())))
+        }
+    })
+    .await
+}
+
 #[derive(Clone)]
 pub struct Usenet {
     db: Db,
@@ -683,7 +706,12 @@ impl Usenet {
         }
         let (stop, cancel) = watch::channel(false);
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).insert(id, stop);
-        let result = self.run_inner(id, &name, url.as_deref(), cancel).await;
+        // A fault in the code ends this download and no other: without this it would stay half done, and meet the same
+        // fault after each start.
+        let result = or_fault(self.run_inner(id, &name, url.as_deref(), cancel)).await.unwrap_or_else(|fault| {
+            tracing::error!(download = id, %fault, "a fault in the code ended a download");
+            Err(UsenetError::Fault(fault))
+        });
         self.cancels.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.speeds.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         self.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
@@ -720,7 +748,7 @@ impl Usenet {
                         | UsenetError::BadArticle(_)
                         | UsenetError::Invalid(_)
                 );
-                if matches!(error, UsenetError::Unpack(_)) {
+                if matches!(error, UsenetError::Unpack(_) | UsenetError::Fault(_)) {
                     self.log_folder(id, &reason);
                 }
                 self.remove_folder(id);
@@ -781,7 +809,7 @@ impl Usenet {
 
         let progress = Arc::new(AtomicU64::new(0));
         crate::fetch::set_pace(self.settings.get_bool("downloads.paused"), self.speed_limit());
-        let ticker = tokio::spawn(self.clone().report_progress(id, progress.clone()));
+        let ticker = StopWithMe(tokio::spawn(self.clone().report_progress(id, progress.clone())));
         // A folder with no usable note of an earlier run is emptied, so nothing old gets mixed in.
         if crate::fetch::can_resume(&main, &folder) {
             self.resumed.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
@@ -809,15 +837,12 @@ impl Usenet {
         let _processing = Starting::new(&self.processing);
         let report = match fetched {
             Ok(report) => report,
-            Err(error) => {
-                ticker.abort();
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let outcome = self
             .finish(id, name, &folder, report, &recovery, &servers, &progress, cancel, nzb.password.as_deref())
             .await;
-        ticker.abort();
+        drop(ticker);
         self.db.write().execute(
             "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
             params![progress.load(Ordering::Relaxed).min(i64::MAX as u64) as i64, id],
@@ -942,17 +967,21 @@ impl Usenet {
         if *cancel.borrow() {
             return Err(UsenetError::Cancelled);
         }
-        // What still has no name that says what it is gets one by how it begins.
-        let name_files = || -> Result<(), UsenetError> {
+        // What still has no name that says what it is gets one by how it begins. Away from what answers people: pieces are
+        // put together by copying them.
+        let name_files = async || -> Result<(), UsenetError> {
+            let (folder_of_it, inner, release) = (folder.to_path_buf(), inner.clone(), release.to_string());
+            let named = tokio::task::spawn_blocking(move || content::name_files(&folder_of_it, &inner, &release))
+                .await
+                .map_err(|e| UsenetError::Fault(format!("its files could not be named ({e})")))??;
             // The note names files that are gone then.
-            let named = content::name_files(folder, &inner, release)?;
             if named > 0 {
                 crate::fetch::clear_resume_note(folder);
                 tracing::info!(download = id, named, "files got a name by what is in them");
             }
             Ok(())
         };
-        name_files()?;
+        name_files().await?;
         if !post::archives(folder).is_empty() {
             self.set_state(id, "unpacking", None)?;
             crate::fetch::clear_resume_note(folder);
@@ -985,12 +1014,12 @@ impl Usenet {
                     return Err(UsenetError::Cancelled);
                 }
                 self.set_state(id, "unpacking", None)?;
-                name_files()?;
+                name_files().await?;
                 post::even_volume_numbers(folder);
                 post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
             }
             // What came out of an archive can have no ending either.
-            name_files()?;
+            name_files().await?;
         }
         post::remove_par2(folder);
         crate::fetch::clear_resume_note(folder);
@@ -1088,6 +1117,32 @@ fn name_list(names: &[String]) -> String {
         [one] => one.clone(),
         [a, b] => format!("{a} and {b}"),
         [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_fault_is_told_and_what_it_held_is_let_go() {
+        let slot = Arc::new(tokio::sync::Mutex::new(()));
+        let ticker = tokio::spawn(std::future::pending::<()>());
+        let still = ticker.abort_handle();
+        let held = slot.clone();
+        let work = async move {
+            let _turn = held.lock_owned().await;
+            let _ticker = StopWithMe(ticker);
+            tokio::task::yield_now().await;
+            let none: Vec<u8> = Vec::new();
+            none[1..].len()
+        };
+        let said = or_fault(work).await.unwrap_err();
+        assert!(said.contains("out of range"), "{said}");
+        assert!(slot.try_lock().is_ok(), "the next download can have its turn");
+        tokio::task::yield_now().await;
+        assert!(still.is_finished());
+        assert_eq!(or_fault(async { 5 }).await, Ok(5));
     }
 }
 

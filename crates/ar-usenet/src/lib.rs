@@ -51,6 +51,9 @@ pub enum UsenetError {
     /// Its videos are other episodes than the one it was taken for.
     #[error("{0}")]
     OtherEpisodes(String),
+    /// A fault in AlphaReign itself. The release may be fine.
+    #[error("a fault in AlphaReign stopped it: {0}")]
+    Fault(String),
 }
 
 pub use engine::{Download, Outcome, QueueSummary, ServerInfo, ServerInput, Usenet};

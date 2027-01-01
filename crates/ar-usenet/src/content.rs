@@ -453,37 +453,32 @@ fn join_pieces(folder: &Path) -> std::io::Result<usize> {
     let mut changed = 0;
     for (stem, mut pieces) in sets {
         pieces.sort_by_key(|(number, ..)| *number);
+        // One file with a number at its end is no piece of anything.
+        let [(first, start, kind), middle @ .., last] = pieces.as_slice() else { continue };
         let size = |path: &Path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let first = pieces[0].0;
-        let whole = size(&pieces[0].1);
-        let in_a_row = pieces.iter().zip(first..).all(|((number, ..), expected)| *number == expected);
-        let middle_alike = pieces[1..pieces.len() - 1].iter().all(|(_, path, _)| size(path) == whole);
-        let last_fits = size(&pieces[pieces.len() - 1].1) <= whole;
-        if pieces.len() < 2
-            || first > 1
-            || !in_a_row
-            || !middle_alike
-            || !last_fits
-            || matches!(pieces[0].2, Kind::Unknown | Kind::Par2)
-            || pieces[1..].iter().any(|(_, _, kind)| *kind != Kind::Unknown)
-        {
+        let whole = size(start);
+        let in_a_row = *first <= 1 && pieces.iter().zip(*first..).all(|((number, ..), next)| *number == next);
+        let alike = middle.iter().all(|(_, path, _)| size(path) == whole) && size(&last.1) <= whole;
+        let only_the_first_begins = !matches!(kind, Kind::Unknown | Kind::Par2)
+            && middle.iter().chain([last]).all(|(_, _, kind)| *kind == Kind::Unknown);
+        if !in_a_row || !alike || !only_the_first_begins {
             continue;
         }
-        if pieces[0].2 == Kind::SevenZip {
+        if *kind == Kind::SevenZip {
             for (place, (_, path, _)) in pieces.iter().enumerate() {
                 changed += usize::from(rename(path, &format!("{stem}.7z.{:03}", place + 1)).is_some());
             }
             continue;
         }
         tracing::info!(pieces = pieces.len(), file = %stem, "a file that was cut into pieces is put together");
-        let mut target = File::options().append(true).open(&pieces[0].1)?;
-        for (_, path, _) in &pieces[1..] {
+        let mut target = File::options().append(true).open(start)?;
+        for (_, path, _) in middle.iter().chain([last]) {
             std::io::copy(&mut File::open(path)?, &mut target)?;
             std::fs::remove_file(path)?;
         }
         drop(target);
         // The name before the number may have the right ending already.
-        rename(&pieces[0].1, &stem);
+        rename(start, &stem);
         changed += pieces.len();
     }
     Ok(changed)
@@ -510,14 +505,15 @@ fn rar_sets(files: Vec<PathBuf>) -> Vec<RarSet> {
         }
     }
     for (stem, volumes) in groups {
-        let by_inside: Option<Vec<u64>> = volumes.iter().map(|(number, _)| number.map(|n| n + 1)).collect();
+        let by_inside: Option<Vec<u64>> =
+            volumes.iter().map(|(number, _)| number.map(|n| n.saturating_add(1))).collect();
         let by_name: Option<Vec<u64>> =
             volumes.iter().map(|(_, path)| numbered(&name_of(path)).map(|(_, n)| n)).collect();
         let distinct = |numbers: &Vec<u64>| numbers.iter().collect::<HashSet<_>>().len() == numbers.len();
         // Numbers in names may begin at 0.
         let from_one = |numbers: Vec<u64>| {
             let add = u64::from(numbers.contains(&0));
-            numbers.into_iter().map(|n| n + add).collect::<Vec<_>>()
+            numbers.into_iter().map(|n| n.saturating_add(add)).collect::<Vec<_>>()
         };
         let numbers = by_inside.filter(distinct).or_else(|| by_name.filter(distinct).map(from_one));
         let Some(numbers) = numbers else {
