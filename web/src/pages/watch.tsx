@@ -269,6 +269,7 @@ function WatchPlayer({
     let current: PlaySession | null = null
     let endedSent = false
     let onMediaError: (() => void) | null = null
+    let onProgress: (() => void) | null = null
     let applySeek: (() => void) | null = null
     let again: number | undefined
     let looks: number | undefined
@@ -356,19 +357,33 @@ function WatchPlayer({
         }
         larger.current = () => fail('larger', 'offered by the server')
         const didNotPlay = () => (goingOn.begun ? 'decode' : 'open')
+        /** What of this stream came: all of the finished pieces, and so much of the one on its way. */
+        let finished = 0
+        let piece: { stats: { loaded: number } } | null = null
         looks = window.setInterval(() => {
+          const at = element.currentTime
           const failed = goingOn.look({
-            position: element.currentTime,
+            position: at,
             still: element.paused || element.ended || (goingOn.begun && element.seeking),
             picture: element.readyState >= 2,
+            arrived: finished + (piece?.stats.loaded ?? 0),
+            buffered: Array.from({ length: element.buffered.length }, (_, n) => n).some(
+              (n) => element.buffered.start(n) <= at + 0.5 && element.buffered.end(n) > at + 0.5,
+            ),
           })
-          if (failed) fail(failed, failed === 'open' ? 'no picture for 45 seconds' : 'the picture stood still')
+          if (!failed) return
+          const words = goingOn.begun ? 'the picture stood still' : 'no picture for 45 seconds'
+          fail(failed, failed === 'stalled' && !goingOn.begun ? `${words}, it was still arriving` : words)
         }, 1000)
         if (started.urls.hls && Hls.isSupported()) {
           const player = new Hls({ startPosition: started.start, maxBufferLength: 60 })
           hls.current = player
           player.loadSource(serverUrl(started.urls.hls))
           player.attachMedia(element)
+          player.on(Hls.Events.FRAG_LOADING, (_e, { frag }) => {
+            finished += piece?.stats.loaded ?? 0
+            piece = frag
+          })
           let repaired = false
           player.on(Hls.Events.ERROR, (_e, data) => {
             // The server said no to a piece of the film: it will say so again, so nothing is gained by asking.
@@ -404,6 +419,11 @@ function WatchPlayer({
             fail(kind, element.error?.message || kind)
           }
           element.addEventListener('error', onMediaError)
+          // The browser says about three times a second that something came, not how much.
+          onProgress = () => {
+            finished += 1
+          }
+          element.addEventListener('progress', onProgress)
           element.src = mediaUrl
           if (element.readyState >= 1) applySeek()
         }
@@ -456,6 +476,7 @@ function WatchPlayer({
       const position = element.currentTime
       if (applySeek) element.removeEventListener('loadedmetadata', applySeek)
       if (onMediaError) element.removeEventListener('error', onMediaError)
+      if (onProgress) element.removeEventListener('progress', onProgress)
       hls.current?.destroy()
       hls.current = null
       element.pause()

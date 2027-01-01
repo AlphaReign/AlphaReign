@@ -7,6 +7,8 @@ export type Failed = 'open' | 'decode' | 'network' | 'stalled' | 'larger'
 
 /** Seconds without a picture, or in one long stand, after which a way counts as failed. */
 const LONG = 45
+/** Seconds within which something must have arrived for the line to count as slow and not as silent. */
+const RECENT = 10
 /** So many starts for one play without a minute of playing between them, and no more. */
 const MOST_STARTS = 12
 /** The waits before each new try when the server cannot be reached, in milliseconds. */
@@ -19,6 +21,10 @@ export interface Look {
   still: boolean
   /** It has a picture for this place. */
   picture: boolean
+  /** Bytes of the film that came so far, for this stream; any number that only grows. */
+  arrived?: number
+  /** Something of this place is there already. Then no picture is not the fault of the line. */
+  buffered?: boolean
 }
 
 export class GoingOn {
@@ -32,6 +38,9 @@ export class GoingOn {
   #standing = 0
   #seconds = 0
   #stands: number[] = []
+  #arrived = 0
+  /** The second in which something came last. */
+  #cameAt = -RECENT
 
   /** A person chose something, or asked to try again: everything counts anew. */
   anew() {
@@ -49,6 +58,8 @@ export class GoingOn {
     this.#standing = 0
     this.#played = 0
     this.#stands = []
+    this.#arrived = 0
+    this.#cameAt = this.#seconds - RECENT
   }
 
   /** Whether this stream showed a picture yet. */
@@ -57,8 +68,10 @@ export class GoingOn {
   }
 
   /** Once a second while a stream is there. Says what failed, or null. */
-  look({ position, still, picture }: Look): Failed | null {
+  look({ position, still, picture, arrived = 0, buffered = false }: Look): Failed | null {
     this.#seconds += 1
+    if (arrived > this.#arrived) this.#cameAt = this.#seconds
+    this.#arrived = arrived
     const moved = this.#last === null ? 0 : position - this.#last
     this.#last = position
     if (picture && !this.#begun) {
@@ -79,7 +92,11 @@ export class GoingOn {
       return null
     }
     this.#standing += 1
-    if (this.#standing >= LONG) return this.#begun ? 'stalled' : 'open'
+    if (this.#standing >= LONG) {
+      // Still on its way: the line is too slow for it. The device was never asked whether it can play this.
+      const coming = !buffered && this.#seconds - this.#cameAt < RECENT
+      return this.#begun || coming ? 'stalled' : 'open'
+    }
     if (!this.#runs) return null
     this.#runs = false
     this.#stands = [...this.#stands.filter((at) => this.#seconds - at < 60), this.#seconds]

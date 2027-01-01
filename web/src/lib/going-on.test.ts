@@ -18,6 +18,20 @@ test('no picture for 45 seconds is a failure, but not while it is paused', () =>
   assert.equal(g.begun, false)
 })
 
+test('without a picture for 45 seconds because it is still arriving, the line was too slow', () => {
+  const after45 = (come: (second: number) => number, buffered = false) => {
+    const g = new GoingOn()
+    g.starts()
+    for (let s = 1; s < 45; s++) assert.equal(g.look({ position: 0, still: false, picture: false, arrived: come(s), buffered }), null)
+    return g.look({ position: 0, still: false, picture: false, arrived: come(45), buffered })
+  }
+  assert.equal(after45((s) => s * 9000), 'stalled')
+  assert.equal(after45((s) => Math.floor(s / 8) * 9000), 'stalled', 'a few bytes now and then')
+  assert.equal(after45(() => 0), 'open')
+  assert.equal(after45((s) => Math.min(s, 20) * 9000), 'open', 'nothing came any more')
+  assert.equal(after45((s) => s * 9000, true), 'open', 'it is there, and shows nothing')
+})
+
 test('three stands within a minute, or one that does not end, are a stall', () => {
   const g = new GoingOn()
   g.starts()

@@ -122,7 +122,9 @@ knows every way, and the client has no ladder of its own. Without it, a client k
 - When playing fails, the client asks at once for the next way: the same start with the same `profile` and the same choices, `start`
   where the viewer is, and `previous`. It keeps the last picture and shows that it is loading; it asks the person nothing. It need not end the
   old session. Every failure is told so, also the first, and never by sending a smaller `profile`.
-- What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start; `decode` when the player gave up
+- What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start, and nothing arrived in the last 10 s of
+  them or what arrived shows nothing; `stalled` when after 45 s without a picture the first piece is still arriving (the line is slow: the server
+  then takes a smaller picture, and does not remember that the device could not play this); `decode` when the player gave up
   later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
   within a minute, or once for 45 s, while the server answers (not after a jump); `network` when the server cannot be reached.
   A piece answered 500 or 409 will not come right by asking again: go on at once, without the player's own retries.
