@@ -200,7 +200,7 @@ impl<'a> Titles<'a> {
             Found::Here(id) => Ok(Shape::of(self.db, &self.catalog.title(id)?)?),
             Found::AtTmdb(tmdb) => match self.at_tmdb(title.series, tmdb).await {
                 Ok(shape) => Ok(shape),
-                Err(CatalogError::NotFound(_)) => Err("TMDB does not know this title any more".to_string()),
+                Err(CatalogError::NotFound(_)) => Err("TMDB does not know this title".to_string()),
                 Err(error) => return Err(error),
             },
         };

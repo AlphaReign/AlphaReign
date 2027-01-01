@@ -614,7 +614,7 @@ export function TitlePage({ user }: { user: User }) {
       {(user.role === 'admin' || (mine && isSeries)) && (
         <TitleSettings key={t.id} title={t} startOpen={setup} isAdmin={user.role === 'admin'} request={mine && isSeries ? mine : undefined} />
       )}
-      {isSeries && <Episodes titleId={t.id} titleName={t.name} items={t.items} isAdmin={user.role === 'admin'} />}
+      {isSeries && <Episodes titleId={t.id} titleName={t.name} items={t.items} isAdmin={user.role === 'admin' && !leftAlone} />}
       {isArtist && <Albums titleId={t.id} items={t.items} />}
 
       {!isSeries && !isArtist && item && user.role === 'admin' && !t.handsOff && <ManageFile itemId={item.id} state={item.state} />}

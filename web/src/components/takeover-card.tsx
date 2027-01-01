@@ -8,7 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type TakeoverLineFilter, type TakeoverPart, type TakeoverRun } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { PARTS, byShown, isGoing, runText, tally, tallyText, wasBegun } from '@/lib/takeover'
+import { PARTS, byShown, isGoing, runText, tally, tallyText, upperFirst, wasBegun } from '@/lib/takeover'
 
 const KIND_NAME: Record<string, string> = { sonarr: 'Sonarr', radarr: 'Radarr', plex: 'Plex', jellyfin: 'Jellyfin' }
 
@@ -35,7 +35,7 @@ function Lines({ run, filter }: { run: TakeoverRun; filter: TakeoverLineFilter }
               <span className="min-w-0 flex-1 break-words">{line.label}</span>
               {line.size !== null && <span className="shrink-0 text-muted-foreground">{formatBytes(line.size)}</span>}
             </div>
-            {(line.note ?? line.why) && <p className="break-words text-muted-foreground">{line.note ?? line.why}</p>}
+            {(line.note ?? line.why) && <p className="break-words text-muted-foreground">{upperFirst(line.note ?? line.why ?? '')}</p>}
           </li>
         ))}
       </ul>
@@ -59,7 +59,7 @@ function PartReport({ run, part, name }: { run: TakeoverRun; part: TakeoverPart;
   const choices = [
     { key: 'failed', number: sum.failed, text: 'Could not be taken' },
     { key: 'skip', number: sum.skipped, text: 'Left out, and why' },
-    { key: 'take', number: sum.open + sum.done + sum.failed, text: begun ? 'All that was to come in' : 'What comes in' },
+    { key: 'take', number: sum.open + sum.done + sum.failed, text: begun ? 'The whole list' : 'What comes in' },
     { key: 'here', number: sum.here, text: 'Here already' },
   ] as const
   return (

@@ -32,6 +32,9 @@ stay: asking Plex or Jellyfin to look at a library again after AlphaReign change
 An app may see the same folder under another path (`/data/tv` there, `Series` here). Files are therefore tied by the end of their path: the file name and
 at least the folder above it, or the file name and the same size. Nobody has to enter a path.
 
+Sonarr counts seasons and episodes as releases do, which is not always how TMDB counts. For its files the other order of TMDB is therefore tried first; for Plex,
+Jellyfin and names TMDB's own.
+
 ## Steps
 
 1. **Preview.** A job reads the apps and the folders and writes down a plan. Nothing but that plan is written.
@@ -60,8 +63,9 @@ Everything that can change a file asks, and is refused or passes over it:
 |---|---|---|
 | A request, for the title or for episodes, and the approval of one | `request_title_scoped`, `request_episodes`, `approve_request`: refused with the reason | `a_title_left_alone_cannot_be_requested` |
 | Anything that makes a missing item wanted: requests, the look every few minutes, searches by hand, a file that is gone | `Lifecycle::transition`, the only way to *wanted* | `nothing_makes_a_missing_item_of_it_wanted` |
-| A search, a release taken by hand, the newest releases, a season pack that would bring it along | `search_once`, `grab_release`, `tie_pack` | `no_search_and_no_release_is_taken_for_it` |
-| The nightly search: dub, words, quality, group | The query of each, and `may_better` | `the_night_passes_over_it` |
+| A search, a release taken by hand, the newest releases, a season pack that would bring it along | `search_once`, `grab_release`, `tie_pack` | `no_search_and_no_release_is_taken_for_it`, `a_season_pack_does_not_bring_it_along` |
+| The look at the newest releases, which also waits for what was given up before | `poll_feeds` leaves it out of its list | `no_search_and_no_release_is_taken_for_it` |
+| The nightly search: missing, dub, words, quality, group | The query of each, and `may_better` | `the_night_passes_over_it` |
 | Any import of a download over it, also a pack and one by hand | `place_file`, the only place that puts a video in a library | `no_download_takes_the_place_of_its_file` |
 | The delete delay of just-in-time | `sync_jit_watch_state`, `sweep` | `a_just_in_time_library_deletes_nothing_of_it` |
 | The clean-up for space | `make_room` | `no_room_is_made_with_it` |
@@ -71,14 +75,17 @@ Everything that can change a file asks, and is refused or passes over it:
 | Converting, and versions beside the file | `items_to_convert`, `convert_item`, every insert in `media_version` | `it_is_not_converted_and_gets_no_version` |
 | File rules, for new files and for those that are there | The query of the rules, `open_case` | `file_rules_pass_over_it` |
 | Putting back a file that was replaced before the import | `put_back_kept` | `no_kept_file_takes_its_place` |
-| Subtitles written beside it, or deleted | The subtitle search and its *wrong* button | `no_subtitle_is_written_beside_it` |
+| Subtitles written beside it, or deleted | The subtitle search and its *wrong* button | `the_wanted_languages_are_fetched_once_and_the_best_match_is_taken` |
 | Telling AniDB what was watched or is on the disk | `anidb_identify` leaves it out | `nothing_of_it_is_told_to_anidb` |
+| A file that *Find files* finds later in a library the import took files from | It gets the mark as well | `a_file_found_later_in_an_imported_folder_is_left_alone_too` |
 
 A person who presses a button gets the reason: "*Title* came with the import and is left alone until its takeover." That holds for an admin as well. Until
-then the old app is where it is changed. Playing, resuming, marking as watched, downloads to a device, the small pictures while seeking and reading the
+then the old app is where it is changed. The page of such a title says so, and does not offer what would be refused
+(`the_page_of_a_title_says_that_it_is_left_alone`). Playing, resuming, marking as watched, downloads to a device, the small pictures while seeking and reading the
 tracks of a file go on as for any title: they write to AlphaReign's own folders, not to the library.
 
-**The way out before part 3**: removing the library from AlphaReign forgets its titles and leaves every file where it is, as today.
+**The way out before part 3**: removing the library from AlphaReign forgets its titles and leaves every file where it is, as today
+(`a_library_that_is_removed_leaves_its_files`).
 
 ## Files
 
@@ -116,8 +123,9 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 - **How often** something was played is kept beside the mark (`play_elsewhere`) and is not mixed with AlphaReign's own record of plays, which has a
   device and a length for each. With two servers the higher number counts: many people copied their marks from one to the other.
 - **Watched, and begun again**: Plex gives one date for both. The point to resume gets it, and the mark is one second older, so that the title shows up
-  under *Continue watching*.
-- **No date**: Jellyfin has none for some marks. Then the day the item was added there is taken.
+  under *Continue watching* (`watched_and_begun_again_shows_up_to_go_on_with`).
+- **No date**: Jellyfin has none for some marks. Then the day the item was added there is taken, and only when nothing was said about it before
+  (`a_mark_without_a_date_gets_the_day_the_item_was_added`).
 - **Favourites and the watchlist** of #163 are not in this part. AlphaReign has no favourites yet, and a watchlist would be a request, which this part must
   not make.
 
@@ -129,7 +137,7 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 | A title | Not changed, and stays in its library. Missing files may be added to it | The same |
 | A request | Not changed. None is made and none is closed | The same |
 | A setting | Not changed | The same |
-| A folder with files of an app that is no library yet | A new library, which keeps its files. It becomes the default only where there is none of its kind | `a_folder_without_a_library_gets_one` |
+| A folder with files of an app that is no library yet | A new library, which keeps its files. It becomes the default only where there is none of its kind. It is tied to the library of Plex or Jellyfin that shows the folder, so that what is watched there later keeps coming in | `a_folder_without_a_library_gets_one` |
 | A file AlphaReign knows | Nothing, also not its date. It is not put under *left alone* when AlphaReign looked after it before | `a_file_known_before_stays_under_its_rules` |
 
 ## Breaking off, and a second run
@@ -141,6 +149,11 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 | A line cannot be carried out any more | It is listed with the reason, and the others go on | `what_changed_since_the_preview_is_listed` |
 | Nothing changed at the source | The preview says so, and there is nothing to import | `a_second_run_changes_nothing` |
 | Two at once | The second is refused | `only_one_import_runs` |
+| *Stop* during the preview | There is no plan, and nothing to import | `a_preview_that_is_stopped_writes_no_plan` |
+| The job runs once more for an import that is over | It does nothing | `a_job_for_a_run_that_is_over_does_nothing` |
+| Something does not match, and nobody hears of it | Every title, file and mark that is left out has a line with the reason | `the_preview_says_what_does_not_match_and_why` |
+| Somebody who is no admin starts or reads an import | Refused | `only_an_admin_sees_and_starts_the_import` |
+| The page starts an import without its preview, or two | Refused, and no job is made | `a_preview_is_started_read_carried_out_and_stopped_from_the_page` |
 | The preview writes something | It writes its plan only | `the_preview_writes_nothing_but_its_plan` |
 | An app is written to | Only reads are sent | `the_apps_are_only_read` |
 
@@ -149,7 +162,7 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 | What exists | After this |
 |---|---|
 | **Find files** | Stays. It takes a file's own date now too (#154), and marks what it finds in an imported library as left alone. The import uses the same code to match by name |
-| **Titles from Sonarr, Radarr and Shoko** | Stays, for somebody who starts anew and wants the list, not the files. *Import as requested* passes over titles that are left alone, and says so |
+| **Titles from Sonarr, Radarr and Shoko** | Stays, for somebody who starts anew and wants the list, not the files. *Import as requested* passes over titles that are left alone, and says so (`a_title_left_alone_is_not_requested_from_the_list_of_sonarr`) |
 | **The look at Plex and Jellyfin every minute** | Stays and goes on after the import, so that what is watched there keeps coming in. It no longer takes back a mark only because the item is gone |
 | **An account that is linked without an import** | As before: for a series in progress, marks read from the server move the request on. That was built on purpose, and this part does not touch it |
 | **No files from Plex and Jellyfin** (decided in December) | Still so. They only say which title a file is and who watched it |

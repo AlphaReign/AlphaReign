@@ -14,6 +14,9 @@ export const isGoing = (run?: Pick<TakeoverRun, 'state'> | null) => run?.state =
 export const wasBegun = (run: Pick<TakeoverRun, 'state' | 'previewedAt'>) =>
   run.previewedAt !== null && (run.state === 'importing' || run.state === 'stopped' || run.state === 'done')
 
+/** A reason as a sentence of its own. */
+export const upperFirst = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
 export interface Tally {
   /** To come in, and not done yet. */
   open: number
