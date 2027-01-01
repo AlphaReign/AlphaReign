@@ -60,9 +60,9 @@ export function goText(go: TakeoverGo): string {
   return `${parts.join(', ')}.${why}`
 }
 
-/** How to tell an old app to look after nothing any more, without deleting a file. */
+/** How to tell an old app to look after nothing any more, without deleting a file. The words are those of its own page. */
 export function howToLetGo(kind: string): string[] {
-  const place = kind === 'sonarr' ? 'Series, then Select Series' : 'Movies, then Select Movies'
+  const place = kind === 'sonarr' ? 'Series, then Select Series' : 'Movies, then Edit Movies'
   return [
     `Open ${place}, and choose these titles, or all with Select All.`,
     'Press Edit at the bottom, set Monitored to Unmonitored, and apply it. Nothing else is changed by that.',

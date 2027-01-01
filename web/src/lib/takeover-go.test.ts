@@ -51,7 +51,7 @@ test('an old app that still looks after titles has to let go, and one that is of
   )
   assert.equal(mustLetGo(apps, []).length, 2)
   assert.match(howToLetGo('sonarr').join(' '), /Select Series.*Unmonitored.*Do not press Delete/)
-  assert.match(howToLetGo('radarr').join(' '), /Select Movies/)
+  assert.match(howToLetGo('radarr').join(' '), /Edit Movies.*Select All.*Unmonitored/)
 })
 
 test('a media server is told which folder it must have, and never to go', () => {
