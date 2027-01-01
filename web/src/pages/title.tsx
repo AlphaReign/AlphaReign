@@ -600,8 +600,8 @@ export function TitlePage({ user }: { user: User }) {
                 Requested by {titleRequests.map((r) => (r.userId === user.id ? 'you' : r.username)).join(', ')}.
                 {t.retention === 'jit' &&
                   (isSeries
-                    ? ' An episode is removed after the first requester has watched it.'
-                    : ' The file is removed after the first requester has watched it.')}
+                    ? ' An episode is removed after everyone who requested it has watched it.'
+                    : ' The file is removed after everyone who requested it has watched it.')}
               </p>
             )}
           </div>
