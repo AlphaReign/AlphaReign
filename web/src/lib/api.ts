@@ -583,6 +583,8 @@ export interface Night {
   planned: number
   looked: number
   found: number
+  /** Better files that were found and wait for "Go". */
+  waits: number
 }
 
 /** One thing a night looked for, and what became of it. */
@@ -595,10 +597,22 @@ export interface NightItem {
   episode: number | null
   name: string | null
   why: 'missing' | 'dub' | 'words' | 'quality' | 'group'
-  state: 'planned' | 'nothing' | 'skipped' | 'coming' | 'here' | 'refused'
+  state: 'planned' | 'nothing' | 'skipped' | 'waits' | 'coming' | 'here' | 'refused'
   detail: string | null
   release: string | null
   goodEnough: boolean
+}
+
+export interface NightReport {
+  enabled: boolean
+  hour: number
+  /** Files on disk are only looked at until somebody says "Go". */
+  needsGo: boolean
+  /** What waits for it, of every night. */
+  waiting: NightItem[]
+  run: number | null
+  items: NightItem[]
+  nights: Night[]
 }
 
 /** A movie, an episode or an album AlphaReign is looking for and does not have. */
@@ -1419,10 +1433,12 @@ export const api = {
   serverVersion: () => request<{ version: string }>('GET', '/system/status').then((status) => status.version),
   missing: () => request<{ items: MissingItem[] }>('GET', '/missing'),
   nightSearch: (run?: number) =>
-    request<{ enabled: boolean; hour: number; run: number | null; items: NightItem[]; nights: Night[] }>(
+    request<NightReport>(
       'GET',
       run === undefined ? '/night-search' : `/night-search?run=${run}`,
     ),
+  /** The night search may replace files from now on: of one title, or all. */
+  nightSearchGo: (titleId?: number) => request<{ started: number; later: number }>('POST', '/night-search/go', { titleId }),
   beginNightSearch: () => request<{ started: boolean }>('POST', '/night-search'),
   setGoodEnough: (itemId: number, enough: boolean) =>
     request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),

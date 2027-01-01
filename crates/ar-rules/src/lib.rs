@@ -733,20 +733,26 @@ impl FileRules {
     }
 
     async fn judge_now(&self, new: &Candidate) -> RuleResult<Verdict> {
-        let Some(wish) = self.wish_of(new.download_id)? else { return self.judge_by_rules(new).await };
+        let Some(wish) = self.wish_of(new.download_id)? else {
+            // A pack the night took for a missing episode replaces nothing before the word was given.
+            if self.only_looked_at(new)? {
+                return Ok(Verdict::NotWanted);
+            }
+            return self.judge_by_rules(new).await;
+        };
         // A release of the night: what it has to have comes first, then the rules, and the long reading last.
-        let keep = match self.judge_wish(new, wish).await? {
-            Verdict::Take { keep_replaced } => keep_replaced,
-            other => return Ok(other),
-        };
-        let keep = match self.judge_by_rules(new).await? {
-            Verdict::Take { keep_replaced } => keep || keep_replaced,
-            other => return Ok(other),
-        };
+        let verdict = self.judge_wish(new, wish).await?;
+        if !matches!(verdict, Verdict::Take { .. }) {
+            return Ok(verdict);
+        }
+        let verdict = self.judge_by_rules(new).await?;
+        if !matches!(verdict, Verdict::Take { .. }) {
+            return Ok(verdict);
+        }
         Ok(match self.proof_of_wish(new.download_id, &new.source)? {
             None => Verdict::NotProven,
             Some(wrong) if !wrong.is_empty() => Verdict::Refuse(format!("The new file is not right: {wrong}.")),
-            Some(_) => Verdict::Take { keep_replaced: keep },
+            Some(_) => verdict,
         })
     }
 
@@ -776,12 +782,13 @@ impl FileRules {
         let Some(old) = cases.first().copied().or_else(|| there.first()) else {
             return Ok(Verdict::Take { keep_replaced: false });
         };
+        // Whatever is replaced is kept for a while.
         if rules.is_empty() && cases.is_empty() {
-            return Ok(Verdict::Take { keep_replaced: false });
+            return Ok(Verdict::Take { keep_replaced: true });
         }
         let facts = match self.streaming.probe_file(&new.source).await {
             Ok(facts) => facts,
-            Err(_) if cases.is_empty() => return Ok(Verdict::Take { keep_replaced: false }),
+            Err(_) if cases.is_empty() => return Ok(Verdict::Take { keep_replaced: true }),
             Err(e @ ar_stream::Error::Tool(_)) => return Err(e.into()),
             Err(e) => return Ok(Verdict::Refuse(format!("The new file cannot be read ({e})."))),
         };
@@ -790,7 +797,7 @@ impl FileRules {
         if cases.is_empty() {
             return Ok(match hit {
                 Some((rule, found)) if rule.action == "replace" => Verdict::Refuse(format!("{}: {found}", rule.name)),
-                _ => Verdict::Take { keep_replaced: false },
+                _ => Verdict::Take { keep_replaced: true },
             });
         }
         if let Some((rule, found)) = hit.filter(|(rule, _)| rule.action != "mark") {

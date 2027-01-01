@@ -2,7 +2,7 @@
 //! is for admins.
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use crate::error::{ApiError, ApiResult};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/night-search", get(report).post(begin))
+        .route("/night-search/go", post(go))
         .route("/items/{id}/good-enough", put(good_enough).delete(not_good_enough))
 }
 
@@ -33,6 +34,8 @@ async fn report(State(state): State<AppState>, _admin: Admin, Query(which): Quer
     Ok(Json(json!({
         "enabled": state.settings.get_bool("nightly.enabled"),
         "hour": state.settings.get_int("nightly.hour"),
+        "needsGo": !state.file_rules.goes_by_itself()?,
+        "waiting": state.file_rules.waiting_items()?,
         "run": shown.map(|night| night.id),
         "items": items,
         "nights": nights,
@@ -47,6 +50,21 @@ async fn begin(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<
         state.publish("night_search", json!({}));
     }
     Ok(Json(json!({"started": started})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Go {
+    /// Only for this title. Left out: for everything.
+    title_id: Option<i64>,
+}
+
+/// The night may replace files from now on, and begins with what it found.
+async fn go(State(state): State<AppState>, Admin(admin): Admin, Json(go): Json<Go>) -> ApiResult<Json<Value>> {
+    let gone = state.file_rules.go(go.title_id)?;
+    tracing::info!(by = %admin.username, title = go.title_id, "the night search was told to go ahead");
+    state.publish("night_search", json!({}));
+    Ok(Json(json!(gone)))
 }
 
 async fn good_enough(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {

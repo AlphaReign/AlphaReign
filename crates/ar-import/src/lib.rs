@@ -25,9 +25,9 @@ const MIN_EPISODE_BYTES: u64 = 15 * 1024 * 1024;
 /// How the reason starts when a release taken as a pack holds no file of its own episode.
 pub const NO_FILE_FOR_EPISODE: &str = "The release holds no file for";
 
-/// The folder inside a library where a file replaced by one imported by hand is kept: hidden, so
-/// that media servers leave it out. AlphaReign never looks inside it for new files.
-pub const REPLACED_FOLDER: &str = ".alphareign-replaced";
+/// The folder inside a library where a replaced file is kept: hidden, so that media servers leave it
+/// out. AlphaReign never looks inside it for new files.
+pub use ar_lifecycle::replaced::REPLACED_FOLDER;
 
 /// Folders of a library whose name begins so are AlphaReign's own: `.alphareign-replaced`,
 /// `.alphareign-versions`.

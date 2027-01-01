@@ -408,8 +408,9 @@ async fn a_dub_in_the_newest_releases_comes_for_a_file_on_disk_also_just_in_time
     w.arrived(download, &dub);
     assert!(same(&w.there(), &there));
     w.import(download).await.unwrap();
-    // A just-in-time library keeps no old files.
-    assert!(same(&w.there(), &dub) && w.films().1.is_empty());
+    // The old file is kept for a while here too.
+    let kept = w.films().1;
+    assert!(same(&w.there(), &dub) && kept.len() == 1 && same(&std::fs::read(&kept[0]).unwrap(), &there), "{kept:?}");
     // Once it is watched, nothing is looked for.
     w.run("UPDATE download SET state = 'imported'");
     w.state.lifecycle.record_watched(1, 1, now() + 5, None).unwrap();
@@ -469,8 +470,18 @@ async fn a_file_whose_release_has_nothing_of_the_list_is_bettered() {
     w.first(&plain).await;
     w.run("UPDATE media_file SET quality = 'WEB-1080p'; UPDATE title SET preferences = '[\"TWO\"]' WHERE id = 1");
     w.has(&["Made.Up.Film.2020.1080p.WEB-DL.H.265-THREE", "Made.Up.Film.2020.1080p.WEB-DL.H.265-TWO"]);
+    // That alone is no reason unless the owner wants it.
+    let night = w.night().await;
+    assert!(night.iter().all(|i| i.0 == "quality" && i.1 == "nothing"), "{night:?}");
+    w.state.settings.set("nightly.words", json!(true)).unwrap();
     let night = w.night().await;
     assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("words", "coming"), "{night:?}");
+    // Switched off while it is on its way, it does not come in.
+    let download = w.number("SELECT max(id) FROM download");
+    w.arrived(download, &film(&w, "plain", "1920x1080", "x"));
+    w.state.settings.set("nightly.words", json!(false)).unwrap();
+    assert_eq!(w.import(download).await.unwrap_err(), "not wanted");
+    w.state.settings.set("nightly.words", json!(true)).unwrap();
     assert!(w.text("SELECT name FROM download ORDER BY id DESC LIMIT 1").ends_with("-TWO"));
     // Without upgrades in the quality profile a preferred word is no reason.
     w.run("UPDATE download SET state = 'imported'; UPDATE quality_profile SET upgrades_allowed = 0");
@@ -479,4 +490,167 @@ async fn a_file_whose_release_has_nothing_of_the_list_is_bettered() {
     w.run("UPDATE quality_profile SET upgrades_allowed = 1");
     w.state.settings.set("nightly.files", json!(false)).unwrap();
     assert_eq!(w.night().await, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_better_quality_keeps_the_old_file_for_a_while_too() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let (old, new) = (film(&w, "plain", "1920x1080", "x"), film(&w, "better", "1920x1080", "y"));
+    w.first(&old).await;
+    w.run("UPDATE media_file SET quality = 'WEB-1080p'");
+    w.has(&["Made.Up.Film.2020.1080p.BluRay.H.265-UP"]);
+    let night = w.night().await;
+    assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "coming"), "{night:?}");
+    let download = w.number("SELECT max(id) FROM download");
+    w.arrived(download, &new);
+    w.import(download).await.unwrap();
+    let kept = w.films().1;
+    assert!(same(&w.there(), &new) && kept.len() == 1, "{kept:?}");
+    assert!(same(&std::fs::read(&kept[0]).unwrap(), &old));
+}
+
+/// As after an update of an installation that has files.
+const UPDATED: &str = "INSERT INTO night_state (id, go) VALUES (1, 0);";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_night_after_an_update_replaces_nothing_until_go() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese().await;
+    w.run(UPDATED);
+    w.run(
+        "INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+           VALUES (5, 'movie', 1, 'Another Invented One', 'another', 2021, 1);
+         INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (5, 5, 'movie', 'wanted', 1);",
+    );
+    w.has(&[DUAL, "Another.Invented.One.2021.1080p.WEB-DL.H.265-ONE"]);
+    let night = w.night().await;
+    let states: Vec<_> = night.iter().map(|i| (i.0.as_str(), i.1.as_str())).collect();
+    assert_eq!(states, [("missing", "coming"), ("dub", "waits")], "what is missing comes as always");
+    let better = "SELECT count(*) FROM download WHERE wish IS NOT NULL";
+    assert_eq!(w.number(better), 0);
+    let waiting = w.state.file_rules.waiting_items().unwrap();
+    assert_eq!((waiting.len(), waiting[0].release.as_deref()), (1, Some(DUAL)));
+    assert_eq!(w.state.file_rules.nights().unwrap()[0].waits, 1);
+    // Nor do the newest releases bring anything, and the next night only looks too.
+    assert!(w.state.file_rules.files_without_dub().unwrap().is_empty());
+    assert_eq!(w.night().await[0].1, "waits");
+    assert_eq!((w.number(better), w.state.file_rules.waiting_items().unwrap().len()), (0, 1));
+    assert!(same(&w.there(), &there) && !w.state.file_rules.goes_by_itself().unwrap());
+
+    let gone = w.state.file_rules.go(None).unwrap();
+    assert_eq!((gone.started, gone.later, w.number(better)), (1, 0, 1));
+    let run = w.state.file_rules.nights().unwrap()[0].id;
+    let row = w.state.file_rules.night_items(run).unwrap().remove(0);
+    assert_eq!((row.state.as_str(), row.release.as_deref()), ("coming", Some(DUAL)));
+    assert!(w.state.file_rules.waiting_items().unwrap().is_empty());
+    // Once more changes nothing.
+    assert_eq!(w.state.file_rules.go(None).unwrap().started, 0);
+    assert_eq!(w.number(better), 1);
+
+    // From now on it works by itself.
+    w.run("UPDATE download SET state = 'cancelled' WHERE wish IS NOT NULL; UPDATE release SET grabbed_at = NULL");
+    assert_eq!(w.state.file_rules.files_without_dub().unwrap(), [1]);
+    assert_eq!(w.night().await[0].1, "coming");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_for_one_title_leaves_the_others_waiting_and_go_for_all_keeps_the_limit() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese().await;
+    let plain = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn"]);
+    w.series(&[&plain, &plain, &plain]).await;
+    w.run("UPDATE title SET original_language = 'ja', preferences = '[\"Dual Audio\"]' WHERE id = 2");
+    for file in [2, 3, 4] {
+        w.state.streaming.read_facts(file, true).await.unwrap();
+    }
+    w.run(UPDATED);
+    let episodes = [1, 2, 3].map(|n| format!("Made.Up.Show.S01E0{n}.1080p.WEB-DL.Dual-Audio.H.265-TWO"));
+    w.has(&[DUAL, &episodes[0], &episodes[1], &episodes[2]]);
+    w.night().await;
+    assert_eq!(w.state.file_rules.waiting_items().unwrap().len(), 4);
+
+    assert!(w.state.file_rules.go(Some(99)).is_err(), "there is no such title");
+    assert_eq!(w.state.file_rules.go(Some(1)).unwrap().started, 1);
+    assert_eq!(w.number("SELECT count(*) FROM download WHERE wish = 'dub'"), 1);
+    assert_eq!(w.number("SELECT item_id FROM download WHERE wish = 'dub'"), 1);
+    let titles: Vec<i64> = w.state.file_rules.waiting_items().unwrap().iter().map(|i| i.title_id).collect();
+    assert_eq!(titles, [2, 2, 2]);
+    // For that title the next night goes ahead, the others wait.
+    w.run("UPDATE download SET state = 'cancelled' WHERE wish = 'dub'; UPDATE release SET grabbed_at = NULL");
+    assert_eq!(w.state.file_rules.files_without_dub().unwrap(), [1]);
+    let night = w.night().await;
+    let of = |state: &str| night.iter().filter(|i| i.0 == "dub" && i.1 == state).count();
+    assert_eq!((of("coming"), of("waits")), (1, 3), "{night:?}");
+
+    w.state.settings.set("nightly.most_files", json!(1)).unwrap();
+    let gone = w.state.file_rules.go(None).unwrap();
+    assert_eq!((gone.started, gone.later), (1, 2), "no more than one night may bring");
+    assert_eq!(w.state.file_rules.go(None).unwrap().started, 0, "the rest comes at night");
+    w.state.settings.set("nightly.most_files", json!(20)).unwrap();
+    let night = w.night().await;
+    assert_eq!(night.iter().filter(|i| i.0 == "dub" && i.1 == "coming").count(), 2, "{night:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn before_go_a_pack_of_the_night_brings_only_what_is_missing() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let (plain, new) = (film(&w, "plain", "1920x1080", "x"), film(&w, "new", "1920x1080", "y"));
+    w.series(&[&plain, &plain]).await;
+    w.run(UPDATED);
+    let pack = async |missing: i64| {
+        w.state.lifecycle.transition(10 + missing, ItemState::Wanted, None).unwrap();
+        w.state.lifecycle.transition(10 + missing, ItemState::Downloading, None).unwrap();
+        let download = w.download("Made.Up.Show.S01.1080p.BluRay.H.265-PACK", "");
+        w.run(&format!(
+            "UPDATE download SET item_id = {item} WHERE id = {download};
+             INSERT INTO night_run (day, started_at) VALUES ('', 1);
+             INSERT INTO night_item (run_id, place, item_id, why, state, download_id)
+               VALUES ((SELECT max(id) FROM night_run), 1, {item}, 'missing', 'found', {download});",
+            item = 10 + missing
+        ));
+        w.pack_arrived(download, &[("S01E01", &new), ("S01E02", &new), (&format!("S01E0{missing}"), &new)]);
+        w.import(download).await.unwrap();
+    };
+    pack(3).await;
+    assert!(same(&w.file_of(3), &new));
+    assert!(same(&w.file_of(1), &plain) && same(&w.file_of(2), &plain), "nothing that is there is replaced");
+
+    w.state.file_rules.go(None).unwrap();
+    pack(4).await;
+    assert!(same(&w.file_of(4), &new) && same(&w.file_of(1), &new) && same(&w.file_of(2), &new));
+    assert_eq!(w.files_in(2).1.len(), 2, "what a pack replaces is kept for a while too");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_installation_needs_no_go_unless_it_was_given_files() {
+    if !have_tools() {
+        return;
+    }
+    // Its files all came by AlphaReign.
+    let w = World::new().await;
+    assert!(w.state.file_rules.goes_by_itself().unwrap());
+    w.japanese().await;
+    w.taken(DUAL).await;
+    // Files found in a library later change nothing any more.
+    w.run("UPDATE download SET state = 'cancelled'");
+    assert!(w.state.file_rules.goes_by_itself().unwrap());
+
+    // A library that was there before.
+    let w = World::new().await;
+    w.japanese().await;
+    w.run("DELETE FROM download");
+    w.has(&[DUAL]);
+    assert_eq!(w.night().await[0].1, "waits");
 }

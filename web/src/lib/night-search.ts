@@ -27,6 +27,8 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
       return { label: 'Here', text: item.release ?? '' }
     case 'coming':
       return { label: 'Coming', text: item.release ?? '' }
+    case 'waits':
+      return { label: 'Waits for Go', text: item.release ?? '' }
     case 'refused':
       return { label: 'Not taken', text: [item.release, item.detail].filter(Boolean).join(': ') }
     case 'nothing':
@@ -38,10 +40,29 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
   }
 }
 
+/** What waits for "Go", by title, in the order it came. */
+export function byTitle(items: NightItem[]): { titleId: number; titleName: string; items: NightItem[] }[] {
+  const titles = new Map<number, { titleId: number; titleName: string; items: NightItem[] }>()
+  for (const item of items) {
+    const title = titles.get(item.titleId) ?? { titleId: item.titleId, titleName: item.titleName, items: [] }
+    title.items.push(item)
+    titles.set(item.titleId, title)
+  }
+  return [...titles.values()]
+}
+
+/** What "Go" began, in one sentence. */
+export function goneText({ started, later }: { started: number; later: number }): string {
+  if (started + later === 0) return 'The night search goes ahead by itself now.'
+  const now = `${started} ${started === 1 ? 'file is' : 'files are'} on the way.`
+  return later > 0 ? `${now} ${later} more ${later === 1 ? 'comes' : 'come'} in the nights after.` : now
+}
+
 /** How a night went, in one sentence. */
 export function nightSummary(night: Night): string {
   if (night.planned === 0) return 'Nothing was missing, and no file waited for something better.'
-  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.`
+  const waits = night.waits > 0 ? ` ${night.waits} better ${night.waits === 1 ? 'file waits' : 'files wait'} for Go.` : ''
+  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.${waits}`
   switch (night.ended) {
     case null:
       return `${counts} It goes on.`

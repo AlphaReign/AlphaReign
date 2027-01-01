@@ -85,6 +85,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (73, include_str!("../migrations/0073_pre_launch_indexes.sql")),
     (74, include_str!("../migrations/0074_track_choices.sql")),
     (75, include_str!("../migrations/0075_nightly_search.sql")),
+    (76, include_str!("../migrations/0076_night_go.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -219,5 +220,28 @@ mod copy_tests {
         run(&mut Connection::open(&path).unwrap(), &path).unwrap();
         assert_eq!((mark(&first).as_str(), mark(&second).as_str(), mark(&path).as_str()), ("first", "later", "later"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn after_an_update_the_night_search_waits_for_go_where_there_are_files() {
+        let state = |files: bool| -> Option<i64> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            for (_, sql) in MIGRATIONS.iter().filter(|m| m.0 < 76) {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 75).unwrap();
+            if files {
+                conn.execute_batch(
+                    "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'movie', 'A', 'a', 1);
+                     INSERT INTO item (id, title_id, kind, state_changed_at) VALUES (1, 1, 'movie', 1);
+                     INSERT INTO library (id, name, kind, folder, retention, quality_profile_id, created_at) SELECT 1, 'Films', 'movie', 'Films', 'keep', min(id), 1 FROM quality_profile;
+                     INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, 'a', 1, 1);",
+                )
+                .unwrap();
+            }
+            run(&mut conn, Path::new("/nowhere/alphareign.db")).unwrap();
+            conn.query_row("SELECT max(go) FROM night_state", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((state(true), state(false)), (Some(0), None));
     }
 }

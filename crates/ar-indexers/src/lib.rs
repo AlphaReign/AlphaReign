@@ -2997,12 +2997,13 @@ impl Indexers {
             return Ok(None);
         }
         self.find_and_store(item_id, None, None, &[]).await?;
-        self.take_upgrade(item_id, false)
+        let better = self.find_upgrade(item_id, false)?;
+        better.map(|better| self.start_better(item_id, &better)).transpose()
     }
 
-    /// Take the best stored release that is a better quality than the file, or of the group of its season.
+    /// The best stored release that is a better quality than the file, or of the group of its season.
     /// `has_dub`: the file has the dub that is wanted, so only a release that says it has it too.
-    fn take_upgrade(&self, item_id: i64, has_dub: bool) -> IndexerResult<Option<SearchOutcome>> {
+    fn find_upgrade(&self, item_id: i64, has_dub: bool) -> IndexerResult<Option<night::Better>> {
         let (current, qualities, file_name, file_group, same_group): (
             Option<String>,
             String,
@@ -3073,11 +3074,12 @@ impl Indexers {
                 ),
             ),
         };
-        self.start_better(item_id, &release, wish, &message).map(Some)
+        Ok(Some(night::Better { release, wish, message }))
     }
 
     /// Start the download of a release that is to better the file there. The file stays until it is imported.
-    fn start_better(&self, item_id: i64, release: &Release, wish: Wish, message: &str) -> IndexerResult<SearchOutcome> {
+    fn start_better(&self, item_id: i64, better: &night::Better) -> IndexerResult<SearchOutcome> {
+        let night::Better { release, wish, message } = better;
         let download_id = {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;

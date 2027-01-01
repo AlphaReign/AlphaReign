@@ -3,6 +3,7 @@
 //! Every movie, episode or track is an item with one state. This module is the
 //! only place that changes that state, so every move is checked and recorded.
 
+pub mod replaced;
 mod state;
 
 use std::path::{Path, PathBuf};
@@ -2177,10 +2178,42 @@ impl Lifecycle {
         Ok(short.max(over))
     }
 
-    /// Make room when the disk is too full or the libraries are over their limit. Only files in
+    /// Delete replaced files before their 30 days are over, when a disk has less than the minimum free space or a
+    /// download waits for room that they take.
+    fn make_room_in_replaced(&self) -> LifecycleResult<(usize, u64)> {
+        let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        // A download needs room for itself and for what is unpacked from it.
+        let waits: i64 = self.db.read()?.query_row(
+            "SELECT coalesce(max(total_bytes), 0) * 2 FROM download
+              WHERE state = 'queued' AND error LIKE 'not enough disk space%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let downloads_on = replaced::disk_of(&self.catalog.libraries_root());
+        let rooms: Vec<replaced::Room> = self
+            .catalog
+            .libraries()?
+            .iter()
+            .map(|library| {
+                let library_root = self.catalog.library_path(library);
+                let more = if replaced::disk_of(&library_root) == downloads_on { waits.max(0) as u64 } else { 0 };
+                replaced::Room { library_root, least, wanted: least.saturating_add(more) }
+            })
+            .collect();
+        Ok(replaced::make_room(&rooms, &|folder| fs4::available_space(folder).ok()))
+    }
+
+    /// Make room when the disk is too full or the libraries are over their limit: first replaced files that are
+    /// kept for a while, in every library, when the disk is too full. Then only files in
     /// just-in-time libraries go, in this order: files that were watched and wait out the delete
     /// delay, then files nobody asks for any more, each oldest first. Returns files and bytes freed.
     pub fn make_room(&self) -> LifecycleResult<(usize, u64)> {
+        // Before anything else, files that were replaced and are only kept for a while.
+        let (files, freed) = self.make_room_in_replaced()?;
+        if files > 0 {
+            // Some disks count the room only a little later: the next run sees whether more is needed.
+            return Ok((files, freed));
+        }
         let needed = self.space_needed()?;
         if needed == 0 || !self.settings.get_bool("jit.enabled") {
             return Ok((0, 0));

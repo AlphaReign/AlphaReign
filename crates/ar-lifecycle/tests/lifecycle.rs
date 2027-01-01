@@ -1544,3 +1544,39 @@ fn a_kept_version_goes_with_its_title_to_another_library() {
     assert!(new.join("film.mp4").is_file() && !old.exists());
     assert_eq!(library(), kids);
 }
+
+#[test]
+fn on_a_full_disk_replaced_files_go_before_anything_else() {
+    // Also where nothing is deleted after watching.
+    for jit in [true, false] {
+        let w = world(jit);
+        let ana = w.user("ana", "user");
+        let (movies, keep) = (w.library("Movies", if jit { "jit" } else { "keep" }), w.library("Kept", "keep"));
+        let (title, item) = w.movie("Watched", movies);
+        w.lifecycle.request_title(ana, false, title).unwrap();
+        let watched = w.import(item, "Movies", movies, "Watched.mkv");
+        let (title, other) = w.movie("Kept one", keep);
+        w.lifecycle.request_title(ana, false, title).unwrap();
+        let kept = w.import(other, "Kept", keep, "Kept one.mkv");
+        w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+        let today = ar_lifecycle::replaced::day_name(now());
+        let replaced = ["Movies", "Kept"].map(|library| {
+            w.data_dir.join("libraries").join(library).join(".alphareign-replaced").join(&today).join("old.mkv")
+        });
+        for file in &replaced {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, [0; 2048]).unwrap();
+        }
+        w.lifecycle.sweep().unwrap();
+        assert!(replaced.iter().all(|f| f.exists()), "there is room");
+
+        // More than any disk has free: whatever may go would go.
+        w.settings.set("storage.min_free_gb", json!(100_000)).unwrap();
+        let report = w.lifecycle.sweep().unwrap();
+        assert_eq!((report.deleted_files, report.freed_for_space), (2, 4096));
+        assert!(replaced.iter().all(|f| !f.exists()) && watched.exists() && kept.exists());
+        // Only then a watched file goes, and never one of a library that keeps its files.
+        w.lifecycle.sweep().unwrap();
+        assert!(watched.exists() != jit && kept.exists());
+    }
+}

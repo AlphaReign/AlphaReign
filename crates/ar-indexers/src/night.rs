@@ -29,6 +29,22 @@ impl Wish {
     }
 }
 
+/// A release that is better than the file there, and how its download is told of.
+pub(super) struct Better {
+    pub release: Release,
+    pub wish: Wish,
+    pub message: String,
+}
+
+/// What a search for a better file came to.
+#[derive(Debug)]
+pub enum Bettered {
+    /// Its download was started.
+    Taken(SearchOutcome),
+    /// The release that would be taken, by its name. Nothing was started.
+    Found(String),
+}
+
 /// Downloads that may come to better one file, and within how long.
 const MOST_DOWNLOADS: i64 = 3;
 const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
@@ -125,21 +141,26 @@ impl Indexers {
         })
     }
 
-    /// Search for a release that has what the file of an item lacks, and take it. `has_dub`: the file has the dub
-    /// that is wanted, and must not lose it.
+    /// Search for a release that has what the file of an item lacks, and take it, or with `take` false only say
+    /// which. `has_dub`: the file has the dub that is wanted, and must not lose it.
     pub async fn search_better(
         &self,
         item_id: i64,
         wish: Wish,
         has_dub: bool,
-    ) -> IndexerResult<Result<SearchOutcome, String>> {
+        take: bool,
+    ) -> IndexerResult<Result<Bettered, String>> {
         if let Some(why) = self.may_better(item_id)? {
             return Ok(Err(why.into()));
         }
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
         let (found, asked) = self.find_and_store(item_id, None, None, &[]).await?;
-        if let Some(outcome) = self.take_better(item_id, wish, has_dub)? {
-            return Ok(Ok(outcome));
+        if let Some(better) = self.find_better(item_id, wish, has_dub)? {
+            return Ok(Ok(if take {
+                Bettered::Taken(self.start_better(item_id, &better)?)
+            } else {
+                Bettered::Found(better.release.title)
+            }));
         }
         Ok(Err(if asked == 0 {
             "No indexer could be asked.".into()
@@ -157,9 +178,13 @@ impl Indexers {
     }
 
     /// Take the best stored release that has what the file lacks and was not tried before.
-    pub(super) fn take_better(&self, item_id: i64, wish: Wish, has_dub: bool) -> IndexerResult<Option<SearchOutcome>> {
+    pub fn take_better(&self, item_id: i64, wish: Wish, has_dub: bool) -> IndexerResult<Option<SearchOutcome>> {
+        self.find_better(item_id, wish, has_dub)?.map(|better| self.start_better(item_id, &better)).transpose()
+    }
+
+    fn find_better(&self, item_id: i64, wish: Wish, has_dub: bool) -> IndexerResult<Option<Better>> {
         if matches!(wish, Wish::Quality | Wish::Group) {
-            return self.take_upgrade(item_id, has_dub);
+            return self.find_upgrade(item_id, has_dub);
         }
         let (title_id, current, name): (i64, Option<String>, Option<String>) = self.db.read()?.query_row(
             "SELECT i.title_id, f.quality, f.release_name FROM item i
@@ -193,7 +218,7 @@ impl Indexers {
             Wish::Dub => format!("Grabbed {} for its dub", release.title),
             _ => format!("Grabbed {} because it has what is preferred", release.title),
         };
-        self.start_better(item_id, &release, wish, &message).map(Some)
+        Ok(Some(Better { release, wish, message }))
     }
 
     /// What a title and its library prefer, and what they require.
