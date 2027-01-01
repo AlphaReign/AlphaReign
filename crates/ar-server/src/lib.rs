@@ -218,7 +218,13 @@ impl AppState {
                         Ok(Verdict::Refuse(why)) => Look::Refuse(why),
                         Ok(Verdict::Shorter { why, offer }) => Look::Doubt { why, offer },
                         // Right so far, not wanted any more, or not to be told: the import has the last word.
-                        Ok(Verdict::Take { .. } | Verdict::NotProven | Verdict::NotWanted) | Err(_) => Look::Fetch,
+                        Ok(
+                            Verdict::Take { .. }
+                            | Verdict::NotProven
+                            | Verdict::NotWanted
+                            | Verdict::CannotTell(_),
+                        )
+                        | Err(_) => Look::Fetch,
                     };
                     tracing::info!(download = id, file = %path.display(), ?look, "a season pack is judged by its first episode");
                     look

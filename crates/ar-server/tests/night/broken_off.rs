@@ -74,9 +74,9 @@ async fn an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_ag
             let when = format!("{link:?} {bring:?} {step:?} {turn:?}");
             let turns = goes_wrong(&[(step, turn), (At::Linking, link), (At::Bringing, bring)]);
             let said = w.import_with(&w.importer.clone().with_turns(turns), download).await;
-            assert!(said.is_err(), "{when}");
+            assert!(said.is_err(), "{when}\n  {}", w.all_there_is());
             let open = w.number("SELECT count(*) FROM file_switch");
-            assert_eq!(open, i64::from(turn == Turn::Kill), "{when}");
+            assert_eq!(open, i64::from(turn == Turn::Kill), "{when}: {said:?}\n  {}", w.all_there_is());
             if link == Turn::Go {
                 assert_eq!(w.films().0.len(), 1, "{when}: at no moment there is none");
             }
@@ -104,6 +104,25 @@ async fn an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_ag
             assert!(same(&w.there(), &there), "{when}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_could_not_be_checked_is_not_refused() {
+    if !have_tools() {
+        return;
+    }
+    let (w, there, dub, download) = to_replace().await;
+    // The program that looks into files does not start; one that runs out of time is the same.
+    w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!("/there/is/none")).unwrap();
+    let said = w.import_with(&w.importer, download).await;
+    assert!(matches!(said, Err(ImportError::CannotTell(_))), "{said:?}");
+    // The file from before stays, and the release stays allowed: the job is tried again.
+    assert!(same(&w.there(), &there));
+    assert!(w.state.indexers.blocklist(10).unwrap().is_empty());
+    assert_eq!(w.text("SELECT state FROM download ORDER BY id DESC LIMIT 1"), "importing");
+    w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!("")).unwrap();
+    w.import_with(&w.importer, download).await.unwrap();
+    assert!(same(&w.there(), &dub));
 }
 
 #[tokio::test(flavor = "multi_thread")]

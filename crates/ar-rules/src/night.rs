@@ -635,7 +635,7 @@ impl FileRules {
         }
         let facts = match self.streaming.probe_file(&new.source).await {
             Ok(facts) => facts,
-            Err(e @ ar_stream::Error::Tool(_)) => return Err(e.into()),
+            Err(e) if e.is_not_about_the_file() => return Err(e.into()),
             Err(e) => return refuse(format!("The new file cannot be read ({e}).")),
         };
         let Some(video) = facts.video() else { return refuse("The new file has no picture.".into()) };

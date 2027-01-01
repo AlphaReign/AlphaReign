@@ -271,14 +271,19 @@ pub(crate) fn time_to_read(bytes: i64) -> Duration {
 
 /// Run ffprobe on a file.
 pub async fn probe(ffprobe: &Path, file: &Path) -> Result<MediaFacts> {
+    // A disk that slept takes a while.
+    probe_within(ffprobe, file, Duration::from_secs(90)).await
+}
+
+/// Running out of time says nothing about the file: see [`Error::is_not_about_the_file`].
+async fn probe_within(ffprobe: &Path, file: &Path, limit: Duration) -> Result<MediaFacts> {
     let fut = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_chapters"])
         .arg(file)
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    // A disk that slept takes a while. Running out of time says nothing about the file.
-    let output = tokio::time::timeout(Duration::from_secs(90), fut)
+    let output = tokio::time::timeout(limit, fut)
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started ({}): {e}", ffprobe.display())))?;
@@ -440,8 +445,7 @@ pub async fn read_and_store(
                 }
             }
         }
-        Err(Error::Tool(why)) => return Err(Error::Tool(why)),
-        Err(Error::Timeout) => return Err(Error::Timeout),
+        Err(e) if e.is_not_about_the_file() => return Err(e),
         Err(other) => stored.error = Some(other.to_string()),
     }
     save(db, media_file_id, &stored)?;
@@ -452,6 +456,23 @@ pub async fn read_and_store(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn running_out_of_time_says_nothing_about_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ar-facts-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let slow = dir.join("ffprobe");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let late = probe_within(&slow, Path::new("film.mkv"), Duration::from_millis(50)).await.unwrap_err();
+        assert!(matches!(late, Error::Timeout) && late.is_not_about_the_file());
+        let gone = probe(&dir.join("nothing"), Path::new("film.mkv")).await.unwrap_err();
+        assert!(matches!(gone, Error::Tool(_)) && gone.is_not_about_the_file());
+        assert!(!Error::Unreadable("it is broken".into()).is_not_about_the_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn ffprobe_report_becomes_facts_with_hdr_and_languages() {

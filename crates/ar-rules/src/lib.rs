@@ -735,8 +735,9 @@ impl FileRules {
                     Ok(verdict) => verdict,
                     Err(error) => {
                         tracing::error!(download = candidate.download_id, %error, "the file rules could not judge a download");
-                        // Not known to be right: the file that is there stays.
-                        Verdict::Refuse("It could not be checked.".into())
+                        // Not known to be right: the file that is there stays. Not known to be wrong either: the
+                        // release is not refused for it, and the import is tried again.
+                        Verdict::CannotTell(error.to_string())
                     }
                 }
             })
@@ -791,17 +792,21 @@ impl FileRules {
             return Ok(Verdict::Take { keep_replaced: false });
         };
         // A season pack taken for a missing episode may be a better quality and have another sound alone.
+        let facts = match self.streaming.probe_file(&new.source).await {
+            Err(e @ ar_stream::Error::Timeout) => return Err(e.into()),
+            facts => facts,
+        };
         if cases.is_empty()
-            && let Ok(facts) = self.streaming.probe_file(&new.source).await
+            && let Ok(facts) = &facts
         {
             // What a person chose, and what the night wanted, was looked at already.
             let sql = "SELECT by_hand = 0 AND wish IS NULL FROM download WHERE id = ?1";
             let for_missing: bool = self.db.read()?.query_row(sql, [new.download_id], |r| r.get(0))?;
             for old in &there {
-                if for_missing && self.is_av1_for_another(old, &facts, true)? {
+                if for_missing && self.is_av1_for_another(old, facts, true)? {
                     return Ok(Verdict::Refuse(night::AV1_FOR_ANOTHER.into()));
                 }
-                if let Some(code) = self.missing_sound(old, &facts)? {
+                if let Some(code) = self.missing_sound(old, facts)? {
                     let name = ar_parser::language::language_name(&code);
                     return Ok(Verdict::Refuse(format!("It has no sound in {name}, which the file there has.")));
                 }
@@ -811,10 +816,10 @@ impl FileRules {
         if rules.is_empty() && cases.is_empty() {
             return Ok(Verdict::Take { keep_replaced: true });
         }
-        let facts = match self.streaming.probe_file(&new.source).await {
+        let facts = match facts {
             Ok(facts) => facts,
             Err(_) if cases.is_empty() => return Ok(Verdict::Take { keep_replaced: true }),
-            Err(e @ ar_stream::Error::Tool(_)) => return Err(e.into()),
+            Err(e) if e.is_not_about_the_file() => return Err(e.into()),
             Err(e) => return Ok(Verdict::Refuse(format!("The new file cannot be read ({e})."))),
         };
         let bytes = std::fs::metadata(&new.source).map(|m| m.len() as i64).unwrap_or(0);

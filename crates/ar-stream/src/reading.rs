@@ -142,7 +142,7 @@ impl Streaming {
     ) -> Result<Option<String>> {
         let facts = match facts::probe(&self.ffprobe(), path).await {
             Ok(facts) => facts,
-            Err(e @ Error::Tool(_)) => return Err(e),
+            Err(e) if e.is_not_about_the_file() => return Err(e),
             Err(e) => return Ok(Some(e.to_string())),
         };
         if facts.video().is_none() {

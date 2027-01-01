@@ -72,6 +72,9 @@ pub enum ImportError {
     /// Somebody watches the file that is to be replaced. The import is to be tried again later.
     #[error("somebody is watching the file that is there")]
     Watched,
+    /// Whether it may take the place of a file could not be found out just now. The import is to be tried again later.
+    #[error("the new file could not be checked ({0})")]
+    CannotTell(String),
     /// What a person asked for cannot be done, with the reason.
     #[error("{0}")]
     Refused(String),
@@ -135,6 +138,8 @@ pub enum Verdict {
     NotProven,
     /// Nobody waits for it any more.
     NotWanted,
+    /// It could not be looked at just now, and why: that says nothing about the release. The import is tried again.
+    CannotTell(String),
 }
 
 pub type Judge = std::sync::Arc<
@@ -569,6 +574,7 @@ impl Importer {
                 }
                 Verdict::NotProven => not_proven.push((source, item_ids)),
                 Verdict::NotWanted if is_own => return Err(ImportError::NotWanted),
+                Verdict::CannotTell(why) => return Err(ImportError::CannotTell(why)),
                 left_out => {
                     let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     tracing::info!(download = download_id, %file, verdict = ?left_out, "a file rule leaves a video of the pack out");
@@ -880,6 +886,7 @@ impl Importer {
                 }
                 Verdict::NotProven => not_proven.push((source, items)),
                 Verdict::NotWanted => {}
+                Verdict::CannotTell(why) => return Err(ImportError::CannotTell(why)),
             }
         }
         if !not_proven.is_empty() {
@@ -962,6 +969,7 @@ impl Importer {
                 Verdict::Take { .. } => ready.push((source, items)),
                 Verdict::NotProven => not_proven.push((source, items)),
                 Verdict::NotWanted => {}
+                Verdict::CannotTell(why) => return Err(ImportError::CannotTell(why)),
                 Verdict::Refuse(why) | Verdict::Shorter { why, .. } => {
                     let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     tracing::info!(download = download_id, %file, %why, "a video of a season pack is left out");

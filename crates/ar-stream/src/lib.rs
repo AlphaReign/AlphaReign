@@ -125,6 +125,13 @@ pub enum Error {
     Busy,
 }
 
+impl Error {
+    /// A program that does not start, or ran out of time as on a busy machine, says nothing about the file it was to look at.
+    pub fn is_not_about_the_file(&self) -> bool {
+        matches!(self, Error::Tool(_) | Error::Timeout)
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Below this speed a conversion does not keep up with watching.
