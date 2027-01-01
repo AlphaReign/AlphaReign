@@ -1011,6 +1011,85 @@ export interface TakeoverPage {
   runs: TakeoverRun[]
 }
 
+/** What becomes of a file when AlphaReign looks after it. */
+export type ListWhat = 'stays' | 'renamed' | 'moved' | 'converted' | 'better' | 'fetched' | 'deleted'
+export type RuleSide = 'theirs' | 'ours'
+
+export interface ListSum {
+  files: number
+  bytes: number
+}
+
+/** A rule of an old app beside ours. */
+export interface TakeoverRule {
+  key: string
+  about: string
+  name: string
+  theirs: string | null
+  ours: string | null
+  verdict: 'same' | 'differs' | 'absent'
+  notes: string[]
+  /** Whose rule the list was made with. None when there is nothing to choose. */
+  chosen: RuleSide | null
+  titles: number
+  /** Just-in-time: how many files, and bytes, go at once when ours is chosen. */
+  deletes: [number, number] | null
+}
+
+export interface ListSummary {
+  /** Nothing waits for its takeover: every title, with the rules of today, and no choices. */
+  onlyLooking: boolean
+  titles: number
+  files: ListSum
+  counts: Partial<Record<ListWhat, ListSum>>
+  /** A guess at how much room what is fetched takes, and how much more the better files. */
+  fetchedBytes: number | null
+  betterBytes: number | null
+  search: { files: number; atNight: boolean; mostFiles: number; mostCalls: number; nights: number | null }
+  warnings: string[]
+  rules: TakeoverRule[]
+}
+
+/** The list of what AlphaReign will do with the files (docs/takeover.md, part 2). */
+export interface TakeoverList {
+  id: number
+  state: 'making' | 'ready' | 'failed'
+  choices: Record<string, RuleSide>
+  createdAt: number
+  finishedAt: number | null
+  step: string | null
+  error: string | null
+  summary: ListSummary | null
+}
+
+export interface ListTitle {
+  titleId: number
+  title: string
+  library: string
+  counts: Partial<Record<ListWhat, ListSum>>
+  place: number
+}
+
+export interface ListFile {
+  id: number
+  mediaFileId: number | null
+  label: string
+  what: ListWhat
+  rule: string
+  why: string
+  path: string | null
+  becomes: string | null
+  bytes: number
+}
+
+export interface TakeoverListPage {
+  list: TakeoverList | null
+  /** The newest, when it is being made or did not get ready. */
+  newest: TakeoverList | null
+  waits: boolean
+  outdated: boolean
+}
+
 /** A Sonarr, Radarr or Shoko that titles are imported from. The API key is never sent back. */
 export interface ImportSource {
   id: number
@@ -1541,6 +1620,13 @@ export const api = {
   previewTakeover: (choice: TakeoverRun['sources']) => request<{ run: TakeoverRun }>('POST', '/takeover/preview', choice),
   startTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/import`),
   stopTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/stop`),
+  takeoverList: () => request<TakeoverListPage>('GET', '/takeover-list'),
+  makeTakeoverList: (choices: Record<string, RuleSide>) => request<{ newest: TakeoverList }>('POST', '/takeover-list', { choices }),
+  stopTakeoverList: (id: number) => request<{ newest: TakeoverList }>('POST', `/takeover-list/${id}/stop`),
+  takeoverListTitles: (id: number, what: ListWhat | null, after: number) =>
+    request<{ titles: ListTitle[]; next: number | null }>('GET', `/takeover-list/${id}/titles?after=${after}${what ? `&what=${what}` : ''}`),
+  takeoverListFiles: (id: number, title: number, what: ListWhat | null) =>
+    request<{ files: ListFile[] }>('GET', `/takeover-list/${id}/titles/${title}${what ? `?what=${what}` : ''}`),
   importRuns: () => request<{ apps: Record<string, ImportRun> }>('GET', '/import/runs'),
   testMediaServer: (body: MediaServerInput) => request<{ server: MediaServerInfo }>('POST', '/media-servers/test', body),
   createMediaServer: (body: MediaServerInput) => request<{ mediaServer: MediaServer }>('POST', '/media-servers', body),

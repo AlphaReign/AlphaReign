@@ -204,6 +204,7 @@ that are equally good there have an order here; the cut-off is then the lesser o
 | The list asks the same functions as the real run. None has a second copy of a decision | `the_list_and_the_run_decide_the_same` |
 | Nothing starts from it, and it writes nothing but itself. The old apps are only read, no indexer is asked, and the copy is gone afterwards | `the_list_writes_nothing` |
 | Nothing that deletes is chosen beforehand. For a just-in-time library it says first how many files would go | `deleting_is_never_chosen_beforehand` |
+| A show that was watched to its end counts among them, though nothing is left to ask for | `a_show_watched_to_its_end_is_counted_among_what_goes` |
 | A file that waits only for the delay, or for its season, before it is deleted counts as deleted | `what_waits_to_be_deleted_counts_as_deleted` |
 | Marks from before the import delete nothing, also where just-in-time is chosen | `history_deletes_nothing_in_the_list` |
 | A rule taken over makes a new profile. One that is there, and is used by other libraries, is not changed | `taking_a_rule_over_changes_no_profile_in_use` |
@@ -217,7 +218,12 @@ that are equally good there have an order here; the cut-off is then the lesser o
 | An app that does not answer is named, and nothing is decided in its name | `an_app_that_does_not_answer_is_named` |
 | One list is made at a time, and it can be stopped. The one before stays to look at until the new one is ready | `one_list_is_made_at_a_time_and_can_be_stopped` |
 | A copy that a stop of the server left is deleted at the next start, and the list is made then | `a_copy_that_a_stop_left_goes_at_the_next_start` |
-| Once the takeover is over the same page shows every title with the rules of today, without choices | `later_the_list_is_only_for_looking` |
+| Once the takeover is over the same page shows every title with the rules of today, without choices. It says that files which are there get another name only by hand | `later_the_list_is_only_for_looking` |
+
+**The page** is the card *What AlphaReign will do with your files* in the settings, under *Import*. Another choice changes nothing by itself: the list is made again with it. The last list stays
+to look at, and a new import is named. There is no Go on it, and it says so.
+
+**How long it takes:** ten thousand files of 1450 titles take about 6 seconds and 150 MB on a computer of today (`a_library_of_ten_thousand_files`, run by hand). A slow disk takes longer, and so does an old app that answers slowly.
 
 **Where a proposal of #256 cannot hold:** it wants the exact upgrades in the list. Which better file there is only an indexer can say, and asking for a whole library would use up
 its limit for weeks. So the list says what will be *looked for*, and why, and about how much; not what will be found.
