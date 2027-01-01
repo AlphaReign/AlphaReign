@@ -384,7 +384,11 @@ impl Streaming {
     /// file is. None when it cannot be read or has no sound.
     async fn ends_of(&self, file: i64) -> Result<Option<(Ends, f64)>> {
         let Some((path, _)) = self.locate(file) else { return Ok(None) };
-        let Ok((facts, _, stamp)) = self.facts_for(file, &path).await else { return Ok(None) };
+        let (facts, _, stamp) = match self.facts_for(file, &path).await {
+            Ok(found) => found,
+            Err(e) if self.passes("sound", file, &e) => return Err(e),
+            Err(_) => return Ok(None),
+        };
         let Some(sound) = facts.audio().find(|a| a.default).or_else(|| facts.audio().next()) else {
             return Ok(None);
         };
@@ -402,7 +406,7 @@ impl Streaming {
         for (from, length) in [(0.0, head), (tail_from, tail)] {
             match self.print_from(&path, sound.index, from, length, &dir).await {
                 Ok(print) => prints.push(print),
-                Err(e @ (Error::Tool(_) | Error::Stopped)) => return Err(e),
+                Err(e) if self.passes("sound", file, &e) => return Err(e),
                 Err(e) => {
                     tracing::info!(file, "the sound of an episode could not be read: {e}");
                     return Ok(None);

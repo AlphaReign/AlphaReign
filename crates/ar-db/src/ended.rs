@@ -51,8 +51,8 @@ pub fn not_by_itself(status: &ExitStatus) -> Option<Ended> {
     }
 }
 
-/// The same for ffmpeg, which ends with 255 when it is told to stop.
-pub fn ffmpeg_not_by_itself(status: &ExitStatus) -> Option<Ended> {
+/// The same for ffmpeg, unrar and 7-Zip, which end with 255 when they are told to stop.
+pub fn not_by_itself_or_told(status: &ExitStatus) -> Option<Ended> {
     let told = status.code() == Some(255);
     not_by_itself(status).or_else(|| told.then(|| Ended::Outside("it was told to stop".into())))
 }
@@ -73,8 +73,8 @@ mod tests {
             assert!(not_by_itself(&status).is_some_and(|e| e.is_crash()), "{signal}: {status:?}");
         }
         for code in [0, 1, 183] {
-            assert_eq!(ffmpeg_not_by_itself(&ended(&format!("exit {code}"))), None);
+            assert_eq!(not_by_itself_or_told(&ended(&format!("exit {code}"))), None);
         }
-        assert!(not_by_itself(&ended("exit 255")).is_none() && ffmpeg_not_by_itself(&ended("exit 255")).is_some());
+        assert!(not_by_itself(&ended("exit 255")).is_none() && not_by_itself_or_told(&ended("exit 255")).is_some());
     }
 }

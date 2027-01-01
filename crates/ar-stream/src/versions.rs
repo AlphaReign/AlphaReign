@@ -1093,14 +1093,23 @@ impl Streaming {
         self.step(row.id, "sample");
         let mut made = self.make_version(&row, &root, &working).await;
         // Its title went to another library meanwhile, and the files with it: that says nothing about the film.
-        if matches!(made, Err(Error::NotFound | Error::Io(_) | Error::Ffmpeg(_) | Error::Unreadable(_)))
-            && self.library_of_version(row.id)? != Some(row.library_id)
+        if matches!(
+            made,
+            Err(Error::NotFound | Error::Io(_) | Error::Ffmpeg(_) | Error::Crashed(_) | Error::Unreadable(_))
+        ) && self.library_of_version(row.id)? != Some(row.library_id)
         {
             made = Ok(Outcome::Later);
         }
+        // Ended from outside again and again, as by a system without memory: that is how this one goes.
+        if matches!(&made, Err(e @ Error::Killed(_)) if !self.passes("version", row.id, e)) {
+            made = Err(Error::NotRight(offline_queue::reason(&Error::Killed(String::new()))));
+        }
+        if !matches!(made, Err(Error::Killed(_))) {
+            self.inner.broke_off.lock().unwrap_or_else(|p| p.into_inner()).remove(&("version", row.id));
+        }
         match made {
-            // Told to stop, or no ffmpeg now: what is done is used the next time.
-            Err(Error::Stopped | Error::Tool(_)) => {}
+            // Told to stop, ended from outside, or no ffmpeg now: what is done is used the next time.
+            Err(Error::Stopped | Error::Tool(_) | Error::Killed(_)) => {}
             // The pieces of a film are as large as the film. Left on a full disk, they would have originals
             // deleted to make room.
             Err(Error::NoRoom | Error::DiskFull) => pieces::drop_pieces(&working),
@@ -1128,8 +1137,8 @@ impl Streaming {
                 self.begin(&row, false)?;
                 return Ok(false);
             }
-            // ffmpeg itself does not start: that says nothing about the film.
-            Err(e @ Error::Tool(_)) => {
+            // ffmpeg itself does not start, or was ended from outside: that says nothing about the film.
+            Err(e @ (Error::Tool(_) | Error::Killed(_))) => {
                 self.begin(&row, false)?;
                 return Err(e);
             }
@@ -1315,7 +1324,9 @@ impl Streaming {
                     match self.make_in_pieces(&original, encode, &maps, working, &film, &mut plan).await {
                         Ok(false) => {}
                         Ok(true) => return Ok(()),
-                        Err(e @ (Error::Tool(_) | Error::TooLong(_) | Error::Stopped)) => return Err(e),
+                        Err(e @ (Error::Tool(_) | Error::TooLong(_) | Error::Stopped | Error::Killed(_))) => {
+                            return Err(e);
+                        }
                         Err(e) => {
                             tracing::info!(version = row.id, "one way to make a version failed: {e}");
                             result = Err(e);
@@ -1336,7 +1347,7 @@ impl Streaming {
                 let made = self.run_step(true, &command::args(&job), facts.duration, (0.0, 1.0)).await;
                 result = made.map(|(worked, _)| plan.worked = worked.as_secs_f64());
                 match &result {
-                    Ok(()) | Err(Error::Tool(_) | Error::TooLong(_) | Error::Stopped) => break,
+                    Ok(()) | Err(Error::Tool(_) | Error::TooLong(_) | Error::Stopped | Error::Killed(_)) => break,
                     Err(e) => tracing::info!(version = row.id, "one way to make a version failed: {e}"),
                 }
             }
@@ -1535,7 +1546,10 @@ impl Streaming {
             };
             match tried {
                 Ok((bits, speed)) => return Ok(Sampled { way: n, quality, bits, speed, held }),
-                Err(e @ (Error::Tool(_) | Error::Io(_) | Error::DiskFull)) => return Err(e),
+                // Ended from outside or told to stop: this way is as good as it was.
+                Err(e @ (Error::Tool(_) | Error::Io(_) | Error::DiskFull | Error::Stopped | Error::Killed(_))) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     tracing::info!(version = ?id, "a sample failed, the next way is tried: {e}");
                     last = e;
@@ -1632,7 +1646,7 @@ impl Streaming {
             && !read_before
             && let Err(e) = self.run_step(true, &command::subtitles_args(path, &all), facts.duration, (0.0, 0.0)).await
         {
-            if matches!(e, Error::Tool(_) | Error::Stopped) {
+            if matches!(e, Error::Tool(_) | Error::Stopped | Error::Killed(_)) {
                 return Err(e);
             }
             together = false;
@@ -1645,7 +1659,7 @@ impl Streaming {
                 let read =
                     self.run_step(true, &command::subtitles_args(path, &[out(&one)]), facts.duration, (0.0, 0.0)).await;
                 if let Err(e) = read {
-                    if matches!(e, Error::Stopped) {
+                    if matches!(e, Error::Stopped | Error::Killed(_)) {
                         return Err(e);
                     }
                     let _ = std::fs::remove_file(working.join(&one.2));
@@ -1685,6 +1699,7 @@ impl Streaming {
                     std::fs::copy(from, working.join("fonts").join(name)).map_err(io)?;
                     Some(stream)
                 }
+                Err(e @ Error::Killed(_)) => return Err(e),
                 Err(_) => None,
             };
             match kept {

@@ -114,8 +114,19 @@ pub fn ffprobe_reader() -> ReadFacts {
     Arc::new(|path: PathBuf| Box::pin(async move { read_with(Path::new("ffprobe"), &path).await }))
 }
 
-/// Read file facts using a configured `ffprobe` binary path.
+/// Read file facts using a configured `ffprobe` binary path. Once more when it was ended before it said anything.
 pub async fn read_with(ffprobe: &Path, file: &Path) -> Option<FileFacts> {
+    let output = match facts_output(ffprobe, file).await? {
+        output if ar_db::ended::not_by_itself(&output.status).is_some() => facts_output(ffprobe, file).await?,
+        output => output,
+    };
+    if !output.status.success() {
+        return None;
+    }
+    facts_from_ffprobe(&serde_json::from_slice(&output.stdout).ok()?)
+}
+
+async fn facts_output(ffprobe: &Path, file: &Path) -> Option<std::process::Output> {
     let run = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(file)
@@ -123,11 +134,7 @@ pub async fn read_with(ffprobe: &Path, file: &Path) -> Option<FileFacts> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(std::time::Duration::from_secs(90), run).await.ok()?.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    facts_from_ffprobe(&serde_json::from_slice(&output.stdout).ok()?)
+    tokio::time::timeout(std::time::Duration::from_secs(90), run).await.ok()?.ok()
 }
 
 /// The facts in an ffprobe report (`-show_format -show_streams`, as JSON).

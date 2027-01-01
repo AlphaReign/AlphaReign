@@ -33,9 +33,13 @@ pub fn reason(error: &Error) -> String {
         Error::NotFound => "The file is not in the library any more.".into(),
         Error::Unreadable(_) => "The file cannot be read. It may be damaged.".into(),
         Error::Tool(_) => "The server's converter (ffmpeg) does not start.".into(),
+        Error::Killed(_) => {
+            "The server's converter (ffmpeg) was stopped from outside several times. The server may have too little memory."
+                .into()
+        }
         Error::DiskFull => "The disk of the server is too full to prepare this file.".into(),
         Error::Io(_) => "The server could not write the prepared file. Its disk may be full.".into(),
-        Error::Ffmpeg(_) => "The server could not convert this file.".into(),
+        Error::Ffmpeg(_) | Error::Crashed(_) => "The server could not convert this file.".into(),
         _ => "The server could not prepare this file.".into(),
     }
 }

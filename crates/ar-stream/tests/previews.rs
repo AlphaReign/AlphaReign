@@ -8,6 +8,9 @@ use std::sync::Arc;
 use ar_db::{Db, Settings};
 use ar_stream::{StartRequest, Started, Streaming};
 
+#[cfg(unix)]
+mod killed;
+
 /// A film gets brighter by one step a second.
 const BRIGHTER: &str = "nullsrc=size=320x180:rate=5:duration=150,geq=lum='20+T':cb=128:cr=128,setsar=1";
 const X264: [&str; 6] = ["-c:v", "libx264", "-g", "10", "-preset", "ultrafast"];
@@ -385,4 +388,37 @@ async fn how_long_a_film_takes() {
             server.text("SELECT coalesce(source, error) FROM preview ORDER BY media_file_id DESC LIMIT 1")
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_film_whose_ffmpeg_was_ended_gets_its_pictures_later() {
+    if no_ffmpeg() {
+        return;
+    }
+    let server = Server::new();
+    let data = server.db.path().parent().unwrap();
+    let args = [&["-f", "lavfi", "-i", BRIGHTER][..], &X264].concat();
+    ffmpeg(&args, &server.root.join("1.mkv"));
+    server.add(1, "1.mkv").await;
+    let noted = || server.text("SELECT CAST(count(*) AS TEXT) FROM preview");
+    for signal in ["KILL", "TERM", "SEGV"] {
+        killed::kill(&server.settings, data, "ffmpeg", ".making-", signal);
+        for _ in 0..if signal == "TERM" { 4 } else { 1 } {
+            assert!(server.streaming.picture_now().await.is_err(), "{signal}");
+            assert_eq!(noted(), "0", "{signal}");
+        }
+    }
+    killed::stop(&server.settings);
+    assert!(server.streaming.picture_now().await.unwrap());
+    assert_eq!(server.text("SELECT CAST(count(*) AS TEXT) FROM preview WHERE error IS NULL"), "1");
+
+    // Not without end: the third time it is written down.
+    std::fs::copy(server.root.join("1.mkv"), server.root.join("2.mkv")).unwrap();
+    server.add(2, "2.mkv").await;
+    killed::kill(&server.settings, data, "ffmpeg", ".making-", "KILL");
+    assert!(server.streaming.picture_now().await.is_err());
+    assert!(server.streaming.picture_now().await.is_err());
+    assert!(server.streaming.picture_now().await.unwrap());
+    assert_eq!(noted(), "2");
 }

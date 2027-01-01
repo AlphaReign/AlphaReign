@@ -266,6 +266,14 @@ keyframe of the original, and at the end joined with the sound and the texts, wh
 - When the server is told to stop, ffmpeg is told so too; that is not counted as a failure of the version.
 - Conversions for a device's download are not made in pieces: a stop begins them anew.
 
+## A program that did not end by itself (built, 0.2.0-pre.23)
+
+Only what ffmpeg, ffprobe or an unpacker says itself tells something about a file. When one is ended by a signal from outside (a system without memory,
+a service manager that stops the whole group), nothing is written down, deleted or left out for it, and the work is done again: an import (see
+[the nightly search](../nightly-search.md)), a version, the conversion of a library, the pictures for seeking, openings and credits, the unpacking of
+a download. After three times it counts as failed, so that a file that takes all memory is not begun for ever. A crash may come from the file: the
+same is tried once or twice more, or another way is, before it counts. While the server stops, a job that fails was no try.
+
 ## Pre-warm
 
 When a title page opens with a Play button for a file not yet in the cache, the server may decide the

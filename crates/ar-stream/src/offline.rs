@@ -191,7 +191,7 @@ async fn make_file(
             Ok(()) => return Ok(()),
             Err(Error::Timeout) => return Err(Error::TooLong(limit)),
             // ffmpeg itself does not start: the next way would not either.
-            Err(Error::Tool(_) | Error::Stopped) => return result,
+            Err(Error::Tool(_) | Error::Stopped | Error::Killed(_)) => return result,
             Err(_) => {}
         }
     }

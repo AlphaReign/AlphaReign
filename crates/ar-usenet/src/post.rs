@@ -39,6 +39,20 @@ pub fn par2_tool() -> Option<PathBuf> {
     find_tool(&["par2", "par2cmdline", "par2cmdline-turbo"])
 }
 
+/// How a helper program says that it did not come to an end. It tells nothing sure about the archive.
+const ENDED: &str = "the helper program was stopped from outside";
+const CRASHED: &str = "the helper program crashed";
+
+/// Whether unpacking or repairing broke off because the program was ended from outside.
+pub fn was_ended(reason: &str) -> bool {
+    reason.contains(ENDED)
+}
+
+/// The same, or it crashed: that may come from the archive, or not.
+pub fn broke_off(reason: &str) -> bool {
+    was_ended(reason) || reason.contains(CRASHED)
+}
+
 async fn run(mut command: Command) -> Result<(), String> {
     let output = command
         .stdin(Stdio::null())
@@ -50,6 +64,9 @@ async fn run(mut command: Command) -> Result<(), String> {
         .map_err(|e| format!("the helper program could not be started: {e}"))?;
     if output.status.success() {
         return Ok(());
+    }
+    if let Some(how) = ar_db::ended::not_by_itself_or_told(&output.status) {
+        return Err(format!("{} ({})", if how.is_crash() { CRASHED } else { ENDED }, how.why()));
     }
     // The last lines of output are where these tools say what went wrong.
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
@@ -330,7 +347,9 @@ pub async fn unpack(folder: &Path, password: Option<&str>) -> Result<usize, Stri
         for archive in sets {
             match unpack_one(folder, &archive, password).await {
                 Ok(()) => total += 1,
-                Err(reason) if pass == 0 && archive.parent() == Some(folder) => return Err(reason),
+                Err(reason) if (pass == 0 && archive.parent() == Some(folder)) || was_ended(&reason) => {
+                    return Err(reason);
+                }
                 Err(reason) => {
                     tracing::warn!(archive = %archive.display(), %reason, "an archive inside the post is left as it is");
                     failed.push((archive, reason));

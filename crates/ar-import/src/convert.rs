@@ -106,6 +106,15 @@ const ROOM_BETWEEN_LOOKS: u64 = 256 * 1024 * 1024;
 /// Why ffmpeg was stopped: the disk has no more room than is to stay free.
 const NO_ROOM: &str = "the room that is to stay free is reached";
 
+/// Why ffmpeg did not come to an end: somebody or something else ended it. Nothing is wrong with the file.
+const ENDED: &str = "ffmpeg was stopped from outside";
+
+/// The same, but it crashed: that may come from the file, or not.
+const CRASHED: &str = "ffmpeg crashed";
+
+/// So often a file is begun again in one run of the server when ffmpeg was ended, as by a system without memory.
+const MOST_ENDED: u32 = 3;
+
 /// `full`: whether the disk has too little room now. It is asked every second, and then ffmpeg is stopped.
 async fn run_ffmpeg(
     ffmpeg: &Path,
@@ -144,6 +153,9 @@ async fn run_ffmpeg(
     })?;
     if output.status.success() {
         return Ok(());
+    }
+    if let Some(how) = ar_db::ended::not_by_itself_or_told(&output.status) {
+        return Err(format!("{} ({})", if how.is_crash() { CRASHED } else { ENDED }, how.why()));
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("no reason given");
@@ -253,6 +265,15 @@ impl Importer {
         Ok(out)
     }
 
+    /// Whether a file whose conversion was ended from outside is begun again: not without end, or one that takes all
+    /// memory would be.
+    fn ended_again(&self, file_id: i64) -> bool {
+        let mut ended = self.ended.lock().unwrap_or_else(|p| p.into_inner());
+        let times = ended.entry(file_id).or_default();
+        *times += 1;
+        *times < MOST_ENDED || ended.remove(&file_id).is_none()
+    }
+
     /// Convert the video files of an item, when its library asks for it. Returns what was done,
     /// in words for the job list.
     pub async fn convert_item(&self, item_id: i64) -> ImportResult<String> {
@@ -326,11 +347,23 @@ impl Importer {
             )?;
             Ok(())
         };
-        let Some(info) = (self.read_facts)(source.clone()).await.map(|f| f.to_json()) else {
+        let mut info = (self.read_facts)(source.clone()).await;
+        let mut check = None;
+        if info.is_none() {
+            check = Some((self.check_video)(source.clone()).await);
+            // ffprobe was ended the first time.
+            if check == Some(crate::facts::VideoCheck::Readable) {
+                info = (self.read_facts)(source.clone()).await;
+            }
+        }
+        let Some(info) = info.map(|f| f.to_json()) else {
             // If ffprobe exists and still cannot parse the file, mark it checked so the 20-item
             // conversion queue does not stall forever on the same corrupt file.
-            match (self.check_video)(source.clone()).await {
-                crate::facts::VideoCheck::CannotCheck(why) => return Err(ImportError::Unusable(why)),
+            match check {
+                Some(crate::facts::VideoCheck::CannotCheck(why)) => return Err(ImportError::Unusable(why)),
+                Some(crate::facts::VideoCheck::Ended(how)) if !how.is_crash() && self.ended_again(file_id) => {
+                    return Err(crate::cannot_tell(&how));
+                }
                 _ => {
                     mark(None, relative, None)?;
                     return Ok("the file could not be read with ffprobe, so it was left as it is".into());
@@ -364,7 +397,12 @@ impl Importer {
         tracing::info!(file = %source.display(), ?needed, "converting");
         // Subtitles as pictures cannot go in an MP4 file: a second try leaves the subtitles out.
         let mut result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, true), &working, &full).await;
-        if result.as_ref().is_err_and(|why| why != NO_ROOM) && convert.container == "mp4" {
+        // One crash is not enough to give the subtitles up, or the conversion.
+        if result.as_ref().is_err_and(|why| why.starts_with(CRASHED)) {
+            result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, true), &working, &full).await;
+        }
+        let was_ended = |why: &String| why.starts_with(ENDED);
+        if result.as_ref().is_err_and(|why| why != NO_ROOM && !was_ended(why)) && convert.container == "mp4" {
             result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, false), &working, &full).await;
         }
         drop(room);
@@ -375,6 +413,9 @@ impl Importer {
                     "it was stopped, as there was less room than is to stay free; it is tried again when there is more"
                         .into(),
                 );
+            }
+            if was_ended(&reason) && self.ended_again(file_id) {
+                return Err(ImportError::Unusable(reason));
             }
             let lower = reason.to_ascii_lowercase();
             let transient_io = lower.contains("no space left")

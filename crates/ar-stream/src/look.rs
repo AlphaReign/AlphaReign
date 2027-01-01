@@ -247,7 +247,12 @@ async fn frames(ffmpeg: &Path, film: &Film<'_>, at: f64, count: usize, (w, h): (
     let child = command.spawn().map_err(|e| Error::Tool(format!("ffmpeg could not be started: {e}")))?;
     let read = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output()).await;
     let Ok(read) = read else { return Ok(Vec::new()) };
-    let bytes = read.map_err(|e| Error::Io(e.to_string()))?.stdout;
+    let read = read.map_err(|e| Error::Io(e.to_string()))?;
+    // A picture that did not come for that is not missing in the film.
+    if let Some(how) = ar_db::ended::not_by_itself_or_told(&read.status).filter(|how| !how.is_crash()) {
+        return Err(Error::ended("ffmpeg", &how));
+    }
+    let bytes = read.stdout;
     let (w, h) = (w as usize, h as usize);
     Ok(bytes
         .chunks_exact(Frame::values(w, h) * 2)

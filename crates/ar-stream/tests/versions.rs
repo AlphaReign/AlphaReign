@@ -15,6 +15,9 @@ use ar_stream::plays::Viewer;
 use ar_stream::versions::{FOLDER, SIDE};
 use ar_stream::{Previous, StartRequest, Started, Streaming, facts};
 
+#[cfg(unix)]
+mod killed;
+
 const DEVICES: i64 = 1;
 const SMALLER: i64 = 2;
 
@@ -1406,4 +1409,43 @@ async fn a_title_that_moves_while_its_version_is_made_leaves_none_behind() {
     making.await.unwrap().unwrap();
     assert_eq!(server.text("SELECT state FROM media_version"), "waiting");
     assert!(!made_in(&server.root, 1, DEVICES).exists(), "it would lie in the old library, and nobody would find it");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_whose_ffmpeg_was_ended_is_made_later() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let data = server.db.path().parent().unwrap();
+    server.streaming.set_library_profiles(1, &[DEVICES]).unwrap();
+    anime(&server.root, "1.mkv");
+    server.add(1, "1.mkv", 1);
+    let state = || server.text("SELECT state || ': ' || coalesce(reason, '') FROM media_version");
+    // Its font (kept once it was read, so it comes first), a sample, the film, and its picture beside the original's.
+    for with in ["dump_attachment", "sample.mp4", "film.mp4", "rawvideo"] {
+        server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+        for signal in ["KILL", "TERM"] {
+            killed::kill(&server.settings, data, "ffmpeg", with, signal);
+            let made = server.streaming.make_next_version().await;
+            assert!(
+                !state().starts_with("failed") && !state().starts_with("ready"),
+                "{with} {signal}: {made:?} {}",
+                state()
+            );
+        }
+        killed::stop(&server.settings);
+        server.make_all().await;
+        assert_eq!(state(), "ready: ", "{with}");
+        server.db.write().execute("DELETE FROM media_version", []).unwrap();
+    }
+    // Not without end: the third time it has failed, with the reason.
+    server.streaming.make_existing(Files::Library(1), DEVICES).unwrap();
+    killed::kill(&server.settings, data, "ffmpeg", "film.mp4", "KILL");
+    for _ in 0..3 {
+        assert!(!state().starts_with("failed"), "{}", state());
+        let _ = server.streaming.make_next_version().await;
+    }
+    assert!(state().starts_with("failed: "), "{}", state());
 }

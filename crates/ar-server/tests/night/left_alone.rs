@@ -383,6 +383,67 @@ async fn a_start_settles_a_switch_that_was_killed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_conversion_that_was_ended_from_outside_is_begun_again_with_all_subtitles() {
+    if !have_tools() {
+        return;
+    }
+    let tools = |w: &World, path: &str| {
+        w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!(path)).unwrap();
+    };
+    let marked = "SELECT count(*) FROM media_file WHERE converted_at IS NOT NULL";
+    for (tool, with) in [("ffmpeg", "libx264"), ("ffprobe", "json")] {
+        let (w, there) = to_convert("mp4", true).await;
+        for signal in ["KILL", "TERM"] {
+            tools(&w, &super::broken_off::tools_that(&w, tool, with, &format!("echo x >> $0.runs; kill -{signal} $$")));
+            let said = w.importer.convert_item(1).await;
+            assert!(said.is_err(), "{tool} {signal}: {said:?}");
+            assert!(whole(&w, &there, true, "ended"));
+            assert_eq!(w.number(marked), 0, "{tool} {signal}");
+        }
+        if tool == "ffmpeg" {
+            let runs = std::fs::read_to_string(w.data.join("tools/ffmpeg.runs")).unwrap();
+            assert_eq!(runs.lines().count(), 2, "never without the subtitles");
+        }
+        // The third time it is left as it is, or it would be begun for ever.
+        assert!(w.importer.convert_item(1).await.is_ok());
+        assert!(whole(&w, &there, true, "ended"));
+        assert_eq!(w.number(marked), 1, "{tool}");
+
+        // Ended twice only, it is converted.
+        let (w, there) = to_convert("mp4", true).await;
+        tools(&w, &super::broken_off::tools_that(&w, tool, with, "kill -KILL $$"));
+        assert!(w.importer.convert_item(1).await.is_err());
+        tools(&w, "");
+        assert!(w.importer.convert_item(1).await.unwrap().starts_with("converted"));
+        assert!(!whole(&w, &there, true, "converted"));
+    }
+    // A crash: the same once more, before anything is left out.
+    let (w, _) = to_convert("mp4", true).await;
+    let once = "if [ ! -e $0.ran ]; then touch $0.ran; kill -SEGV $$; fi; echo \"$*\" > $0.second";
+    tools(&w, &super::broken_off::tools_that(&w, "ffmpeg", "libx264", once));
+    assert!(w.importer.convert_item(1).await.unwrap().starts_with("converted"));
+    let second = std::fs::read_to_string(w.data.join("tools/ffmpeg.second")).unwrap();
+    assert!(second.contains("0:s"), "{second}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_look_was_ended_gets_its_quality_the_next_time() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese().await;
+    w.run("UPDATE media_file SET quality = NULL, quality_checked_at = NULL");
+    let tools =
+        |path: &str| w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!(path)).unwrap();
+    tools(&super::broken_off::tools_that(&w, "ffprobe", "json", "kill -KILL $$"));
+    assert_eq!(w.importer.fill_unknown_qualities(None, 10).await.unwrap(), 0);
+    assert_eq!(w.number("SELECT count(*) FROM media_file WHERE quality_checked_at IS NOT NULL"), 0);
+    tools("");
+    assert_eq!(w.importer.fill_unknown_qualities(None, 10).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_switch_waits_for_a_disk_that_is_not_there() {
     if !have_tools() {
         return;

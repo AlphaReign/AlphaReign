@@ -2193,7 +2193,7 @@ async fn run(
                 pause = match streaming.make_next_version().await {
                     Ok(true) => 1,
                     Ok(false) => 20,
-                    Err(ar_stream::Error::Stopped) => return,
+                    Err(ar_stream::Error::Stopped) if *stop.borrow() => return,
                     Err(error) => {
                         tracing::warn!(%error, "no version could be made");
                         300
@@ -2234,7 +2234,7 @@ async fn run(
                 let pause = match streaming.night_work().await {
                     Ok(true) => 1,
                     Ok(false) => 60,
-                    Err(ar_stream::Error::Stopped) => return,
+                    Err(ar_stream::Error::Stopped) if *stop.borrow() => return,
                     Err(error) => {
                         tracing::warn!(%error, "the work of the night stopped for a while");
                         900

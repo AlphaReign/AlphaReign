@@ -45,6 +45,9 @@ pub enum UsenetError {
     Incomplete(String),
     #[error("{0}")]
     Unpack(String),
+    /// A helper program did not end by itself while it unpacked or repaired. That says nothing sure about the release.
+    #[error("{0}")]
+    BrokeOff(String),
     /// Its files begin like nothing that could be used.
     #[error("the post cannot be used: {0}")]
     Useless(String),

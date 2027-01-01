@@ -230,7 +230,7 @@ impl Streaming {
         };
         match self.run_step(true, &command::args(&job), facts.duration, (1.0 - JOINING, JOINING)).await {
             Ok((worked, _)) => plan.worked += worked.as_secs_f64(),
-            Err(e @ (Error::Tool(_) | Error::Stopped | Error::Io(_))) => return Err(e),
+            Err(e @ (Error::Tool(_) | Error::Stopped | Error::Killed(_) | Error::Io(_))) => return Err(e),
             Err(e) => {
                 tracing::warn!("the pieces of a version could not be joined, it is made in one go: {e}");
                 return Ok(false);
@@ -256,6 +256,9 @@ impl Streaming {
                 .await
                 .map_err(|_| Error::Timeout)?
                 .map_err(|e| Error::Tool(format!("ffprobe could not be started: {e}")))?;
+            if let Some(how) = ar_db::ended::not_by_itself(&run.status) {
+                return Err(Error::ended("ffprobe", &how));
+            }
             let said: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap_or_default();
             let stream = &said["streams"][0];
             let hash = stream["extradata_hash"].as_str().map(str::to_string);

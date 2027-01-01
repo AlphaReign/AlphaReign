@@ -239,6 +239,8 @@ struct Inner {
     versions_need_room: std::sync::atomic::AtomicBool,
     /// Waiting versions that did not fit on the disk, and how much room there has to be before the next try.
     versions_no_room: Mutex<HashMap<i64, u64>>,
+    /// How often a program was ended from outside or crashed at a work, since the start. See [`Streaming::passes`].
+    broke_off: Mutex<HashMap<(&'static str, i64), u32>>,
     reading: Mutex<Option<reading::Reading>>,
     piece_length: std::sync::OnceLock<f64>,
     /// The night's small work is going on (see `previews::night_work`).
@@ -458,6 +460,7 @@ impl Streaming {
                 tests: Mutex::default(),
                 versions_need_room: Default::default(),
                 versions_no_room: Mutex::default(),
+                broke_off: Mutex::default(),
                 reading: Mutex::default(),
                 piece_length: Default::default(),
                 night_work: Default::default(),
@@ -481,6 +484,23 @@ impl Streaming {
     /// Signal all background ffmpeg tasks (versions, previews, skips, offline prep, proving) to stop cleanly.
     pub fn stop_background(&self) {
         self.inner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether an error at `what` for this file or version is of the moment: then nothing is written down, and it is tried
+    /// again. A program that did not end by itself gets so many tries, or a film that takes all memory would be begun for ever.
+    pub(crate) fn passes(&self, what: &'static str, id: i64, error: &Error) -> bool {
+        const TRIES: u32 = 3;
+        match error {
+            Error::Tool(_) | Error::Io(_) | Error::Stopped => true,
+            _ if self.is_stopping() => true,
+            Error::Killed(_) | Error::Crashed(_) => {
+                let mut broke_off = self.inner.broke_off.lock().unwrap_or_else(|p| p.into_inner());
+                let tries = broke_off.entry((what, id)).or_default();
+                *tries += 1;
+                *tries < TRIES || broke_off.remove(&(what, id)).is_none()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
@@ -646,7 +666,8 @@ impl Streaming {
         if let Some(has) = known(self) {
             return has;
         }
-        let has = facts::has_hdr_metadata(&self.ffprobe(), path).await;
+        // Not kept when ffprobe was ended: it is asked again the next time.
+        let Some(has) = facts::has_hdr_metadata(&self.ffprobe(), path).await else { return false };
         self.inner.hdr_metadata.lock().unwrap_or_else(|p| p.into_inner()).insert(media_file_id, has);
         has
     }
@@ -1517,6 +1538,10 @@ impl Streaming {
                     return Err(Error::Timeout);
                 }
             };
+            if let Some(how) = ar_db::ended::not_by_itself_or_told(&out.status) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::ended("ffmpeg", &how));
+            }
             if !out.status.success() {
                 let _ = std::fs::remove_file(&tmp);
                 let why = String::from_utf8_lossy(&out.stderr);
@@ -1575,6 +1600,11 @@ impl Streaming {
             .output();
         let res = tokio::time::timeout(Duration::from_secs(30), fut).await;
         match res {
+            // What it wrote so far may be half a font.
+            Ok(Ok(out)) if let Some(how) = ar_db::ended::not_by_itself_or_told(&out.status) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(Error::ended("ffmpeg", &how))
+            }
             Ok(Ok(_)) if tmp.exists() => {
                 std::fs::rename(&tmp, &plain).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);

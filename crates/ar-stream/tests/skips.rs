@@ -9,6 +9,9 @@ use ar_db::{Db, Settings};
 use ar_stream::skips::{Found, Question};
 use ar_stream::{StartRequest, Started, Streaming};
 
+#[cfg(unix)]
+mod killed;
+
 const RATE: usize = 16_000;
 
 /// Chords that change every quarter to half a second, another tune for every `seed`.
@@ -248,4 +251,28 @@ async fn a_file_that_is_away_holds_up_no_other() {
     }
     let heard = "SELECT count(*) FROM media_facts WHERE sound_marks IS NOT NULL AND media_file_id IN (2, 3)";
     assert_eq!(server.number(heard), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_whose_ffmpeg_was_ended_is_listened_to_again() {
+    if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("ffmpeg is not installed; skipped");
+        return;
+    }
+    let (server, root) = series();
+    for (id, at) in [(1, 20), (2, 4)] {
+        server.add(&root, id, at).await;
+    }
+    let data = server.db.path().parent().unwrap().to_path_buf();
+    let heard = || server.number("SELECT count(*) FROM media_facts WHERE sound_marks IS NOT NULL");
+    for signal in ["KILL", "SEGV"] {
+        killed::kill(&server.settings, &data, "ffmpeg", "1.mkv", signal);
+        assert!(server.streaming.listen_now().await.is_err(), "{signal}");
+        assert_eq!(heard(), 0, "{signal}");
+    }
+    killed::stop(&server.settings);
+    while server.streaming.listen_now().await.unwrap() {}
+    assert_eq!(heard(), 2);
+    assert_eq!(server.number("SELECT count(*) FROM media_facts WHERE sound_marks LIKE '%intro%'"), 2);
 }

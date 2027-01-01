@@ -21,6 +21,8 @@ use crate::{UsenetError, post};
 const MAX_NZB_BYTES: usize = 200 * 1024 * 1024;
 /// So often a download that came incomplete waits for a server that does not answer: about an hour.
 const SHORT_TRIES: u32 = 6;
+/// So often a download is fetched when a helper program was ended or crashed while it unpacked or repaired it.
+const BROKE_OFF_TRIES: u32 = 3;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,6 +172,8 @@ pub struct Usenet {
     resumed: Arc<Mutex<std::collections::HashSet<i64>>>,
     /// How often a download came incomplete while a server did not answer. See [`Usenet::later_or_lost`].
     short: Arc<Mutex<HashMap<i64, u32>>>,
+    /// How often a helper program did not end by itself at a download.
+    broke_off: Arc<Mutex<HashMap<i64, u32>>>,
     files_known: Option<FilesKnown>,
     files_check: Option<FilesCheck>,
     events: broadcast::Sender<Value>,
@@ -180,6 +184,10 @@ pub struct Usenet {
     starting: Arc<AtomicUsize>,
     /// Downloads past fetching: being repaired or unpacked. They need no connection.
     processing: Arc<AtomicUsize>,
+}
+
+fn not_unpacked(reason: String) -> UsenetError {
+    if post::broke_off(&reason) { UsenetError::BrokeOff(reason) } else { UsenetError::Unpack(reason) }
 }
 
 /// Counts a download in a stage (starting, or past fetching) while it is there.
@@ -217,6 +225,7 @@ impl Usenet {
             live: Arc::default(),
             resumed: Arc::default(),
             short: Arc::default(),
+            broke_off: Arc::default(),
             files_known: None,
             files_check: None,
             events,
@@ -720,7 +729,21 @@ impl Usenet {
             self.short.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         }
 
+        let again = matches!(result, Err(UsenetError::BrokeOff(_))) && {
+            let mut broke_off = self.broke_off.lock().unwrap_or_else(|p| p.into_inner());
+            let tries = broke_off.entry(id).or_default();
+            *tries += 1;
+            *tries < BROKE_OFF_TRIES
+        };
+        if !again {
+            self.broke_off.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        }
+
         match result {
+            Err(UsenetError::BrokeOff(reason)) if again => {
+                self.set_state(id, "queued", Some(&reason))?;
+                Ok(Outcome::Waiting { reason })
+            }
             Ok(folder) => {
                 self.set_state(id, "importing", None)?;
                 Ok(Outcome::Ready { folder })
@@ -950,6 +973,9 @@ impl Usenet {
                 } else {
                     tracing::info!(download = id, bad, total, volumes = recovered.files.len(), "repairing with par2");
                     post::repair(folder).await.map_err(|e| {
+                        if post::broke_off(&e) {
+                            return UsenetError::BrokeOff(e);
+                        }
                         let lost = if missing.is_empty() {
                             e
                         } else {
@@ -992,8 +1018,9 @@ impl Usenet {
             if let Err(first) = post::unpack(folder, password).await {
                 // Every article passed its own check and the archive is still bad: the post itself
                 // has a fault. Its recovery volumes can mend that, so repair once and unpack again.
-                if repaired || recovery.is_empty() {
-                    return Err(UsenetError::Unpack(first));
+                // One that crashed may do better with the repaired files.
+                if post::was_ended(&first) || repaired || recovery.is_empty() {
+                    return Err(not_unpacked(first));
                 }
                 tracing::warn!(download = id, error = %first, "unpacking failed; repairing with par2 and trying again");
                 self.set_state(id, "repairing", None)?;
@@ -1005,18 +1032,18 @@ impl Usenet {
                 // real names, and the repair goes by the names the set gives.
                 post::restore_names(folder);
                 if post::main_par2(folder).is_none() {
-                    return Err(UsenetError::Unpack(first));
+                    return Err(not_unpacked(first));
                 }
                 post::repair(folder)
                     .await
-                    .map_err(|e| UsenetError::Unpack(format!("{first}; the repair that followed also failed: {e}")))?;
+                    .map_err(|e| not_unpacked(format!("{first}; the repair that followed also failed: {e}")))?;
                 if *cancel.borrow() {
                     return Err(UsenetError::Cancelled);
                 }
                 self.set_state(id, "unpacking", None)?;
                 name_files().await?;
                 post::even_volume_numbers(folder);
-                post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
+                post::unpack(folder, password).await.map_err(not_unpacked)?;
             }
             // What came out of an archive can have no ending either.
             name_files().await?;

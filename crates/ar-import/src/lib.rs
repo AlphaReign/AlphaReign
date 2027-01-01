@@ -162,6 +162,8 @@ pub struct Importer {
     judge: Option<Judge>,
     /// The free room on the disk of a folder. None when it cannot be told.
     room: switch::FreeRoom,
+    /// How often ffmpeg was ended from outside at the conversion of a file, since the start.
+    ended: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<i64, u32>>>,
     /// For tests: what happens at each step when a converted file takes the place of its original.
     turns: Option<switch::Turns>,
 }
@@ -233,6 +235,7 @@ impl Importer {
             read_facts: facts::ffprobe_reader(),
             check_video: facts::ffprobe_check(),
             judge: None,
+            ended: std::sync::Arc::default(),
             room: std::sync::Arc::new(ar_lifecycle::free_room),
             turns: None,
         }
@@ -303,7 +306,15 @@ impl Importer {
                 Ok(library) if !path.split(['/', '\\']).any(|part| part == "..") => {
                     let file = self.catalog.library_path(&library).join(&path);
                     let name = release_name.clone().unwrap_or_else(|| path.clone());
-                    (self.read_facts)(file).await.and_then(|facts| {
+                    let facts = (self.read_facts)(file.clone()).await;
+                    // When ffprobe was ended, the file is looked at the next time.
+                    if facts.is_none()
+                        && let facts::VideoCheck::Ended(how) = (self.check_video)(file).await
+                        && !how.is_crash()
+                    {
+                        continue;
+                    }
+                    facts.and_then(|facts| {
                         facts::quality_from_facts(&facts, &name).map(|quality| (quality, facts.to_json()))
                     })
                 }

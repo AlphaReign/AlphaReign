@@ -300,7 +300,8 @@ async fn probe_within(ffprobe: &Path, file: &Path, limit: Duration) -> Result<Me
 
 /// Whether the first picture carries HDR10's mastering or light level data. Intel's tone mapper
 /// needs it and passes the picture on unchanged without it.
-pub async fn has_hdr_metadata(ffprobe: &Path, file: &Path) -> bool {
+/// None when ffprobe was ended before it said so.
+pub async fn has_hdr_metadata(ffprobe: &Path, file: &Path) -> Option<bool> {
     let fut = tokio::process::Command::new(ffprobe)
         .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_frames"])
         .args(["-show_entries", "frame=pts:frame_side_data=side_data_type", "-of", "csv=p=0"])
@@ -309,11 +310,12 @@ pub async fn has_hdr_metadata(ffprobe: &Path, file: &Path) -> bool {
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(Duration::from_secs(10), fut).await {
+        Ok(Ok(out)) if ar_db::ended::not_by_itself(&out.status).is_some() => None,
         Ok(Ok(out)) => {
             let text = String::from_utf8_lossy(&out.stdout);
-            text.contains("Mastering display metadata") || text.contains("Content light level metadata")
+            Some(text.contains("Mastering display metadata") || text.contains("Content light level metadata"))
         }
-        _ => false,
+        _ => Some(false),
     }
 }
 
@@ -331,6 +333,10 @@ pub async fn keyframes_from_packets(ffprobe: &Path, file: &Path) -> Result<Keyfr
         .await
         .map_err(|_| Error::Unreadable("ffprobe timed out scanning packets".into()))?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started: {e}")))?;
+    // What it listed so far is not all of them.
+    if let Some(how) = ar_db::ended::not_by_itself(&output.status) {
+        return Err(Error::ended("ffprobe", &how));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let mut times: Vec<f64> = text
         .lines()
@@ -444,7 +450,10 @@ pub async fn read_and_store(
                 let index = tokio::task::spawn_blocking(move || keyframes::read_index(&owned)).await.ok().flatten();
                 let index = match index {
                     Some(index) => Some(index),
-                    None if scan_packets => keyframes_from_packets(ffprobe, path).await.ok(),
+                    None if scan_packets => match keyframes_from_packets(ffprobe, path).await {
+                        Err(e @ Error::Killed(_)) => return Err(e),
+                        scanned => scanned.ok(),
+                    },
                     None => None,
                 };
                 if let Some(index) = index {
@@ -479,6 +488,22 @@ mod tests {
         let gone = probe(&dir.join("nothing"), Path::new("film.mkv")).await.unwrap_err();
         assert!(matches!(gone, Error::Tool(_)) && gone.is_not_about_the_file());
         assert!(!Error::Unreadable("it is broken".into()).is_not_about_the_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_ffprobe_said_before_it_was_ended_is_not_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ar-facts-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ended = dir.join("ffprobe");
+        let text = "#!/bin/sh\necho '0.000000,K__'\necho '2.000000,K__'\nkill -KILL $$\n";
+        std::fs::write(&ended, text).unwrap();
+        std::fs::set_permissions(&ended, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let some = keyframes_from_packets(&ended, Path::new("film.mkv")).await;
+        assert!(matches!(some, Err(Error::Killed(_))), "{some:?}");
+        assert_eq!(has_hdr_metadata(&ended, Path::new("film.mkv")).await, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

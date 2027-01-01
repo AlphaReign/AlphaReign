@@ -554,6 +554,7 @@ impl Streaming {
         };
         let (facts, _, stamp) = match self.facts_for(file, &path).await {
             Ok(found) => found,
+            Err(e) if self.passes("pictures", file, &e) => return Err(e),
             Err(e) => {
                 self.keep_previews(file, None, Err(e.to_string()))?;
                 return Ok(true);
@@ -566,7 +567,7 @@ impl Streaming {
                 self.keep_previews(file, Some(stamp), Ok((made, how)))?;
             }
             // Not the fault of the film.
-            Err(e @ (Error::Tool(_) | Error::Io(_) | Error::Stopped)) => return Err(e),
+            Err(e) if self.passes("pictures", file, &e) => return Err(e),
             Err(e) => {
                 tracing::info!(file, "no pictures could be made for the bar of a movie: {e}");
                 self.keep_previews(file, Some(stamp), Err(e.to_string()))?;
@@ -628,7 +629,7 @@ impl Streaming {
             match self.run_way(way, path, &args, count, &mut left).await {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped)) => return Err(e),
+                Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped | Error::Killed(_))) => return Err(e),
                 Err(e) => {
                     why = e;
                     continue;
@@ -671,7 +672,7 @@ impl Streaming {
             (Ok(_), Ok(found)) => Ok(found * 10 >= count as usize * 9),
             // It had all it needs before the end.
             (Ok(_), Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(true),
-            (Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped)), _) => Err(e),
+            (Err(e @ (Error::Tool(_) | Error::Timeout | Error::Stopped | Error::Killed(_))), _) => Err(e),
             (_, Ok(0)) => Ok(false),
             (Err(e), _) => Err(e),
             (Ok(_), Err(e)) => Err(Error::Unreadable(e.to_string())),
