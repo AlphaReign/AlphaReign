@@ -99,6 +99,9 @@ const TOLD: &[(&str, &str)] = &[
     ("history", "history"),
     ("media_version", "versions"),
     ("notification", "notifications"),
+    ("takeover_go", "takeover"),
+    ("takeover_go_title", "takeover"),
+    ("takeover_done", "takeover"),
 ];
 
 /// What was written, as bits of the places in [`TOLD`].

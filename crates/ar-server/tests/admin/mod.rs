@@ -221,9 +221,18 @@ async fn an_app_hears_of_what_changed_also_when_nobody_asked_for_it() {
             "INSERT INTO notice (user_id, at, kind, message) SELECT min(id), 1, 'ready', 'It is here' FROM user",
         ),
         ("history", "UPDATE history SET message = 'Another'"),
+        (
+            "takeover",
+            "INSERT INTO takeover_list (state, created_at) VALUES ('ready', 1); INSERT INTO takeover_go (list_id, state, created_at) VALUES (1, 'going', 1)",
+        ),
+        (
+            "takeover",
+            "INSERT INTO takeover_go_title (go_id, title_id, title, state, changed_at) VALUES (1, 1, 'A made-up film', 'moving', 1)",
+        ),
+        ("takeover", "INSERT INTO takeover_done (at, report) VALUES (1, '{}')"),
     ] {
         // As the work in the background writes.
-        server.db.write().execute(sql, []).unwrap();
+        server.db.write().execute_batch(sql).unwrap();
         app.wait_for(kind).await;
         // Others hear that something changed, and nothing of what.
         assert_eq!(theirs.wait_for(kind).await, json!({"type": kind}));

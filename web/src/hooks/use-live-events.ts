@@ -29,6 +29,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   versions: [['versions'], ['conversion-profiles'], ['file-rules']],
   night_search: [['night-search'], ['missing']],
   file_rules: [['file-rules'], ['blocklist']],
+  takeover: [['takeover-go'], ['takeover-go-titles'], ['takeover-done']],
   resync: [
     ['jobs'],
     ['settings'],

@@ -78,9 +78,10 @@ a break, load what is shown again.
 | `indexers`, `usenet-servers`, `media-servers`, `notifications` | | The same |
 | `users` | | People, devices, `GET /auth/me` (anyone) |
 | `versions`, `file_rules` | | Conversion; rules and their cases |
+| `takeover` | | The Go of the takeover, how far it is, and whether it is done |
 | `job` | | Jobs |
 
-`requests`, `problems`, `notices`, `history`, `versions` and `notifications` come for every change, whoever made it, at most twice a second.
+`requests`, `problems`, `notices`, `history`, `versions`, `notifications` and `takeover` come for every change, whoever made it, at most twice a second.
 What needs a clock, and only while it is in front: **how far somebody has watched** (`GET /play/sessions` (anyone), every 5 seconds), **how far a
 conversion, a scan or an import is** while one runs (`GET /versions`, `GET /libraries/{id}/scan`, `GET /takeover/{id}`, every 3 seconds) and **health**
 (when the page opens, and each minute).
@@ -356,4 +357,24 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
   - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "counts", "place"}], "next"}`; `next` goes into `after`, null at the end. `what`: one kind, of
     `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted`. `GET /takeover-list/{id}/titles/{title}?what=`: `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path",
     "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
+  - `GET /takeover-list/{id}/titles/{title}/beside`: `{"beside": [{"path", "becomes", "bytes"}]}`: subtitles and pictures beside the files. `becomes`: where one goes along to, null when it stays.
+- **Go** carries out the list. It is the one question of the takeover; nothing asks after it. So show before the button what it answers:
+  - `GET /takeover-go/check?listId=&libraryId=&titleId=`: `{"ahead", "apps"}`, for a library, a title, or without both for everything. The old apps are asked now, so it can take seconds. `ahead`:
+    `titles`, `deleted` and `deletedBytes` (files that go because just-in-time was chosen: **say it beside the button**), `held` (held back before with this list: better make a new one). `apps`: those
+    in the way, each `sourceId`, `name`, `kind`, `answers`, `titles`, `some` (names of a few). One that `answers` still looks after them, and must be told to stop there first. One that does not can be said to be switched off.
+  - `GET /takeover-go/players`: `{"players": [{"id", "kind", "name", "error", "folders": [{"library", "folder", "theirs", "reads", "fits"}]}]}`: which folder Plex and Jellyfin must have. They may stay for good.
+  - `POST /takeover-go` with `{"listId", "libraryId", "titleId", "off": [<sourceId>]}`; `listId` is the `id` of `list`, and `off` the apps the person says are switched off.
+    `{"outcome": "begun", "id"}`, or `{"outcome": "refused", "apps"}`. 400 with the reason: the list is old, a rule was changed since, or another Go, list or import is going on.
+  - `GET /takeover-go`: `{"goes", "waiting": [{"id", "name", "titles"}]}`, the newest first, and the titles that wait by library. A Go: `id`, `listId`, `onlyFor` (null: everything), `state` (`going`, `paused`,
+    `stopped`, `done`), `step` (the title it is at), `why` (a sentence, when it waits for something), `createdAt`, `finishedAt`, `renamed` and `titles`: how many are in each state. Those are `waits`; `moving`, `moved`;
+    `free` (its files are in place, what is missing is asked for last), `done`; `held` (held back); `backing`, `undoing`, `undone`; `left` (stopped before it). How far it is: all but `waits`, `moving`, `moved`, `backing` and `undoing`, of all.
+  - `GET /takeover-go/{id}/titles?state=&after=&limit=`: `{"titles": [{"id", "titleId", "title", "state", "why", "canUndo"}], "next"}`. Show `held` first, with its `why`.
+  - `POST /takeover-go/{id}/pause` and `POST /takeover-go/{id}/stop`: after the title it is at. `{"go"}`. `POST /takeover-go/{id}/resume` with `{"off"}`: answers as Go does, as the apps are asked again.
+  - `POST /takeover-go/{id}/undo` with `{"titleId"}`, or `{}` for all of it (**asks first**): the old names and folders come back. `{"titles"}`: how many.
+- **Done**: `GET /takeover-done`: `{"state", "since", "left", "stays", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
+  - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so.
+  - `apps`: `sourceId`, `name`, `kind`, `needed`, `says` (sentences), `off` (how to switch it off, or null). `players`: `name`, `kind`, `says`.
+  - `report` (null before the first Go): `begun`, `pressed`, `finished`, `titles`, `states`, `files`: `[{"what", "planned", "done", "bytes"}]`. `told`: the reports as they were when it was said, `[{"id", "at", "report"}]`.
+  - `POST /takeover-done/may-stay`, where a `mayStay` is true: what could not come in may stay as it is. Answers as the `GET`.
+  - It is said once: a message of the person (`notices`), and the event `takeover_done` of the notifications.
 - The apps it comes from: `GET /import/sources`, `POST /import/sources/test`, `POST /import/sources`, `PUT /import/sources/{id}`, `DELETE /import/sources/{id}`; `POST /import/sources/{id}/run`, `GET /import/runs`.
