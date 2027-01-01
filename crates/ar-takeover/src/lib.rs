@@ -19,7 +19,7 @@ mod titles;
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, now};
+use ar_db::{Db, DbError, now, thousands};
 use ar_import::{ImportError, Importer};
 use ar_lifecycle::{Lifecycle, LifecycleError};
 use ar_mediaservers::{MediaServerError, MediaServers};
@@ -35,6 +35,11 @@ pub const JOB_TAKEOVER: &str = "takeover_import";
 
 /// So many imports are kept to look at.
 const KEEP_RUNS: i64 = 10;
+
+/// "1 file", "2,502 files".
+pub(crate) fn counted(many: usize, one: &str) -> String {
+    format!("{} {one}{}", thousands(many as i64), if many == 1 { "" } else { "s" })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TakeoverError {

@@ -480,8 +480,13 @@ impl Importer {
         const GB: u64 = 1024 * 1024 * 1024;
         let least = self.lifecycle.least_free();
         let others = self.lifecycle.room_spoken_for(None).map_or(0, |all| all.saturating_sub(least)) / GB;
-        let others = if others > 0 { format!(" and {others} GB are for what is on its way") } else { String::new() };
-        format!("{} GB are free, of which {} GB are to stay free{others}", free / GB, least / GB)
+        let others = if others > 0 {
+            format!(" and {} GB are for what is on its way", ar_db::thousands(others as i64))
+        } else {
+            String::new()
+        };
+        let in_gb = |bytes: u64| ar_db::thousands((bytes / GB) as i64);
+        format!("{} GB are free, of which {} GB are to stay free{others}", in_gb(free), in_gb(least))
     }
 
     /// Whether files wait for room before they are converted, in words. None when none does.
@@ -490,7 +495,7 @@ impl Importer {
         let Some(free) = waits.values().min() else { return Ok(None) };
         let many = match waits.len() {
             1 => "1 movie or episode is".to_string(),
-            many => format!("{many} movies and episodes are"),
+            many => format!("{} movies and episodes are", ar_db::thousands(many as i64)),
         };
         Ok(Some(format!(
             "Converting waits for room: {many} not converted yet. {}. The originals that came with the takeover are kept and never deleted to make room. Converting goes on by itself when there is room.",

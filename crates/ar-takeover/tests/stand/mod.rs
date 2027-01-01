@@ -196,6 +196,14 @@ impl Stand {
         }
     }
 
+    /// Make the list once more, on a copy.
+    pub async fn list_again(&self) -> i64 {
+        let begun = Lists::new(self.db().clone()).begin(self.sam, &Default::default()).unwrap();
+        let list = ListMaker::new(self.db().clone(), &self.dir, &self.root).work(begun.id).await.unwrap();
+        assert_eq!(list.state, "ready", "{:?}", list.error);
+        list.id
+    }
+
     /// Press Go, and carry it out.
     pub async fn through(&self, only: Only) -> GoView {
         let id = self.press(only).await;

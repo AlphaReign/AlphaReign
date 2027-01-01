@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ar_db::rusqlite::{self, OptionalExtension, params};
+use ar_db::rusqlite::{self, Connection, OptionalExtension, params};
 use ar_db::{Db, now};
 use ar_lifecycle::JOB_LIBRARY_CHANGED;
 use ar_mediaservers::MediaServers;
@@ -32,6 +32,16 @@ pub enum Only {
     Everything,
     Library(i64),
     Title(i64),
+}
+
+impl Only {
+    fn library(self) -> Option<i64> {
+        if let Self::Library(id) = self { Some(id) } else { None }
+    }
+
+    fn title(self) -> Option<i64> {
+        if let Self::Title(id) = self { Some(id) } else { None }
+    }
 }
 
 /// An old app that is in the way of a Go.
@@ -398,6 +408,40 @@ pub struct Ahead {
     pub held: i64,
 }
 
+/// How a title stands to a list, in SQL: `waits`, `undone` or `over`. What was undone needs a new list: files may have
+/// been replaced, fetched or passed over since this one looked at them.
+pub(crate) fn now_of_title(title: &str, list: &str) -> String {
+    format!(
+        "CASE WHEN NOT EXISTS (SELECT 1 FROM hands_off_title h WHERE h.title_id = {title})
+               AND NOT EXISTS (SELECT 1 FROM hands_off_item h JOIN item i ON i.id = h.item_id WHERE i.title_id = {title})
+              THEN 'over'
+              WHEN EXISTS (SELECT 1 FROM takeover_go_title u JOIN takeover_go g ON g.id = u.go_id
+                            WHERE u.id = (SELECT max(id) FROM takeover_go_title WHERE title_id = {title})
+                              AND g.list_id = {list} AND u.state IN ('undoing', 'undone'))
+              THEN 'undone' ELSE 'waits' END"
+    )
+}
+
+/// The titles of a list that wait for their takeover and can have it with this list, in its order: id, library, name.
+pub(crate) fn titles_for(
+    conn: &Connection,
+    list_id: i64,
+    only: Only,
+) -> TakeoverResult<Vec<(i64, Option<i64>, String)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT n.title_id, n.library_id, n.title FROM takeover_list_title n JOIN title t ON t.id = n.title_id
+           LEFT JOIN library l ON l.id = n.library_id
+          WHERE n.list_id = ?1 AND (?2 IS NULL OR n.library_id = ?2) AND (?3 IS NULL OR n.title_id = ?3)
+            AND {} = 'waits'
+          ORDER BY lower(l.name), t.sort_name, t.id",
+        now_of_title("n.title_id", "?1")
+    ))?;
+    let titles = stmt
+        .query_map(params![list_id, only.library(), only.title()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(titles)
+}
+
 #[derive(Clone)]
 pub struct Go {
     services: Arc<Services>,
@@ -478,7 +522,20 @@ impl Go {
         }
         let titles = self.titles_for(list_id, only)?;
         if titles.is_empty() {
-            return Err(TakeoverError::Invalid("None of these titles waits for its takeover any more.".into()));
+            let undone: bool = self.db().read()?.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM takeover_list_title n
+                                     WHERE n.list_id = ?1 AND (?2 IS NULL OR n.library_id = ?2)
+                                       AND (?3 IS NULL OR n.title_id = ?3) AND {} = 'undone')",
+                    now_of_title("n.title_id", "?1")
+                ),
+                params![list_id, only.library(), only.title()],
+                |r| r.get(0),
+            )?;
+            return Err(TakeoverError::Invalid(match undone {
+                true => "It was undone since this list was made. Make the list again, and look at it first.".into(),
+                false => "None of these titles waits for its takeover any more.".into(),
+            }));
         }
         let apps = self.in_the_way(&titles.iter().map(|title| title.0).collect(), &made, off).await?;
         if !apps.is_empty() {
@@ -537,26 +594,8 @@ impl Go {
         Ok(Pressed::Begun { id })
     }
 
-    /// The titles of a list that still wait for their takeover, in the order of the list: id, library, name.
     fn titles_for(&self, list_id: i64, only: Only) -> TakeoverResult<Vec<(i64, Option<i64>, String)>> {
-        let (library, title) = match only {
-            Only::Everything => (None, None),
-            Only::Library(id) => (Some(id), None),
-            Only::Title(id) => (None, Some(id)),
-        };
-        let conn = self.db().read()?;
-        let mut stmt = conn.prepare(
-            "SELECT n.title_id, n.library_id, n.title FROM takeover_list_title n JOIN title t ON t.id = n.title_id
-               LEFT JOIN library l ON l.id = n.library_id
-              WHERE n.list_id = ?1 AND (?2 IS NULL OR n.library_id = ?2) AND (?3 IS NULL OR n.title_id = ?3)
-                AND (EXISTS (SELECT 1 FROM hands_off_title h WHERE h.title_id = n.title_id)
-                     OR EXISTS (SELECT 1 FROM hands_off_item h JOIN item i ON i.id = h.item_id WHERE i.title_id = n.title_id))
-              ORDER BY lower(l.name), t.sort_name, t.id",
-        )?;
-        let titles = stmt
-            .query_map(params![list_id, library, title], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(titles)
+        titles_for(&*self.db().read()?, list_id, only)
     }
 
     /// Titles of a Go whose files still have their old names.

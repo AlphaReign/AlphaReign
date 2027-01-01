@@ -49,6 +49,8 @@ async fn done_is_said_only_when_it_is_true() {
     let s = Stand::of(&w);
     // Before the Go, while it goes on, and after a part of it.
     assert_eq!((status(&s).state, left(&status(&s), "waits").unwrap().many), (State::Almost, 5));
+    let todo = || left(&status(&s), "waits").unwrap().todo.clone();
+    assert_eq!(todo(), "Look at the list, and press Go.");
     let film = w.find("Invented Film").unwrap();
     let go = s.press(Only::Title(film)).await;
     assert!(left(&status(&s), "going").is_some());
@@ -68,6 +70,18 @@ async fn done_is_said_only_when_it_is_true() {
     let is = status(&s);
     assert_eq!((is.state, is.since, is.told.len()), (State::Almost, None, 1));
     assert!(left(&is, "waits").unwrap().some[0].contains("undone"));
+    // The list from before does not offer it.
+    assert_eq!(todo(), "Make the list again, look at it, and press Go.");
+    let id: i64 = s.db().read().unwrap().query_row("SELECT max(id) FROM title", [], |r| r.get(0)).unwrap();
+    let many = |many: i64| {
+        let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                   INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
+                     SELECT ?2 + i, 'movie', (SELECT min(id) FROM library), 'Made Up ' || i, 'x', 2020, 1 FROM n";
+        s.db().write().execute(sql, [many, id]).unwrap();
+        s.db().write().execute("INSERT INTO hands_off_title (title_id, at) SELECT id, 1 FROM title WHERE id > ?1", [id])
+    };
+    many(2501).unwrap();
+    assert_eq!(left(&status(&s), "waits").unwrap().what, "2,502 titles wait for the takeover.");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -249,7 +263,7 @@ async fn the_report_stays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn done_is_told_once() {
     let w = ready().await;
-    let s = Stand::of(&w);
+    let mut s = Stand::of(&w);
     s.db()
         .write()
         .execute(
@@ -279,6 +293,7 @@ async fn done_is_told_once() {
         .unwrap();
     s.undone(go).await;
     assert!(!done(&s).say().unwrap());
+    s.list = s.list_again().await;
     s.through(Only::Everything).await;
     assert!(done(&s).say().unwrap());
     assert!(!done(&s).say().unwrap());

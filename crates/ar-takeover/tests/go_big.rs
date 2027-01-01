@@ -387,6 +387,11 @@ async fn killed_at_any_moment(size: Size) {
             s.remove = true;
             same(&s.disk(), &before.0, "after undoing it");
             lists_are_the_same(&s, &before.1, &before.2);
+            // What was undone needs a new list.
+            s.list = s.list_again().await;
+            if copies {
+                s.copies();
+            }
         }
         println!("copies {copies}: killed {going} times while going, {undoing} times while undoing");
     }

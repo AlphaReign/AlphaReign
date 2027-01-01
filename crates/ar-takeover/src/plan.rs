@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ar_catalog::{Catalog, CatalogError, Found, Library};
-use ar_db::now;
 use ar_db::rusqlite::params;
+use ar_db::{now, thousands};
 use ar_import::Named;
 use ar_mediaservers::{MediaServerError, ServerItem};
 use ar_sources::{AppFile, AppKind, AppTitle, Ids};
@@ -12,7 +12,9 @@ use ar_sources::{AppFile, AppKind, AppTitle, Ids};
 use crate::disk::{Disk, MIN_EPISODE_BYTES, MIN_MOVIE_BYTES, Tie, folder_of, parts};
 use crate::marks::{Mark, Resume, change};
 use crate::titles::{Episode, TitleRef, Titles, code, label};
-use crate::{Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData};
+use crate::{
+    Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData, counted,
+};
 
 /// The group of the files that an app has and that are not in the media folder.
 pub const NOT_ON_THE_DISK: &str = "Not found on the disk";
@@ -300,7 +302,12 @@ impl<'a> Planner<'a> {
             let many = app.titles.len();
             for (count, (title, files)) in app.titles.iter().enumerate() {
                 if count % 20 == 0 {
-                    self.step(&format!("Looking up the titles of {}: {count} of {many}", app.label))?;
+                    self.step(&format!(
+                        "Looking up the titles of {}: {} of {}",
+                        app.label,
+                        thousands(count as i64),
+                        thousands(many as i64)
+                    ))?;
                 }
                 let name = label(&title.name, title.year);
                 let ids = Ids { series: title.series, tmdb: title.tmdb, tvdb: title.tvdb, imdb: title.imdb.clone() };
@@ -392,7 +399,12 @@ impl<'a> Planner<'a> {
             let mut unseen: BTreeMap<String, (usize, String)> = BTreeMap::new();
             for (count, item) in library.items.iter().enumerate() {
                 if count % 200 == 0 {
-                    self.step(&format!("Looking up the titles of {}: {count} of {many}", library.server))?;
+                    self.step(&format!(
+                        "Looking up the titles of {}: {} of {}",
+                        library.server,
+                        thousands(count as i64),
+                        thousands(many as i64)
+                    ))?;
                 }
                 let name = label(&item.name, item.year);
                 for (path, size) in &item.files {
@@ -998,7 +1010,7 @@ impl<'a> Planner<'a> {
         }
         for ((user_id, label, why), count) in missed {
             let shown = names.get(&user_id).cloned().unwrap_or_default();
-            let why = format!("{}: {why}", if count == 1 { "1 mark".into() } else { format!("{count} marks") });
+            let why = format!("{}: {why}", counted(count, "mark"));
             self.line(Part::Mark, Plan::Skip, label, Some(why), shown, Data::None);
         }
         Ok(())

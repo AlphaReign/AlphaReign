@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, now};
+use ar_db::{Db, now, thousands};
 use ar_lifecycle::Lifecycle;
 use ar_sources::{AppKind, AppTitle};
 use serde::{Deserialize, Serialize};
 
-use crate::go::ids_of;
-use crate::list::Services;
-use crate::{Choice, TakeoverResult, apps};
+use crate::go::{Only, ids_of, titles_for};
+use crate::list::{Lists, Services};
+use crate::{Choice, TakeoverResult, apps, counted};
 
 /// The event that notifications can be sent for, and the kind of the message in the app.
 pub const DONE: &str = "takeover_done";
@@ -132,11 +132,11 @@ pub struct Done {
 }
 
 fn files(many: usize) -> String {
-    if many == 1 { "1 file".into() } else { format!("{many} files") }
+    counted(many, "file")
 }
 
 fn titles(many: usize) -> String {
-    if many == 1 { "1 title".into() } else { format!("{many} titles") }
+    counted(many, "title")
 }
 
 impl Done {
@@ -238,6 +238,14 @@ impl Done {
         )?;
         let mut rows = stmt.query([])?;
         let (mut stays, mut held, mut waits) = (0, Vec::new(), Vec::new());
+        // Those the page offers the Go for, with the newest list.
+        let list = Lists::new(self.db().clone()).all()?.into_iter().find(|list| list.state == "ready");
+        let list = list.filter(|list| list.summary.as_ref().is_some_and(|summary| !summary.only_looking));
+        let can_go: HashSet<i64> = match &list {
+            Some(list) => titles_for(&conn, list.id, Only::Everything)?.into_iter().map(|title| title.0).collect(),
+            None => HashSet::new(),
+        };
+        let mut in_the_list = 0;
         let mut alone = HashSet::new();
         while let Some(r) = rows.next()? {
             let (id, name): (i64, String) = (r.get(0)?, r.get(1)?);
@@ -255,8 +263,14 @@ impl Done {
                 }),
                 // The Go that is going on says it already.
                 Some("waits" | "moving" | "moved" | "free" | "backing" | "undoing") => {}
-                Some("undone") => waits.push(format!("{name}: it was undone")),
-                _ => waits.push(name),
+                Some("undone") => {
+                    in_the_list += usize::from(can_go.contains(&id));
+                    waits.push(format!("{name}: it was undone"));
+                }
+                _ => {
+                    in_the_list += usize::from(can_go.contains(&id));
+                    waits.push(name);
+                }
             }
             alone.insert(id);
         }
@@ -264,10 +278,7 @@ impl Done {
             left.push(Left {
                 kind: "held".into(),
                 many: held.len(),
-                what: format!(
-                    "{} held back.",
-                    if held.len() == 1 { "1 title is".into() } else { format!("{} titles are", held.len()) }
-                ),
+                what: format!("{} {} held back.", titles(held.len()), if held.len() == 1 { "is" } else { "are" }),
                 todo: "Make the list again. It shows them as they are now, and the next Go takes them.".into(),
                 some: held.into_iter().take(SOME).collect(),
                 may_stay: false,
@@ -278,10 +289,17 @@ impl Done {
                 kind: "waits".into(),
                 many: waits.len(),
                 what: format!(
-                    "{} for the takeover.",
-                    if waits.len() == 1 { "1 title waits".into() } else { format!("{} titles wait", waits.len()) }
+                    "{} {} for the takeover.",
+                    titles(waits.len()),
+                    if waits.len() == 1 { "waits" } else { "wait" }
                 ),
-                todo: "Make a list, look at it, and press Go.".into(),
+                todo: match (list, in_the_list) {
+                    (None, _) => "Make a list, look at it, and press Go.",
+                    (_, 0) => "Make the list again, look at it, and press Go.",
+                    (_, many) if many == waits.len() => "Look at the list, and press Go.",
+                    _ => "Look at the list, and press Go for those that are in it. Then make it again for the others.",
+                }
+                .into(),
                 some: waits.into_iter().take(SOME).collect(),
                 may_stay: false,
             });
@@ -388,7 +406,8 @@ impl Done {
             let (what, todo) = match kind {
                 "files" => (
                     format!(
-                        "{many} {} could not come in with the import.",
+                        "{} {} could not come in with the import.",
+                        thousands(many as i64),
                         if many == 1 { "file or title" } else { "files or titles" }
                     ),
                     "Put them right and import again, or say that they may stay as they are. AlphaReign never touches them.",

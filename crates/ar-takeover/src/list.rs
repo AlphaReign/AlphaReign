@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use ar_catalog::{Catalog, Library, QualityProfile, QualityProfileInput};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, Settings, now};
+use ar_db::{Db, DbError, Settings, now, thousands};
 use ar_import::Importer;
 use ar_import::convert::Needed;
 use ar_import::rename::{RenamePlan, RenameStep};
@@ -26,7 +26,7 @@ use crate::moves::{self, Moves, Whose};
 
 use crate::rules::{self, Taken};
 use crate::titles::{code, label};
-use crate::{TakeoverError, TakeoverResult};
+use crate::{TakeoverError, TakeoverResult, counted};
 
 /// Job that makes a list. Payload: `listId`.
 pub const JOB_LIST: &str = "takeover_list";
@@ -181,6 +181,9 @@ pub struct ListTitle {
     pub counts: BTreeMap<String, Sum>,
     /// The place of the title in the list, to ask for the ones after it.
     pub place: i64,
+    /// `waits`: it can be taken over with this list. `undone`: it was, and was undone; that needs a new list. `over`:
+    /// AlphaReign looks after it.
+    pub now: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -279,14 +282,15 @@ impl Lists {
     /// of the last one that was shown.
     pub fn titles(&self, id: i64, what: Option<What>, after: i64, limit: i64) -> TakeoverResult<Vec<ListTitle>> {
         let conn = self.db.read()?;
-        let mut stmt = conn.prepare(
+        let now = crate::go::now_of_title("f.title_id", "?1");
+        let mut stmt = conn.prepare(&format!(
             "WITH page AS (
                 SELECT title_id, min(id) AS place FROM takeover_list_file WHERE list_id = ?1 GROUP BY title_id
                 HAVING place > ?3 AND (?2 IS NULL OR sum(what = ?2) > 0) ORDER BY place LIMIT ?4)
-             SELECT f.title_id, f.title, f.library, p.place, f.what, count(*), sum(f.bytes)
+             SELECT f.title_id, f.title, f.library, p.place, f.what, count(*), sum(f.bytes), {now}
                FROM page p JOIN takeover_list_file f ON f.list_id = ?1 AND f.title_id = p.title_id
               GROUP BY p.place, f.what ORDER BY p.place",
-        )?;
+        ))?;
         let mut rows = stmt.query(params![id, what.map(What::as_str), after, limit.clamp(1, 500)])?;
         let mut titles: Vec<ListTitle> = Vec::new();
         while let Some(r) = rows.next()? {
@@ -297,6 +301,7 @@ impl Lists {
                     title: r.get(1)?,
                     library: r.get(2)?,
                     place: r.get(3)?,
+                    now: r.get(7)?,
                     counts: BTreeMap::new(),
                 });
             }
@@ -566,10 +571,6 @@ pub fn take_over(
 
 type Pick<'a> = &'a dyn Fn(&str, Side) -> Side;
 
-fn plural(many: usize, one: &str) -> String {
-    if many == 1 { format!("1 {one}") } else { format!("{many} {one}s") }
-}
-
 fn profiles(
     services: &Services,
     app: &AppRead,
@@ -765,7 +766,10 @@ fn others(
     if anime > 0 {
         push(
             "Series type",
-            format!("{} of type anime", plural(anime, "series")),
+            format!(
+                "{} of type anime",
+                if anime == 1 { "1 series".into() } else { format!("{} series", thousands(anime as i64)) }
+            ),
             Some("They are in a library for series. A library for anime has its own rules, such as the dub.".into()),
             "differs",
             anime,
@@ -833,7 +837,7 @@ fn just_in_time(
             } else {
                 vec![format!(
                     "{} belong to titles that were just-in-time before. With theirs they stay left alone.",
-                    plural(single.len(), "item")
+                    counted(single.len(), "item")
                 )]
             },
             chosen: Some(chosen),
@@ -903,7 +907,7 @@ fn wanted(
     if elsewhere > 0 {
         notes.push(format!(
             "{} not asked for: {} has files of it and none are in a folder AlphaReign sees.",
-            plural(elsewhere, "title"),
+            counted(elsewhere, "title"),
             app.name
         ));
     }
@@ -914,7 +918,7 @@ fn wanted(
         theirs: Some(format!(
             "{} of {}. What is missing of them is fetched, and new episodes too",
             looked_for.len(),
-            plural(titles.len(), "title")
+            counted(titles.len(), "title")
         )),
         ours: Some("Only what somebody asks for. Nobody has asked for these yet".into()),
         verdict: if looked_for.is_empty() { "same" } else { "differs" }.into(),
@@ -1690,8 +1694,9 @@ fn what_if(
     warnings.append(&mut over.warnings);
     if facts.unread > 0 {
         warnings.push(format!(
-            "{} not been read yet. Whether a dub is missing, or something has to be converted, shows only then. AlphaReign reads them bit by bit; a list made later knows more.",
-            if facts.unread == 1 { "1 file has".to_string() } else { format!("{} files have", facts.unread) }
+            "{} {} not been read yet. Whether a dub is missing, or something has to be converted, shows only then. AlphaReign reads them bit by bit; a list made later knows more.",
+            counted(facts.unread, "file"),
+            if facts.unread == 1 { "has" } else { "have" }
         ));
     }
     if services.lifecycle.space_needed()? > 0 {
@@ -1842,7 +1847,7 @@ fn only_ours(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Rule>> {
             "file-rules",
             "Rules for files",
             "All libraries",
-            format!("{} on", plural(on, "rule")),
+            format!("{} on", counted(on, "rule")),
             vec!["They look at files that come by a download. Those that are there already are only counted, until somebody starts a rule for them.".into()],
         );
     }

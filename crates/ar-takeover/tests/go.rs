@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ar_takeover::TakeoverError;
 use ar_takeover::go::{Only, Point, Pressed};
-use ar_takeover::list::{ListMaker, Lists, Side};
+use ar_takeover::list::{Lists, Side};
 use serde_json::json;
 use stand::*;
 use world::*;
@@ -220,15 +220,6 @@ async fn held(w: &World, name: &str, change: impl FnOnce(&Stand)) -> (Stand, Str
     (s, why)
 }
 
-/// Make the list once more, on a copy.
-async fn listed_again(s: &Stand) -> i64 {
-    let lists = Lists::new(s.db().clone());
-    let begun = lists.begin(s.sam, &Default::default()).unwrap();
-    let list = ListMaker::new(s.db().clone(), &s.dir, &s.root).work(begun.id).await.unwrap();
-    assert_eq!(list.state, "ready", "{:?}", list.error);
-    list.id
-}
-
 fn show(path: &str) -> String {
     format!("Shows/{path}")
 }
@@ -243,7 +234,7 @@ async fn what_changed_is_held_back() {
     .await;
     assert!(why.contains("was changed since"), "{why}");
     // A new list shows it again, and its Go is for what is left.
-    s.list = listed_again(&s).await;
+    s.list = s.list_again().await;
     let go = s.through(Only::Everything).await;
     assert_eq!(go.titles, BTreeMap::from([("done".to_string(), 1)]));
     assert_eq!(s.count("SELECT count(*) FROM hands_off"), 0);
@@ -517,7 +508,7 @@ async fn the_list_says_what_goes_along_and_what_stays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn undo_gives_every_name_back() {
     let w = ready().await;
-    let s = Stand::of(&w);
+    let mut s = Stand::of(&w);
     let known =
         |rules: Vec<String>| -> Vec<String> { rules.into_iter().filter(|line| !line.starts_with("item")).collect() };
     let before = (s.disk(), s.folders(), known(s.rules()));
@@ -536,8 +527,40 @@ async fn undo_gives_every_name_back() {
     // Nobody looks for anything.
     assert_eq!(s.count("SELECT count(*) FROM item WHERE state = 'wanted'"), 0);
     assert!(s.goes().undo(go.id, None).is_err(), "there is nothing more to undo");
-    // And it can be carried out again.
-    assert_eq!(s.through(Only::Everything).await.titles["done"], 5);
+    // And it can be carried out again, with a new list: the one from before says nothing of what came since.
+    let list = s.list;
+    let of_list = |title: i64| {
+        let all = Lists::new(s.db().clone()).titles(list, None, 0, 500).unwrap();
+        all.into_iter().find(|t| t.title_id == title).unwrap().now
+    };
+    assert_eq!(of_list(show), "undone");
+    for only in [Only::Everything, Only::Title(show)] {
+        assert_eq!(s.go().ahead(list, only).unwrap().titles, 0);
+        let said = s.go().begin(s.sam, list, only, &[]).await.unwrap_err().to_string();
+        assert!(said.contains("undone since this list was made") && said.contains("Make the list again"), "{said}");
+    }
+    s.list = s.list_again().await;
+    assert_eq!(s.go().ahead(s.list, Only::Everything).unwrap().titles, 5);
+    let go = s.through(Only::Everything).await;
+    assert_eq!(go.titles["done"], 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_was_undone_waits_for_a_new_list_and_the_others_do_not() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let now = |name: &str| {
+        let all = Lists::new(s.db().clone()).titles(s.list, None, 0, 500).unwrap();
+        all.into_iter().find(|t| t.title.starts_with(name)).unwrap().now
+    };
+    assert_eq!(now("Invented Show"), "waits");
+    let go = s.through(Only::Title(w.find("Invented Show").unwrap())).await;
+    assert_eq!((now("Invented Show"), now("Invented Film")), ("over".into(), "waits".into()));
+    s.undone(go.id).await;
+    assert_eq!((now("Invented Show"), now("Invented Film")), ("undone".into(), "waits".into()));
+    assert_eq!(s.go().ahead(s.list, Only::Everything).unwrap().titles, 4);
+    assert_eq!(s.through(Only::Everything).await.titles, BTreeMap::from([("done".to_string(), 4)]));
+    assert_eq!(s.count("SELECT count(*) FROM hands_off_title"), 1, "the one that was undone is left alone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -907,8 +930,8 @@ async fn one_go_at_a_time() {
     assert_eq!((go.only_for.as_deref(), go.titles["done"]), (Some("Shows"), 1));
     assert!(s.root.join("Films").join(FILM2).is_file());
     // And the list that was carried out stays, beside a newer one.
-    listed_again(&s).await;
-    listed_again(&s).await;
+    s.list_again().await;
+    s.list_again().await;
     assert_eq!(s.count(&format!("SELECT count(*) FROM takeover_list WHERE id = {}", s.list)), 1);
 }
 

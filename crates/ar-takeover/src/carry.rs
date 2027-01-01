@@ -4,12 +4,14 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ar_catalog::{CatalogError, Found, LibraryOptions, TitleDetail};
-use ar_db::now;
 use ar_db::rusqlite::{OptionalExtension, params};
+use ar_db::{now, thousands};
 use ar_lifecycle::ItemState;
 
 use crate::titles::{Episode, Shape, TitleRef, code};
-use crate::{Data, FileData, LibraryData, MarkData, Part, Takeover, TakeoverError, TakeoverResult, TitleData, marks};
+use crate::{
+    Data, FileData, LibraryData, MarkData, Part, Takeover, TakeoverError, TakeoverResult, TitleData, counted, marks,
+};
 
 /// What became of a line: nothing to say, or why it could not be done.
 type Outcome = Result<Option<String>, String>;
@@ -40,7 +42,11 @@ impl Takeover {
                 [run_id],
                 |r| r.get(0),
             )?;
-            self.step(run_id, "importing", &format!("{} of {total}: {label}", total - open + 1))?;
+            self.step(
+                run_id,
+                "importing",
+                &format!("{} of {}: {label}", thousands(total - open + 1), thousands(total)),
+            )?;
             let data: Data = serde_json::from_str(&data).unwrap_or(Data::None);
             let outcome = match (Part::parse(&part), data) {
                 (_, Data::Library(library)) => self.carry_library(&library)?,
@@ -69,7 +75,10 @@ impl Takeover {
         if came > 0 {
             let user: Option<i64> =
                 self.db.read()?.query_row("SELECT user_id FROM takeover_run WHERE id = ?1", [run_id], |r| r.get(0))?;
-            let text = format!("Imported {files} files with their watch marks from other apps. They are left alone");
+            let text = format!(
+                "Imported {} with their watch marks from other apps. They are left alone",
+                counted(files as usize, "file")
+            );
             self.lifecycle.record("imported", None, None, user, &text)?;
         }
         Ok(())
@@ -284,7 +293,8 @@ impl Takeover {
                 None => missing += 1,
             }
         }
-        let note = (missing > 0).then(|| format!("{missing} marks are of episodes that TMDB does not have any more"));
+        let note = (missing > 0)
+            .then(|| format!("{} marks are of episodes that TMDB does not have any more", thousands(missing)));
         Ok(if done == 0 { Err(note.unwrap_or_default()) } else { Ok(note) })
     }
 }

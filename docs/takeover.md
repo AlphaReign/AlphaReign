@@ -311,6 +311,7 @@ Killed at random as well, with `kill -9`, and everything compared afterwards: `a
 
 - Of one title, or of all of it, as long as the files are there. The names and folders are the old ones again, byte for byte, with the dates of the files (`undo_gives_every_name_back`). Folders the Go made are removed when nothing is in them.
 - The title is left alone again, has the quality profile from before, and what the Go asked for is not asked for any more. So nothing else happens to it, and the next list shows it again.
+- **It needs that new list.** The list from before is not pressed for it any more: a file may have been passed over, replaced or fetched since it looked. The page, its button and the server say the same: the title is left out of a Go with the old list, which goes on for the others (`undo_gives_every_name_back`, `one_that_was_undone_waits_for_a_new_list_and_the_others_do_not`).
 - A file that was replaced, renamed or deleted since is passed over, and it says so (`undo_passes_over_what_is_not_there`). What was fetched stays. A replaced one is undone with *Put back*.
 - If the old name is taken meanwhile, nothing of the title is undone.
 - A title can be undone while others still move. It waits only for the title that is at work (`a_title_can_be_undone_while_the_others_move`).

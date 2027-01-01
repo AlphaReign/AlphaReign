@@ -58,6 +58,19 @@ thread_local! {
     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
 }
 
+/// A number in a sentence, with a comma after the thousands, as the pages write it: "2,502".
+pub fn thousands(many: i64) -> String {
+    let digits = many.unsigned_abs().to_string();
+    let mut text = String::from(if many < 0 { "-" } else { "" });
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// Mark the calling thread as one that does background work. Its reads come from a pool of
 /// their own, and its writes wait for every write of a thread that answers a person.
 ///
@@ -102,6 +115,9 @@ const TOLD: &[(&str, &str)] = &[
     ("takeover_go", "takeover"),
     ("takeover_go_title", "takeover"),
     ("takeover_done", "takeover"),
+    ("takeover_run", "takeover"),
+    ("takeover_list", "takeover"),
+    ("takeover_may_stay", "takeover"),
 ];
 
 /// What was written, as bits of the places in [`TOLD`].
@@ -652,6 +668,15 @@ mod tests {
     }
 
     #[test]
+    fn numbers_in_sentences_have_commas() {
+        let cases =
+            [(0, "0"), (999, "999"), (1000, "1,000"), (2502, "2,502"), (1_234_567, "1,234,567"), (-1000, "-1,000")];
+        for (many, text) in cases {
+            assert_eq!(thousands(many), text);
+        }
+    }
+
+    #[test]
     fn what_was_written_is_told_once_and_only_when_it_can_be_read() {
         let db = Db::open_temp().unwrap();
         db.take_changes();
@@ -667,6 +692,15 @@ mod tests {
         assert_eq!(db.take_changes(), ["history"]);
         db.write().execute("DELETE FROM history", []).unwrap();
         assert_eq!(db.take_changes(), ["history"]);
+        // An import and a list of the takeover, by whoever they were begun and ended.
+        db.write().execute("INSERT INTO takeover_list (state, created_at) VALUES ('making', 1)", []).unwrap();
+        assert_eq!(db.take_changes(), ["takeover"]);
+        db.write()
+            .execute("INSERT INTO takeover_run (state, sources, created_at) VALUES ('importing', '{}', 1)", [])
+            .unwrap();
+        assert_eq!(db.take_changes(), ["takeover"]);
+        db.write().execute("UPDATE takeover_run SET state = 'done'", []).unwrap();
+        assert_eq!(db.take_changes(), ["takeover"]);
         // A table nobody looks at.
         db.write().execute("CREATE TABLE elsewhere (n INTEGER)", []).unwrap();
         db.write().execute("INSERT INTO elsewhere VALUES (1)", []).unwrap();
