@@ -304,6 +304,13 @@ impl Importer {
             )?;
             stmt.query_map(params![library.id, relative], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
+        // Its takeover may have been undone while ffmpeg worked.
+        for item in &shared_items {
+            if let Some(why) = ar_db::hands_off::reason_for_item(&*self.db.read()?, *item)? {
+                let _ = std::fs::remove_file(&working);
+                return Ok(why);
+            }
+        }
         if shared_items.iter().any(|id| self.lifecycle.is_item_active(*id)) {
             let _ = std::fs::remove_file(&working);
             return Ok("someone started watching while it was converted; left for later".into());

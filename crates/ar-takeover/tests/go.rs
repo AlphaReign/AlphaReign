@@ -905,3 +905,51 @@ async fn a_title_of_alphareign_gets_only_the_names_of_what_came() {
     s.undone(go.id).await;
     assert!(s.disk() == before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_can_be_undone_while_the_others_move() {
+    let w = ready().await;
+    // In the moment when the third title is moved, and again when the first is asked for.
+    for (point, nth) in [(Point::Moved, 3), (Point::Asked, 1)] {
+        let s = Stand::of(&w);
+        let before = s.disk();
+        let go = s.press(Only::Everything).await;
+        let first = s.titles(go)[0].title_id;
+        let (goes, many) = (s.goes(), AtomicUsize::new(0));
+        let hook = Arc::new(move |at: Point| {
+            if at == point && many.fetch_add(1, Ordering::SeqCst) + 1 == nth {
+                goes.undo(go, Some(first)).unwrap();
+            }
+            false
+        });
+        let server = s.go().with_hook(hook);
+        server.work().await.unwrap();
+        // At the last moment it is for the next look.
+        server.work().await.unwrap();
+        let is = s.goes().get(go).unwrap();
+        assert_eq!((is.titles.get("undone"), is.titles.get("done")), (Some(&1), Some(&4)), "{point:?}: {is:?}");
+        assert_eq!(s.count(&format!("SELECT count(*) FROM hands_off_title WHERE title_id = {first}")), 1);
+        assert_eq!(s.count(&format!("SELECT count(*) FROM request WHERE title_id = {first} AND state = 'active'")), 0);
+        let after = s.disk();
+        let same = before.iter().filter(|(path, about)| after.get(*path) == Some(about)).count();
+        assert!(same >= 1, "its files have their old names");
+        s.nothing_is_lost();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_at_once_are_one() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let id = s.press(Only::Everything).await;
+    let server = s.go().with_hook(Arc::new(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        false
+    }));
+    let (one, two) = tokio::join!(server.work(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        server.work().await
+    });
+    assert!(one.is_ok() && two.unwrap().contains("at work already"));
+    assert_eq!(s.goes().get(id).unwrap().titles["done"], 5);
+}

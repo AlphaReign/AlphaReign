@@ -19,6 +19,7 @@ pub fn routes() -> Router<AppState> {
         .route("/takeover-list/{id}/stop", post(stop))
         .route("/takeover-list/{id}/titles", get(titles))
         .route("/takeover-list/{id}/titles/{title}", get(files))
+        .route("/takeover-list/{id}/titles/{title}/beside", get(beside))
 }
 
 /// The list to look at, and the newest one when that is being made or did not get ready.
@@ -84,6 +85,15 @@ async fn titles(
     let titles = Lists::new(state.db.clone()).titles(id, page.what()?, page.after, limit)?;
     let next = (titles.len() as i64 == limit).then(|| titles.last().map(|title| title.place)).flatten();
     Ok(Json(json!({"titles": titles, "next": next})))
+}
+
+/// What lies beside the files of a title: what goes along, and what stays.
+async fn beside(
+    State(state): State<AppState>,
+    _admin: Admin,
+    Path((id, title)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(json!({"beside": Lists::new(state.db.clone()).beside(id, title)?})))
 }
 
 async fn files(

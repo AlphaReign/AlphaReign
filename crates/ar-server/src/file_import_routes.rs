@@ -20,7 +20,7 @@ pub fn routes() -> Router<AppState> {
         .route("/libraries/{id}/rename", get(rename_library_preview).post(rename_library))
 }
 
-pub(crate) fn importer(state: &AppState) -> ar_import::Importer {
+pub fn importer(state: &AppState) -> ar_import::Importer {
     // Videos are checked and read with the ffmpeg/ffprobe streaming uses: the one its setting names.
     let s1 = state.streaming.clone();
     let s2 = state.streaming.clone();

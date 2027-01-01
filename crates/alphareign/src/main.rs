@@ -641,6 +641,25 @@ impl JobHandler for TakeOverList {
     }
 }
 
+/// Carries out the list of a takeover, title by title, and takes it back. Says it once when the takeover is done.
+struct TakeOverGo {
+    go: ar_takeover::go::Go,
+    done: ar_takeover::done::Done,
+}
+
+#[async_trait]
+impl JobHandler for TakeOverGo {
+    async fn run(&self, _payload: Value) -> Result<Value, String> {
+        let said = self.go.work().await.map_err(|error| error.to_string())?;
+        let done = self.done.clone();
+        let told = tokio::task::spawn_blocking(move || done.say()).await.map_err(|error| error.to_string())?;
+        if told.map_err(|error| error.to_string())? {
+            tracing::info!("the takeover is done");
+        }
+        Ok(json!({"state": said}))
+    }
+}
+
 /// Brings in the titles of a Sonarr, Radarr or Shoko: as requested, as watched or only added. Only reads from the app.
 struct ImportFromApp(ar_sources::Sources);
 
@@ -2067,6 +2086,16 @@ async fn run(
             &state.catalog.libraries_root(),
         )),
     );
+    let go = {
+        let services = ar_server::takeover_go_routes::services(&state);
+        TakeOverGo { go: ar_takeover::go::Go::new(services.clone()), done: ar_takeover::done::Done::new(services) }
+    };
+    // A kill may have come between the disk and the database: before anything looks for files, both say the same again.
+    if let Err(error) = go.go.recover() {
+        tracing::error!(%error, "the files of a takeover that was broken off could not be looked at");
+    }
+    jobs.register(ar_takeover::go::JOB_GO, go);
+    jobs.schedule(ar_takeover::go::JOB_GO, 300)?;
     jobs.register(
         ar_takeover::JOB_TAKEOVER,
         TakeOver(ar_takeover::Takeover::new(

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, now};
@@ -389,12 +390,32 @@ pub struct Go {
     connections: Connections,
     hook: Option<Hook>,
     room: Room,
+    /// One works at a time: the schedule and somebody who presses a button both make a job.
+    working: Arc<AtomicBool>,
+    /// Something was pressed while it worked.
+    again: Arc<AtomicBool>,
+}
+
+/// It is at work as long as this is there.
+struct AtWork(Arc<AtomicBool>);
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Go {
     pub fn new(services: Services) -> Self {
         let connections = Connections::new(services.db.clone());
-        Self { services: Arc::new(services), connections, hook: None, room: Arc::new(hands::room) }
+        Self {
+            services: Arc::new(services),
+            connections,
+            hook: None,
+            room: Arc::new(hands::room),
+            working: Arc::default(),
+            again: Arc::default(),
+        }
     }
 
     /// For tests: breaks off as a kill would, where `hook` says so.
@@ -476,9 +497,10 @@ impl Go {
         Ok(Pressed::Begun { id })
     }
 
-    /// Go on after a pause. Asks the old apps again.
+    /// Go on after a pause, or after somebody said that an app it waits for is off. Asks the old apps again.
     pub async fn resume(&self, id: i64, off: &[i64]) -> TakeoverResult<Pressed> {
-        let go = self.current()?.filter(|go| go.id == id && go.state == "paused");
+        let waits = |go: &Current| go.state == "paused" || (go.state == "going" && !off.is_empty());
+        let go = self.current()?.filter(|go| go.id == id && waits(go));
         let go = go.ok_or_else(|| TakeoverError::Invalid("It does not wait to go on.".into()))?;
         let off: Vec<i64> = go.off.iter().chain(off).copied().collect::<BTreeSet<_>>().into_iter().collect();
         let apps = self.in_the_way(&self.waiting(id)?, &self.made(go.list_id)?, &off).await?;
@@ -486,7 +508,7 @@ impl Go {
             return Ok(Pressed::Refused { apps });
         }
         self.db().write().execute(
-            "UPDATE takeover_go SET state = 'going', why = NULL, off = ?2 WHERE id = ?1 AND state = 'paused'",
+            "UPDATE takeover_go SET state = 'going', why = NULL, off = ?2 WHERE id = ?1 AND state IN ('paused', 'going')",
             params![id, json!(off).to_string()],
         )?;
         Ok(Pressed::Begun { id })
@@ -622,8 +644,25 @@ impl Go {
         Ok(())
     }
 
-    /// The work of the job: what has to be taken back first, then the Go. Returns what there is to say.
+    /// The work of the job. Returns what there is to say. All jobs of a server call it on the same `Go`.
     pub async fn work(&self) -> TakeoverResult<String> {
+        loop {
+            if self.working.swap(true, Ordering::SeqCst) {
+                self.again.store(true, Ordering::SeqCst);
+                return Ok("it is at work already".into());
+            }
+            let at_work = AtWork(self.working.clone());
+            self.again.store(false, Ordering::SeqCst);
+            let said = self.work_once().await?;
+            drop(at_work);
+            if !self.again.swap(false, Ordering::SeqCst) {
+                return Ok(said);
+            }
+        }
+    }
+
+    /// What has to be taken back first, then the Go.
+    async fn work_once(&self) -> TakeoverResult<String> {
         let go = self.clone();
         blocking(move || go.take_back()).await?;
         let Some(current) = self.current()? else { return Ok("nothing to do".into()) };
@@ -807,6 +846,8 @@ impl Go {
             if title.state == "waits" && self.state(go_id)? != "going" {
                 break;
             }
+            // Somebody wants another one back meanwhile.
+            self.take_back()?;
             self.say(go_id, Some(&title.title), None)?;
             match self.move_title(&title, made) {
                 Ok(moved) => changed.extend(title.library_id.filter(|_| moved)),
@@ -840,6 +881,14 @@ impl Go {
         for title in self.of_go(go_id, "('free')")? {
             if self.state(go_id)? == "paused" {
                 return Ok("it is paused".into());
+            }
+            self.take_back()?;
+            let still: String =
+                self.db()
+                    .read()?
+                    .query_row("SELECT state FROM takeover_go_title WHERE id = ?1", [title.id], |r| r.get(0))?;
+            if still != "free" {
+                continue;
             }
             self.say(go_id, Some(&title.title), None)?;
             self.ask(&title, made).map_err(broken)?;
@@ -1490,7 +1539,9 @@ impl Go {
         let request = asked()?.filter(|_| before.whole.is_some());
         self.db().write_through(|tx| {
             tx.execute(
-                "UPDATE takeover_go_title SET state = 'done', why = NULL, request_id = ?2, changed_at = ?3 WHERE id = ?1",
+                // Somebody may want it back in this very moment.
+                "UPDATE takeover_go_title SET state = iif(state = 'free', 'done', state), why = NULL, request_id = ?2, changed_at = ?3
+                  WHERE id = ?1",
                 params![title.id, request, now()],
             )
         })?;
