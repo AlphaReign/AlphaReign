@@ -1615,6 +1615,12 @@ impl Streaming {
         true
     }
 
+    /// What plays on devices that are signed in with their own token: the session and the device.
+    pub fn on_devices(&self) -> Vec<(String, i64)> {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.values().filter_map(|s| Some((s.id.clone(), s.viewer.device_id?))).collect()
+    }
+
     /// End every active session at once, releasing all running ffmpeg streams (for shutdown).
     pub fn end_all(&self) {
         let ids: Vec<String> =

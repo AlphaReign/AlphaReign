@@ -465,10 +465,27 @@ fn forward_events(state: &AppState, mut downloads: broadcast::Receiver<Value>) {
     });
 }
 
+/// Tell of what the database noted as changed, by whoever it was: also by the work in the background. At most
+/// twice a second, so many changes at once are one message.
+pub fn forward_changes(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            for kind in state.db.take_changes() {
+                state.publish(kind, json!({}));
+            }
+        }
+    });
+}
+
 /// Listen on `addr` until `shutdown` turns true.
 pub async fn serve(state: AppState, addr: SocketAddr, mut shutdown: watch::Receiver<bool>) -> std::io::Result<()> {
     forward_job_events(&state);
     forward_download_events(&state);
+    forward_changes(&state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     tracing::info!("AlphaReign {VERSION} ({COMMIT}) listening on http://{local}");

@@ -213,6 +213,7 @@ async fn sign_in(
     state.login_guard.right(ip, &body.username);
     let (id, token) = add_device(&state.db, user.id, &name)?;
     tracing::info!(user = %user.username, device = %name, "device signed in");
+    state.publish("users", json!({}));
     Ok((StatusCode::CREATED, signed_in(&state, id, &token, &user)?))
 }
 
@@ -235,6 +236,20 @@ async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value
     Ok(Json(json!({"devices": devices})))
 }
 
+/// After a device was signed out: what still plays on it ends now, and so does its event stream.
+pub fn forget_signed_out(state: &AppState) -> ApiResult<()> {
+    for (session, device) in state.streaming.on_devices() {
+        let there: bool =
+            state.db.read()?.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id = ?1)", [device], |r| r.get(0))?;
+        if !there {
+            state.streaming.end(&session);
+            state.publish("playback", json!({"sessionId": session, "state": "ended"}));
+        }
+    }
+    state.publish("users", json!({}));
+    Ok(())
+}
+
 /// Sign a device out: its token stops working at once.
 async fn revoke(State(state): State<AppState>, user: User, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let gone = state
@@ -245,6 +260,7 @@ async fn revoke(State(state): State<AppState>, user: User, Path(id): Path<i64>) 
         return Err(ApiError::not_found("There is no such device."));
     }
     tracing::info!(by = %user.username, device = id, "device signed out");
+    forget_signed_out(&state)?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -399,6 +415,7 @@ async fn poll_code(State(state): State<AppState>, Json(body): Json<PollCode>) ->
             let user = auth::user_by_id(&state.db, user_id)?.ok_or_else(ApiError::unauthorized)?;
             let (id, token) = add_device(&state.db, user_id, &name)?;
             tracing::info!(user = %user.username, device = %name, "device signed in by code");
+            state.publish("users", json!({}));
             Ok((StatusCode::OK, signed_in(&state, id, &token, &user)?))
         }
         Some((_, expires, None)) if expires > t => {

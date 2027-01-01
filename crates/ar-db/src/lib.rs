@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +87,27 @@ struct GateState {
     holder: Option<&'static Location<'static>>,
 }
 
+/// Tables whose changes are told to whoever looks at them (`Db::take_changes`), each with the name it is told
+/// by. Work in the background writes them as well as requests do, so the writer itself notes it.
+const TOLD: &[(&str, &str)] = &[
+    ("request", "requests"),
+    ("request_item", "requests"),
+    ("notice", "notices"),
+    ("problem", "problems"),
+    ("history", "history"),
+    ("media_version", "versions"),
+    ("notification", "notifications"),
+];
+
+/// What was written, as bits of the places in [`TOLD`].
+#[derive(Default)]
+struct Changes {
+    /// By the write that goes on now.
+    now: AtomicU32,
+    /// By writes that are finished, and not taken yet.
+    done: AtomicU32,
+}
+
 /// A write that held the writer for long, or a write of the page that waited long for it.
 /// Kept to be seen in the log and asked for by [`Db::slow_writes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +157,7 @@ impl WriteGate {
 pub struct WriteGuard<'a> {
     conn: Option<MutexGuard<'a, Connection>>,
     gate: &'a WriteGate,
+    changes: &'a Changes,
     slow: &'a Mutex<VecDeque<SlowWrite>>,
     at: &'static Location<'static>,
     since: Instant,
@@ -157,6 +180,8 @@ impl DerefMut for WriteGuard<'_> {
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         self.conn.take();
+        // Only now others can read it.
+        self.changes.done.fetch_or(self.changes.now.swap(0, Ordering::Relaxed), Ordering::Release);
         self.gate.leave();
         let held = self.since.elapsed();
         if held > SLOW_HOLD {
@@ -187,6 +212,7 @@ fn note(slow: &Mutex<VecDeque<SlowWrite>>, entry: SlowWrite) {
 pub struct Db {
     writer: Arc<Mutex<Connection>>,
     gate: Arc<WriteGate>,
+    changes: Arc<Changes>,
     /// Writes that held the writer for long, and page writes that waited long for it.
     slow: Arc<Mutex<VecDeque<SlowWrite>>>,
     readers: r2d2::Pool<SqliteConnectionManager>,
@@ -256,11 +282,20 @@ impl Db {
         // threads do not stall waiting on reader slots.
         let background_readers = r2d2::Pool::builder().max_size(24).min_idle(Some(0)).build(manager())?;
 
+        let changes: Arc<Changes> = Arc::default();
+        let noted = changes.clone();
+        writer.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if let Some(n) = TOLD.iter().position(|(name, _)| *name == table) {
+                noted.now.fetch_or(1 << n, Ordering::Relaxed);
+            }
+        }))?;
+
         let writer = Arc::new(Mutex::new(writer));
         start_checkpoints(path, Arc::downgrade(&writer));
         Ok(Self {
             writer,
             gate: Arc::new(WriteGate::default()),
+            changes,
             slow: Arc::default(),
             readers,
             background_readers,
@@ -315,7 +350,25 @@ impl Db {
         }
         // The gate lets one in at a time, so this lock is free.
         let conn = self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        WriteGuard { conn: Some(conn), gate: &self.gate, slow: &self.slow, at, since: Instant::now(), background }
+        WriteGuard {
+            conn: Some(conn),
+            gate: &self.gate,
+            changes: &self.changes,
+            slow: &self.slow,
+            at,
+            since: Instant::now(),
+            background,
+        }
+    }
+
+    /// What was written since this was asked last: `requests`, `notices`, `problems`, `history`, `versions` or
+    /// `notifications`, each once.
+    pub fn take_changes(&self) -> Vec<&'static str> {
+        let bits = self.changes.done.swap(0, Ordering::Acquire);
+        let mut names: Vec<&str> =
+            TOLD.iter().enumerate().filter(|(n, _)| bits & (1 << n) != 0).map(|(_, (_, name))| *name).collect();
+        names.dedup();
+        names
     }
 
     /// The last writes that held the writer for long, and page writes that waited long for it.
@@ -583,6 +636,28 @@ mod tests {
         assert_eq!(order.lock().unwrap()[0], "front");
         let rows: i64 = db.read().unwrap().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn what_was_written_is_told_once_and_only_when_it_can_be_read() {
+        let db = Db::open_temp().unwrap();
+        db.take_changes();
+        let conn = db.write();
+        let write = "INSERT INTO history (at, kind, message) VALUES (1, 'added', 'A made-up film')";
+        conn.execute(write, []).unwrap();
+        conn.execute(write, []).unwrap();
+        assert!(db.take_changes().is_empty(), "the write still goes on");
+        drop(conn);
+        assert_eq!(db.take_changes(), ["history"]);
+        assert!(db.take_changes().is_empty());
+        db.write().execute("UPDATE history SET message = 'Another'", []).unwrap();
+        assert_eq!(db.take_changes(), ["history"]);
+        db.write().execute("DELETE FROM history", []).unwrap();
+        assert_eq!(db.take_changes(), ["history"]);
+        // A table nobody looks at.
+        db.write().execute("CREATE TABLE elsewhere (n INTEGER)", []).unwrap();
+        db.write().execute("INSERT INTO elsewhere VALUES (1)", []).unwrap();
+        assert!(db.take_changes().is_empty());
     }
 
     #[test]

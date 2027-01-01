@@ -649,7 +649,8 @@ async fn a_browser_gets_no_version_for_keeps_that_it_could_not_play() {
     let ask = async |browser: &str, method: &str, path: &str, body: Value| -> Value {
         let url = format!("{}/api/v1{path}", home.server.base);
         let request = home.server.http.request(method.parse().unwrap(), url).header("cookie", &cookie);
-        let answer = request.header("user-agent", format!("{browser}/1.0 (Mac OS X)")).json(&body).send().await.unwrap();
+        let answer =
+            request.header("user-agent", format!("{browser}/1.0 (Mac OS X)")).json(&body).send().await.unwrap();
         assert_eq!(answer.status(), 200, "{method} {path}");
         answer.json().await.unwrap()
     };
@@ -693,6 +694,27 @@ async fn a_device_is_told_what_it_may_choose_from() {
     // Not while somebody watches it.
     let (status, why) = home.server.call(&home.admin, "DELETE", &format!("/versions/{version}"), json!({})).await;
     assert_eq!(status, 400, "{why}");
+}
+
+#[tokio::test]
+async fn what_plays_on_a_device_ends_when_an_admin_signs_it_out() {
+    let home = Home::new(1).await;
+    let item = home.episodes[0];
+    home.add_version(item);
+    let (status, started) = home.ask("POST", "/play/sessions", json!({"itemId": item, "profile": phone()})).await;
+    assert_eq!(status, 200, "{started}");
+    let playing = async || {
+        home.server.call(&home.admin, "GET", "/play/sessions", json!({})).await.1["sessions"].as_array().unwrap().len()
+    };
+    assert_eq!(playing().await, 1);
+    // Another device of the same person changes nothing for this one.
+    Home::sign_in(&home.server, "Another").await;
+    let other = home.number("SELECT max(id) FROM device");
+    assert_eq!(home.server.call(&home.admin, "DELETE", &format!("/auth/devices/{other}"), json!({})).await.0, 200);
+    assert_eq!(playing().await, 1);
+    let this = home.number("SELECT id FROM device");
+    assert_eq!(home.server.call(&home.admin, "DELETE", &format!("/auth/devices/{this}"), json!({})).await.0, 200);
+    assert_eq!(playing().await, 0);
 }
 
 #[tokio::test]

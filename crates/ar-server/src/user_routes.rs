@@ -254,6 +254,12 @@ async fn set_password(
     let hash = tokio::task::spawn_blocking(move || auth::hash_password(&owned))
         .await
         .map_err(|e| ApiError::internal(e.to_string()))??;
+    sign_out_others(state, user_id, &hash, keep_session_hash)?;
+    crate::devices::forget_signed_out(state)
+}
+
+/// Store the new password; whoever was signed in with the old one is signed out, except the one that is kept.
+fn sign_out_others(state: &AppState, user_id: i64, hash: &str, keep_session_hash: Option<&str>) -> ApiResult<()> {
     let conn = state.db.write();
     conn.execute("UPDATE user SET password_hash = ?1 WHERE id = ?2", params![hash, user_id])?;
     match keep_session_hash {
