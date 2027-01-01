@@ -270,7 +270,7 @@ the answer to a start:
 In the web app the choice is on My settings, one line for each kind, and in the player's menu, where a child's profile finds it too. How the
 server finds the marks: `engine.md`, "Openings and credits".
 
-### Subtitles and sound that hold for the whole show (0.2.0-pre.17)
+### Subtitles and sound that hold for the whole show (0.2.0-pre.18)
 
 With `track_choices` in `capabilities`. Who picks a subtitle or a sound in one episode gets it in every episode, on every device. The
 server keeps the choice for each profile and title (a show, or a film) as what was chosen, never as a track number, because files differ.
@@ -486,7 +486,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover) |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices` |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover` | anyone, not a child's profile | Lists and search beyond the library, with filters: see Search and Discover. An app that knows `discover` uses this and no longer `GET /search`, which stays as it is |
@@ -730,7 +730,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   `testing` (`{"done", "of"}`, null when no test runs) and `waitsFor`. A profile has `older`: how many versions were made
   before it was changed. A version has `failedOn`: the devices that could not play it.
 
-- **The search of the night: built** (0.2.0-pre.17; what it may replace: [nightly-search.md](../nightly-search.md)).
+- **The search of the night: built** (0.2.0-pre.18; what it may replace: [nightly-search.md](../nightly-search.md)).
   `GET /api/v1/night-search?run=`: `{"enabled", "hour", "run", "nights": [{"id", "startedAt", "finishedAt", "ended", "planned",
   "looked", "found", "notReached"}], "items": [{"itemId", "titleId", "titleName", "kind", "season", "episode", "name", "why", "state", "detail", "release",
   "goodEnough"}], "kept"}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`. `state`: `planned`, `nothing`,
