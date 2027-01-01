@@ -1047,6 +1047,75 @@ async fn a_smaller_picture_comes_only_for_a_reason_and_becomes_larger_again() {
     assert_eq!(now(&same), (Method::Transcode, Some(720)));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quality_chosen_by_hand_that_keeps_stopping_is_left_to_the_server() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=6", "-c:v", "libx264", "-g", "24"];
+    ffmpeg(&[&args[..], &["-preset", "ultrafast", "-pix_fmt", "yuv420p"]].concat(), &server.root.join("1.mkv"));
+    server.add(1, "1.mkv", 1);
+    let start = async |quality: &str, version: Option<i64>, limit: u64, s: Option<&Started>| {
+        let request = StartRequest {
+            item_id: 1,
+            profile: Profile { containers: vec!["mkv".into(), "mp4".into()], ..new_device() },
+            previous: s.map(|s| Previous { session_id: s.session_id.clone(), failed: "stalled".into(), detail: None }),
+            quality: Some(quality.into()),
+            version_id: version,
+            ..Default::default()
+        };
+        server.streaming.start(1, request, limit).await.unwrap()
+    };
+    let now = |s: &Started| (s.decision.method, s.decision.video.as_ref().and_then(|v| v.height));
+    let said = |s: &Started| s.retry.as_ref().unwrap().message.clone();
+    // Three times 720p, then the file as it is: nothing says that 720 lines were too much.
+    let first = start("720p", None, 0, None).await;
+    let second = start("720p", None, 0, Some(&first)).await;
+    let third = start("720p", None, 0, Some(&second)).await;
+    for s in [&first, &second, &third] {
+        assert_eq!(now(s), (Method::Transcode, Some(720)));
+    }
+    assert_eq!(said(&third), "It kept stopping, so it starts again from here.");
+    let auto = start("720p", None, 0, Some(&third)).await;
+    assert_eq!((auto.decision.method, &auto.decision.reasons[..]), (Method::Direct, &["stalled"][..]));
+    assert_eq!(said(&auto), "720p kept stopping, so AlphaReign chooses the quality for now.");
+    // The player still sends what was chosen: it stays with the server, which now follows its usual rules.
+    let again = start("720p", None, 0, Some(&auto)).await;
+    assert_eq!(
+        (again.decision.method, said(&again).as_str()),
+        (Method::Direct, "It kept stopping, so it starts again from here.")
+    );
+    let full = start("720p", None, 0, Some(&again)).await;
+    assert_eq!(now(&full), (Method::Transcode, Some(1080)));
+    // Another choice counts anew, and so does the same one in a new play.
+    let other = start("480p", None, 0, Some(&full)).await;
+    assert_eq!(other.decision.video.as_ref().unwrap().height, Some(480));
+    assert_eq!(now(&start("720p", None, 0, None).await), (Method::Transcode, Some(720)));
+
+    // The original, by both its names.
+    for (quality, version) in [("original", None), ("auto", Some(0))] {
+        let mut s = start(quality, version, 0, None).await;
+        for _ in 0..2 {
+            s = start(quality, version, 0, Some(&s)).await;
+            assert_eq!(s.decision.method, Method::Direct);
+        }
+        let auto = start(quality, version, 0, Some(&s)).await;
+        assert_eq!(now(&auto), (Method::Transcode, Some(1080)));
+        assert_eq!(said(&auto), "The original kept stopping, so AlphaReign chooses the quality for now.");
+    }
+
+    // A limit from the settings is none of these choices: it stays.
+    let limit = 1_000_000;
+    let mut s = start("720p", None, limit, None).await;
+    for _ in 0..3 {
+        assert!(s.decision.video.as_ref().unwrap().bitrate.unwrap() <= limit);
+        s = start("720p", None, limit, Some(&s)).await;
+    }
+    assert!(said(&s).ends_with("chooses the quality for now."), "{}", said(&s));
+    assert!(s.decision.video.as_ref().and_then(|v| v.bitrate).is_some_and(|b| b <= limit), "{:?}", s.decision);
+}
+
 /// Half a minute that is not easy to cut: keyframes that later pictures reach across, at uneven places, and a
 /// picture that begins after the sound.
 fn hard_to_cut(film: &Path, encoder: &[&str], pixels: &str, seconds: u32) {

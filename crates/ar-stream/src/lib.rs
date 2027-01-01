@@ -1186,6 +1186,7 @@ impl Streaming {
                 attempt: after.as_ref().map_or(1, |n| n.attempt),
                 remembered: after.as_ref().is_some_and(|n| n.remembered),
                 ups: after.as_ref().map(|n| n.ups).unwrap_or_default(),
+                given_up: after.as_ref().and_then(|n| n.given_up.clone()),
                 failed: after.map(|n| n.failed).unwrap_or_default(),
                 at: Instant::now(),
             },

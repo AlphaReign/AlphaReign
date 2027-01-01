@@ -132,8 +132,8 @@ knows every way, and the client has no ladder of its own. Without it, a client k
   converted on the processor. After `stalled` the same way may come a second time, and each smaller size follows. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
   person, such as "This film does not play on this device. The server tried 4 ways.", or after
-  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." or "This film keeps stopping in the
-  quality that was chosen. Choose a smaller one, or Auto." It offers "Try again", which is a new start without
+  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." or "This film keeps
+  stopping, also with a small picture. The server tried 6 ways." It offers "Try again", which is a new start without
   `previous`. After `network` the client tries after 1, 3 and 10 seconds; when it did not play for 30 s in between, it shows its own
   sentence. As a guard, no client starts more than 12 times for one play without 60 s of playing in between.
 - `retry` in the answer: `{"attempt": 2, "message": "The file did not play as it is, so the server converts it."}`, or null for a first
@@ -157,8 +157,11 @@ picture smaller. Nothing changes in what a client sends.
 - **Neither**, also when the disk, repackaging or the sound was slow, or nothing was measured: first the same way again from the same place, then the file
   converted in its full size, and smaller only when that stalls as well. Each of these twice. Reason `stalled`.
 - So an answer after `stalled` may have the same `method` as before. That is right: play it.
-- **Chosen by hand** (`quality` other than `auto`, or a `versionId`): the same again, at most three times in all, then `no_way_left`. It is not
-  made smaller, unless the server cannot convert that size in time. So send those two only when the person chose them.
+- **Chosen by hand** (`quality` other than `auto`, or a `versionId`; the original too): the same three times in all. Then the server chooses for the
+  rest of this play, by the rules above: the whole file first when nothing says that the chosen size was too much, and smaller when the line or the
+  conversion was the limit. `retry.message` says so once: "1080p kept stopping, so AlphaReign chooses the quality for now." The client goes on
+  sending the same choice; the server knows. Another choice, or a start without `previous`, counts anew. A limit from the settings
+  (`maxBitrate`, or the person's own) is no such choice and always stays.
 - After five minutes of playing, earlier stalls do not count any more for these steps.
 
 **A larger picture again: built (0.2.0-pre.19), new for clients.** With `play_larger` in `capabilities`. A client that does nothing here stays with the
@@ -172,7 +175,7 @@ smaller picture until its next start without `previous`.
 - **When it is offered:** five minutes of playing without a stall, and the line has shown 1.5 times the bits of the larger picture. Against a
   picture that jumps back and forth: when the larger one stalls within 15 minutes, the next offer takes 15 good minutes; when that one stalls
   too, there is no other in this play. One that held for 15 minutes counts as good, and everything begins anew. No offer in the last three minutes, nor above
-  the `quality` or the limit of the person.
+  the limit of the person, nor above the `quality` while that counts.
 - `lineBits` in a progress report, optional: the bits a second the player gets **while it loads**, as it measured them (hls.js
   `bandwidthEstimate`, AVPlayer's `observedBitrate`). Send it if the player has it: a small picture needs so little that the server often
   cannot see what else the line could do, and without that it offers nothing. It counts for 60 seconds.

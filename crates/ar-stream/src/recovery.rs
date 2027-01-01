@@ -59,6 +59,42 @@ pub(crate) enum Why {
     Larger,
 }
 
+/// What a person chose by hand for a play: the quality and the version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Picked {
+    quality: Option<String>,
+    version: Option<i64>,
+}
+
+impl Picked {
+    /// None for Auto.
+    fn of(request: &StartRequest) -> Option<Picked> {
+        let quality = request.quality.clone().filter(|q| !q.is_empty() && q != "auto");
+        (quality.is_some() || request.version_id.is_some()).then_some(Picked { quality, version: request.version_id })
+    }
+
+    /// For the person, as the beginning of a sentence.
+    fn name(&self) -> String {
+        match (self.version, self.quality.as_deref()) {
+            (None | Some(0), Some("original")) | (Some(0), _) => "The original".into(),
+            (Some(_), _) => "The chosen version".into(),
+            (None, quality) => match crate::quality_height(quality) {
+                Some(height) => format!("{height}p"),
+                None => "The chosen quality".into(),
+            },
+        }
+    }
+}
+
+/// Who decides the quality in this step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chooser {
+    Auto,
+    Person,
+    /// What the person chose stalled too often: the server takes over with this step.
+    AutoFromNow,
+}
+
 /// How often a play went back to a larger picture, and what came of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Ups {
@@ -86,7 +122,17 @@ pub(crate) struct Tried {
     /// It began with the way remembered for this device.
     pub remembered: bool,
     pub ups: Ups,
+    /// What was chosen by hand and stalled so often that the server chooses for the rest of this play.
+    pub given_up: Option<Picked>,
     pub at: Instant,
+}
+
+impl Tried {
+    /// How often this very way stalled before in this play, not counting what is long ago.
+    fn times_stalled(&self) -> usize {
+        let same = |g: &&Given| g.stalled && !g.past && (g.file, g.way, g.height) == (self.file, self.way, self.height);
+        self.failed.iter().filter(same).count()
+    }
 }
 
 /// Where a start begins: after a failure, or with what is remembered.
@@ -103,6 +149,7 @@ pub(crate) struct Next {
     /// None: the same once more after the line was gone, or what is remembered.
     pub why: Option<Why>,
     pub ups: Ups,
+    pub given_up: Option<Picked>,
 }
 
 /// A file the item can be played from: what the device takes of it without converting.
@@ -127,13 +174,19 @@ pub struct Retry {
     pub message: String,
 }
 
-/// So often a way the person chose by hand is given in all when it stalls: it is not made smaller.
+/// So often a way the person chose by hand is given in all when it stalls. Then the server chooses.
 const BY_HAND: usize = 3;
 
 /// The next way: the files as they are first, repackaged too, a finished version, another file; then
 /// converting. After a stall see `after_stall`. `sources`: the file that was played first, then its versions,
-/// then the other files. `by_hand`: the person chose this quality. None: all were given.
-pub(crate) fn next_way(tried: &Tried, failed: &str, limit: Limit, by_hand: bool, sources: &[Source]) -> Option<Next> {
+/// then the other files. None: all were given.
+pub(crate) fn next_way(
+    tried: &Tried,
+    failed: &str,
+    limit: Limit,
+    chooser: Chooser,
+    sources: &[Source],
+) -> Option<Next> {
     if failed == "network" {
         // The way was fine: the same again, as small as it was.
         return Some(Next {
@@ -146,6 +199,7 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, limit: Limit, by_hand: bool,
             remembered: false,
             why: None,
             ups: tried.ups,
+            given_up: tried.given_up.clone(),
         });
     }
     let stalled = failed == "stalled";
@@ -162,6 +216,7 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, limit: Limit, by_hand: bool,
             remembered: false,
             why: Some(if stalled { Why::Stalled(limit) } else { Why::Failed }),
             ups: tried.ups,
+            given_up: tried.given_up.clone(),
         })
     };
     let was = |file: i64, way: Way| given.iter().any(|g| g.file == file && g.way == way);
@@ -176,7 +231,7 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, limit: Limit, by_hand: bool,
     };
     let whole = |s: &&Source| (s.direct || s.remux) && !given.iter().any(|g| g.file == s.file);
     if stalled {
-        let (file, way, height) = after_stall(tried, limit, by_hand, sources, &given, own)?;
+        let (file, way, height) = after_stall(tried, limit, chooser, sources, &given, own)?;
         return next(file, way, height).map(|n| {
             let changed = (file, way, height) != (tried.file, tried.way, tried.height);
             Next { changed, ..n }
@@ -221,11 +276,12 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, limit: Limit, by_hand: bool,
 /// - The line or the server's conversion was the limit: the best picture that fits it.
 /// - Else once more the same; then the file converted in its full size, when it was not converted; and only
 ///   when that stalls as well, smaller.
-/// - Chosen by hand: the same, a few times.
+/// - Chosen by hand: the same, a few times. Then the same rules, and the size that was chosen is no limit any more:
+///   the whole file first, unless what was chosen was already too much.
 fn after_stall(
     tried: &Tried,
     limit: Limit,
-    by_hand: bool,
+    chooser: Chooser,
     sources: &[Source],
     given: &[Given],
     own: i64,
@@ -233,10 +289,7 @@ fn after_stall(
     let same = (tried.file, tried.way, tried.height);
     let now = || given.iter().filter(|g| !g.past);
     let times = now().filter(|g| g.stalled && (g.file, g.way, g.height) == same).count();
-    if by_hand {
-        return (times < BY_HAND).then_some(same);
-    }
-    if !limit.wants_smaller() && times < 2 {
+    if chooser == Chooser::Person || (chooser == Chooser::Auto && !limit.wants_smaller() && times < 2) {
         return Some(same);
     }
     let source = |file: i64| sources.iter().find(|s| s.file == file);
@@ -245,7 +298,20 @@ fn after_stall(
     let how = if broke(Way::Transcode) { Way::Surest } else { Way::Transcode };
     let can_convert = !broke(Way::Surest);
     let converted = tried.way >= Way::Transcode;
-    let was_converted = now().any(|g| g.file == own && g.way >= Way::Transcode && g.stalled);
+    if chooser == Chooser::AutoFromNow && !limit.wants_smaller() {
+        let whole =
+            source(own).filter(|s| s.direct || s.remux).filter(|_| !now().any(|g| g.file == own && g.way < how));
+        if let Some(s) = whole {
+            return Some((own, if s.direct { Way::Direct } else { Way::Remux }, None));
+        }
+        let more = source(own).is_some_and(|s| tried.height.is_some_and(|h| h < s.height));
+        if converted && more && can_convert {
+            return Some((own, how, None));
+        }
+    }
+    let full = tried.height.unwrap_or(0);
+    let was_converted =
+        now().any(|g| g.file == own && g.way >= Way::Transcode && g.stalled && g.height.is_none_or(|h| h >= full));
     if !limit.wants_smaller() && !converted && !was_converted && can_convert {
         // No height: then the server may still make it smaller when it has no room for it.
         return Some((own, how, None));
@@ -322,6 +388,7 @@ pub(crate) fn larger_way(
         remembered: false,
         why: Some(Why::Larger),
         ups: Ups { on_trial: true, ..tried.ups },
+        given_up: tried.given_up.clone(),
     })
 }
 
@@ -357,13 +424,10 @@ impl Ups {
 }
 
 /// "film" or "episode", and what an item is made of besides. `limit`: after a stall.
-fn ending(kind: &str, limit: Option<Limit>, by_hand: bool, ways: u32) -> String {
+fn ending(kind: &str, limit: Option<Limit>, ways: u32) -> String {
     let ways = if ways == 1 { "1 way".to_string() } else { format!("{ways} ways") };
     match limit {
         None => format!("This {kind} does not play on this device. The server tried {ways}."),
-        Some(_) if by_hand => {
-            format!("This {kind} keeps stopping in the quality that was chosen. Choose a smaller one, or Auto.")
-        }
         Some(Limit::Line { .. }) => {
             format!("The connection is too slow for this {kind}, also with a small picture. The server tried {ways}.")
         }
@@ -554,9 +618,25 @@ impl Streaming {
             "stalled" => format!("stalled: {way}{picture} kept stopping ({detail}); the limit was {}", held_by.words()),
             _ => format!("{failed}: {way}{picture} did not play ({detail})"),
         };
-        // A person who chose a size, a version or the original keeps it.
-        let chosen = request.quality.as_deref().is_some_and(|q| !q.is_empty() && q != "auto");
-        let by_hand = chosen || request.version_id.is_some();
+        // A person who chose a size, a version or the original keeps it for some stalls. Another choice counts anew.
+        let picked = Picked::of(&request);
+        tried.given_up = tried.given_up.filter(|p| Some(p) == picked.as_ref());
+        let chooser = match &picked {
+            Some(picked) if tried.given_up.is_none() => {
+                if failed == "stalled" && tried.times_stalled() + 1 >= BY_HAND {
+                    line = format!("{line}; chosen by hand, from now on the server chooses");
+                    tried.given_up = Some(picked.clone());
+                    Chooser::AutoFromNow
+                } else {
+                    Chooser::Person
+                }
+            }
+            _ => Chooser::Auto,
+        };
+        let mut request = request;
+        if tried.given_up.is_some() {
+            (request.quality, request.version_id) = (None, None);
+        }
         let log = |line: &str| {
             if previous.failed == "larger" {
                 tracing::info!(device, app, session = previous.session_id, line, "play goes on larger");
@@ -566,16 +646,11 @@ impl Streaming {
         };
         loop {
             let sources = self.sources(user_id, &request, begun_with, limit).await?;
-            let next = larger.take().or_else(|| next_way(&tried, &failed, held_by, by_hand, &sources));
+            let next = larger.take().or_else(|| next_way(&tried, &failed, held_by, chooser, &sources));
             let Some(next) = next else {
                 log(&format!("{line}; nothing is left after {} ways", tried.attempt));
                 let kind = self.item_word(item);
-                return Err(Error::NoWayLeft(ending(
-                    kind,
-                    (failed == "stalled").then_some(held_by),
-                    by_hand,
-                    tried.attempt,
-                )));
+                return Err(Error::NoWayLeft(ending(kind, (failed == "stalled").then_some(held_by), tried.attempt)));
             };
             let way = Tried {
                 file: next.file,
@@ -595,6 +670,10 @@ impl Streaming {
                     log(&format!("{line}; taken instead: {}", self.way_words(&now)));
                     if now.attempt > 1 {
                         let message = match why {
+                            _ if chooser == Chooser::AutoFromNow => {
+                                let name = picked.map(|p| p.name()).unwrap_or_default();
+                                format!("{name} kept stopping, so AlphaReign chooses the quality for now.")
+                            }
                             None => "The connection was gone for a moment.".into(),
                             // What the person saw was the first failure, not a way that could not begin after it.
                             Some(Why::Failed) if previous.failed == "stalled" => {
@@ -743,6 +822,7 @@ impl Streaming {
             remembered: true,
             why: None,
             ups: Ups::default(),
+            given_up: None,
         }))
     }
 
@@ -802,6 +882,7 @@ impl Streaming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Chooser::*;
     use Way::*;
 
     fn tried(file: i64, way: Way, height: Option<u32>) -> Tried {
@@ -817,6 +898,7 @@ mod tests {
             attempt: 1,
             remembered: false,
             ups: Ups::default(),
+            given_up: None,
             at: Instant::now(),
         }
     }
@@ -844,7 +926,7 @@ mod tests {
         sources: &[Source],
     ) -> Seen {
         let mut seen = vec![(t.file, t.way, t.height)];
-        while let Some(n) = next_way(&t, fails(&t), limit, false, sources) {
+        while let Some(n) = next_way(&t, fails(&t), limit, Auto, sources) {
             let height = n.max_height.or(own.filter(|_| n.at_least >= Transcode));
             t = Tried { file: n.file, way: n.at_least, height, failed: n.failed, attempt: n.attempt, ..t };
             let times = seen.iter().filter(|s| **s == (t.file, t.way, t.height)).count();
@@ -896,7 +978,7 @@ mod tests {
         let tall = |file, bits: u64, height| Source { height, ..source(file, bits * MBIT) };
         let sources = [tall(10, 60, 2160), tall(-7, 6, 1080), tall(11, 59, 2160)];
         let next = |t: &Tried, mbit| {
-            let n = next_way(t, "stalled", line(mbit), false, &sources).unwrap();
+            let n = next_way(t, "stalled", line(mbit), Auto, &sources).unwrap();
             assert!(n.changed);
             (n.file, n.at_least, n.max_height)
         };
@@ -917,7 +999,7 @@ mod tests {
         assert_eq!(seen, [(10, Direct, Some(480)), (10, Transcode, Some(480))]);
         // One of an uncommon size keeps it when the line carries that.
         for own in [1080, 800, 720, 576, 480, 360] {
-            let n = next_way(&tried(10, Remux, Some(own)), "stalled", line(10), false, &[source(10, 0)]).unwrap();
+            let n = next_way(&tried(10, Remux, Some(own)), "stalled", line(10), Auto, &[source(10, 0)]).unwrap();
             assert_eq!((n.at_least, n.max_height), (Transcode, Some(own)));
         }
     }
@@ -942,31 +1024,59 @@ mod tests {
             assert_eq!(seen, wanted, "{limit:?}");
             assert_eq!(seen.len(), 10);
         }
-        let again = next_way(&tried(10, Remux, Some(2160)), "stalled", Limit::Player, false, &only).unwrap();
+        let again = next_way(&tried(10, Remux, Some(2160)), "stalled", Limit::Player, Auto, &only).unwrap();
         assert!(!again.changed, "the same way is no other way");
         assert_eq!(again.why, Some(Why::Stalled(Limit::Player)));
         // What stalled long ago does not count: the same again comes first once more.
         let mut t = tried(10, Remux, Some(2160));
         t.failed = vec![Given { file: 10, way: Remux, height: Some(2160), stalled: true, past: true }];
-        assert!(!next_way(&t, "stalled", Limit::Player, false, &only).unwrap().changed);
+        assert!(!next_way(&t, "stalled", Limit::Player, Auto, &only).unwrap().changed);
         t.failed[0].past = false;
-        assert!(next_way(&t, "stalled", Limit::Player, false, &only).unwrap().changed);
+        assert!(next_way(&t, "stalled", Limit::Player, Auto, &only).unwrap().changed);
     }
 
     #[test]
-    fn what_a_person_chose_by_hand_is_not_made_smaller() {
-        for limit in [line(1), Limit::Player, Limit::Converting] {
-            let mut t = tried(10, Transcode, Some(1080));
-            let mut times = 1;
-            while let Some(n) = next_way(&t, "stalled", limit, true, &[source(10, 60 * MBIT), source(-7, MBIT)]) {
-                assert_eq!((n.file, n.at_least, n.max_height), (10, Transcode, Some(1080)));
-                t.failed = n.failed;
-                times += 1;
-            }
-            assert_eq!(times, BY_HAND);
+    fn what_a_person_chose_stays_for_some_stalls_and_then_the_server_chooses() {
+        let file = |direct, height| [Source { file: 10, direct, remux: direct, bits: 60 * MBIT, height }];
+        let next = |t: &Tried, limit, chooser, sources: &[Source]| {
+            let n = next_way(t, "stalled", limit, chooser, sources).unwrap();
+            (n.at_least, n.max_height)
+        };
+        let mut t = tried(10, Transcode, Some(1080));
+        for limit in [line(7), Limit::Player, Limit::Converting] {
+            assert_eq!(next(&t, limit, Person, &file(true, 2160)), (Transcode, Some(1080)));
         }
-        let words = ending("film", Some(line(1)), true, 3);
-        assert_eq!(words, "This film keeps stopping in the quality that was chosen. Choose a smaller one, or Auto.");
+        t.failed = vec![fell(Transcode, 1080); 2];
+        assert_eq!(t.times_stalled() + 1, BY_HAND);
+        // The size was too much for the line or the server: smaller. Else the whole file, or all its lines.
+        assert_eq!(next(&t, line(7), AutoFromNow, &file(true, 2160)), (Transcode, Some(720)));
+        assert_eq!(next(&t, Limit::Converting, AutoFromNow, &file(true, 2160)), (Transcode, Some(720)));
+        assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(true, 2160)), (Direct, None));
+        assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(false, 2160)), (Transcode, None));
+        assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(false, 1080)), (Transcode, Some(720)));
+        // The original: converted in its full size.
+        let mut original = tried(10, Direct, Some(2160));
+        original.failed = vec![fell(Direct, 2160); 2];
+        assert_eq!(next(&original, Limit::Player, AutoFromNow, &file(true, 2160)), (Transcode, None));
+        // After that it goes on as Auto does, and comes to an end.
+        for direct in [true, false] {
+            for limit in [line(1), Limit::Player, Limit::Converting] {
+                let sources = file(direct, 2160);
+                let (mut t, mut chooser, mut steps) = (t.clone(), AutoFromNow, 0);
+                while let Some(n) = next_way(&t, "stalled", limit, chooser, &sources) {
+                    let height = n.max_height.or(Some(2160));
+                    t = Tried { file: n.file, way: n.at_least, height, failed: n.failed, ..t };
+                    (chooser, steps) = (Auto, steps + 1);
+                    assert!(steps < 12, "{t:?}");
+                }
+                assert_eq!(t.height, Some(480));
+            }
+        }
+        let name = |quality: Option<&str>, version| Picked { quality: quality.map(str::to_string), version }.name();
+        assert_eq!(name(Some("1080p"), None), "1080p");
+        assert_eq!(name(Some("original"), Some(0)), "The original");
+        assert_eq!(name(None, Some(7)), "The chosen version");
+        assert_eq!(name(Some("something"), None), "The chosen quality");
     }
 
     fn fell(way: Way, height: u32) -> Given {
@@ -1029,20 +1139,20 @@ mod tests {
         // The smaller picture could not be shown: the processor makes one no larger.
         let mut t = tried(10, Transcode, Some(720));
         t.failed = vec![Given { file: 10, way: Direct, height: Some(1080), stalled: true, past: false }];
-        let n = next_way(&t, "decode", Limit::Unknown, false, &[source(10, 0)]).unwrap();
+        let n = next_way(&t, "decode", Limit::Unknown, Auto, &[source(10, 0)]).unwrap();
         assert_eq!((n.at_least, n.max_height), (Surest, Some(720)));
     }
 
     #[test]
     fn a_lost_line_changes_nothing() {
-        let n = next_way(&tried(10, Transcode, Some(720)), "network", Limit::Unknown, false, &[source(10, 1)]).unwrap();
+        let n = next_way(&tried(10, Transcode, Some(720)), "network", Limit::Unknown, Auto, &[source(10, 1)]).unwrap();
         assert_eq!((n.at_least, n.max_height, n.changed, n.attempt), (Transcode, Some(720), false, 1));
     }
 
     #[test]
     fn the_person_gets_one_plain_sentence() {
-        assert_eq!(ending("film", None, false, 4), "This film does not play on this device. The server tried 4 ways.");
-        assert!(ending("episode", Some(line(1)), false, 1).ends_with("The server tried 1 way."));
+        assert_eq!(ending("film", None, 4), "This film does not play on this device. The server tried 4 ways.");
+        assert!(ending("episode", Some(line(1)), 1).ends_with("The server tried 1 way."));
         let said = |before, why, now| told(&before, why, now, None);
         let direct = || tried(10, Direct, None);
         assert_eq!(
