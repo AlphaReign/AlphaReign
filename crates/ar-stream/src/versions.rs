@@ -54,7 +54,7 @@ pub(crate) const SMALLER: f64 = 0.75;
 const PLACES: usize = 20;
 /// A film that would take longer is left alone.
 const TOO_LONG_HOURS: f64 = 24.0;
-/// A deleted original may come back (a disk that was away): its versions stay for a day.
+/// An original that was replaced and is kept may be put back: its versions stay for a day.
 const GRACE: i64 = 86_400;
 /// One that did not fit is tried again when there is so much more room.
 const MORE_ROOM: u64 = 128 << 20;
@@ -723,8 +723,30 @@ impl Streaming {
         Ok(())
     }
 
-    /// New files get their place in the list; versions whose original is gone for a day go too, and
-    /// those whose original was replaced are made anew.
+    /// The versions of an original that is gone go at once, so that their room is free: a file that comes back
+    /// gets a new row, and a version is never played without its original. Only when the original lies beside
+    /// its library and may be put back do they stay, for a day; and as long as somebody still watches one.
+    pub fn drop_versions_of_deleted(&self) -> Result<usize> {
+        let gone = "SELECT v.id, v.library_id, v.folder FROM media_version v
+                      LEFT JOIN media_file f ON f.id = v.media_file_id AND f.item_id = v.item_id
+                     WHERE v.state != 'making' AND v.again != 2
+                       AND (f.id IS NULL OR (f.deleted_at IS NOT NULL AND (f.kept_path IS NULL OR f.deleted_at < ?1)))";
+        let mut dropped = 0;
+        for (id, library, folder) in self.folders(gone, facts::now() - GRACE)? {
+            let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let watched = sessions.values().any(|s| s.media_file_id == -id);
+            drop(sessions);
+            if !watched && self.remove_folder(library, folder.as_deref()) {
+                let conn = self.db().write();
+                conn.execute("DELETE FROM media_version WHERE id = ?1", [id]).map_err(DbError::from)?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// New files get their place in the list; versions whose original is gone go, and those whose
+    /// original was replaced are made anew.
     pub fn look_at_versions(&self) -> Result<()> {
         let now = facts::now();
         self.db()
@@ -746,15 +768,7 @@ impl Streaming {
             .write()
             .execute("DELETE FROM media_version WHERE library_id NOT IN (SELECT id FROM library)", [])
             .map_err(DbError::from)?;
-        let gone = "SELECT v.id, v.library_id, v.folder FROM media_version v
-                      LEFT JOIN media_file f ON f.id = v.media_file_id AND f.item_id = v.item_id
-                     WHERE v.state != 'making' AND v.again != 2 AND (f.id IS NULL OR f.deleted_at < ?1)";
-        for (id, library, folder) in self.folders(gone, now - GRACE)? {
-            if self.remove_folder(library, folder.as_deref()) {
-                let conn = self.db().write();
-                conn.execute("DELETE FROM media_version WHERE id = ?1", [id]).map_err(DbError::from)?;
-            }
-        }
+        self.drop_versions_of_deleted()?;
         let changed = "SELECT v.id, v.library_id, v.folder FROM media_version v
                          JOIN media_file f ON f.id = v.media_file_id AND f.deleted_at IS NULL
                         WHERE v.state NOT IN ('making', 'waiting') AND v.again != 2 AND v.source_bytes != f.size_bytes AND ?1 > 0";

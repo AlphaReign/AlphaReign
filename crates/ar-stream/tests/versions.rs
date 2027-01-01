@@ -434,11 +434,14 @@ async fn existing_files_wait_for_a_look_at_the_first_five_and_new_ones_do_not() 
     server.make_all().await;
     assert!(!made_in(&server.root, 8, DEVICES).exists() && server.root.join("8.mkv").exists());
 
-    // A film that is gone keeps its version for a day, one that was replaced gets a new one.
+    // The versions of a film that is gone go at once, also when it comes back one day: it is a new file then.
+    // One that is kept and may be put back keeps them for a day. One that was replaced gets a new one.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let set = |sql: &str| server.db.write().execute_batch(sql).unwrap();
     set(&format!(
-        "UPDATE media_file SET deleted_at = {} WHERE id = 1; UPDATE media_file SET deleted_at = {} WHERE id = 2",
+        "UPDATE media_file SET deleted_at = {0}, kept_path = 'kept/1.mkv' WHERE id = 1;
+         UPDATE media_file SET deleted_at = {1}, kept_path = 'kept/2.mkv' WHERE id = 2;
+         UPDATE media_file SET deleted_at = {0} WHERE id IN (4, 5)",
         now - 100,
         now - 90_000
     ));
@@ -449,9 +452,17 @@ async fn existing_files_wait_for_a_look_at_the_first_five_and_new_ones_do_not() 
     ));
     assert_eq!(server.play(3, |_| {}).await.version_id, 0, "not the version of another film");
     streaming.end_all();
-    streaming.look_at_versions().unwrap();
     let there = |id: i64| made_in(&server.root, id, DEVICES).exists();
-    assert_eq!((there(1), there(2), there(3)), (true, false, false));
+    assert_eq!(streaming.drop_versions_of_deleted().unwrap(), 3);
+    assert_eq!([1, 2, 4, 5, 6].map(there), [true, false, false, false, true]);
+    // Not while somebody still watches it.
+    let watches = server.play(6, |_| {}).await;
+    assert!(watches.version_id > 0);
+    set("UPDATE media_file SET deleted_at = 1 WHERE id = 6");
+    assert_eq!((streaming.drop_versions_of_deleted().unwrap(), there(6)), (0, true));
+    streaming.end_all();
+    streaming.look_at_versions().unwrap();
+    assert_eq!((there(1), there(3), there(6)), (true, false, false));
     server.make_all().await;
     assert!(there(3) && server.play(3, |_| {}).await.version_id > 0);
 }

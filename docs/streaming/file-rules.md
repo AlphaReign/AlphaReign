@@ -163,8 +163,8 @@ search goes on with new releases, at most three downloads. The nine files there 
   `.alphareign-replaced` also hold `.ignore` (empty), `.embyignore` and `.plexignore`. Folders that are there already get them
   when the server starts. Never put such a file into the library's own folder: it would hide its films.
 - In the engine a version has the negative number of its row where a media file is asked for.
-- Nothing here writes to or deletes an original. When an original is gone for a day, its versions go; when it was
-  replaced, its version is made again.
+- Nothing here writes to or deletes an original. When an original is gone, its versions go within a minute, or after a day when it was
+  replaced and is kept to be put back. When it was replaced, its version is made again.
 - Before a version is ready (`look.rs`), its picture is compared with the original's at up to 20 places, on the size of the
   version (at most 1920 wide), HDR with HDR, both decoded by the processor. A picture that is green, black, purple, shifted, of another
   moment, too dark or bright, wrong in parts or clearly worse is not used, and the reason is shown. Copied pictures are compared too.

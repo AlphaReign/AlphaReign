@@ -2196,6 +2196,25 @@ async fn run(
             }
         }
     });
+    // Apart from the making, which can take hours: the room of what was deleted is wanted now.
+    let gone_versions_task = tokio::spawn({
+        let streaming = state.streaming.clone();
+        let mut stop = stop.subscribe();
+        async move {
+            while !*stop.borrow() {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = stop.changed() => return,
+                }
+                let s = streaming.clone();
+                match tokio::task::spawn_blocking(move || s.drop_versions_of_deleted()).await {
+                    Ok(Ok(0)) | Err(_) => {}
+                    Ok(Ok(count)) => tracing::info!(count, "the versions of deleted files are deleted too"),
+                    Ok(Err(error)) => tracing::warn!(%error, "the versions of deleted files could not be deleted"),
+                }
+            }
+        }
+    });
     let night_task = tokio::spawn({
         let streaming = state.streaming.clone();
         let mut stop = stop.subscribe();
@@ -2256,7 +2275,7 @@ async fn run(
             let _ = stop.send(true);
             state.streaming.end_all();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
-                let _ = tokio::join!(versions_task, night_task, marks_task, queue);
+                let _ = tokio::join!(versions_task, gone_versions_task, night_task, marks_task, queue);
             })
             .await;
             let _ = state.db.checkpoint_truncate();
@@ -2270,7 +2289,7 @@ async fn run(
     state.streaming.end_all();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), state.anidb.sign_out()).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
-        let _ = tokio::join!(versions_task, night_task, marks_task, queue);
+        let _ = tokio::join!(versions_task, gone_versions_task, night_task, marks_task, queue);
     })
     .await;
     let _ = state.db.checkpoint_truncate();
