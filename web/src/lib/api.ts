@@ -1103,6 +1103,8 @@ export interface ListTitle {
   library: string
   counts: Partial<Record<ListWhat, ListSum>>
   place: number
+  /** waits: the Go can be pressed for it with this list; undone: it needs a new list; over: it is taken over. */
+  now: 'waits' | 'undone' | 'over'
 }
 
 export interface ListFile {

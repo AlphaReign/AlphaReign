@@ -1,4 +1,4 @@
-import type { AppInTheWay, GoTitleState, TakeoverDone, TakeoverGo, TakeoverPlayer } from './api.ts'
+import type { AppInTheWay, GoTitleState, ListTitle, TakeoverDone, TakeoverGo, TakeoverPlayer } from './api.ts'
 
 const count = (many: number, one: string) => `${many.toLocaleString()} ${many === 1 ? one : `${one}s`}`
 
@@ -35,6 +35,12 @@ export function progress(go: Pick<TakeoverGo, 'titles'>): { through: number; all
 export function oneFirst(goes: Pick<TakeoverGo, 'titles'>[], titles: number): string | null {
   if (titles < 2 || goes.some((go) => of(go, 'free', 'done') > 0)) return null
   return 'It is best to try a single title first: open one in the list above and press Go there.'
+}
+
+/** Why the Go is not offered for a title of a list. Nothing when it is. */
+export function cannotGoText(title: Pick<ListTitle, 'now'>): string | null {
+  if (title.now === 'undone') return 'It was undone since this list was made. Make the list again, look at it, and press Go.'
+  return title.now === 'over' ? 'It is taken over.' : null
 }
 
 /** How a Go stands, in one sentence. */

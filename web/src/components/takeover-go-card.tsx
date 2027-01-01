@@ -1,32 +1,24 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CheckIcon, Loader2Icon, PauseIcon, PlayIcon, RefreshCwIcon, SquareIcon, TriangleAlertIcon, Undo2Icon } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type AppInTheWay, type GoScope, type GoTitleState, type ListTitle, type TakeoverGo, type TakeoverList } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { TITLE_STATES, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, progress, stateName } from '@/lib/takeover-go'
+import { TITLE_STATES, cannotGoText, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, progress, stateName } from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
-/** Every Go and what waits. While one is at work it is asked again and again, and what it changes is read anew after it. */
+/** Every Go and what waits. While one is at work it is asked again and again. */
 function useGo() {
-  const queryClient = useQueryClient()
   const page = useQuery({
     queryKey: ['takeover-go'],
     queryFn: api.takeoverGo,
     refetchInterval: (query) => (query.state.data?.goes.some((go) => isAtWork(go)) ? 1500 : false),
   })
   const atWork = !!page.data?.goes.some((go) => isAtWork(go))
-  const before = useRef(atWork)
-  useEffect(() => {
-    if (before.current !== atWork) {
-      for (const key of ['takeover-done', 'takeover-list', 'takeover-go-check']) void queryClient.invalidateQueries({ queryKey: [key] })
-    }
-    before.current = atWork
-  }, [atWork, queryClient])
   return { page, atWork }
 }
 
@@ -209,7 +201,7 @@ function Press({ list, waiting, goes }: { list: TakeoverList; waiting: { id: num
   )
 }
 
-/** Go for one title, in the list. */
+/** Go for one title, in the list, as long as the list holds for it. */
 export function TryTitle({ list, title }: { list: number; title: ListTitle }) {
   const { page, atWork } = useGo()
   const [refused, setRefused] = useState<AppInTheWay[]>([])
@@ -220,6 +212,8 @@ export function TryTitle({ list, title }: { list: number; title: ListTitle }) {
     if (pressed.outcome === 'begun') toast.success(`${title.title} is taken over. See below the list.`)
   })
   const open = atWork || page.data?.goes.some((go) => go.state === 'paused')
+  const cannot = cannotGoText(title)
+  if (cannot) return <p className="border-l border-border/60 pb-3 pl-3 text-sm text-muted-foreground">{cannot}</p>
   return (
     <div className="grid gap-2 border-l border-border/60 pb-3 pl-3">
       {refused.length > 0 && <Apps apps={refused} off={off} onOff={setOff} />}

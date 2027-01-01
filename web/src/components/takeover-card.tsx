@@ -9,6 +9,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { api, type TakeoverLineFilter, type TakeoverPart, type TakeoverRun } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 import { PARTS, byShown, isGoing, runText, tally, tallyText, upperFirst, wasBegun } from '@/lib/takeover'
+import { followTakeover } from '@/lib/takeover-follow'
 
 const KIND_NAME: Record<string, string> = { sonarr: 'Sonarr', radarr: 'Radarr', plex: 'Plex', jellyfin: 'Jellyfin' }
 
@@ -111,6 +112,8 @@ export function TakeoverCard() {
     queryFn: () => api.takeoverRun(shownRun!),
     enabled: shownRun !== null,
   })
+  // The cards below show what this one, and each of the others, brings about.
+  useEffect(() => followTakeover(queryClient), [queryClient])
   const newest = page.data?.run ?? null
   const state = newest?.state
   // When an import ends, the library and its titles are others than before.

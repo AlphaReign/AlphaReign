@@ -150,7 +150,7 @@ export function TakeoverDoneCard() {
         {told.length > 0 && (
           <div>
             <Button variant="ghost" size="sm" aria-expanded={earlier} onClick={() => setEarlier(!earlier)}>
-              {earlier ? 'Hide the kept reports' : told.length === 1 ? 'The report as it was when it was done' : `The ${told.length} reports as they were`}
+              {earlier ? 'Hide the kept reports' : told.length === 1 ? 'The report as it was when it was done' : `The ${told.length.toLocaleString()} reports as they were`}
             </Button>
             {earlier && (
               <ul className="mt-2 grid gap-4">

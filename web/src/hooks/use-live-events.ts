@@ -2,6 +2,7 @@ import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import type { Download } from '@/lib/api'
 import { serverBase } from '../lib/server.ts'
+import { TAKEOVER_QUERIES } from '../lib/takeover-follow.ts'
 import { NEW_VERSION_EVENT, SERVER_VERSION_KEY, isOtherVersion } from '../lib/version.ts'
 
 // Keeps cached data fresh: the server sends one message per change and the
@@ -19,7 +20,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   indexers: [['indexers'], ['home']],
   'quality-profiles': [['quality-profiles'], ['libraries']],
   'custom-formats': [['custom-formats']],
-  'media-servers': [['media-servers'], ['home']],
+  'media-servers': [['media-servers'], ['home'], ['takeover'], ['takeover-players'], ['takeover-done']],
   'usenet-servers': [['usenet-servers'], ['home']],
   settings: [['settings'], ['me'], ['setup'], ['home'], ['watch-home']],
   users: [['users'], ['me'], ['devices']],
@@ -29,7 +30,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   versions: [['versions'], ['conversion-profiles'], ['file-rules']],
   night_search: [['night-search'], ['missing']],
   file_rules: [['file-rules'], ['blocklist']],
-  takeover: [['takeover-go'], ['takeover-go-titles'], ['takeover-done']],
+  takeover: TAKEOVER_QUERIES,
   resync: [
     ['jobs'],
     ['settings'],
@@ -55,6 +56,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
     ['versions'],
     ['night-search'],
     ['file-rules'],
+    ...TAKEOVER_QUERIES,
   ],
 }
 
@@ -80,7 +82,7 @@ export function refreshSoon(queryClient: QueryClient, queryKey: string[]) {
   }, GATHER_MS)
 }
 
-function handle(queryClient: QueryClient, data: string) {
+export function handle(queryClient: QueryClient, data: string) {
   try {
     const event = JSON.parse(data) as { type: string; data?: { id?: number; doneBytes?: number; speed?: number; version?: string } }
     if (event.type === 'hello') {
@@ -107,7 +109,7 @@ function handle(queryClient: QueryClient, data: string) {
 }
 
 /** What was missed while the tab had no stream is fetched again. */
-function resync(queryClient: QueryClient) {
+export function resync(queryClient: QueryClient) {
   for (const queryKey of QUERIES_BY_EVENT.resync) void queryClient.invalidateQueries({ queryKey })
 }
 

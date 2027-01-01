@@ -315,7 +315,7 @@ function Ready({
         {changed.length > 0 && (
           <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/60 bg-primary/5 px-3 py-2">
             <p className="min-w-0 text-sm">
-              You changed {changed.length === 1 ? 'a rule' : `${changed.length} rules`}. The list still shows the choice before.
+              You changed {changed.length === 1 ? 'a rule' : `${changed.length.toLocaleString()} rules`}. The list still shows the choice before.
             </p>
             <Button size="sm" disabled={busy} onClick={() => onAgain(choicesToSend(list.choices, picked))}>
               <ListChecksIcon /> Make the list with it

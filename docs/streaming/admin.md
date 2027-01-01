@@ -78,7 +78,7 @@ a break, load what is shown again.
 | `indexers`, `usenet-servers`, `media-servers`, `notifications` | | The same |
 | `users` | | People, devices, `GET /auth/me` (anyone) |
 | `versions`, `file_rules` | | Conversion; rules and their cases |
-| `takeover` | | The Go of the takeover, how far it is, and whether it is done |
+| `takeover` | | Section 12, without `GET /takeover-go/check`: an import, a list or a Go began, went on, ended or was undone, or an app was connected. Ask the check again only when one of them ended |
 | `job` | | Jobs |
 
 `requests`, `problems`, `notices`, `history`, `versions`, `notifications` and `takeover` come for every change, whoever made it, at most twice a second.
@@ -353,8 +353,9 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
     first, as they are) and `rules`: `key`, `about`, `name`, `theirs`, `ours`, `verdict` (`same`, `differs`, `absent`), `notes`, `titles`, `deletes` (files and bytes that go with ours, or null) and
     `chosen` (`theirs`, `ours`; null: nothing to choose).
   - `POST /takeover-list` with `{"choices": {"<key>": "ours"}}` makes a new one: `{"newest"}`. 400 while one is made. `POST /takeover-list/{id}/stop` stops that. Ask again every 2 seconds while
-    `state` is `making`; no event tells of it.
-  - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "counts", "place"}], "next"}`; `next` goes into `after`, null at the end. `what`: one kind, of
+    `state` is `making`; the event `takeover` tells when one begins and ends, also one from elsewhere.
+  - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "counts", "place", "now"}], "next"}`; `next` goes into `after`, null at the end.
+    `now`: `waits` (the Go can be pressed for it with this list), `undone` (since this list was made: it needs a new one, and a Go with this list leaves it out) or `over` (it is taken over). `what`: one kind, of
     `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted`. `GET /takeover-list/{id}/titles/{title}?what=`: `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path",
     "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
   - `GET /takeover-list/{id}/titles/{title}/beside`: `{"beside": [{"path", "becomes", "bytes"}]}`: subtitles and pictures beside the files. `becomes`: where one goes along to, null when it stays.
