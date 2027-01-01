@@ -41,6 +41,8 @@ pub struct Apps {
     pub plex: HashMap<(String, String, String), Vec<Value>>,
     /// User and type to the items Jellyfin answers with.
     pub jellyfin: HashMap<(String, String), Vec<Value>>,
+    /// What Plex and Jellyfin say is watched there now, each file under its path there.
+    pub watched: HashMap<&'static str, Vec<String>>,
     /// The rules of an app, by `radarr` or `sonarr` and the last part of their address. What is not in it is empty.
     pub rules: HashMap<(&'static str, &'static str), Value>,
     /// Apps that do not answer now: `radarr`, `sonarr`, `plex`.
@@ -239,6 +241,15 @@ async fn plex(fake: Fake) -> String {
     let app = Router::new()
         .route("/", get(|| async { Json(json!({"MediaContainer": {"friendlyName": "Den", "version": "1"}})) }))
         .route(
+            "/status/sessions",
+            get(|State(fake): State<Fake>| async move {
+                let files = fake.apps.lock().unwrap().watched.get("plex").cloned().unwrap_or_default();
+                let list: Vec<Value> =
+                    files.iter().map(|file| json!({"title": "x", "Media": [{"Part": [{"file": file}]}]})).collect();
+                Json(json!({"MediaContainer": {"size": list.len(), "Metadata": list}}))
+            }),
+        )
+        .route(
             "/library/sections",
             get(|| async {
                 Json(json!({"MediaContainer": {"Directory": [
@@ -272,6 +283,15 @@ async fn jellyfin(fake: Fake) -> String {
     let app = Router::new()
         .route("/System/Info", get(|| async { Json(json!({"ServerName": "Attic", "Version": "10"})) }))
         .route("/Users", get(|| async { Json(json!([])) }))
+        .route(
+            "/Sessions",
+            get(|State(fake): State<Fake>| async move {
+                let files = fake.apps.lock().unwrap().watched.get("jellyfin").cloned().unwrap_or_default();
+                let mut list = vec![json!({"UserName": "kim"})];
+                list.extend(files.iter().map(|file| json!({"UserName": "sam", "NowPlayingItem": {"Path": file}})));
+                Json(json!(list))
+            }),
+        )
         .route(
             "/Library/VirtualFolders",
             get(|| async {

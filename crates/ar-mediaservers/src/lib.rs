@@ -595,6 +595,21 @@ impl MediaServers {
         Ok(rows)
     }
 
+    /// The files that somebody watches now on one of the servers, as it sees them. One that does not answer soon says
+    /// nothing.
+    pub async fn playing(&self) -> MediaServerResult<Vec<String>> {
+        let mut files = Vec::new();
+        for server in self.list()?.into_iter().filter(|server| server.enabled) {
+            let Some(kind) = Kind::parse(&server.kind) else { continue };
+            let client = Client::with_timeout(kind, &server.url, &server.token, std::time::Duration::from_secs(5));
+            match client.playing().await {
+                Ok(playing) => files.extend(playing),
+                Err(error) => tracing::debug!(server = %server.name, %error, "who watches there is not known"),
+            }
+        }
+        Ok(files)
+    }
+
     /// Read played marks from every server and pass changes to the lifecycle rules.
     pub async fn sync_watched(&self) -> MediaServerResult<SyncReport> {
         let mut report = SyncReport::default();
@@ -775,7 +790,18 @@ impl MediaServers {
                             .find_map(|(source, id)| items.get(&(source.to_string(), id?, entry.episode)).copied())
                     })
                     .collect();
-                for item in not_said.extract_if(|item| not_played.contains(item)) {
+                // A mark from before the files of its title were moved: the server may have the new file without what
+                // it knew of the old one, or answer from before. That says nothing about the person.
+                let moved_since: HashSet<i64> = {
+                    let conn = self.db.read()?;
+                    let mut stmt = conn.prepare(
+                        "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
+                           JOIN takeover_go_title t ON t.title_id = i.title_id
+                          WHERE w.user_id = ?1 AND t.state NOT IN ('waits', 'left') AND t.changed_at >= w.played_at",
+                    )?;
+                    stmt.query_map([account.user_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+                };
+                for item in not_said.extract_if(|item| not_played.contains(item) && !moved_since.contains(item)) {
                     self.lifecycle.record_unwatched(account.user_id, item)?;
                     report.no_longer_watched += 1;
                 }

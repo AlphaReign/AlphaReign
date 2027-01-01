@@ -3,7 +3,7 @@
 mod stand;
 mod world;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -459,6 +459,35 @@ async fn a_file_somebody_watches_waits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_somebody_watches_on_plex_or_jellyfin_waits() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let of = |title: &str| {
+        let conn = w.db.read().unwrap();
+        let sql = "SELECT f.path FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
+                    WHERE t.name = ?1 ORDER BY f.id LIMIT 1";
+        conn.query_row(sql, [title], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let (show, film) = (of("Invented Show"), of("Invented Film"));
+    let before = s.disk();
+    // Each server sees the files under a path of its own.
+    w.fake.apps.lock().unwrap().watched = HashMap::from([
+        ("plex", vec![format!("/data/Shows/{show}")]),
+        ("jellyfin", vec![format!("D:\\Films\\{}", film.replace('/', "\\"))]),
+    ]);
+    let go = s.through(Only::Everything).await;
+    assert_eq!((go.state.as_str(), go.titles["waits"], go.titles["done"]), ("going", 2, 3));
+    assert!(s.said(go.id, "Invented Show").1.contains("watching it"));
+    for path in before.keys().filter(|path| path.ends_with(&show) || path.ends_with(&film)) {
+        assert!(s.root.join(path).is_file(), "{path}");
+    }
+    w.fake.apps.lock().unwrap().watched.clear();
+    s.go().work().await.unwrap();
+    assert_eq!(s.goes().get(go.id).unwrap().titles["done"], 5);
+    assert!(w.fake.seen.lock().unwrap().iter().all(|request| request.starts_with("GET ")), "only read");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_list_says_what_goes_along_and_what_stays() {
     let w = ready().await;
     let list = Lists::new(w.db.clone()).all().unwrap().remove(0);
@@ -770,6 +799,41 @@ async fn marks_stay_while_plex_finds_the_files_again() {
     w.fake.apps.lock().unwrap().plex = had;
     let played = s.count("SELECT count(*) FROM watch_state WHERE played_at IS NOT NULL");
     assert_eq!(played as usize, before.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_is_not_taken_back_by_a_server_that_forgot_it_over_a_move() {
+    let w = household().await;
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    let go = s.through(Only::Everything).await;
+    let servers = ar_mediaservers::MediaServers::new(s.db().clone(), s.services.lifecycle.clone());
+    let marks = "SELECT user_id || ' ' || item_id FROM watch_state ORDER BY user_id, item_id";
+    // Seen on Plex after the Go, and then it is undone. Plex has every file again, as never watched.
+    let seen = |at: &str| {
+        s.db()
+            .write()
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO watch_state (user_id, item_id, played_at, media_server_id)
+                     SELECT ?1, item_id, {at}, ?2 FROM media_file WHERE deleted_at IS NULL"
+                ),
+                [w.sam, w.plex],
+            )
+            .unwrap();
+        s.rows(marks)
+    };
+    let before = seen("unixepoch() - 60");
+    assert!(!before.is_empty());
+    s.undone(go.id).await;
+    servers.sync_watched().await.unwrap();
+    assert_eq!(s.rows(marks), before);
+    // What was seen after the move can be taken off there, as ever.
+    seen("unixepoch() + 60");
+    let again = ar_mediaservers::MediaServers::new(s.db().clone(), s.services.lifecycle.clone());
+    again.sync_watched().await.unwrap();
+    assert!(s.rows(marks).len() < before.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]

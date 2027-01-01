@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::MediaServerError;
-use crate::client::{Client, Kind, encode_segment, text};
+use crate::client::{Client, Kind, encode_segment, jellyfin_episodes, text};
 
 /// A film or an episode on a media server.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -133,16 +133,18 @@ impl Client {
         let list = self.jellyfin_pages(&path, library_key, if series { "Episode" } else { "Movie" }).await?;
         Ok(list
             .iter()
-            .filter_map(|m| {
-                let (title, episode) = if series {
-                    let show = shows.get(&text(&m["SeriesId"]))?;
-                    (show.clone(), Some((m["ParentIndexNumber"].as_i64()?, m["IndexNumber"].as_i64()?)))
-                } else {
-                    (jellyfin_title(m), None)
-                };
+            .flat_map(|m| {
+                if !series {
+                    return vec![(m, jellyfin_title(m), None, true)];
+                }
+                let Some(show) = shows.get(&text(&m["SeriesId"])) else { return Vec::new() };
+                let episodes = jellyfin_episodes(m).into_iter().enumerate();
+                episodes.map(|(n, episode)| (m, show.clone(), Some(episode), n == 0)).collect()
+            })
+            .map(|(m, title, episode, first)| {
                 let seconds = |ticks: &Value| ticks.as_f64().map(|t| t / 10_000_000.0);
                 let user = &m["UserData"];
-                Some(ServerItem {
+                ServerItem {
                     episode,
                     added_at: date(&m["DateCreated"]),
                     duration: seconds(&m["RunTimeTicks"]),
@@ -150,9 +152,10 @@ impl Client {
                     played: user["Played"].as_bool().unwrap_or(false),
                     plays: user["PlayCount"].as_i64().unwrap_or(0),
                     played_at: date(&user["LastPlayedDate"]),
-                    resume: seconds(&user["PlaybackPositionTicks"]).filter(|s| *s >= 1.0),
+                    // One file, one point: it goes with its first episode.
+                    resume: seconds(&user["PlaybackPositionTicks"]).filter(|s| first && *s >= 1.0),
                     ..title
-                })
+                }
             })
             .collect())
     }

@@ -499,20 +499,41 @@ impl Client {
                     .into_iter()
                     .flatten()
                     .filter(|e| e["UserData"]["Played"].as_bool().unwrap_or(false))
-                    .filter_map(|e| {
-                        let show = by_series.get(&text(&e["SeriesId"]))?;
-                        Some(Played {
-                            episode: Some((e["ParentIndexNumber"].as_i64()?, e["IndexNumber"].as_i64()?)),
-                            played_at: e["UserData"]["LastPlayedDate"]
-                                .as_str()
-                                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-                                .map(|d| d.timestamp()),
-                            ..show.clone()
-                        })
+                    .filter_map(|e| Some((by_series.get(&text(&e["SeriesId"]))?, e)))
+                    .flat_map(|(show, e)| jellyfin_episodes(e).into_iter().map(move |episode| (show, e, episode)))
+                    .map(|(show, e, episode)| Played {
+                        episode: Some(episode),
+                        played_at: e["UserData"]["LastPlayedDate"]
+                            .as_str()
+                            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                            .map(|d| d.timestamp()),
+                        ..show.clone()
                     })
                     .collect())
             }
         }
+    }
+
+    /// The files that somebody watches there now, as the server sees them. Only reads.
+    pub async fn playing(&self) -> Result<Vec<String>, MediaServerError> {
+        Ok(match self.kind {
+            Kind::Plex => self.get("/status/sessions", &[]).await?["MediaContainer"]["Metadata"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|item| item["Media"].as_array().into_iter().flatten())
+                .flat_map(|media| media["Part"].as_array().into_iter().flatten())
+                .filter_map(|part| part["file"].as_str().map(str::to_string))
+                .collect(),
+            Kind::Jellyfin => self
+                .get("/Sessions", &[])
+                .await?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|session| session["NowPlayingItem"]["Path"].as_str().map(str::to_string))
+                .collect(),
+        })
     }
 
     /// Ask the server to look at a library again, after a file was added or removed.
@@ -532,6 +553,16 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The episodes of an item of Jellyfin, each as season and number. A file that holds several is one item there.
+pub(crate) fn jellyfin_episodes(item: &Value) -> Vec<(i64, i64)> {
+    let (Some(season), Some(first)) = (item["ParentIndexNumber"].as_i64(), item["IndexNumber"].as_i64()) else {
+        return Vec::new();
+    };
+    // A number that cannot be is not followed.
+    let last = item["IndexNumberEnd"].as_i64().filter(|last| (first..first + 50).contains(last)).unwrap_or(first);
+    (first..=last).map(|number| (season, number)).collect()
 }
 
 pub(crate) fn encode_segment(raw: &str) -> String {

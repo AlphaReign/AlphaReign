@@ -9,7 +9,7 @@ use ar_db::rusqlite::params;
 use ar_db::{Db, Settings, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, Lifecycle};
-use ar_mediaservers::{MediaServerError, MediaServers};
+use ar_mediaservers::{Client, Kind, MediaServerError, MediaServers};
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
@@ -496,4 +496,29 @@ async fn historical_pre_import_plex_play_does_not_wipe_newly_imported_file() {
     fake.viewed_at.store(now() + 1, Ordering::SeqCst);
     w.servers.sync_watched().await.unwrap();
     assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
+}
+
+/// Jellyfin has one item for a file that holds two episodes.
+#[tokio::test]
+async fn both_episodes_of_one_file_on_jellyfin_are_watched() {
+    let app = Router::new().route(
+        "/Users/{user}/Items",
+        get(|Query(q): Query<HashMap<String, String>>| async move {
+            let series = q.get("IncludeItemTypes").is_some_and(|kind| kind == "Series");
+            Json(match series {
+                true => json!({"Items": [{"Id": "s", "Name": "Made Up Show", "ProviderIds": {"Tvdb": "7"}}]}),
+                false => json!({"Items": [{"Id": "e", "SeriesId": "s", "ParentIndexNumber": 1, "IndexNumber": 3,
+                    "IndexNumberEnd": 4, "Path": "/tv/Made Up Show/S01E03E04.mkv",
+                    "UserData": {"Played": true, "PlaybackPositionTicks": 3_000_000_000_i64,
+                                 "LastPlayedDate": "2021-05-07T20:00:00Z"}}]}),
+            })
+        }),
+    );
+    let client = Client::new(Kind::Jellyfin, &start(app).await, "good-token");
+    let played = client.played_episodes("tv", "ana").await.unwrap();
+    assert_eq!(played.iter().map(|one| one.episode).collect::<Vec<_>>(), [Some((1, 3)), Some((1, 4))]);
+    let items = client.items("tv", true, Some("ana")).await.unwrap();
+    assert!(items.iter().all(|item| item.played && item.files[0].0.ends_with("S01E03E04.mkv")));
+    let points: Vec<_> = items.iter().map(|item| (item.episode, item.resume)).collect();
+    assert_eq!(points, [(Some((1, 3)), Some(300.0)), (Some((1, 4)), None)]);
 }

@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, now};
 use ar_lifecycle::JOB_LIBRARY_CHANGED;
+use ar_mediaservers::MediaServers;
 use ar_sources::{AppKind, AppTitle, Connections, Ids};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -406,7 +408,15 @@ pub struct Go {
     working: Arc<AtomicBool>,
     /// Something was pressed while it worked.
     again: Arc<AtomicBool>,
+    /// What is watched on Plex and Jellyfin, and when they were asked.
+    elsewhere: Arc<Mutex<Option<Watched>>>,
 }
+
+/// When the media servers were asked, and the files that were watched there.
+type Watched = (Instant, Vec<String>);
+
+/// So long an answer of the media servers holds: a Go may have some titles in a second.
+const ASK_WHO_WATCHES: Duration = Duration::from_secs(5);
 
 /// It is at work as long as this is there.
 struct AtWork(Arc<AtomicBool>);
@@ -427,6 +437,7 @@ impl Go {
             room: Arc::new(hands::room),
             working: Arc::default(),
             again: Arc::default(),
+            elsewhere: Arc::default(),
         }
     }
 
@@ -1132,7 +1143,43 @@ impl Go {
             let mut stmt = conn.prepare("SELECT id FROM item WHERE title_id = ?1")?;
             stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
-        if items.iter().any(|item| self.services.lifecycle.is_item_active(*item)) { Err(Halt::Watched) } else { Ok(()) }
+        if items.iter().any(|item| self.services.lifecycle.is_item_active(*item)) {
+            return Err(Halt::Watched);
+        }
+        let playing = self.playing_elsewhere();
+        if playing.is_empty() {
+            return Ok(());
+        }
+        let files: Vec<String> = {
+            let conn = self.db().read()?;
+            let mut stmt = conn.prepare(
+                "SELECT l.folder || '/' || f.path FROM media_file f JOIN item i ON i.id = f.item_id
+                   JOIN library l ON l.id = f.library_id WHERE i.title_id = ?1 AND f.deleted_at IS NULL",
+            )?;
+            stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        // A server may see the same folder under another path.
+        let end = |path: &str| {
+            let mut parts = path.rsplit(['/', '\\']).map(str::to_lowercase);
+            (parts.next(), parts.next())
+        };
+        let playing: HashSet<_> = playing.iter().map(|path| end(path)).collect();
+        if files.iter().any(|path| playing.contains(&end(path))) { Err(Halt::Watched) } else { Ok(()) }
+    }
+
+    /// The files that are watched on Plex and Jellyfin. A move would end that there, and lose where the person is.
+    fn playing_elsewhere(&self) -> Vec<String> {
+        let mut known = self.elsewhere.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, playing)) = known.as_ref().filter(|(at, _)| at.elapsed() < ASK_WHO_WATCHES) {
+            return playing.clone();
+        }
+        let servers = MediaServers::new(self.db().clone(), self.services.lifecycle.clone());
+        let playing = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime.block_on(servers.playing()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        *known = Some((Instant::now(), playing.clone()));
+        playing
     }
 
     /// What the list wrote down for a title: its folders, what lies in them, and the steps.

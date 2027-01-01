@@ -117,6 +117,7 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 | A mark is taken back because the app no longer has the item | History belongs to no server. And the look at played marks every minute now takes a mark back only when the server still has the item and says it is not played | `a_mark_stays_when_the_server_no_longer_has_the_item` |
 | A big library is listed every minute for an item that is gone for good | The whole library is listed only when a mark is missing that was not missing at the last look, and for the same ones once a day. After an answer that could not be read, an hour later | `the_whole_library_is_listed_only_when_another_mark_is_missing`, `the_same_missing_items_are_asked_about_once_a_day` |
 | A mark that was taken off in AlphaReign comes back with the next import | What the app said last is remembered. Only something newer comes in | `a_mark_taken_off_here_does_not_come_back` |
+| One file holds two episodes, which is one item on Jellyfin, and only the first is marked | Both are. The point to resume goes with the first | `both_episodes_of_one_file_on_jellyfin_are_watched` |
 | Marks go to the wrong person | Only linked accounts are read, each with its own id or its own sign-in. Nobody is matched by name | `each_person_gets_their_own_marks` |
 | A viewing after the import is seen as history | A newer viewing, or *Mark as watched*, makes it a mark like every other | `a_viewing_after_the_import_counts` |
 | The look every minute reads old marks as new while the import is not finished, or for a person linked later | It waits while an import runs. For what is left alone, a viewing from before the import is history | `the_look_every_minute_reads_old_marks_as_history` |
@@ -257,7 +258,7 @@ Before the first step of a title everything in its folders is compared with the 
 | Two names that the disk takes for one: capitals, or an accent written in two ways | `names_that_differ_in_letters_or_accents_lose_nothing` |
 | Two titles that would get one folder, or a folder in which files of another title lie. The list says so already | `two_titles_never_share_a_folder_by_the_go` |
 | A folder without rights, or one that cannot be read, or any other error of the disk. What was done of the title is taken back | `a_folder_without_rights_is_held_back` |
-| Somebody is watching it: it waits, and is tried again at the end and then every few minutes | `a_file_somebody_watches_waits` |
+| Somebody is watching it, here or on Plex or Jellyfin: it waits, and is tried again at the end and then every few minutes. There a move would end the viewing, and lose where the person is | `a_file_somebody_watches_waits`, `a_file_somebody_watches_on_plex_or_jellyfin_waits` |
 
 ## What lies beside a file
 
@@ -342,7 +343,8 @@ What the app looked out for would be lost that way, so AlphaReign remembers it f
 ## Plex and Jellyfin
 
 They may stay for good. The files stay in the same library folder, so a server that reads that folder finds them again. The page says for each server and library which folder it must have, before the Go. After the moves each is asked to look again, once for a library.
-Watch marks in AlphaReign stay: one is not taken back because the item is gone for a while (`marks_stay_while_plex_finds_the_files_again`).
+Watch marks in AlphaReign stay: one is not taken back because the item is gone for a while (`marks_stay_while_plex_finds_the_files_again`), nor because the server has the file again and says that it was not played, when the mark is older than the move (`a_mark_is_not_taken_back_by_a_server_that_forgot_it_over_a_move`). So a mark from before the move can only be taken off in AlphaReign.
+Jellyfin 12 takes its own marks along to a new name. After an *Undo* it may say "not played" for a file it knew under that name before, until it is started again. Its database has the mark all the same.
 
 ## Going on, pause and stop
 
