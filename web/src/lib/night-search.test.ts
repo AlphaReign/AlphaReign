@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import type { KeptFile, Night, NightItem } from './api.ts'
-import { byTitle, failedLines, nightItemLabel, nightSummary, outcome, putBackText, shownItems } from './night-search.ts'
+import { byTitle, failedLines, nightItemLabel, nightSummary, outcome, putBackText, shownItems, whyLabel } from './night-search.ts'
 
 const item = (more: Partial<NightItem>): NightItem => ({
   itemId: 1,
@@ -39,6 +39,13 @@ test('tells a missing episode from a file that stays as it is', () => {
 
 test('gives the release and the reason when one was not taken', () => {
   assert.equal(outcome(item({ state: 'refused', release: 'A-ONE', detail: 'It is shorter.' }), true).text, 'A-ONE: It is shorter.')
+})
+
+test('gives the reason when the codec decided', () => {
+  const row = item({ state: 'coming', why: 'codec', release: 'A-ONE', detail: 'It has the dub in H.265.' })
+  assert.deepEqual(outcome(row, true), { label: 'Coming', text: 'A-ONE: It has the dub in H.265.' })
+  assert.equal(outcome({ ...row, state: 'here' }, true).text, 'A-ONE: It has the dub in H.265.')
+  assert.equal(whyLabel('codec'), 'Dub in AV1')
 })
 
 test('says what failed before, and what came instead', () => {

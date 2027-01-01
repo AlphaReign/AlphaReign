@@ -163,7 +163,7 @@ The outcome comes with `titles`, `history` and `downloads`.
 slowest of them: show that it works, and give the call more time than others. 502 when no indexer answered.
 
 A release: `id`, `title`, `indexerName`, `protocol`, `sizeBytes`, `publishedAt`, `quality`, `releaseGroup`, `score`, `formatScore`, `formats`,
-`preferred` (the library's wishes it meets), `pack` (more than one episode), `seeders`, `freeleech`, `infoUrl`, `grabbedAt`, `rejectedReason` (why it
+`preferred` (the library's wishes it meets), `pack` (more than one episode), `seeders`, `freeleech`, `infoUrl`, `grabbedAt`, `behind` (from 0.2.0-pre.23 on: why it stands behind others that may be taken too, a sentence, or null), `rejectedReason` (why it
 would not be taken by itself; null: it would) and `otherEpisode` (it is for another episode: leave it out, or show it last).
 
 `POST /releases/{id}/grab` takes one, also against `rejectedReason`: `{"outcome": {"outcome": "grabbed", "downloadId", "releaseTitle"}}`. **Asks first** when there
@@ -194,8 +194,8 @@ the file was watched and is about to go, or the title came with an import and is
   `failed` (how many of its downloads failed), `most` (how many better files it could bring; null when it did not come to one) and `mostWhy` (what that
   followed from: `files` the setting, `room` the free room on the disk, `time` the hours left). The last three are there from 0.2.0-pre.21 on.
   A night that is over can go on, `finishedAt` is null again then: one of its downloads failed.
-- An item: `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `why` (`missing`, `dub`, `words`, `quality`, `group`), `state` (`planned`,
-  `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail`, `release`, `goodEnough`, `failed` (from 0.2.0-pre.21 on: `[{"release", "why"}]`, what was taken for it before in this night and
+- An item: `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `why` (`missing`, `dub`, `words`, `quality`, `group`; from 0.2.0-pre.23 on `codec`: the dub is there in AV1; show a word you do not know as it is), `state` (`planned`,
+  `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail` (why; from 0.2.0-pre.23 on also why a release was taken that is `coming` or `here`), `release`, `goodEnough`, `failed` (from 0.2.0-pre.21 on: `[{"release", "why"}]`, what was taken for it before in this night and
   failed; `release` is what came instead).
 - A kept file, the old one of something that was replaced: `mediaFileId`, `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `release` (the old
   one), `present` (the one there now), `sizeBytes`, `replacedAt`, `until` (deleted after this), `goodEnough`, `newer` (the old one was put back and this is the new one).

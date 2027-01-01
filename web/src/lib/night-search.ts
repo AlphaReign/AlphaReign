@@ -3,6 +3,7 @@ import type { KeptFile, Night, NightItem } from '@/lib/api'
 const WHY: Record<NightItem['why'], string> = {
   missing: 'Missing',
   dub: 'No dub',
+  codec: 'Dub in AV1',
   words: 'Nothing preferred',
   quality: 'Better quality',
   group: 'Other release group',
@@ -24,9 +25,9 @@ export function nightItemLabel(item: Pick<NightItem, 'kind' | 'season' | 'episod
 export function outcome(item: NightItem, over: boolean): { label: string; text: string } {
   switch (item.state) {
     case 'here':
-      return { label: 'Here', text: item.release ?? '' }
+      return { label: 'Here', text: [item.release, item.detail].filter(Boolean).join(': ') }
     case 'coming':
-      return { label: 'Coming', text: item.release ?? '' }
+      return { label: 'Coming', text: [item.release, item.detail].filter(Boolean).join(': ') }
     case 'refused':
       return { label: 'Not taken', text: [item.release, item.detail].filter(Boolean).join(': ') }
     case 'nothing':

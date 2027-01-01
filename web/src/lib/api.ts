@@ -629,7 +629,7 @@ export interface NightItem {
   season: number | null
   episode: number | null
   name: string | null
-  why: 'missing' | 'dub' | 'words' | 'quality' | 'group'
+  why: 'missing' | 'dub' | 'codec' | 'words' | 'quality' | 'group'
   state: 'planned' | 'nothing' | 'skipped' | 'not_reached' | 'coming' | 'here' | 'refused'
   detail: string | null
   release: string | null
@@ -942,6 +942,8 @@ export interface Release {
   releaseGroup: string | null
   score: number
   rejectedReason: string | null
+  /** Why it stands behind others that may be taken too, in a sentence: its codec, or that it is much smaller than the file here. */
+  behind: string | null
   /** It is not this episode at all: a wider search found it for another episode. */
   otherEpisode: boolean
   grabbedAt: number | null

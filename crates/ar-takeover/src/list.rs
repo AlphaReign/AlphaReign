@@ -1167,6 +1167,11 @@ pub fn lines(
                 ("quality", format!("{wants} {is}"))
             }
             Wish::Dub => ("dub", "Its title wants the dub beside the original sound, and the file has none.".into()),
+            Wish::Codec => (
+                "codec",
+                "It has the dub, in AV1, which most Apple TVs cannot play. A release in H.265 or H.264 takes its place when there is one."
+                    .into(),
+            ),
             Wish::Words => (
                 "words",
                 "Its release has nothing of what its title or library prefers, or lacks what it requires.".into(),

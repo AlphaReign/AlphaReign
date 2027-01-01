@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::codec::{Codec, asks_for_av1, liking, taken_although};
 use crate::dub_pack::DubSeason;
 
 /// What a file on disk lacks.
@@ -15,7 +16,11 @@ pub enum Wish {
     Quality,
     /// It is of another release group than its season.
     Group,
+    /// It has the dub, in AV1, which the server has to convert for most players: the same in H.265 or H.264.
+    Codec,
 }
+
+const WISHES: [Wish; 5] = [Wish::Dub, Wish::Words, Wish::Quality, Wish::Group, Wish::Codec];
 
 impl Wish {
     pub fn as_str(self) -> &'static str {
@@ -24,11 +29,12 @@ impl Wish {
             Wish::Words => "words",
             Wish::Quality => "quality",
             Wish::Group => "group",
+            Wish::Codec => "codec",
         }
     }
 
     pub fn of(text: &str) -> Option<Wish> {
-        [Wish::Dub, Wish::Words, Wish::Quality, Wish::Group].into_iter().find(|w| w.as_str() == text)
+        WISHES.into_iter().find(|w| w.as_str() == text)
     }
 }
 
@@ -37,6 +43,8 @@ pub(super) struct Better {
     pub release: Release,
     pub wish: Wish,
     pub message: String,
+    /// Why this one and not another, in a sentence, where the codec or the size decided.
+    pub why: Option<String>,
     /// It is a season pack, for the dub of these episodes.
     pub season: Option<DubSeason>,
 }
@@ -223,6 +231,7 @@ impl Indexers {
                 Wish::Words => "No release that may be taken has what is preferred or required.",
                 Wish::Quality => "No release that may be taken has a better quality.",
                 Wish::Group => "No release that may be taken is of the group of its season.",
+                Wish::Codec => "No release in H.265 or H.264 that may be taken says that it has the dub.",
             }
             .into()
         }))
@@ -283,7 +292,8 @@ impl Indexers {
         let qualities = self.catalog.effective_quality_profile(title_id)?.qualities;
         let place = |quality: Option<&str>| quality.and_then(|q| qualities.iter().position(|known| known == q));
         let (preferred, required) = self.words_of(title_id)?;
-        let liking = |name: &str| preferences::score(&preferred, None, name, None).0;
+        let wants_av1 = asks_for_av1(preferred.iter().chain(&required));
+        let liking = |name: &str| liking(&preferred, None, name, None, wants_av1);
         let now_liked = liking(name.as_deref().unwrap_or(""));
         let season = if wish == Wish::Dub { self.dub_season(item_id)? } else { None };
         let mut packs = HashSet::new();
@@ -295,6 +305,8 @@ impl Indexers {
                 }
             }
         }
+        let there = self.present(item_id)?;
+        let there_is_av1 = there.as_ref().is_some_and(crate::codec::Present::is_av1);
         let fits = |r: &Release| {
             let Some(rank) = place(r.quality.as_deref()) else { return false };
             r.rejected_reason.is_none()
@@ -303,26 +315,58 @@ impl Indexers {
                 && !r.other_episode
                 && match wish {
                     Wish::Dub => says_both(&r.title),
+                    Wish::Codec => {
+                        says_both(&r.title)
+                            && matches!(Codec::said(&r.title), Some(Codec::H264 | Codec::H265))
+                            && place(current.as_deref()).is_none_or(|now| rank <= now)
+                            && liking(&r.title) >= now_liked
+                    }
                     _ => {
                         place(current.as_deref()).is_some_and(|now| rank <= now)
                             && liking(&r.title) >= now_liked
                             && !only_dubbed(&r.title)
+                            // What is preferred is no reason to put AV1 in the place of another codec.
+                            && (there_is_av1 || wants_av1 || Codec::said(&r.title) != Some(Codec::Av1))
                             && has_the_words(&preferred, &required, &r.title)
                             && (!has_dub || says_both(&r.title))
                     }
                 }
         };
-        let Some(release) = releases.into_iter().find(fits) else { return Ok(None) };
-        let message = match wish {
+        let mut fitting = releases.into_iter().filter(fits);
+        let Some(release) = fitting.next() else { return Ok(None) };
+        let codec = Codec::said(&release.title);
+        let left = fitting.filter(|r| Codec::said(&r.title) == Some(Codec::Av1)).count();
+        let why = match (wish, codec) {
+            (Wish::Dub, _) if wants_av1 => None,
+            (Wish::Dub, Some(Codec::Av1)) => {
+                Some("It is AV1: no release in H.265 or H.264 that may be taken has the dub.".to_string())
+            }
+            (Wish::Dub, _) if left > 0 => Some(format!(
+                "{} {left} in AV1 with the dub {} left, as most Apple TVs cannot play that.",
+                codec.map_or_else(|| "It does not say that it is AV1;".into(), |c| format!("It is {};", c.name())),
+                if left == 1 { "was" } else { "were" }
+            )),
+            (Wish::Codec, Some(codec)) => Some(format!(
+                "It has the dub in {}; the file here is AV1, which most Apple TVs cannot play.",
+                codec.name()
+            )),
+            _ => None,
+        };
+        let why = why.or_else(|| release.behind.as_deref().map(taken_although));
+        let mut message = match wish {
             Wish::Dub => format!("Grabbed {} for its dub", release.title),
+            Wish::Codec => format!("Grabbed {} in place of a file in AV1", release.title),
             _ => format!("Grabbed {} because it has what is preferred", release.title),
         };
+        if let Some(why) = &why {
+            message = format!("{message}. {why}");
+        }
         let season = season.filter(|_| release.pack);
-        Ok(Some(Better { release, wish, message, season }))
+        Ok(Some(Better { release, wish, message, why, season }))
     }
 
     /// What a title and its library prefer, and what they require.
-    fn words_of(&self, title_id: i64) -> IndexerResult<(Vec<String>, Vec<String>)> {
+    pub(super) fn words_of(&self, title_id: i64) -> IndexerResult<(Vec<String>, Vec<String>)> {
         let title = self.catalog.title(title_id)?;
         let library = title.library_id.map(|id| self.catalog.library(id)).transpose()?;
         let of_library = library.map(|l| (l.release_preferences(), l.release_required())).unwrap_or_default();

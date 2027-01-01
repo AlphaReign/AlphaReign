@@ -49,6 +49,10 @@ fn dub_of(facts: Option<&MediaFacts>, name: Option<&str>, dubs: &DubLanguages) -
     if unmarked { by_name() } else { Dub::Lacks }
 }
 
+fn is_av1(m: &Media) -> bool {
+    m.facts.as_ref().and_then(MediaFacts::video).is_some_and(|video| video.codec == "av1")
+}
+
 /// The languages that count as a dub of a title.
 struct DubLanguages {
     /// None: any but the original.
@@ -133,7 +137,7 @@ pub struct NightItem {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub name: Option<String>,
-    /// `missing`, `dub`, `words`, `quality` or `group`.
+    /// `missing`, `dub`, `codec`, `words`, `quality` or `group`.
     pub why: String,
     /// `planned`, `nothing`, `skipped`, `not_reached`; of what was found `coming`, `here`, or `refused` when it did not come.
     pub state: String,
@@ -259,6 +263,20 @@ impl FileRules {
         Ok(lacking)
     }
 
+    /// Items on disk whose file has the dub that is wanted, in AV1: the same in H.265 or H.264 may take its place.
+    fn dubs_in_av1(&self, all: &[Media]) -> RuleResult<Vec<i64>> {
+        let mut found = Vec::new();
+        for m in all.iter().filter(|m| is_av1(m)) {
+            if self.indexers.wants_dub(m.title_id)?
+                && !self.indexers.wants_av1(m.title_id)?
+                && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.dub_languages(m.title_id)?) == Dub::Has
+            {
+                found.push(m.item_id);
+            }
+        }
+        Ok(found)
+    }
+
     /// Whether the file of an item has the dub its title wants.
     fn has_wanted_dub(&self, item_id: i64) -> RuleResult<bool> {
         let Some(m) = self.media_of_item(item_id)? else { return Ok(false) };
@@ -288,6 +306,7 @@ impl FileRules {
         let all = self.all_media()?;
         let mut found: Vec<(i64, Wish)> = Vec::new();
         let dubs = self.without_dub(&all)?.into_iter().map(|id| (id, Wish::Dub));
+        let av1 = self.dubs_in_av1(&all)?.into_iter().map(|id| (id, Wish::Codec));
         let by_words = self.streaming.settings().get_bool("nightly.words");
         let words = if by_words { self.indexers.words_candidates()? } else { Vec::new() };
         let words = words.into_iter().map(|id| (id, Wish::Words));
@@ -295,7 +314,7 @@ impl FileRules {
         let group = self.indexers.group_upgrade_candidates(usize::MAX)?.into_iter().map(|id| (id, Wish::Group));
         let mut seen = HashSet::new();
         let by_item: HashMap<i64, &Media> = all.iter().map(|m| (m.item_id, m)).collect();
-        for (item_id, wish) in dubs.chain(words).chain(better).chain(group) {
+        for (item_id, wish) in dubs.chain(av1).chain(words).chain(better).chain(group) {
             let Some(media) = by_item.get(&item_id) else { continue };
             if seen.insert(item_id) && self.is_free(media)? && self.indexers.may_better(item_id)?.is_none() {
                 found.push((item_id, wish));
@@ -546,8 +565,8 @@ impl FileRules {
             }
         };
         Ok(match outcome {
-            Ok(SearchOutcome::Grabbed { download_id, .. }) => {
-                Row { state: "found", download: Some(download_id), ..Row::default() }
+            Ok(SearchOutcome::Grabbed { download_id, why, .. }) => {
+                Row { state: "found", detail: why, download: Some(download_id), ..Row::default() }
             }
             Ok(_) => Row::why("skipped", "It was found or given up meanwhile, or comes with another download."),
             Err(why) if why == PACK_ANOTHER_NIGHT => Row::no_place(why),
@@ -616,6 +635,14 @@ impl FileRules {
         let brings = dub_of(Some(&facts), None, &dubs);
         for old in &there {
             let has = dub_of(old.facts.as_ref(), old.release_name.as_deref(), &dubs);
+            if wish == Wish::Codec {
+                if !is_av1(old) {
+                    return Ok(Verdict::NotWanted);
+                }
+                if !matches!(video.codec.as_str(), "h264" | "hevc") {
+                    return refuse("Its picture is not in H.265 or H.264, whatever its name says.".into());
+                }
+            }
             if wish == Wish::Dub && meant.contains(&old.item_id) {
                 if has == Dub::Has {
                     return Ok(Verdict::NotWanted);
@@ -793,7 +820,8 @@ impl FileRules {
                          WHEN d.state = 'imported' THEN 'here'
                          WHEN d.state IN ('failed', 'cancelled') THEN 'refused'
                          ELSE 'coming' END,
-                    CASE WHEN n.state = 'found' THEN coalesce(p.refused, d.error) ELSE n.detail END, d.name, i.good_enough
+                    CASE WHEN n.state = 'found' THEN coalesce(p.refused, d.error, iif(d.state IN ('failed', 'cancelled'), NULL, n.detail))
+                         ELSE n.detail END, d.name, i.good_enough
                FROM night_item n JOIN item i ON i.id = n.item_id JOIN title t ON t.id = i.title_id
                LEFT JOIN download d ON d.id = n.download_id
                LEFT JOIN pack_item p ON p.download_id = n.download_id AND p.item_id = n.item_id

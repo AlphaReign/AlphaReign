@@ -1,5 +1,6 @@
 //! Indexers and the search step: ask every indexer, judge each release, grab the best.
 
+pub mod codec;
 pub mod decision;
 pub mod dub_pack;
 pub mod formats;
@@ -180,6 +181,9 @@ pub struct Release {
     /// It holds more than one episode: a season pack, a batch or a double episode.
     pub pack: bool,
     pub rejected_reason: Option<String>,
+    /// Why it stands behind others that may be taken too, in a sentence: its codec, or that it is much smaller than the
+    /// file there. None for every other, and for one that may not be taken.
+    pub behind: Option<String>,
     /// It is not this episode at all: it was found by a wider search, for another episode.
     pub other_episode: bool,
     pub grabbed_at: Option<i64>,
@@ -270,7 +274,13 @@ pub fn reason_kind(reason: &str) -> String {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "outcome")]
 pub enum SearchOutcome {
     /// A release was chosen and a download was created.
-    Grabbed { download_id: i64, release_title: String },
+    Grabbed {
+        download_id: i64,
+        release_title: String,
+        /// Why this one and not another, in a sentence, where the codec or the size decided.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// Nothing acceptable was found; the item is unavailable and a retry is queued.
     NothingFound { found: usize, retry_in_secs: i64 },
     /// The item is no longer wanted, so nothing was done.
@@ -404,6 +414,8 @@ struct Scoring<'a> {
     dub_season: Option<dub_pack::DubSeason>,
     /// The library requires both sounds, so one that may have lost the original is not taken.
     both_sounds: bool,
+    /// What the releases are held against, for each item they are judged for.
+    beside: std::collections::HashMap<i64, codec::Beside>,
 }
 
 /// The languages a release may say it is in: those of the setting and the one the title was
@@ -1314,6 +1326,28 @@ impl Indexers {
     // ----- releases ---------------------------------------------------------
 
     pub fn releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
+        let mut releases = self.stored_releases(item_id)?;
+        if releases.is_empty() {
+            return Ok(releases);
+        }
+        let beside = self.beside(item_id)?;
+        let is_whole = |r: &Release| r.preferred.iter().any(|p| p == preferences::WHOLE_SEASON);
+        let episodes = match releases.iter().any(is_whole) {
+            true => self.season_info(item_id)?.map(|info| info.episodes.len() as i64),
+            false => None,
+        };
+        for r in releases.iter_mut().filter(|r| r.rejected_reason.is_none()) {
+            let bytes = match r.pack {
+                true if is_whole(r) => episodes.map(|episodes| r.size_bytes / episodes.max(1)),
+                true => None,
+                false => Some(r.size_bytes),
+            };
+            r.behind = beside.sentence(beside.behind(&r.title, r.quality.as_deref(), bytes), bytes);
+        }
+        Ok(releases)
+    }
+
+    fn stored_releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT r.id, r.item_id, i.name, r.title, r.size_bytes, r.published_at, r.quality, r.release_group,
@@ -1334,6 +1368,7 @@ impl Indexers {
                     quality: r.get(6)?,
                     release_group: r.get(7)?,
                     score: r.get(8)?,
+                    behind: None,
                     other_episode: r.get::<_, Option<String>>(9)?.as_deref().is_some_and(decision::is_another_episode),
                     rejected_reason: r.get(9)?,
                     grabbed_at: r.get(10)?,
@@ -1718,6 +1753,10 @@ impl Indexers {
                 _ => None,
             },
             both_sounds: library.kind == "anime" && library.type_settings.dual_audio == "require",
+            beside: std::iter::once(&item_id)
+                .chain(also)
+                .map(|id| Ok((*id, self.beside(*id)?)))
+                .collect::<IndexerResult<_>>()?,
             season: match (&wanted, self.season_info(item_id)?) {
                 (Target::Episode(e), Some(info))
                     if info.fully_aired && packs_refused.is_none_or(|why| why == PACK_BRINGS_LITTLE) =>
@@ -2367,8 +2406,26 @@ impl Indexers {
         }
         let parsed = verdict.parsed.as_ref();
         let group = preferences::group_of(&release.title, parsed.and_then(|p| p.release_group.as_deref()));
-        let (preference, mut preferred) =
-            preferences::score(&scoring.preferences, scoring.season_group.as_deref(), &release.title, group.as_deref());
+        let season_group = scoring.season_group.as_deref();
+        let (_, mut preferred) =
+            preferences::score(&scoring.preferences, season_group, &release.title, group.as_deref());
+        let (beside, quality) = (scoring.beside.get(&item_id), parsed.map(|p| p.quality).or(music_quality));
+        let is_album = matches!(wanted, Target::Album(_));
+        let behind = beside.filter(|_| !is_album).map_or_else(codec::Behind::default, |beside| {
+            let bytes = match &scoring.season {
+                Some(season) if whole_season => Some(release.size_bytes / season.episodes.max(1)),
+                _ if is_pack(&release.title) => None,
+                _ => Some(release.size_bytes),
+            };
+            beside.behind(&release.title, quality, bytes)
+        });
+        let preference = codec::liking(
+            &scoring.preferences,
+            season_group,
+            &release.title,
+            group.as_deref(),
+            is_album || beside.is_some_and(|beside| beside.av1_is_asked_for),
+        );
         // A pack of a season still airing comes after every single episode (it is partial or
         // fake). A whole pack of an aired season comes first at its quality.
         if whole_season {
@@ -2383,13 +2440,15 @@ impl Indexers {
             format_score,
         )
         + if whole_season && verdict.rejected.is_none() { preferences::PACK_FIRST } else { 0 }
+        - if behind.av1 { preferences::AV1_LAST } else { 0 }
+        - if behind.small { preferences::MUCH_SMALLER } else { 0 }
         // The last word between releases that are equal in everything else: the exact count.
         + release.seeders.unwrap_or(0).clamp(0, 500);
         Ok(JudgedRelease {
             item_id,
             indexer_id: indexer.id,
             release: release.clone(),
-            quality: parsed.map(|p| p.quality).or(music_quality),
+            quality,
             group,
             score,
             rejected: verdict.rejected,
@@ -2525,7 +2584,7 @@ impl Indexers {
             ItemState::Downloading,
             Some("It comes with a release that is already downloading for another episode."),
         )?;
-        Ok(Some(SearchOutcome::Grabbed { download_id, release_title }))
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title, why: None }))
     }
 
     /// Tie every episode of the title that waits for a release and that the pack holds to the
@@ -2899,11 +2958,11 @@ impl Indexers {
                 ItemState::Downloading,
                 Some("It comes with a release that is already downloading for another episode."),
             )?;
-            return Ok(Some(SearchOutcome::Grabbed { download_id, release_title }));
+            return Ok(Some(SearchOutcome::Grabbed { download_id, release_title, why: None }));
         }
         // It also brings the dub for episodes that are there: a download for those, which this one waits for.
         if for_dub && let Some(season) = &dub_season {
-            let outcome = self.take_dub_pack(item_id, release_id, &release_title, season)?;
+            let outcome = self.take_dub_pack(item_id, release_id, &release_title, season, None)?;
             if let SearchOutcome::Grabbed { download_id, .. } = &outcome
                 && self.lifecycle.item_state(item_id)? != ItemState::Downloading
             {
@@ -2936,7 +2995,7 @@ impl Indexers {
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, &format!("Grabbed {release_title}"))?;
         self.queue_download(download_id, 10)?;
-        Ok(Some(SearchOutcome::Grabbed { download_id, release_title }))
+        Ok(Some(SearchOutcome::Grabbed { download_id, release_title, why: None }))
     }
 
     /// Grab one release chosen by a person, whatever the automatic rules said about it.
@@ -3021,7 +3080,7 @@ impl Indexers {
             },
         )?;
         self.queue_download(download_id, 20)?;
-        Ok(SearchOutcome::Grabbed { download_id, release_title: title })
+        Ok(SearchOutcome::Grabbed { download_id, release_title: title, why: None })
     }
 
     /// Search the indexers for an item and store what is found, without grabbing anything.
@@ -3182,7 +3241,11 @@ impl Indexers {
         };
         // The group the season started with ranks above the list, as it does in a search.
         let season = if same_group { self.season_group(item_id)? } else { None };
-        let liking = |name: &str, group: Option<&str>| preferences::score(&entries, season.as_deref(), name, group).0;
+        let beside = self.beside(item_id)?;
+        let liking = |name: &str, group: Option<&str>| {
+            codec::liking(&entries, season.as_deref(), name, group, beside.av1_is_asked_for)
+        };
+        let may_be_av1 = beside.av1_is_asked_for || beside.there.as_ref().is_some_and(codec::Present::is_av1);
         let file_liking = liking(file_name.as_deref().unwrap_or(""), file_group.as_deref());
         // The best allowed release that was not tried before and is a better quality than the file,
         // or is of the season's group at a quality that is not worse.
@@ -3196,7 +3259,9 @@ impl Indexers {
                 return false;
             }
             let right_group = wanted_group.as_deref().is_some_and(|wanted| {
-                r.release_group.as_deref().is_some_and(|got| preferences::same_group(got, wanted))
+                // The group is no reason to put AV1 in the place of another codec.
+                (may_be_av1 || codec::Codec::said(&r.title) != Some(codec::Codec::Av1))
+                    && r.release_group.as_deref().is_some_and(|got| preferences::same_group(got, wanted))
             });
             r.rejected_reason.is_none()
                 && r.grabbed_at.is_none()
@@ -3217,14 +3282,15 @@ impl Indexers {
                 ),
             ),
         };
-        Ok(Some(night::Better { release, wish, message, season: None }))
+        let why = release.behind.as_deref().map(codec::taken_although);
+        Ok(Some(night::Better { release, wish, message, why, season: None }))
     }
 
     /// Start the download of a release that is to better the file there. The file stays until it is imported.
     fn start_better(&self, item_id: i64, better: &night::Better) -> IndexerResult<SearchOutcome> {
-        let night::Better { release, wish, message, season } = better;
+        let night::Better { release, wish, message, why, season } = better;
         if let Some(season) = season {
-            return self.take_dub_pack(item_id, release.id, &release.title, season);
+            return self.take_dub_pack(item_id, release.id, &release.title, season, why.clone());
         }
         let download_id = {
             let mut conn = self.db.write();
@@ -3243,7 +3309,7 @@ impl Indexers {
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
         self.lifecycle.record("grabbed", Some(title_id), Some(item_id), None, message)?;
         self.queue_download(download_id, 0)?;
-        Ok(SearchOutcome::Grabbed { download_id, release_title: release.title.clone() })
+        Ok(SearchOutcome::Grabbed { download_id, release_title: release.title.clone(), why: why.clone() })
     }
 
     /// Whether another release may be taken now for an item whose file a rule does not want.

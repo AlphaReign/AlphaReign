@@ -52,6 +52,7 @@ function Row({ release, itemId, canGrab, replaces }: { release: Release; itemId:
             </a>
           )}
         </p>
+        {release.behind && <p className="mt-0.5 text-xs text-muted-foreground">{release.behind}</p>}
         {release.rejectedReason && (
           <p className="mt-0.5 text-xs text-amber-600 dark:text-amber-400">
             Not taken: {release.rejectedReason}.

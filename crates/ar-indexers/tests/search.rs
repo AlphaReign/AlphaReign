@@ -250,7 +250,7 @@ async fn the_best_allowed_release_is_grabbed() {
     w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
 
     let outcome = w.indexers.search_item(w.item, 0).await.unwrap();
-    let SearchOutcome::Grabbed { download_id, release_title } = outcome else {
+    let SearchOutcome::Grabbed { download_id, release_title, .. } = outcome else {
         panic!("expected a grab, got {outcome:?}")
     };
     assert_eq!(release_title, "Heat.1995.1080p.BluRay.x264-BEST");
@@ -829,7 +829,7 @@ async fn a_season_pack_is_taken_first_when_the_whole_season_is_wanted() {
 
     // Three episodes of the season wait in a library that keeps its files: the pack comes first.
     let outcome = w.indexers.search_item(episodes[0], 0).await.unwrap();
-    let SearchOutcome::Grabbed { release_title, download_id } = outcome else {
+    let SearchOutcome::Grabbed { release_title, download_id, .. } = outcome else {
         panic!("expected a grab, got {outcome:?}")
     };
     assert_eq!(release_title, "Breaking.Bad.S01.1080p.BluRay.x264-PACK");
@@ -1390,7 +1390,7 @@ async fn a_pack_without_the_episode_is_not_blocked_and_the_episode_takes_no_pack
     let aired = |n| (1, n, None, "2016-03-01");
     let episodes = series(&w, "Better Pack Show", "702", &[aired(1), aired(2), aired(3)]);
     let outcome = w.indexers.search_item(episodes[0], 0).await.unwrap();
-    let SearchOutcome::Grabbed { download_id, release_title } = outcome else { panic!("expected a grab") };
+    let SearchOutcome::Grabbed { download_id, release_title, .. } = outcome else { panic!("expected a grab") };
     assert!(release_title.ends_with("-PACK"));
     // The import finds no file for episode 1 in the pack.
     w.db.write()

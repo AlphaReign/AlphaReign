@@ -9,6 +9,7 @@ does not meet a wish of its library or title. This page was written before it wa
 |---|---|---|
 | `missing` | Every requested film, episode and album without a file that has aired or come out | The retries after 15 minutes, 1, 6 and 24 hours stay as they are; the night neither starts nor moves one |
 | `dub` | Files without the dub, where dual audio is preferred or required; also just-in-time, while the file is not watched | New |
+| `codec` | Files that have the dub in AV1, where a release in H.265 or H.264 with the dub may be taken. See *H.265 and H.264 before AV1* | 0.2.0-pre.23 |
 | `words` | Files whose release has nothing of the preferred list, or lacks a required word | New, and **off** unless the setting `nightly.words` is switched on; only where the quality profile allows upgrades |
 | `quality` | Files below the cut-off of their quality profile | Was 10 files every 6 hours |
 | `group` | Episodes of another release group than their season | Was 5 every 6 hours |
@@ -36,7 +37,7 @@ Indexers block accounts that ask too much, and then what is missing suffers too.
 **The order of a night**
 
 1. Missing items and files without the dub, every night, two and one in turn. The episodes of one season that lack the dub stand together.
-2. Only then `words`, `quality` and `group`, with what is left. Where nothing better was found, a file is looked for again after **7** nights, then after
+2. Only then `codec`, `words`, `quality` and `group`, with what is left. Where nothing better was found, a file is looked for again after **7** nights, then after
    **14**, then every **30**. It starts anew when the file is another one, when something was found, or with *Look again*.
    A night that is begun by hand keeps to this too, and so does a file whose quality profile or preferred list was changed meanwhile.
 
@@ -129,6 +130,49 @@ Tests: `a_pack_for_the_dub_is_taken_before_single_episodes_from_three_on`, `belo
 `a_pack_without_a_dub_replaces_nothing_and_is_blocked_by_name`, `a_season_gets_three_packs_in_30_days_and_none_twice`,
 `a_pack_that_does_not_fit_beside_the_kept_files_is_not_taken`, `no_kept_file_goes_early_for_a_pack`, `a_pack_counts_with_all_its_files_for_the_night`,
 `an_episode_somebody_watches_holds_the_whole_pack`, `a_pack_that_fails_lets_the_missing_episodes_go_on`.
+
+## H.265 and H.264 before AV1
+
+Most Apple TVs cannot play AV1, so the server has to convert such a file each time somebody watches it. And a file that is much smaller than the
+one it replaces is most likely a worse picture, whatever quality its name says. Both are told by the name and the size of a release, before anything is fetched. They hold
+wherever releases are put in an order: at night, for season packs, for what is missing, for the file rules, and in the list a person sees after a search by hand.
+
+**The order of releases that may be taken**
+
+1. What the title and its library prefer, such as the dub.
+2. **Every release in H.265 or H.264, and one that does not say its codec, before every one in AV1**, whatever their qualities are. So AV1 is taken when
+   nothing else has the dub, and only then. A preferred release group or word other than the dub does not bring AV1 forward.
+   Who wants AV1 writes `AV1` into the preferred or required list: then it is as good as any.
+3. The quality.
+4. **One that is much smaller than the file there after the others of its quality**: after single episodes, season packs and every indexer.
+5. The rest as before: a whole season, the indexer, proper, seeders, custom formats.
+
+**Much smaller** is less than **half** of what the same picture would take in the codec of the release. H.265 counts as 60 % of H.264, AV1 as 50 %, older codecs such as
+MPEG-2 as 200 %, and a name without a codec as H.265. Beside a file of 1.6 GB in H.264 that is:
+
+| Release, 1080p | Much smaller below | Of the file there |
+|---|---|---|
+| H.264 | 800 MB | 50 % |
+| H.265 | 480 MB | 30 % |
+| AV1 | 400 MB | 25 % |
+
+A release with fewer lines may be smaller by as much as its picture is: 720p for 1080p by four ninths. Of a season pack and of a file with several episodes each episode
+counts with its share. Nothing is refused for its size: where there is nothing else, the small one is taken.
+
+**A dub that is here in AV1** may be replaced: the night looks for a release that says it has both sounds and H.265 or H.264, whose quality is not lower, and which
+matches no less of what is preferred. It is not looked for every night, but like `quality` after 7, 14 and 30 nights, and only as a single release, not as a
+season pack. The import reads the new file: when it is in AV1 after all, or has no dub, the old one stays. The old file is kept for 30 days as always.
+For a word or the group of its season, AV1 never takes the place of a file in another codec, so that no file goes back and forth.
+
+**A season pack in AV1** waits while one of the episodes it is for has a release of its own in another codec.
+
+**The page says why** in one sentence: at a release in the list of a title, why it stands behind others; in the report of the night and in the history, why this
+one was taken and how many in AV1 were left.
+
+Tests: `av1_comes_last_and_a_much_smaller_file_after_the_others_of_its_quality`, `av1_is_taken_when_nothing_else_has_the_dub`,
+`a_dub_in_av1_gives_way_to_one_in_h265_and_is_kept`, `a_release_group_or_a_word_never_puts_av1_in_the_place_of_another_codec`,
+`a_pack_in_av1_waits_for_the_episodes_that_have_another_release`, and in `codec.rs` of ar-indexers
+`how_much_smaller_is_much_depends_on_the_codec_and_the_picture`.
 
 ## A release that is only "dubbed"
 
@@ -273,6 +317,6 @@ for, beside what came instead, and the sentence above says when the disk or the 
 
 ## Not done
 
-- A season pack is taken only for the dub and for missing episodes, not for a better quality or the preferred list alone.
+- A season pack is taken only for the dub and for missing episodes, not for a better quality, the preferred list or the codec alone.
 - A pack by torrent is judged when it is whole, not by its first episode as those of the file rules are.
 - The date of a film's release for home is not used; it is searched for from its release date.

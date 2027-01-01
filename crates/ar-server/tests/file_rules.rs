@@ -13,6 +13,9 @@ mod night_limits;
 #[path = "night/places.rs"]
 mod night_places;
 
+#[path = "night/codec.rs"]
+mod night_codec;
+
 #[path = "night/left_alone.rs"]
 mod left_alone;
 
@@ -50,7 +53,8 @@ async fn indexer(State(shelf): State<Shelf>, Query(q): Query<std::collections::H
         .map(|(title, guid)| {
             // A pack for a dub has to fit on the disk the tests run on.
             let pack = title.contains(".S01.") && !title.contains("Dual-Audio");
-            let size: i64 = if pack { 45_000_000_000 } else { 9_000_000_000 };
+            let said = guid.strip_prefix("mb-").and_then(|rest| rest.split('-').next()?.parse::<i64>().ok());
+            let size = said.map_or(if pack { 45_000_000_000 } else { 9_000_000_000 }, |mb| mb << 20);
             format!(
                 "<item><title>{title}</title><guid>{guid}</guid><link>http://indexer.test/get/{guid}</link>\
                  <pubDate>Wed, 21 Jan 2026 10:00:00 +0000</pubDate>\

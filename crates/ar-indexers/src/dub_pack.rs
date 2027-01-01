@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::*;
+use crate::codec::Codec;
 use crate::night::{DOWNLOADS_WITHIN_SECS, MOST_DOWNLOADS, says_both};
 
 /// Which episodes on disk of a title lack the dub that is wanted. Their sound tracks say it, which the file rules read.
@@ -102,7 +103,30 @@ impl Indexers {
         Ok(one_season
             && says_both(name)
             && !season.tried.contains(&name_key(name))
+            && !self.av1_pack_waits(season, name)?
             && self.lifecycle.fits_beside_kept_files(season.library_id, bytes, protocol == "usenet")?)
+    }
+
+    /// Whether a pack is in AV1, and one of the episodes it is for has a release of its own in another codec: then that one
+    /// goes first.
+    fn av1_pack_waits(&self, season: &DubSeason, name: &str) -> IndexerResult<bool> {
+        if Codec::said(name) != Some(Codec::Av1) {
+            return Ok(false);
+        }
+        for id in &season.lacking {
+            let of_its_own = |r: &Release| {
+                !r.pack
+                    && !r.other_episode
+                    && r.rejected_reason.is_none()
+                    && r.grabbed_at.is_none()
+                    && says_both(&r.title)
+                    && Codec::said(&r.title) != Some(Codec::Av1)
+            };
+            if !self.beside(*id)?.av1_is_asked_for && self.releases(*id)?.iter().any(of_its_own) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The same for a stored release.
@@ -120,6 +144,7 @@ impl Indexers {
         release_id: i64,
         name: &str,
         season: &DubSeason,
+        why: Option<String>,
     ) -> IndexerResult<SearchOutcome> {
         let own = if season.lacking.contains(&found_for) { found_for } else { season.lacking[0] };
         let download_id = {
@@ -157,9 +182,12 @@ impl Indexers {
         let title_id: i64 =
             self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [own], |r| r.get(0))?;
         let along = if tied > 0 { format!(", and for {tied} missing") } else { String::new() };
-        let message = format!("Grabbed {name} for the dub of {} episodes{along}", season.lacking.len());
+        let mut message = format!("Grabbed {name} for the dub of {} episodes{along}", season.lacking.len());
+        if let Some(why) = &why {
+            message = format!("{message}. {why}");
+        }
         self.lifecycle.record("grabbed", Some(title_id), Some(own), None, &message)?;
         self.queue_download(download_id, if tied > 0 { 10 } else { 0 })?;
-        Ok(SearchOutcome::Grabbed { download_id, release_title: name.to_string() })
+        Ok(SearchOutcome::Grabbed { download_id, release_title: name.to_string(), why })
     }
 }
