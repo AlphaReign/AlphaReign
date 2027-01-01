@@ -492,7 +492,9 @@ export function TitlePage({ user }: { user: User }) {
   // An artist is not requested as a whole: albums are, one by one, in the list below.
   // A request of this person that waits for an admin.
   const waiting = pending.data?.requests.find((r) => r.titleId === t.id && r.userId === user.id)
-  const canRequest = (!mine || mine.onlyItems) && !waiting && !isArtist
+  // It came with the import, and the server refuses to change it. So what would change it is not offered.
+  const leftAlone = t.handsOff === 'title'
+  const canRequest = (!mine || mine.onlyItems) && !waiting && !isArtist && !leftAlone
   const tmdbId = t.kind === 'artist' ? 0 : Number(t.externalIds.tmdb_movie ?? t.externalIds.tmdb_tv ?? 0)
   const extrasKind = t.kind === 'movie' ? 'movie' : 'series'
   const backdrop = imageUrl(t.backdropPath, 'w1280')
@@ -535,7 +537,9 @@ export function TitlePage({ user }: { user: User }) {
                   : isSeries
                     ? mine
                       ? `${episodesOnDisk} ${episodesOnDisk === 1 ? 'episode' : 'episodes'} on disk. ${SERIES_STATE_HELP[t.retention]}`
-                      : 'Request the series to start downloading episodes.'
+                      : leftAlone
+                        ? `${episodesOnDisk} ${episodesOnDisk === 1 ? 'episode' : 'episodes'} on disk.`
+                        : 'Request the series to start downloading episodes.'
                     : mine && state === 'not_on_disk' && t.releaseDate && t.releaseDate > TODAY_ISO
                       ? `Requested. It comes out on ${t.releaseDate}; AlphaReign starts looking for it then.`
                       : item?.unplayable && (state === 'on_disk' || state === 'watched')
@@ -543,6 +547,12 @@ export function TitlePage({ user }: { user: User }) {
                         : (item?.stateDetail ?? STATE_HELP[state])}
               </span>
             </div>
+            {t.handsOff && (
+              <p className="mt-3 text-sm text-muted-foreground">
+                {leftAlone ? 'It' : 'Some of its files'} came with the import from your other apps and {leftAlone ? 'is' : 'are'} left alone: nothing is changed,
+                deleted or downloaded here.
+              </p>
+            )}
             {/* Row 1: what to do now (play, or ask for it), the strong buttons, with Play on Plex
                 beside them in the quiet style. Row 2: the rest, all quiet. */}
             <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -581,7 +591,7 @@ export function TitlePage({ user }: { user: User }) {
               )}
               {tmdbId > 0 && <SaveForLater result={{ kind: extrasKind, tmdbId, name: t.name, year: t.year, posterPath: t.posterPath }} />}
               {!isSeries && !isArtist && item && (item.state === 'on_disk' || item.state === 'watched') && <ReportProblem itemId={item.id} label={t.name} />}
-              {user.role === 'admin' && (
+              {user.role === 'admin' && !t.handsOff && (
                 <RemoveTitle titleId={t.id} name={t.name} hasFiles={t.items.some((i) => i.state === 'on_disk' || i.state === 'watched')} />
               )}
             </div>
@@ -607,9 +617,9 @@ export function TitlePage({ user }: { user: User }) {
       {isSeries && <Episodes titleId={t.id} titleName={t.name} items={t.items} isAdmin={user.role === 'admin'} />}
       {isArtist && <Albums titleId={t.id} items={t.items} />}
 
-      {!isSeries && !isArtist && item && user.role === 'admin' && <ManageFile itemId={item.id} state={item.state} />}
-      {!isArtist && user.role === 'admin' && t.libraryId !== null && <ImportFiles titleId={t.id} items={t.items} files={t.files} />}
-      {!isArtist && user.role === 'admin' && t.libraryId !== null && liveFiles.length > 0 && (
+      {!isSeries && !isArtist && item && user.role === 'admin' && !t.handsOff && <ManageFile itemId={item.id} state={item.state} />}
+      {!isArtist && user.role === 'admin' && t.libraryId !== null && !leftAlone && <ImportFiles titleId={t.id} items={t.items} files={t.files} />}
+      {!isArtist && user.role === 'admin' && t.libraryId !== null && !t.handsOff && liveFiles.length > 0 && (
         <Card className="mt-10 bg-card/60 backdrop-blur">
           <CardHeader>
             <CardTitle>Folder and file names</CardTitle>

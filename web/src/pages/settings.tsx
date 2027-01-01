@@ -16,6 +16,7 @@ import { ProfilesCard } from '@/components/profiles-card'
 import { LibrariesCard } from '@/components/libraries-card'
 import { MediaServersCard } from '@/components/media-servers-card'
 import { ImportAppsCard } from '@/components/import-card'
+import { TakeoverCard } from '@/components/takeover-card'
 import { PageHeader } from '@/components/page'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -400,6 +401,7 @@ export function SettingsPage({ user }: { user: User }) {
         )}
         {tab === 'import' && (
           <>
+            <TakeoverCard />
             <ImportAppsCard />
           </>
         )}

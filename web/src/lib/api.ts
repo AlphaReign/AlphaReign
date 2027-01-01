@@ -709,6 +709,8 @@ export interface TitleDetail {
   /** Words a release must not have. */
   forbidden: string[]
   files: MediaFile[]
+  /** It came with the import from other apps and is left alone: all of it, or only some of its files. */
+  handsOff?: 'title' | 'files' | null
 }
 
 export interface MediaRequest {
@@ -950,6 +952,64 @@ export type ImportSourceKind = 'sonarr' | 'radarr' | 'shoko'
 
 /** Requested: what the app looks out for is fetched. Watched: marked as seen, nothing is fetched. */
 export type ImportMode = 'requested' | 'watched' | 'added'
+
+export type TakeoverPart = 'library' | 'title' | 'file' | 'mark'
+
+/** How many lines of one part of an import came out one way. */
+export interface TakeoverCount {
+  part: TakeoverPart
+  plan: 'take' | 'here' | 'skip'
+  result: 'done' | 'skipped' | null
+  /** The library, or the person for watch marks. */
+  shown: string
+  lines: number
+  bytes: number
+}
+
+/** One import from Plex, Jellyfin, Sonarr and Radarr, or its preview (docs/takeover.md). */
+export interface TakeoverRun {
+  id: number
+  state: 'previewing' | 'previewed' | 'importing' | 'stopped' | 'done' | 'failed'
+  sources: { apps: number[]; servers: number[] }
+  createdAt: number
+  previewedAt: number | null
+  finishedAt: number | null
+  /** What is being done right now. */
+  step: string | null
+  error: string | null
+  /** Not in the list of the runs. */
+  counts?: TakeoverCount[]
+}
+
+export interface TakeoverLine {
+  id: number
+  part: TakeoverPart
+  plan: TakeoverCount['plan']
+  label: string
+  why: string | null
+  shown: string
+  result: TakeoverCount['result']
+  note: string | null
+  size: number | null
+  addedAt: number | null
+}
+
+export interface TakeoverLineFilter {
+  part?: TakeoverPart
+  plan?: TakeoverCount['plan']
+  /** Only what was to be done and could not be. */
+  failed?: boolean
+  after?: number
+}
+
+export interface TakeoverPage {
+  apps: { id: number; kind: ImportSourceKind; name: string }[]
+  servers: { id: number; kind: MediaServerKind; name: string; people: string[] }[]
+  mediaFolder: string
+  /** The newest, with its numbers. */
+  run: TakeoverRun | null
+  runs: TakeoverRun[]
+}
 
 /** A Sonarr, Radarr or Shoko that titles are imported from. The API key is never sent back. */
 export interface ImportSource {
@@ -1472,6 +1532,15 @@ export const api = {
   createImportSource: (body: ImportSourceInput) => request<{ source: ImportSource; version: string }>('POST', '/import/sources', body),
   deleteImportSource: (id: number) => request<{ ok: boolean }>('DELETE', `/import/sources/${id}`),
   runImportSource: (id: number, mode: ImportMode) => request<{ jobId: number }>('POST', `/import/sources/${id}/run`, { mode }),
+  takeover: () => request<TakeoverPage>('GET', '/takeover'),
+  takeoverRun: (id: number) => request<{ run: TakeoverRun }>('GET', `/takeover/${id}`),
+  takeoverLines: (id: number, filter: TakeoverLineFilter) => {
+    const query = new URLSearchParams(Object.entries(filter).map(([key, value]) => [key, String(value)]))
+    return request<{ lines: TakeoverLine[]; next: number | null }>('GET', `/takeover/${id}/lines?${query}`)
+  },
+  previewTakeover: (choice: TakeoverRun['sources']) => request<{ run: TakeoverRun }>('POST', '/takeover/preview', choice),
+  startTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/import`),
+  stopTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/stop`),
   importRuns: () => request<{ apps: Record<string, ImportRun> }>('GET', '/import/runs'),
   testMediaServer: (body: MediaServerInput) => request<{ server: MediaServerInfo }>('POST', '/media-servers/test', body),
   createMediaServer: (body: MediaServerInput) => request<{ mediaServer: MediaServer }>('POST', '/media-servers', body),
