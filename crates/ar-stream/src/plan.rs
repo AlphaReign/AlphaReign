@@ -247,6 +247,16 @@ pub fn pick_audio(facts: &MediaFacts, profile: &Profile) -> Option<u32> {
     atmos.or_else(|| sounds().find(|a| a.default)).or_else(|| sounds().next()).map(|a| a.index)
 }
 
+/// Whether a subtitle can only be seen by this client when it is drawn into the picture, which converts it.
+pub fn must_be_burned(codec: &str, profile: &Profile) -> bool {
+    if let Some((_, name)) = IMAGE_SUBTITLES.iter().find(|(c, _)| *c == codec) {
+        return !profile.subtitles.image.iter().any(|f| f == name);
+    }
+    let styled = STYLED_SUBTITLES.contains(&codec);
+    let text = profile.subtitles.text.iter().any(|t| t == "webvtt") && (styled || TEXT_SUBTITLES.contains(&codec));
+    !(text || (styled && profile.subtitles.styled.iter().any(|f| f == "ass")))
+}
+
 /// Picture heights a conversion makes, largest first.
 const RUNGS: [u32; 6] = [2160, 1440, 1080, 720, 480, 360];
 

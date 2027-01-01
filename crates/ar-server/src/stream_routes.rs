@@ -54,6 +54,8 @@ pub fn routes() -> Router<AppState> {
         .route("/play/next-up", get(next_up))
         .route("/play/home", get(home))
         .route("/play/titles/{id}/play", get(title_play))
+        .route("/play/titles/{id}/choice", axum::routing::put(choose_tracks))
+        .route("/play/choices", get(choices))
         .route("/play/capabilities", get(capabilities).post(test_again))
         .route("/play/files/{id}/facts", get(file_facts).post(read_file_facts))
 }
@@ -280,6 +282,53 @@ async fn set_position(
     }
     state.streaming.save_position(user.id, item_id, body.position, body.duration)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What was picked in the player's menu. Of each: absent is unchanged, null forgets it.
+#[derive(Deserialize)]
+struct ChooseTracks {
+    #[serde(default, deserialize_with = "named")]
+    subtitle: Option<Value>,
+    #[serde(default, deserialize_with = "named")]
+    audio: Option<Value>,
+    at: Option<i64>,
+}
+
+/// Null is a value here, not the same as absent.
+fn named<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
+}
+
+async fn choose_tracks(
+    State(state): State<AppState>,
+    user: User,
+    Path(id): Path<i64>,
+    Json(body): Json<ChooseTracks>,
+) -> ApiResult<Json<Value>> {
+    use ar_stream::chosen::{Change, Subtitles, read_sound};
+    if !crate::access::may_see_title(&state.db, &user, id)? {
+        return Err(ApiError::not_found("That title does not exist."));
+    }
+    let change = Change {
+        subtitle: body.subtitle.map(|v| (!v.is_null()).then(|| Subtitles::read(&v)).transpose()).transpose()?,
+        audio: body.audio.map(|v| (!v.is_null()).then(|| read_sound(&v)).transpose()).transpose()?,
+        at: body.at,
+    };
+    let kept = state.streaming.choose_tracks(user.id, id, change)?;
+    Ok(Json(json!({"choice": kept, "remember": state.streaming.remembers(user.id)?})))
+}
+
+async fn choices(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+    let mut kept = state.streaming.kept_choices(user.id, None)?;
+    let mut failed = None;
+    kept.retain(|k| {
+        crate::access::may_see_title(&state.db, &user, k.title_id).unwrap_or_else(|e| {
+            failed = Some(e);
+            false
+        })
+    });
+    failed.map_or(Ok(()), Err)?;
+    Ok(Json(json!({"remember": state.streaming.remembers(user.id)?, "choices": kept})))
 }
 
 async fn continue_watching(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {

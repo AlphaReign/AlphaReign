@@ -10,6 +10,7 @@
 mod alike;
 mod alone;
 pub mod caps;
+pub mod chosen;
 pub mod command;
 pub mod conversion;
 pub mod estimate;
@@ -258,6 +259,11 @@ pub struct StartRequest {
     pub version_id: Option<i64>,
     pub audio_track: Option<u32>,
     pub subtitle_track: Option<u32>,
+    /// The first start of an item: tracks that are not named here are those the person chose for the show.
+    pub remembered: bool,
+    /// Set by the server: what was chosen is left out where it would have to be drawn into the picture.
+    #[serde(skip)]
+    pub without_burning: bool,
     pub start: Option<f64>,
     /// auto or original (the best the limits allow), or a height: 2160p, 1080p, 720p, 480p.
     pub quality: Option<String>,
@@ -288,6 +294,8 @@ pub struct Previous {
 pub struct Started {
     pub contract: u32,
     pub session_id: String,
+    /// The show or film the item is of.
+    pub title_id: i64,
     /// What is played: a kept version by its id, or 0 for the original.
     pub version_id: i64,
     /// What the person may choose from, the original first.
@@ -308,6 +316,8 @@ pub struct Started {
     pub previews: Option<previews::Previews>,
     /// What the person wants for each kind of mark.
     pub skip: skips::Skip,
+    /// How the tracks were chosen; null for a start without `remembered`.
+    pub choice: Option<chosen::Choice>,
     /// After a failure: which way of the play this is, and a sentence for the person.
     pub retry: Option<Retry>,
 }
@@ -335,6 +345,8 @@ pub struct Tracks {
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub index: u32,
+    /// full, forced or hearing_impaired; of a sound main, commentary or described (see `chosen`).
+    pub kind: &'static str,
     pub language: Option<String>,
     pub title: Option<String>,
     pub codec: String,
@@ -771,9 +783,23 @@ impl Streaming {
         limit: u64,
         after: Option<Next>,
     ) -> Result<Started> {
-        let numbered = self.numbered_by(user_id, request);
+        let mut numbered = self.numbered_by(user_id, request);
         let device = versions::Device::new(user_id, &request.viewer, &request.profile);
-        let chosen = self.choose_version(&device, request, numbered, after, limit).await?;
+        let (mut request, mut remembered) = (request.clone(), None);
+        if request.remembered {
+            // In the numbers of the original, which are translated when a version is played.
+            let asked = after.as_ref().map(|n| n.file).or(request.media_file_id).filter(|f| *f >= 0);
+            (request, remembered) = self.remembered_tracks(user_id, &request, numbered, asked).await?;
+            numbered = None;
+        }
+        let chosen = self.choose_version(&device, &request, numbered, after, limit).await?;
+        if let Some((file, _)) = remembered.as_ref().filter(|(file, _)| chosen.file >= 0 && *file != chosen.file) {
+            // Another file of the same item, with tracks of its own.
+            tracing::debug!(from = file, to = chosen.file, "the chosen tracks are looked for in another file");
+            let named = StartRequest { audio_track: None, subtitle_track: None, ..request.clone() };
+            (request, remembered) = self.remembered_tracks(user_id, &named, None, Some(chosen.file)).await?;
+        }
+        let request = &request;
         let after = chosen.after;
         let media_file_id = chosen.file;
         let at_least = after.as_ref().map_or(Way::Direct, |n| n.at_least);
@@ -1067,6 +1093,7 @@ impl Streaming {
                 .audio()
                 .map(|a| Track {
                     index: a.index,
+                    kind: chosen::kind(a),
                     language: a.language.clone(),
                     title: a.title.clone(),
                     codec: a.codec.clone(),
@@ -1081,6 +1108,7 @@ impl Streaming {
                 .subtitles()
                 .map(|s| Track {
                     index: s.index,
+                    kind: chosen::kind(s),
                     language: s.language.clone(),
                     title: s.title.clone(),
                     codec: s.codec.clone(),
@@ -1191,7 +1219,9 @@ impl Streaming {
             self.try_large(&session).await?;
         }
         let next = self.next_item(item_id)?;
+        let title_id = self.title_of(item_id)?.unwrap_or_default();
         Ok(Started {
+            title_id,
             chapters,
             marks,
             previews: self.previews(media_file_id, &format!("/stream/{}", session.token), true),
@@ -1205,9 +1235,33 @@ impl Streaming {
             urls,
             tracks,
             next,
+            choice: remembered.map(|(_, choice)| choice),
             retry: None,
             skip: self.skip_of(user_id),
         })
+    }
+
+    pub(crate) fn title_of(&self, item_id: i64) -> Result<Option<i64>> {
+        let conn = self.inner.db.read()?;
+        let found = conn.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0));
+        Ok(found.optional().map_err(ar_db::DbError::from)?)
+    }
+
+    /// The request with the tracks the person chose, as the original numbers them, and which original that is.
+    async fn remembered_tracks(
+        &self,
+        user_id: i64,
+        request: &StartRequest,
+        numbered: Option<i64>,
+        file: Option<i64>,
+    ) -> Result<(StartRequest, Option<(i64, chosen::Choice)>)> {
+        let file = self.pick_file(request.item_id, file)?;
+        let (path, _) = self.locate(file).ok_or(Error::NotFound)?;
+        let (facts, _, _) = self.facts_for(file, &path).await?;
+        let (audio_track, subtitle_track) = self.tracks_in(numbered, file, &facts, request);
+        let named = StartRequest { audio_track, subtitle_track, ..request.clone() };
+        let (request, choice) = self.with_chosen(user_id, &named, &facts)?;
+        Ok((request, Some((file, choice))))
     }
 
     /// A real try with a film that may be too much for this machine at any size: the first pieces are

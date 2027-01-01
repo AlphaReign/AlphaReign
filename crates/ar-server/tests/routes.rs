@@ -39,6 +39,7 @@ mod offline;
 
 #[path = "discover/mod.rs"]
 mod discover;
+mod tracks;
 
 struct Server {
     db: Db,
@@ -1007,7 +1008,8 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
             "skip_marks",
             "previews",
             "library_views",
-            "discover"
+            "discover",
+            "track_choices"
         ])
     );
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;

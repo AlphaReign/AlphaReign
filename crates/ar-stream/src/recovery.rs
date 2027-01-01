@@ -269,7 +269,16 @@ impl Streaming {
             None => None,
         };
         let Some((mut tried, previous)) = before else {
-            return self.start_once(user_id, &request, limit, None).await.inspect_err(not_started);
+            let started = self.start_once(user_id, &request, limit, None).await;
+            // Subtitles somebody chose once are no reason to refuse the film now.
+            let started = match started {
+                Err(Error::Busy | Error::NotPlayable(_)) if request.remembered && request.subtitle_track.is_none() => {
+                    let plain = StartRequest { without_burning: true, ..request.clone() };
+                    self.start_once(user_id, &plain, limit, None).await
+                }
+                other => other,
+            };
+            return started.inspect_err(not_started);
         };
         let mut failed = match previous.failed.as_str() {
             known @ ("stalled" | "network" | "decode") => known.to_string(),

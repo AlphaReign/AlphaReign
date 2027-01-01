@@ -153,6 +153,7 @@ Answer:
 {
   "contract": 1,
   "sessionId": "8f2c...",
+  "titleId": 45,
   "versionId": 0,
   "versions": [
     { "versionId": 0, "name": null, "width": 3840, "height": 2160, "codec": "hevc", "hdr": "hdr10", "sizeBytes": 61000000000, "bitrate": 62000000 },
@@ -286,7 +287,7 @@ PUT /api/v1/play/titles/{titleId}/choice
 { "subtitle": { "language": "eng", "kind": "full", "title": "Full subtitles" }, "audio": { "language": "jpn", "kind": "main", "title": null } }
 ```
 
-- `language`, `kind` and `title`: copy them from the track in `tracks`. `language` may be null, as in the track; `kind` left out is `full` or `main`;
+- `titleId` is in the answer to the start. `language`, `kind` and `title`: copy them from the track in `tracks`. `language` may be null, as in the track; `kind` left out is `full` or `main`;
   `title` only decides between two tracks that are alike otherwise.
 - `"subtitle": "off"`: no subtitles, a choice like any other. `null`: forget the choice, the show is as never chosen for. Left out: unchanged.
   The sound cannot be `off`.
@@ -317,7 +318,8 @@ before; no `subtitleTrack` then means no subtitles. So "off" stays off.
 - `wanted`: the choice, or `"off"`. `from`: `show`, or `default` (the person's default language).
 - `match`: `exact` (language and kind), `language` (the same language, another kind), `none` (nothing fits: no subtitles, and the sound as if never chosen),
   `off`. `track`: the number in `tracks`, null for `none` and `off`.
-- `message`: one sentence when it is not `exact` or `off`, else null. Show it for some seconds; nothing has to be pressed.
+- `message`: one sentence when the choice for this show is not met exactly, or when subtitles are left out because the picture would have to be converted for
+  them; else null. That a file lacks a default language is not told, nor that `hearing_impaired` stands in for `full`: it has every line too. Show it for some seconds; nothing has to be pressed.
 
 **How the best track is found** (a client that plays offline does the same with `tracks`):
 

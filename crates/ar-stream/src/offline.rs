@@ -142,6 +142,7 @@ fn build_tracks(facts: &MediaFacts, audio_plans: &std::collections::HashMap<u32,
             .audio()
             .map(|a| Track {
                 index: a.index,
+                kind: crate::chosen::kind(a),
                 language: a.language.clone(),
                 title: a.title.clone(),
                 codec: a.codec.clone(),
@@ -156,6 +157,7 @@ fn build_tracks(facts: &MediaFacts, audio_plans: &std::collections::HashMap<u32,
             .subtitles()
             .map(|s| Track {
                 index: s.index,
+                kind: crate::chosen::kind(s),
                 language: s.language.clone(),
                 title: s.title.clone(),
                 codec: s.codec.clone(),

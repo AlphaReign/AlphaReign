@@ -165,7 +165,7 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
         "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks",
-            "previews", "library_views", "discover"],
+            "previews", "library_views", "discover", "track_choices"],
     })))
 }
 
@@ -198,6 +198,9 @@ struct PreferencesBody {
     skip: Option<std::collections::BTreeMap<String, String>>,
     /// Sort and filters of a library, by its id or `all`; null forgets them. Only the libraries named change.
     library_views: Option<std::collections::BTreeMap<String, Option<serde_json::Map<String, Value>>>>,
+    /// Subtitles and sound: `remember` them for each show, and the ones for shows never chosen for. Only what is named
+    /// changes; null forgets a default.
+    tracks: Option<serde_json::Map<String, Value>>,
 }
 
 async fn set_preferences(
@@ -235,6 +238,21 @@ async fn set_preferences(
         }
         view.as_ref().map_or(Ok(()), crate::library_list::check_view)?;
     }
+    let mut tracks = Vec::new();
+    for (name, value) in body.tracks.iter().flatten() {
+        let kept = match name.as_str() {
+            _ if value.is_null() => Value::Null,
+            "remember" if value.is_boolean() => value.clone(),
+            "subtitle" => json!(ar_stream::chosen::Subtitles::read(value)?),
+            "audio" => json!(ar_stream::chosen::read_sound(value)?),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "For tracks there are remember (true or false), subtitle and audio.",
+                ));
+            }
+        };
+        tracks.push((name.clone(), kept));
+    }
     let raw: String =
         state.db.read()?.query_row("SELECT preferences FROM user WHERE id = ?1", [user.id], |r| r.get(0))?;
     let mut saved: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
@@ -256,6 +274,17 @@ async fn set_preferences(
         }
         for (kind, choice) in skip {
             saved["skip"][kind] = json!(choice);
+        }
+    }
+    for (name, value) in tracks {
+        if !saved["tracks"].is_object() {
+            saved["tracks"] = json!({});
+        }
+        match value {
+            Value::Null => {
+                saved["tracks"].as_object_mut().and_then(|all| all.remove(&name));
+            }
+            value => saved["tracks"][name] = value,
         }
     }
     if let Some(views) = body.library_views {

@@ -68,6 +68,11 @@ fn language(code: &str) -> Option<&'static (&'static str, &'static str, &'static
     LANGUAGES.iter().find(|(long, short, _)| *short == main || long.split(' ').any(|l| l == main))
 }
 
+/// What a language is called in English.
+pub fn english_name(code: &str) -> Option<&'static str> {
+    language(code).map(|l| l.2)
+}
+
 /// A file's language code as BCP 47 wants it: `en` for `eng`, `pt-BR` for `por-BR`. None when it is
 /// not a language tag at all, which a playlist must not carry.
 pub fn bcp47(code: &str) -> Option<String> {
