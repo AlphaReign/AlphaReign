@@ -7,6 +7,9 @@ mod seeder;
 #[path = "night/mod.rs"]
 mod night;
 
+#[path = "night/limits.rs"]
+mod night_limits;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;

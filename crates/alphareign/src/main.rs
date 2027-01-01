@@ -931,6 +931,12 @@ impl JobHandler for Download {
                 self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
+            ar_usenet::Outcome::IndexerLimit { reason } => {
+                self.indexers.gives_no_more_files(id).map_err(|e| e.to_string())?;
+                let blame = ar_indexers::Blame::Moment;
+                self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
+                Ok(json!({"outcome": "failed", "reason": reason}))
+            }
             ar_usenet::Outcome::Cancelled => Ok(json!({"outcome": "cancelled"})),
             ar_usenet::Outcome::Waiting { reason } => {
                 self.jobs

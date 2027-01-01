@@ -19,7 +19,7 @@ const item = (more: Partial<NightItem>): NightItem => ({
   goodEnough: false,
   ...more,
 })
-const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, ...more })
+const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, notReached: 0, ...more })
 
 test('says what was not reached only once the night is over', () => {
   assert.equal(outcome(item({}), false).label, 'Waiting')
@@ -38,7 +38,12 @@ test('gives the release and the reason when one was not taken', () => {
 test('names an episode and says how the night ended', () => {
   assert.equal(nightItemLabel(item({ name: 'First' })), 'S01E02 · First')
   assert.equal(nightSummary(night({})), '2 of 3 looked for, 1 found.')
-  assert.ok(nightSummary(night({ ended: 'limits' })).includes('used up'))
+  assert.equal(
+    nightSummary(night({ ended: 'limits', planned: 90, notReached: 88 })),
+    '2 of 90 looked for, 1 found. It ended because the indexers reached their limit for a night: 88 were not reached and go first the next night.',
+  )
+  assert.ok(nightSummary(night({ ended: 'time', notReached: 1 })).endsWith('six hours: 1 was not reached and goes first the next night.'))
+  assert.equal(outcome(item({ state: 'not_reached' }), false).label, 'Not reached')
   assert.ok(nightSummary(night({ planned: 0, looked: 0, found: 0 })).includes('Nothing was missing'))
 })
 

@@ -107,6 +107,10 @@ pub enum Outcome {
         reason: String,
         lasting: bool,
     },
+    /// As `Failed`, and not lasting: its indexer gives no more files for now.
+    IndexerLimit {
+        reason: String,
+    },
     Cancelled,
     /// Nothing is wrong with the release: the disk is too full or no server answers. The
     /// download is queued again with what it has, and is to be tried later.
@@ -610,6 +614,9 @@ impl Usenet {
             .send()
             .await
             .map_err(|e| UsenetError::Nzb(format!("could not be fetched: {}", e.without_url())))?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(UsenetError::IndexerLimit("it was asked too often".into()));
+        }
         if !response.status().is_success() {
             return Err(UsenetError::Nzb(format!("the indexer answered {}", response.status())));
         }
@@ -626,7 +633,11 @@ impl Usenet {
             }
             bytes.extend_from_slice(&chunk);
         }
-        nzb::parse(&String::from_utf8_lossy(&bytes))
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(why) = limit_error(&text) {
+            return Err(UsenetError::IndexerLimit(why));
+        }
+        nzb::parse(&text)
     }
 
     /// Run one queued download to its end.
@@ -688,7 +699,10 @@ impl Usenet {
                 }
                 self.remove_folder(id);
                 self.set_state(id, "failed", Some(&reason))?;
-                Ok(Outcome::Failed { reason, lasting })
+                Ok(match error {
+                    UsenetError::IndexerLimit(_) => Outcome::IndexerLimit { reason },
+                    _ => Outcome::Failed { reason, lasting },
+                })
             }
         }
     }
@@ -996,6 +1010,17 @@ pub fn progress_write_due(seconds: u64) -> bool {
     seconds.is_multiple_of(PROGRESS_WRITE_SECS)
 }
 
+/// What an indexer says instead of an NZB file when it gives no more: the newznab errors for requests and downloads.
+fn limit_error(text: &str) -> Option<String> {
+    use ar_parser::xml::{attribute, opening_tags};
+    if text.contains("<nzb") {
+        return None;
+    }
+    let (tag, _) = opening_tags(text, "error").next()?;
+    let code = attribute(tag, "code").filter(|code| matches!(code.as_str(), "500" | "501" | "429"))?;
+    Some(format!("{} (code {code})", attribute(tag, "description").unwrap_or_default()))
+}
+
 /// Whether `hour` is in the hours from `from` up to and with `to`. An end before the start runs through midnight.
 fn in_hours(hour: i64, from: i64, to: i64) -> bool {
     if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
@@ -1075,6 +1100,16 @@ mod progress_tests {
 mod recovery_tests {
     use super::*;
     use crate::nzb::Segment;
+
+    #[test]
+    fn an_indexer_that_gives_no_more_files_is_told_from_a_broken_nzb() {
+        let said = |code: &str| {
+            limit_error(&format!("<?xml version=\"1.0\"?><error code=\"{code}\" description=\"Enough\"/>"))
+        };
+        assert_eq!(said("501").as_deref(), Some("Enough (code 501)"));
+        assert!(said("500").is_some() && said("300").is_none());
+        assert_eq!(limit_error("<nzb><file subject=\"x\"/></nzb>"), None);
+    }
 
     fn file(name: &str, bytes: u64) -> NzbFile {
         NzbFile {

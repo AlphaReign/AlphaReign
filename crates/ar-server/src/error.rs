@@ -116,7 +116,7 @@ impl From<ar_indexers::IndexerError> for ApiError {
             E::Lifecycle(inner) => inner.into(),
             E::Invalid(message) => Self::bad_request(message),
             E::NotFound(what) => Self::not_found(format!("{what} was not found.")),
-            other @ (E::Unreachable(_) | E::Refused(_) | E::BadAnswer(_)) => {
+            other @ (E::Unreachable(_) | E::Refused(_) | E::LimitReached(_) | E::BadAnswer(_)) => {
                 let mut message = other.to_string();
                 if let Some(first) = message.get_mut(..1) {
                     first.make_ascii_uppercase();

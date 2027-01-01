@@ -60,6 +60,9 @@ pub fn only_dubbed(name: &str) -> bool {
 pub const PACK_ANOTHER_NIGHT: &str =
     "A season pack has it. With all its files it is too much after what came tonight; it goes first the next night.";
 
+/// Why nothing was looked for: each indexer that could be asked had reached its limit.
+pub const NOT_REACHED: &str = "The indexers' limit for the night was reached; it goes first the next night.";
+
 /// Whether a file came from a release that has something of the preferred list and every required word. The dub
 /// is not asked for here: a file's own sound tracks say that better than its name.
 fn has_the_words(preferred: &[String], required: &[String], name: &str) -> bool {
@@ -76,32 +79,38 @@ impl Indexers {
         Self { night_since: Some(since), ..self.clone() }
     }
 
-    /// Whether so many more calls are more than an indexer may be sent today, or than a night may take of them.
-    pub(super) fn is_used_up(&self, indexer: &Indexer, calls: i64) -> IndexerResult<bool> {
-        let Some(limit) = indexer.daily_limit else { return Ok(false) };
-        if indexer.calls_today + calls > limit {
-            return Ok(true);
-        }
-        let Some(since) = self.night_since else { return Ok(false) };
-        let tonight: i64 = self.db.read()?.query_row(
-            "SELECT coalesce(sum(calls), 0) FROM indexer_query WHERE indexer_id = ?1 AND at >= ?2",
+    /// How many more calls an indexer may be sent: today, and in this night. None: any number.
+    pub(super) fn calls_left(&self, indexer: &Indexer) -> IndexerResult<Option<i64>> {
+        let today = indexer.daily_limit.map(|limit| limit - indexer.calls_today);
+        let Some(since) = self.night_since else { return Ok(today) };
+        let (tonight, said_enough): (i64, bool) = self.db.read()?.query_row(
+            "SELECT (SELECT coalesce(sum(calls), 0) FROM indexer_query WHERE indexer_id = ?1 AND at >= ?2),
+                    EXISTS (SELECT 1 FROM indexer WHERE id = ?1 AND limit_at >= ?2)",
             params![indexer.id, since],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(tonight + calls > limit / 2)
+        if said_enough {
+            return Ok(Some(0));
+        }
+        // At most half of a day that has a limit, so that the day has the rest.
+        let most = indexer.daily_limit.map_or_else(|| self.catalog.settings().get_int("nightly.most_calls"), |l| l / 2);
+        Ok(Some(today.unwrap_or(i64::MAX).min(most - tonight)))
     }
 
-    /// Why no indexer can be asked now: none is set up (`indexers`), or each used its searches (`limits`).
+    /// Whether so many more calls are more than an indexer may be sent.
+    pub(super) fn is_used_up(&self, indexer: &Indexer, calls: i64) -> IndexerResult<bool> {
+        Ok(self.calls_left(indexer)?.is_some_and(|left| left < calls))
+    }
+
+    /// Why no indexer can be asked now: none is set up (`indexers`), or each reached its limit (`limits`).
     pub fn why_nobody_can_be_asked(&self) -> IndexerResult<Option<&'static str>> {
         let mut why = Some("indexers");
         for indexer in self.list()?.into_iter().filter(|i| i.enabled) {
-            if indexer.disabled_until.is_some_and(|until| until > now()) {
-                continue;
-            }
-            if !self.is_used_up(&indexer, 1)? {
+            if self.is_used_up(&indexer, 1)? {
+                why = Some("limits");
+            } else if indexer.disabled_until.is_none_or(|until| until <= now()) {
                 return Ok(None);
             }
-            why = Some("limits");
         }
         Ok(why)
     }
@@ -161,16 +170,32 @@ impl Indexers {
             return Ok(Err(why.into()));
         }
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
-        // Where enough of its season lacks the dub, a pack is looked for first, once a day for the season.
-        if wish == Wish::Dub
-            && let Some(season) = self.dub_season(item_id)?
-            && let SeasonTurn::Search(info) = self.claim_season_search(item_id)?
-        {
-            let searched = self.find_and_store(item_id, None, Some(info.season), &season.without(item_id)).await;
-            self.season_search_done(&info)?;
-            searched?;
+        let mut by_season = 0;
+        if wish == Wish::Dub {
+            let others = self.others_without_dub(item_id)?;
+            // Where enough of its season lacks the dub, a pack is looked for first, once a day for the season.
+            let turn = match self.dub_season(item_id)? {
+                Some(_) => self.claim_season_search(item_id)?,
+                None => SeasonTurn::Skip,
+            };
+            let ask = match (&turn, self.season_info(item_id)?) {
+                // One search for all that lack it, once a night.
+                (_, Some(info)) if !others.is_empty() && self.night_since.is_some() => {
+                    Some(SeasonAsk { number: info.season, episodes: Some(others.len() + 1) })
+                }
+                (SeasonTurn::Search(info), _) => SeasonAsk::packs(info.season),
+                _ => None,
+            };
+            let searched = match ask {
+                Some(ask) => self.find_and_store(item_id, None, Some(ask), &others).await,
+                None => Ok(Asked::default()),
+            };
+            if let SeasonTurn::Search(info) = &turn {
+                self.season_search_done(info)?;
+            }
+            by_season = searched?.asked;
         }
-        let (found, asked) = self.find_and_store(item_id, None, None, &[]).await?;
+        let Asked { found, asked, left_out, served } = self.find_and_store(item_id, None, None, &[]).await?;
         if let Some(better) = self.find_better(item_id, wish, has_dub)? {
             if let (Some(season), Some(room)) = (&better.season, room)
                 && season.lacking.len() > room
@@ -179,9 +204,11 @@ impl Indexers {
             }
             return Ok(Ok(self.start_better(item_id, &better)?));
         }
-        Ok(Err(if asked == 0 {
+        Ok(Err(if asked + served + by_season == 0 && left_out > 0 {
+            NOT_REACHED.into()
+        } else if asked + served + by_season == 0 {
             "No indexer could be asked.".into()
-        } else if found == 0 {
+        } else if found == 0 && self.releases(item_id)?.iter().all(|r| r.other_episode) {
             "The indexers have no release for it.".into()
         } else {
             match wish {

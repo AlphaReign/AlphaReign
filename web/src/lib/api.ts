@@ -583,6 +583,8 @@ export interface Night {
   planned: number
   looked: number
   found: number
+  /** How many were not reached when it was over. */
+  notReached: number
 }
 
 /** One thing a night looked for, and what became of it. */
@@ -595,7 +597,7 @@ export interface NightItem {
   episode: number | null
   name: string | null
   why: 'missing' | 'dub' | 'words' | 'quality' | 'group'
-  state: 'planned' | 'nothing' | 'skipped' | 'coming' | 'here' | 'refused'
+  state: 'planned' | 'nothing' | 'skipped' | 'not_reached' | 'coming' | 'here' | 'refused'
   detail: string | null
   release: string | null
   goodEnough: boolean

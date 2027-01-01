@@ -732,9 +732,9 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 
 - **The search of the night: built** (0.2.0-pre.17; what it may replace: [nightly-search.md](../nightly-search.md)).
   `GET /api/v1/night-search?run=`: `{"enabled", "hour", "run", "nights": [{"id", "startedAt", "finishedAt", "ended", "planned",
-  "looked", "found"}], "items": [{"itemId", "titleId", "titleName", "kind", "season", "episode", "name", "why", "state", "detail", "release",
+  "looked", "found", "notReached"}], "items": [{"itemId", "titleId", "titleName", "kind", "season", "episode", "name", "why", "state", "detail", "release",
   "goodEnough"}], "kept"}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`. `state`: `planned`, `nothing`,
-  `skipped`, `coming`, `here`, `refused`. `POST` to the same begins one: `{"started"}`, false when one is going on.
+  `skipped`, `not_reached`, `coming`, `here`, `refused`. `ended`: `done`, `time`, `limits`, `indexers`, null while it goes on. `POST` to the same begins one: `{"started"}`, false when one is going on.
   `kept`: the replaced files that can be put back: `{"mediaFileId", "itemId", "titleId", "titleName", "kind", "season", "episode", "name", "release",
   "present", "sizeBytes", "replacedAt", "until", "goodEnough", "newer"}`; `present` is the release of the file there now. `POST
   /api/v1/night-search/put-back` with `{"titleId": 1}`, or also `"itemId"` for one of its items: they go back, and nothing better is looked for. `newer`: the old

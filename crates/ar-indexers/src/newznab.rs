@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::IndexerError;
+use crate::{IndexerError, meter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundRelease {
@@ -44,6 +44,9 @@ async fn call(
     api_key: &str,
     query: &[(&str, &str)],
 ) -> Result<String, IndexerError> {
+    if !meter::may_ask()? {
+        return Ok("<rss></rss>".into());
+    }
     let mut request = http.get(api_url(base)).query(query);
     if !api_key.is_empty() {
         request = request.query(&[("apikey", api_key)]);
@@ -52,17 +55,22 @@ async fn call(
     let response = request.send().await.map_err(|e| IndexerError::Unreachable(e.without_url().to_string()))?;
     let status = response.status();
     let body = response.text().await.map_err(|e| IndexerError::Unreachable(e.without_url().to_string()))?;
+    // The error for a limit comes with any status.
+    let error = newznab_error(&body);
+    if let Some((_, text)) = error.as_ref().filter(|(code, _)| is_limit(code)) {
+        return Err(meter::limit_reached(text.clone()));
+    }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(IndexerError::Refused("the indexer refused the API key".into()));
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(IndexerError::Refused("the indexer says the request limit is reached".into()));
+        return Err(meter::limit_reached("the indexer says the request limit is reached".into()));
     }
     if !status.is_success() {
         return Err(IndexerError::Unreachable(format!("the indexer answered {status}")));
     }
     // Newznab reports its own errors as XML with status 200.
-    if let Some(error) = newznab_error(&body) {
+    if let Some((_, error)) = error {
         return Err(IndexerError::Refused(error));
     }
     Ok(body)
@@ -113,7 +121,13 @@ pub async fn search_movie(
 
 use ar_parser::xml::{attribute, child_text, opening_tags};
 
-fn newznab_error(xml: &str) -> Option<String> {
+/// The newznab errors for too many requests and too many downloads.
+fn is_limit(code: &str) -> bool {
+    matches!(code, "500" | "501" | "429")
+}
+
+/// The code and the text of an error document.
+fn newznab_error(xml: &str) -> Option<(String, String)> {
     // An error document has `error` as its root element.
     let body = xml.trim_start();
     let body = if body.starts_with("<?xml") { body[body.find("?>")? + 2..].trim_start() } else { body };
@@ -123,7 +137,8 @@ fn newznab_error(xml: &str) -> Option<String> {
     let (tag, _) = opening_tags(body, "error").next()?;
     let code = attribute(tag, "code").unwrap_or_default();
     let description = attribute(tag, "description").unwrap_or_else(|| "unknown error".into());
-    Some(format!("the indexer said: {description} (code {code})"))
+    let text = format!("the indexer said: {description} (code {code})");
+    Some((code, text))
 }
 
 /// Search for one episode: by TVDB id with season and episode when there is an id, then by name.
@@ -195,6 +210,56 @@ pub async fn search_season(
         }
     }
     Ok(found)
+}
+
+/// Everything an indexer has for a question, page after page, and whether that is all of it. At most `left` calls, of which it
+/// takes what it made. With `tells_total` the indexer says how many there are; else only a short answer is known to be whole.
+pub(crate) async fn all_of(
+    http: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    query: &[(&str, &str)],
+    tells_total: bool,
+    left: &mut i64,
+) -> Result<(Vec<FoundRelease>, bool), IndexerError> {
+    const PAGE: i64 = 100;
+    /// An answer as short as this was cut by no indexer.
+    const SHORT: i64 = 50;
+    let mut found: Vec<FoundRelease> = Vec::new();
+    let mut offset = 0;
+    loop {
+        let at = offset.to_string();
+        let mut query = query.to_vec();
+        query.push(("limit", "100"));
+        if offset > 0 {
+            query.push(("offset", &at));
+        }
+        *left -= 1;
+        let xml = call(http, base, api_key, &query).await?;
+        let page = parse_results(&xml)?;
+        let came = page.len() as i64;
+        offset += came;
+        for release in page {
+            if !found.iter().any(|known| known.guid == release.guid) {
+                found.push(release);
+            }
+        }
+        let whole = match total_of(&xml).filter(|_| tells_total) {
+            None => offset < SHORT,
+            Some(total) if offset >= total => true,
+            Some(total) if came == 0 || (total - offset + PAGE - 1) / PAGE > *left => false,
+            Some(_) => continue,
+        };
+        return Ok((found, whole && !meter::was_cut()));
+    }
+}
+
+/// How many releases an indexer says that it has for a question.
+fn total_of(xml: &str) -> Option<i64> {
+    ["newznab:response", "torznab:response"]
+        .iter()
+        .find_map(|name| opening_tags(xml, name).next().and_then(|(tag, _)| attribute(tag, "total")))
+        .and_then(|total| total.trim().parse().ok())
 }
 
 /// A plain search by words, in the given categories.
@@ -363,7 +428,7 @@ mod tests {
     #[test]
     fn reads_the_error_document() {
         let xml = r#"<?xml version="1.0"?><error code="100" description="Incorrect user credentials"/>"#;
-        assert_eq!(newznab_error(xml).unwrap(), "the indexer said: Incorrect user credentials (code 100)");
+        assert_eq!(newznab_error(xml).unwrap().1, "the indexer said: Incorrect user credentials (code 100)");
         assert_eq!(newznab_error(ANSWER), None);
     }
 

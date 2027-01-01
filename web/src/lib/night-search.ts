@@ -34,7 +34,7 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
     case 'skipped':
       return { label: 'Left out', text: item.detail ?? '' }
     default:
-      return over ? { label: 'Not reached', text: 'It goes first the next night.' } : { label: 'Waiting', text: '' }
+      return over || item.state === 'not_reached' ? { label: 'Not reached', text: 'It goes first the next night.' } : { label: 'Waiting', text: '' }
   }
 }
 
@@ -62,15 +62,17 @@ export function putBackText({ putBack, failed, undone }: { putBack: number; fail
 export function nightSummary(night: Night): string {
   if (night.planned === 0) return 'Nothing was missing, and no file waited for something better.'
   const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.`
+  const left = night.notReached
+  const notReached = left === 1 ? '1 was not reached and goes first the next night.' : `${left} were not reached and go first the next night.`
   switch (night.ended) {
     case null:
       return `${counts} It goes on.`
     case 'time':
-      return `${counts} Six hours were over; the rest goes first the next night.`
+      return `${counts} It ended after six hours: ${notReached}`
     case 'limits':
-      return `${counts} The indexers' searches for a night were used up; the rest goes first the next night.`
+      return `${counts} It ended because the indexers reached their limit for a night: ${notReached}`
     case 'indexers':
-      return `${counts} No indexer could be asked.`
+      return `${counts} It ended because no indexer could be asked: ${notReached}`
     default:
       return counts
   }

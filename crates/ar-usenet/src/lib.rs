@@ -33,6 +33,9 @@ pub enum UsenetError {
     Server(String),
     #[error("the NZB file {0}")]
     Nzb(String),
+    /// The indexer gives no more files for now: HTTP 429, or the newznab errors 500 and 501.
+    #[error("the indexer gives no more NZB files for now: {0}")]
+    IndexerLimit(String),
     #[error("not enough disk space: {} GB are needed and {} GB are free", needed / 1_073_741_824, free / 1_073_741_824)]
     NoSpace { needed: u64, free: u64 },
     #[error("no Usenet server could be reached ({0})")]

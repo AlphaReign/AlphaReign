@@ -87,6 +87,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (75, include_str!("../migrations/0075_nightly_search.sql")),
     (76, include_str!("../migrations/0076_kept_file.sql")),
     (77, include_str!("../migrations/0077_pack_for_dub.sql")),
+    (78, include_str!("../migrations/0078_night_limits.sql")),
 ];
 
 pub fn latest_version() -> i64 {

@@ -17,6 +17,7 @@ const STATE_STYLE: Record<NightItem['state'], string> = {
   refused: 'bg-destructive/15 text-destructive',
   nothing: 'bg-muted text-muted-foreground',
   skipped: 'bg-muted text-muted-foreground',
+  not_reached: 'bg-muted text-muted-foreground',
   planned: 'bg-muted text-muted-foreground',
 }
 

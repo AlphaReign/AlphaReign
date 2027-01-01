@@ -15,11 +15,50 @@ does not meet a wish of its library or title. This page was written before it wa
 
 - **The time** is a setting (`nightly.hour`, 2 o'clock; the quiet hours are 1 to 5). A server that was off then catches up within
   six hours. Six hours after the start the run ends; what was not reached is first in line the next night.
-- **Limits:** one search at a time, each indexer with its usual pause. The night uses **at most half** of an indexer's searches
-  for the day, so that the day has the rest. Of missing items and files on disk, two and one are taken in turn. At most 20
+- **Limits:** one search at a time, each indexer with its usual pause, and only so many calls to each indexer, see below. At most 20
   better files are fetched in one night (`nightly.most_files`), so that a new wish does not fetch a whole library at once.
 - **Newest releases** are read every 15 minutes as before, and now also bring a dub for a file on disk. That costs no search.
 - **Films that are not out** have their details refreshed once a day (was every two days).
+
+## How much an indexer is asked
+
+Indexers block accounts that ask too much, and then what is missing suffers too. So:
+
+- **A night has a limit for each indexer.** Where a daily limit is set, it is half of that. Everywhere else it is `nightly.most_calls`, **300**.
+  A normal day costs an indexer 250 to 500 calls, and paid accounts allow about 2,000 or more a day, so both fit. Free accounts
+  allow far less: those need a daily limit of their own.
+- **Every call counts**, also the second way of asking in one search, the further pages of an answer, and what the day's own searches
+  send during the night. When none is left, a search ends with what it has; none is sent beyond the limit, nor beyond a daily one.
+- **Who says "enough" is left alone.** After HTTP 429, or the newznab errors 500 (requests) and 501 (downloads), from a search, the
+  newest releases or the fetching of an NZB file, that indexer is not asked again in that night. The others go on.
+- **The night ends** when each indexer has reached its limit. What was not reached stays first in line, and the report says how many.
+
+**The order of a night**
+
+1. Missing items and files without the dub, every night, two and one in turn. The episodes of one season that lack the dub stand together.
+2. Only then `words`, `quality` and `group`, with what is left. Where nothing better was found, a file is looked for again after **7** nights, then after
+   **14**, then every **30**. It starts anew when the file is another one, when something was found, or with *Look again*.
+   A night that is begun by hand keeps to this too, and so does a file whose quality profile or preferred list was changed meanwhile.
+
+In each of the two, what was looked for the longest time ago goes first.
+
+**One search for a season without the dub.** Where two or more episodes of a season lack it, the season is asked for once in a night, and what comes
+is judged for each of them. An episode gets no search of its own at an indexer that gave **its whole answer**:
+
+| Indexer | Asked for | The answer is whole when |
+|---|---|---|
+| newznab | The season by its TVDB number, and its pack by name; for anime also each name of the title alone | Every page was read. More pages than two calls for each of the episodes are not read |
+| torznab | The same | It has fewer than 50 releases: how many more there are is not told |
+| nyaa | Each name of the title alone | It has fewer than 75, one page |
+| A site with a definition | Each name of the title alone | It has fewer than 20 |
+
+Where it is not whole, such as for a show with many hundred releases, and where a season by number brought nothing for an episode, that episode is searched for by
+itself as before. So no release is missed for the sake of fewer calls.
+
+Tests: `without_a_daily_limit_a_night_has_one_of_its_own`, `missing_and_dub_go_first_and_the_rest_gets_what_is_left`,
+`a_file_with_nothing_better_waits_7_then_14_then_30_nights`, `one_search_serves_every_episode_without_the_dub`,
+`an_answer_that_is_not_whole_leaves_each_episode_its_search`, `an_indexer_that_says_enough_is_left_alone_for_the_night`,
+`the_report_says_how_many_were_not_reached`.
 
 ## A season pack for the dub
 
@@ -172,7 +211,7 @@ Test: `the_same_item_is_not_fetched_again_and_again`.
 ## The report
 
 Activity, Night search: each run with what was looked for and why, what was found and what became of it, and what is still missing with the
-reason. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
+reason. When a night ended because of its limit, it says so, and how many things were not reached. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
 
 ## Not done
 

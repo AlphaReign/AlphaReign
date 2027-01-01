@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use ar_parser::xml::{child_text, opening_tags};
 use tokio::sync::Mutex;
 
-use crate::IndexerError;
 use crate::newznab::FoundRelease;
+use crate::{IndexerError, meter};
 
 pub const DEFAULT_URL: &str = "https://nyaa.si";
 /// The tracker nyaa.si itself runs. It goes in every magnet link made from a result.
@@ -38,6 +38,9 @@ static LAST_REQUEST: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(Default::d
 const PACE: Duration = Duration::from_secs(2);
 
 async fn fetch(http: &reqwest::Client, base: &str, query: &str, section: Section) -> Result<String, IndexerError> {
+    if !meter::may_ask()? {
+        return Ok(String::new());
+    }
     {
         let mut last = LAST_REQUEST.lock().await;
         if let Some(at) = *last
@@ -55,7 +58,7 @@ async fn fetch(http: &reqwest::Client, base: &str, query: &str, section: Section
         .map_err(|e| IndexerError::Unreachable(e.without_url().to_string()))?;
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(IndexerError::Refused("the site says AlphaReign asks too often".into()));
+        return Err(meter::limit_reached("the site says AlphaReign asks too often".into()));
     }
     if !status.is_success() {
         return Err(IndexerError::Unreachable(format!("the site answered {status}")));

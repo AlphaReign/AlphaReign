@@ -18,13 +18,6 @@ pub(super) struct DubSeason {
     tried: HashSet<String>,
 }
 
-impl DubSeason {
-    /// The others of them.
-    pub fn without(&self, item_id: i64) -> Vec<i64> {
-        self.lacking.iter().copied().filter(|id| *id != item_id).collect()
-    }
-}
-
 impl Indexers {
     /// Ask this which files lack a dub. Without it no season pack is taken for one.
     pub fn ask_what_lacks_a_dub(&self, lacks: LacksDub) {
@@ -44,12 +37,7 @@ impl Indexers {
         if self.packs_did_not_hold(item_id)? {
             return Ok(None);
         }
-        let mut lacking = Vec::new();
-        for id in lacks(info.title_id).into_iter().filter(|id| info.episodes.contains(id)) {
-            if self.may_better(id)?.is_none() {
-                lacking.push(id);
-            }
-        }
+        let lacking = self.lacking_in(&info, lacks)?;
         if lacking.is_empty() {
             return Ok(None);
         }
@@ -78,6 +66,25 @@ impl Indexers {
         }
         let tried = before.iter().map(|(name, _)| name_key(name)).collect();
         Ok(Some(DubSeason { lacking, library_id, tried }))
+    }
+
+    /// The episodes of a season that lack the dub and may get another file now.
+    fn lacking_in(&self, info: &SeasonInfo, lacks: &LacksDub) -> IndexerResult<Vec<i64>> {
+        let mut lacking = Vec::new();
+        for id in lacks(info.title_id).into_iter().filter(|id| info.episodes.contains(id)) {
+            if self.may_better(id)?.is_none() {
+                lacking.push(id);
+            }
+        }
+        Ok(lacking)
+    }
+
+    /// The other episodes of its season that lack the dub, whether or not a pack may be taken.
+    pub(super) fn others_without_dub(&self, item_id: i64) -> IndexerResult<Vec<i64>> {
+        let (Some(lacks), Some(info)) = (self.lacks_dub.get(), self.season_info(item_id)?) else {
+            return Ok(Vec::new());
+        };
+        Ok(self.lacking_in(&info, lacks)?.into_iter().filter(|id| *id != item_id).collect())
     }
 
     /// Whether a pack of the whole season, as it was judged to be, may be taken for its dub.

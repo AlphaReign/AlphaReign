@@ -3,10 +3,12 @@
 pub mod decision;
 pub mod dub_pack;
 pub mod formats;
+mod meter;
 pub mod newznab;
 pub mod night;
 pub mod nyaa;
 pub mod preferences;
+mod season_search;
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
@@ -56,6 +58,9 @@ pub enum IndexerError {
     Unreachable(String),
     #[error("{0}")]
     Refused(String),
+    /// It was asked too often, or gave as many files as it gives.
+    #[error("{0}")]
+    LimitReached(String),
     #[error("the indexer sent an answer AlphaReign cannot read: {0}")]
     BadAnswer(String),
 }
@@ -67,6 +72,7 @@ fn definition_error(error: ar_cardigann::CardigannError) -> IndexerError {
     use ar_cardigann::CardigannError as E;
     match error {
         E::Refused(reason) => IndexerError::Refused(reason),
+        E::LimitReached(reason) => meter::limit_reached(reason),
         E::Unreachable(reason) => IndexerError::Unreachable(reason),
         E::Unsupported(reason) => IndexerError::Invalid(format!("AlphaReign cannot use this site yet: {reason}.")),
         E::BadDefinition(reason) => IndexerError::Invalid(format!("The definition cannot be read: {reason}.")),
@@ -277,6 +283,32 @@ enum Searched {
     },
 }
 
+/// What a search of the indexers brought.
+#[derive(Debug, Default, Clone, Copy)]
+struct Asked {
+    found: usize,
+    /// How many indexers were asked.
+    asked: usize,
+    /// How many were not, because of their limit.
+    left_out: usize,
+    /// How many gave their whole season tonight, so that the episode needs no search of its own.
+    served: usize,
+}
+
+/// A search for a whole season.
+#[derive(Debug, Clone, Copy)]
+struct SeasonAsk {
+    number: i64,
+    /// Not only for its packs: the releases of each episode too, so that it serves so many of them.
+    episodes: Option<usize>,
+}
+
+impl SeasonAsk {
+    fn packs(number: i64) -> Option<Self> {
+        Some(Self { number, episodes: None })
+    }
+}
+
 /// What an episode's search does about its season as one pack.
 enum SeasonTurn {
     /// This search looks for the pack; the season is marked as searched.
@@ -401,7 +433,7 @@ pub struct Indexers {
     seen_in_feeds: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Each indexer's turn: one search at a time on it, whatever number of searches run.
     turns: IndexerTurns,
-    /// Set for the searches of a night: when it began. They take at most half of an indexer's day.
+    /// Set for the searches of a night: when it began. An indexer is sent only so many calls in one.
     night_since: Option<i64>,
     /// Which files lack a dub, once somebody who knows was named.
     lacks_dub: std::sync::Arc<std::sync::OnceLock<dub_pack::LacksDub>>,
@@ -940,7 +972,30 @@ impl Indexers {
             params![now() + wait, error.to_string(), indexer.id],
         )?;
         tracing::warn!(indexer = %indexer.name, wait, %error, "indexer failed, backing off");
+        if matches!(error, IndexerError::LimitReached(_)) {
+            self.note_limit(indexer.id)?;
+        }
         Ok(())
+    }
+
+    /// An indexer said that its limit is reached: a night leaves it alone from then on.
+    fn note_limit(&self, indexer_id: i64) -> IndexerResult<()> {
+        self.db.write().execute("UPDATE indexer SET limit_at = ?1 WHERE id = ?2", params![now(), indexer_id])?;
+        Ok(())
+    }
+
+    /// The indexer of a download gives no more files for now.
+    pub fn gives_no_more_files(&self, download_id: i64) -> IndexerResult<()> {
+        let indexer: Option<Option<i64>> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT r.indexer_id FROM download d JOIN release r ON r.id = d.release_id WHERE d.id = ?1",
+                [download_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        indexer.flatten().map_or(Ok(()), |id| self.note_limit(id))
     }
 
     fn mark_success(&self, indexer: &Indexer) -> IndexerResult<()> {
@@ -1364,7 +1419,7 @@ impl Indexers {
             SeasonTurn::Search(info) => {
                 // What is found is kept for the episodes that lack the dub too: a pack brings it for them.
                 let also = self.dub_season(item_id)?.map(|season| season.lacking).unwrap_or_default();
-                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &also).await {
+                if let Err(error) = self.find_and_store(item_id, None, SeasonAsk::packs(info.season), &also).await {
                     self.season_search_done(&info)?;
                     return Err(error);
                 }
@@ -1390,14 +1445,16 @@ impl Indexers {
         if let Some(info) = &claimed {
             self.season_search_done(info)?;
         }
-        let ((found, asked), grabbed) = searched?;
+        let (Asked { found, asked, left_out, .. }, grabbed) = searched?;
         if let Some(outcome) = grabbed {
             return over(outcome);
         }
         // Counted as the title page counts them: the releases stored for this episode, not the
         // ones a wider search brought for other episodes.
         let of_this = self.releases(item_id)?.iter().filter(|r| !r.other_episode).count();
-        let detail = if asked == 0 {
+        let detail = if asked == 0 && left_out > 0 && by_night {
+            night::NOT_REACHED.to_string()
+        } else if asked == 0 {
             "No indexer is set up or all are backing off after errors.".to_string()
         } else if found == 0 {
             "The indexers have no release for this title yet.".to_string()
@@ -1535,14 +1592,14 @@ impl Indexers {
     /// With `feeds` no indexer is asked: the releases each one's feed gave are judged instead.
     /// Search the indexers for the item and store what they have. With `pack_season`, the
     /// season is searched for as one pack instead of the single episode; the packs found are then
-    /// stored for the episodes of `also` too.
+    /// stored for the episodes of `also` too, and the releases of each when it is a search for all of them.
     async fn find_and_store(
         &self,
         item_id: i64,
         feeds: Option<&Feeds>,
-        pack_season: Option<i64>,
+        pack_season: Option<SeasonAsk>,
         also: &[i64],
-    ) -> IndexerResult<(usize, usize)> {
+    ) -> IndexerResult<Asked> {
         type Row = (
             i64,
             Option<i64>,
@@ -1664,8 +1721,8 @@ impl Indexers {
             },
         };
 
-        let mut found = 0usize;
-        let mut asked = 0usize;
+        let Asked { mut found, mut asked, mut left_out, mut served } = Asked::default();
+        let for_each = pack_season.is_some_and(|season| season.episodes.is_some());
         let mut asks: Vec<(Indexer, i64)> = Vec::new();
         for indexer in self.list()? {
             if !indexer.enabled || indexer.disabled_until.is_some_and(|until| until > now()) {
@@ -1693,6 +1750,14 @@ impl Indexers {
                 asked += 1;
                 continue;
             }
+            // One search for the season serves each of its episodes, and is made once a night.
+            if (pack_season.is_none() || for_each)
+                && let Some(whole) = self.served_tonight(item_id, indexer.id)?
+                && (whole || for_each)
+            {
+                served += 1;
+                continue;
+            }
             // How many calls this search costs the indexer: one for each name or way it is asked.
             let calls = match (&wanted, indexer.kind.as_str()) {
                 _ if pack_season.is_some() => match indexer.kind.as_str() {
@@ -1711,8 +1776,11 @@ impl Indexers {
                 (Target::Episode(e), _) if e.absolute.is_some() => 1 + words_to_search(&names, 4).len() as i64,
                 _ => 1,
             };
+            // At night every call that is left is used: a search ends with what it has when none is.
+            let calls = if self.night_since.is_some() { 1 } else { calls };
             if self.is_used_up(&indexer, calls)? {
-                tracing::debug!(indexer = %indexer.name, "the day's searches are used up; the indexer is left out");
+                tracing::debug!(indexer = %indexer.name, "its calls are used up; the indexer is left out");
+                left_out += 1;
                 continue;
             }
             asked += 1;
@@ -1727,43 +1795,80 @@ impl Indexers {
                 let turn = self.indexer_turn(indexer.id).await;
                 // Another search may have used the day's calls while this one waited its turn.
                 let fresh = self.get(indexer.id).ok();
-                if fresh.is_some_and(|fresh| self.is_used_up(&fresh, calls).unwrap_or(true)) {
-                    return (indexer, None);
-                }
+                let left = match fresh.map(|fresh| self.calls_left(&fresh)) {
+                    Some(Ok(left)) if left.is_none_or(|left| left >= calls) => left,
+                    None => None,
+                    Some(_) => return (indexer, None),
+                };
+                let meter = meter::Meter::new(left);
                 let started = std::time::Instant::now();
-                let (result, calls_made) =
-                    self.ask_indexer(&indexer, wanted, names, title, anime, pack_season, calls).await;
+                let result = meter.count(self.ask_indexer(&indexer, wanted, names, title, anime, pack_season)).await;
                 // Noted before the turn ends, so the next search of this indexer sees the calls.
                 let noted = self.note_query(
                     &indexer,
-                    calls_made,
+                    meter.calls(),
                     result.is_ok(),
-                    result.as_ref().map_or(0, Vec::len),
+                    result.as_ref().map_or(0, |(list, _)| list.len()),
                     started.elapsed().as_millis(),
                 );
                 drop(turn);
                 if let Err(error) = noted {
                     tracing::warn!(indexer = %indexer.name, %error, "the search could not be noted");
                 }
-                (indexer, Some(result))
+                (indexer, Some((result, meter.limit())))
             }
         }))
         .await;
         for (indexer, result) in answers {
-            let Some(result) = result else {
-                tracing::debug!(indexer = %indexer.name, "the day's searches were used up meanwhile; the indexer is left out");
+            let Some((result, limit)) = result else {
+                tracing::debug!(indexer = %indexer.name, "its calls were used up meanwhile; the indexer is left out");
                 asked -= 1;
+                left_out += 1;
                 continue;
             };
             match result {
-                Ok(releases) => {
-                    self.mark_success(&indexer)?;
+                Ok((releases, whole)) => {
+                    match limit {
+                        // It said so when a part of the answer was there already.
+                        Some(why) => self.mark_failure(&indexer, &IndexerError::LimitReached(why))?,
+                        None => self.mark_success(&indexer)?,
+                    }
                     found += releases.len();
                     let judged = releases
                         .iter()
                         .map(|release| self.judge(item_id, &indexer, release, &wanted, &scoring))
                         .collect::<IndexerResult<Vec<_>>>()?;
                     self.save_judged(&judged)?;
+                    if for_each {
+                        self.note_served(item_id, indexer.id, whole.for_one(&judged))?;
+                        for other in also {
+                            let Some(episode) = self.episode_row(*other)? else { continue };
+                            let wanted = Target::Episode(decision::WantedEpisode {
+                                names: &names,
+                                year: title.year,
+                                qualities: &profile.qualities,
+                                season: episode.season,
+                                episode: episode.episode,
+                                runtime_minutes: episode.runtime_minutes.or(title.runtime_minutes),
+                                absolute: episode
+                                    .absolute
+                                    .filter(|_| library.kind == "anime" && library.type_settings.absolute_numbers),
+                                alt: episode.alt,
+                                air_date: episode.air_date.as_deref(),
+                            });
+                            let mut its = Vec::new();
+                            for release in &releases {
+                                let judged = self.judge(*other, &indexer, release, &wanted, &scoring)?;
+                                // Those of the other episodes are stored with these.
+                                if !judged.rejected.as_deref().is_some_and(decision::is_another_episode) {
+                                    its.push(judged);
+                                }
+                            }
+                            self.save_judged(&its)?;
+                            self.note_served(*other, indexer.id, whole.for_one(&its))?;
+                        }
+                        continue;
+                    }
                     // A pack of the season is the same for each of its episodes.
                     for other in also {
                         let mut packs = Vec::new();
@@ -1777,12 +1882,11 @@ impl Indexers {
             }
         }
 
-        Ok((found, asked))
+        Ok(Asked { found, asked, left_out, served })
     }
 
-    /// Ask one indexer for what is wanted, in each way it can be asked. Returns what it found and
-    /// how many calls that took: a site stops early once it has found something.
-    #[allow(clippy::too_many_arguments)]
+    /// Ask one indexer for what is wanted, in each way it can be asked: a site stops early once it has found
+    /// something. Returns what it found, and whether that is all it has of the season.
     async fn ask_indexer(
         &self,
         indexer: &Indexer,
@@ -1790,22 +1894,18 @@ impl Indexers {
         names: &[&str],
         title: &ar_catalog::TitleDetail,
         anime: bool,
-        pack_season: Option<i64>,
-        calls: i64,
-    ) -> (IndexerResult<Vec<newznab::FoundRelease>>, i64) {
+        pack_season: Option<SeasonAsk>,
+    ) -> IndexerResult<(Vec<newznab::FoundRelease>, season_search::Whole)> {
         let imdb = title.external_ids.get("imdb").map(String::as_str);
         let tvdb = title.external_ids.get("tvdb").map(String::as_str);
-        let mut calls_made = calls;
+        if let (Some(SeasonAsk { number, episodes: Some(episodes) }), Target::Episode(episode)) = (pack_season, wanted)
+        {
+            return self.search_each_of_season(indexer, episode, names, title, number, anime, episodes).await;
+        }
         let result = if let Some(season) = pack_season {
-            self.search_season_on(indexer, names, title, season, anime).await.map(|(list, made)| {
-                calls_made = made;
-                list
-            })
+            self.search_season_on(indexer, names, title, season.number, anime).await
         } else if indexer.kind == "definition" {
-            self.search_site(indexer, wanted, names, title, anime).await.map(|(list, made)| {
-                calls_made = made;
-                list
-            })
+            self.search_site(indexer, wanted, names, title, anime).await
         } else if indexer.kind == "nyaa" {
             // nyaa.si is searched by words. Each name the title goes by is tried, up to four.
             let (queries, section): (Vec<String>, nyaa::Section) = match &wanted {
@@ -1937,7 +2037,7 @@ impl Indexers {
                 }
             }
         };
-        (result, calls_made)
+        result.map(|list| (list, season_search::Whole::No))
     }
 
     /// Wait for this indexer's turn: one search at a time on each indexer, and at least
@@ -1958,8 +2058,7 @@ impl Indexers {
         guard
     }
 
-    /// Ask one indexer for a whole season: by season number where it can, and by words. Returns
-    /// what it found and how many calls that took.
+    /// Ask one indexer for a whole season: by season number where it can, and by words.
     async fn search_season_on(
         &self,
         indexer: &Indexer,
@@ -1967,11 +2066,11 @@ impl Indexers {
         title: &ar_catalog::TitleDetail,
         season: i64,
         anime: bool,
-    ) -> IndexerResult<(Vec<newznab::FoundRelease>, i64)> {
+    ) -> IndexerResult<Vec<newznab::FoundRelease>> {
         match indexer.kind.as_str() {
             "newznab" | "torznab" => {
                 let tvdb = title.external_ids.get("tvdb").map(String::as_str);
-                let found = newznab::search_season(
+                newznab::search_season(
                     &self.http,
                     &indexer.url,
                     &indexer.api_key,
@@ -1980,19 +2079,16 @@ impl Indexers {
                     &title.name,
                     season,
                 )
-                .await?;
-                Ok((found, 2))
+                .await
             }
             "nyaa" => {
                 let queries = season_words(names, season, anime);
                 let section = if anime { nyaa::Section::Anime } else { nyaa::Section::LiveAction };
-                let made = queries.len() as i64;
-                Ok((nyaa::search(&self.http, &indexer.url, &queries, section).await?, made))
+                nyaa::search(&self.http, &indexer.url, &queries, section).await
             }
             _ => {
                 let definition = self.definition_of(indexer)?;
                 let mut found: Vec<newznab::FoundRelease> = Vec::new();
-                let mut made = 0;
                 for (index, name) in words_to_search(names, 2).into_iter().enumerate() {
                     if index > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs_f64(
@@ -2000,7 +2096,6 @@ impl Indexers {
                         ))
                         .await;
                     }
-                    made += 1;
                     let query = ar_cardigann::Query {
                         keywords: format!("{name} S{season:02}"),
                         season: Some(season),
@@ -2009,26 +2104,9 @@ impl Indexers {
                         imdb_id: title.external_ids.get("imdb").cloned(),
                         ..Default::default()
                     };
-                    let releases = ar_cardigann::search(&definition, &indexer.config, Some(&indexer.url), &query)
-                        .await
-                        .map_err(definition_error)?;
-                    for release in releases {
-                        if !found.iter().any(|known| known.guid == release.guid) {
-                            found.push(newznab::FoundRelease {
-                                title: release.title,
-                                guid: release.guid,
-                                download_url: release.download,
-                                size_bytes: release.size_bytes,
-                                published_at: release.published_at,
-                                seeders: release.seeders,
-                                passworded: false,
-                                info_url: None,
-                                freeleech: release.freeleech,
-                            });
-                        }
-                    }
+                    season_search::add(&mut found, self.ask_site(indexer, &definition, &query).await?);
                 }
-                Ok((found, made))
+                Ok(found)
             }
         }
     }
@@ -2042,7 +2120,7 @@ impl Indexers {
         names: &[&str],
         title: &ar_catalog::TitleDetail,
         anime: bool,
-    ) -> IndexerResult<(Vec<newznab::FoundRelease>, i64)> {
+    ) -> IndexerResult<Vec<newznab::FoundRelease>> {
         let definition = self.definition_of(indexer)?;
         let id = |source: &str| title.external_ids.get(source).cloned();
         let tv = |keywords: String, numbered: Option<(i64, i64)>| ar_cardigann::Query {
@@ -2095,35 +2173,16 @@ impl Indexers {
         };
         let mut found: Vec<newznab::FoundRelease> = Vec::new();
         let exact = queries.len();
-        let mut made = 0;
         for (index, query) in queries.iter().chain(&wider).enumerate() {
             if index >= exact && !found.is_empty() {
                 break;
             }
-            made += 1;
             if index > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(definition.request_delay.clamp(1.0, 10.0))).await;
             }
-            let releases = ar_cardigann::search(&definition, &indexer.config, Some(&indexer.url), query)
-                .await
-                .map_err(definition_error)?;
-            for release in releases {
-                if !found.iter().any(|known| known.guid == release.guid) {
-                    found.push(newznab::FoundRelease {
-                        title: release.title,
-                        guid: release.guid,
-                        download_url: release.download,
-                        size_bytes: release.size_bytes,
-                        published_at: release.published_at,
-                        seeders: release.seeders,
-                        passworded: false,
-                        info_url: None,
-                        freeleech: release.freeleech,
-                    });
-                }
-            }
+            season_search::add(&mut found, self.ask_site(indexer, &definition, query).await?);
         }
-        Ok((found, made))
+        Ok(found)
     }
 
     /// Judge a release for an item: what it is, whether it may be taken and how good it is.
@@ -2945,7 +3004,7 @@ impl Indexers {
     /// Search the indexers for an item and store what is found, without grabbing anything.
     /// For a person who wants to choose. Returns how many releases the indexers gave.
     pub async fn search_only(&self, item_id: i64) -> IndexerResult<usize> {
-        self.find_and_store(item_id, None, None, &[]).await.map(|(found, _)| found)
+        self.find_and_store(item_id, None, None, &[]).await.map(|asked| asked.found)
     }
 
     // ----- upgrades ---------------------------------------------------------
@@ -3200,7 +3259,7 @@ impl Indexers {
                 others.push(*id);
             }
         }
-        self.find_and_store(item_id, None, Some(info.season), &others).await?;
+        self.find_and_store(item_id, None, SeasonAsk::packs(info.season), &others).await?;
         Ok(true)
     }
 

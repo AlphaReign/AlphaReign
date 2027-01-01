@@ -24,16 +24,16 @@ impl World {
         self.run("UPDATE media_file SET quality = 'WEB-1080p'");
     }
 
-    fn run(&self, sql: &str) {
+    pub(super) fn run(&self, sql: &str) {
         self.db().write().execute_batch(sql).unwrap();
     }
 
-    fn text(&self, sql: &str) -> String {
+    pub(super) fn text(&self, sql: &str) -> String {
         self.db().read().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
     }
 
     /// A whole night: why each thing was looked for, what its row says, and the reason.
-    async fn night(&self) -> Vec<(String, String, String)> {
+    pub(super) async fn night(&self) -> Vec<(String, String, String)> {
         assert!(self.state.file_rules.begin_now().unwrap());
         let looked = self.state.file_rules.go_on(Instant::now() + Duration::from_secs(60)).await.unwrap();
         assert!(looked.over);
@@ -50,6 +50,11 @@ impl World {
         let id = self.number("SELECT max(id) FROM download");
         assert_eq!(self.text("SELECT name FROM download ORDER BY id DESC LIMIT 1"), release);
         id
+    }
+
+    /// What nothing better was found for is looked for again then.
+    fn a_week_goes_by(&self) {
+        self.run("UPDATE item SET night_at = night_at - 7 * 86400");
     }
 
     fn there(&self) -> Vec<u8> {
@@ -236,6 +241,7 @@ async fn an_upgrade_never_loses_the_dub() {
     assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "nothing"), "{night:?}");
     // One that says so and has none is refused.
     w.has(&["Made.Up.Film.2020.1080p.BluRay.Dual-Audio.H.265-LIE"]);
+    w.a_week_goes_by();
     let night = w.night().await;
     assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "coming"), "{night:?}");
     let download = w.number("SELECT max(id) FROM download");
@@ -372,7 +378,7 @@ async fn a_night_takes_half_of_an_indexers_day_and_goes_on_where_it_stopped() {
            SELECT value, 'movie', 1, 'Made Up Film ' || value, 'x', 2020, 1 FROM json_each('[5,6,7]');
          INSERT INTO item (id, title_id, kind, state, state_changed_at)
            SELECT value, value, 'movie', 'wanted', 1 FROM json_each('[5,6,7]');
-         UPDATE indexer SET daily_limit = 5;",
+         UPDATE indexer SET daily_limit = 6;",
     );
     let looked = |w: &World| -> Vec<i64> {
         let run = w.state.file_rules.nights().unwrap()[0].id;
@@ -380,13 +386,14 @@ async fn a_night_takes_half_of_an_indexers_day_and_goes_on_where_it_stopped() {
         items.iter().filter(|i| i.state == "nothing").map(|i| i.item_id).collect()
     };
     w.night().await;
+    // Three calls: the first film is asked for by its number and by its name.
     let night = w.state.file_rules.nights().unwrap().remove(0);
     assert_eq!((night.ended.as_deref(), night.planned, night.looked), (Some("limits"), 4, 2));
     assert_eq!(looked(&w), [1, 5]);
     // The next night begins with those that were not reached.
     w.run("UPDATE indexer_query SET at = at - 90000");
     w.night().await;
-    assert_eq!(looked(&w), [6, 7]);
+    assert_eq!(looked(&w), [6, 7, 1], "the last search ends with the last call");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -474,6 +481,7 @@ async fn a_file_whose_release_has_nothing_of_the_list_is_bettered() {
     let night = w.night().await;
     assert!(night.iter().all(|i| i.0 == "quality" && i.1 == "nothing"), "{night:?}");
     w.state.settings.set("nightly.words", json!(true)).unwrap();
+    w.a_week_goes_by();
     let night = w.night().await;
     assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("words", "coming"), "{night:?}");
     // Switched off while it is on its way, it does not come in.
@@ -705,13 +713,13 @@ async fn a_kept_file_of_two_episodes_comes_back_for_both() {
 
 const PACK: &str = "Made.Up.Show.S01.1080p.WEB-DL.Dual-Audio.H.265-PACK";
 
-fn single(episode: i64) -> String {
+pub(super) fn single(episode: i64) -> String {
     format!("Made.Up.Show.S01E0{episode}.1080p.WEB-DL.Dual-Audio.H.265-TWO")
 }
 
 impl World {
     /// The first episodes of the series of six are there in Japanese, and its title wants the dub.
-    async fn japanese_show(&self, files: usize) -> PathBuf {
+    pub(super) async fn japanese_show(&self, files: usize) -> PathBuf {
         let there = spoken(&film(self, "plain", "1920x1080", "x"), &["jpn"]);
         self.series(&vec![there.as_path(); files]).await;
         self.run(

@@ -23,6 +23,9 @@ pub enum CardigannError {
     Unreachable(String),
     #[error("the site refused the request: {0}")]
     Refused(String),
+    /// It was asked too often.
+    #[error("the site refused the request: {0}")]
+    LimitReached(String),
 }
 
 /// One thing the admin fills in for an indexer: a user name, a cookie, a choice.
@@ -557,7 +560,7 @@ async fn send(request: reqwest::RequestBuilder) -> Result<String, CardigannError
         )));
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(CardigannError::Refused("it says AlphaReign asks too often".into()));
+        return Err(CardigannError::LimitReached("it says AlphaReign asks too often".into()));
     }
     if !status.is_success() {
         return Err(CardigannError::Unreachable(format!("it answered {status}")));
