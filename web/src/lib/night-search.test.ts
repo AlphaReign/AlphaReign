@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import type { KeptFile, Night, NightItem } from './api.ts'
-import { byTitle, nightItemLabel, nightSummary, outcome, putBackText } from './night-search.ts'
+import { byTitle, nightItemLabel, nightSummary, outcome, putBackText, shownItems } from './night-search.ts'
 
 const item = (more: Partial<NightItem>): NightItem => ({
   itemId: 1,
@@ -26,6 +26,11 @@ test('says what was not reached only once the night is over', () => {
   assert.equal(outcome(item({}), true).label, 'Not reached')
 })
 
+test('lists what was not reached only when it is missing or lacks the dub', () => {
+  const rows = [item({}), item({ why: 'dub', state: 'not_reached' }), item({ why: 'quality' }), item({ why: 'group', state: 'not_reached' }), item({ why: 'quality', state: 'nothing' })]
+  assert.deepEqual(shownItems(rows), [rows[0], rows[1], rows[4]])
+})
+
 test('tells a missing episode from a file that stays as it is', () => {
   assert.deepEqual(outcome(item({ state: 'nothing', detail: 'None.' }), true), { label: 'Still missing', text: 'None.' })
   assert.equal(outcome(item({ state: 'nothing', why: 'dub' }), true).label, 'Nothing better')
@@ -40,9 +45,9 @@ test('names an episode and says how the night ended', () => {
   assert.equal(nightSummary(night({})), '2 of 3 looked for, 1 found.')
   assert.equal(
     nightSummary(night({ ended: 'limits', planned: 90, notReached: 88 })),
-    '2 of 90 looked for, 1 found. It ended because the indexers reached their limit for a night: 88 were not reached and go first the next night.',
+    '2 of 90 looked for, 1 found. It ended because the indexers reached their limit for a night: 88 were not reached and are next in line.',
   )
-  assert.ok(nightSummary(night({ ended: 'time', notReached: 1 })).endsWith('six hours: 1 was not reached and goes first the next night.'))
+  assert.ok(nightSummary(night({ ended: 'time', notReached: 1 })).endsWith('six hours: 1 was not reached and is next in line.'))
   assert.equal(outcome(item({ state: 'not_reached' }), false).label, 'Not reached')
   assert.ok(nightSummary(night({ planned: 0, looked: 0, found: 0 })).includes('Nothing was missing'))
 })

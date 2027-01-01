@@ -38,6 +38,10 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
   }
 }
 
+/** The rows to show. Files that only wait for a better quality can be many hundred: the sentence above counts them until they are looked for. */
+export const shownItems = (items: NightItem[]) =>
+  items.filter((item) => item.why === 'missing' || item.why === 'dub' || (item.state !== 'planned' && item.state !== 'not_reached'))
+
 /** The old files that can be put back, by title, in the order they came; the episodes of each in their own order. */
 export function byTitle(files: KeptFile[]): { titleId: number; titleName: string; files: KeptFile[] }[] {
   const titles = new Map<number, { titleId: number; titleName: string; files: KeptFile[] }>()
@@ -63,7 +67,7 @@ export function nightSummary(night: Night): string {
   if (night.planned === 0) return 'Nothing was missing, and no file waited for something better.'
   const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.`
   const left = night.notReached
-  const notReached = left === 1 ? '1 was not reached and goes first the next night.' : `${left} were not reached and go first the next night.`
+  const notReached = left === 1 ? '1 was not reached and is next in line.' : `${left} were not reached and are next in line.`
   switch (night.ended) {
     case null:
       return `${counts} It goes on.`

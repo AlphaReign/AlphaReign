@@ -211,7 +211,8 @@ Test: `the_same_item_is_not_fetched_again_and_again`.
 ## The report
 
 Activity, Night search: each run with what was looked for and why, what was found and what became of it, and what is still missing with the
-reason. When a night ended because of its limit, it says so, and how many things were not reached. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
+reason. When a night ended because of its limit, it says so, and how many things were not reached. Of those only
+what is missing or lacks the dub has a row: the others can be many hundred. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
 
 ## Not done
 

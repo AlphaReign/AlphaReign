@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type NightItem } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { byTitle, nightItemLabel, nightSummary, outcome, putBackText, whyLabel } from '@/lib/night-search'
+import { byTitle, nightItemLabel, nightSummary, outcome, putBackText, shownItems, whyLabel } from '@/lib/night-search'
 
 const STATE_STYLE: Record<NightItem['state'], string> = {
   here: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
@@ -97,7 +97,7 @@ export function NightSearchCard() {
               <p className="min-w-0 flex-1 basis-64 text-muted-foreground">{nightSummary(night)}</p>
             </div>
             <ul className="divide-y divide-border/60">
-              {data.items.map((item) => {
+              {shownItems(data.items).map((item) => {
                 const { label, text } = outcome(item, night.finishedAt !== null)
                 return (
                   <li key={item.itemId} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3 text-sm">
