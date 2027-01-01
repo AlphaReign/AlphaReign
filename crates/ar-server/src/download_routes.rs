@@ -154,6 +154,19 @@ async fn cancel_download(
     Admin(admin): Admin,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    // Its page may be older than what happened: one that is over stays what it is.
+    let now: Option<String> = {
+        use ar_db::rusqlite::OptionalExtension;
+        let db = state.db.read()?;
+        db.query_row("SELECT state FROM download WHERE id = ?1", [id], |r| r.get(0)).optional()?
+    };
+    match now.as_deref() {
+        None => return Err(ApiError::not_found("The download was not found.")),
+        Some("imported" | "failed" | "cancelled") => {
+            return Err(ApiError::bad_request("That download is over already."));
+        }
+        _ => {}
+    }
     if state.protocol_of(id)? == "torrent" {
         state.torrents.cancel(id).await?;
     } else {

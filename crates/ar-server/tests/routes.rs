@@ -37,6 +37,8 @@ async fn serve(app: Router) -> String {
 #[path = "offline/mod.rs"]
 mod offline;
 
+#[path = "admin/mod.rs"]
+mod admin;
 #[path = "discover/mod.rs"]
 mod discover;
 #[path = "takeover/mod.rs"]
@@ -78,6 +80,7 @@ impl Server {
         );
         state.catalog = state.catalog.clone().with_tmdb(tmdb);
         let (catalog, streaming) = (state.catalog.clone(), state.streaming.clone());
+        ar_server::forward_changes(&state);
         let base = serve(ar_server::router(state)).await;
         Self { db, settings, streaming, catalog, base, http: reqwest::Client::new() }
     }

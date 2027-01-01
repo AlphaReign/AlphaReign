@@ -266,7 +266,7 @@ pub fn reason_kind(reason: &str) -> String {
 
 /// What a search ended with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "outcome")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "outcome")]
 pub enum SearchOutcome {
     /// A release was chosen and a download was created.
     Grabbed { download_id: i64, release_title: String },

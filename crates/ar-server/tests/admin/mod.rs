@@ -1,0 +1,332 @@
+//! What docs/streaming/admin.md promises an app that an admin signed in to.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use super::*;
+
+/// Every path of the API, from the source, so that a new one is looked at too.
+fn paths() -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        for rest in text.split(".route(").skip(1) {
+            let path = rest.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()).unwrap();
+            if !path.starts_with("/stream/") {
+                paths.insert(path.to_string());
+            }
+        }
+    }
+    assert!(paths.len() > 150, "{}", paths.len());
+    paths
+}
+
+/// The routes the page names: for an admin only, and for anyone.
+fn written() -> (BTreeSet<String>, BTreeSet<String>) {
+    let page = include_str!("../../../../docs/streaming/admin.md");
+    let (mut admins, mut anyones) = (BTreeSet::new(), BTreeSet::new());
+    let words: Vec<&str> = page.split('`').collect();
+    for (n, word) in words.iter().enumerate().skip(1).step_by(2) {
+        let Some((method, path)) = word.split_once(' ') else { continue };
+        if ["GET", "POST", "PUT", "DELETE"].contains(&method) && path.starts_with('/') {
+            let route = format!("{method} {}", path.split('?').next().unwrap());
+            let anyone = words.get(n + 1).is_some_and(|after| after.starts_with(" (anyone)"));
+            if anyone { &mut anyones } else { &mut admins }.insert(route);
+        }
+    }
+    (admins, anyones)
+}
+
+/// A path with the id of nothing in it.
+fn real(path: &str) -> String {
+    path.split('/').map(|part| if part.starts_with('{') { "999999" } else { part }).collect::<Vec<_>>().join("/")
+}
+
+impl Server {
+    /// Sign a device in as an app does, and give its token.
+    async fn device(&self, username: &str, password: &str) -> String {
+        let body = json!({"username": username, "password": password, "name": "A phone"});
+        let (status, answer) = self.call("", "POST", "/auth/devices", body).await;
+        assert_eq!(status, 201, "{answer}");
+        answer["token"].as_str().unwrap().to_string()
+    }
+
+    async fn with_token(&self, token: &str, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        let url = format!("{}/api/v1{path}", self.base);
+        let request = self.http.request(method.parse().unwrap(), url).bearer_auth(token).json(body);
+        let answer = request.send().await.unwrap();
+        let status = answer.status().as_u16();
+        if path == "/events" {
+            return (status, Value::Null);
+        }
+        (status, serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap_or(Value::Null))
+    }
+
+    async fn listen(&self, token: &str) -> Listener {
+        let url = format!("{}/api/v1/events", self.base);
+        let answer = self.http.get(url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), 200);
+        let mut listener = Listener { answer, text: String::new() };
+        assert_eq!(listener.next().await.unwrap()["type"], "hello");
+        listener
+    }
+}
+
+struct Listener {
+    answer: reqwest::Response,
+    text: String,
+}
+
+impl Listener {
+    /// The next message; none when the stream has ended.
+    async fn next(&mut self) -> Option<Value> {
+        let wait = Duration::from_secs(10);
+        loop {
+            if let Some((message, rest)) = self.text.split_once("\n\n") {
+                let value = message.strip_prefix("data: ").map(|m| serde_json::from_str(m).unwrap());
+                self.text = rest.to_string();
+                if value.is_some() {
+                    return value;
+                }
+                continue;
+            }
+            let more = tokio::time::timeout(wait, self.answer.chunk()).await.expect("a message or the end in time");
+            self.text.push_str(std::str::from_utf8(&more.ok()??).unwrap());
+        }
+    }
+
+    async fn wait_for(&mut self, kind: &str) -> Value {
+        loop {
+            let message = self.next().await.expect("the stream goes on");
+            if message["type"] == kind {
+                return message;
+            }
+        }
+    }
+}
+
+const ADMIN: (&str, &str) = ("admin", "a made-up password");
+const METHODS: [&str; 5] = ["GET", "POST", "PUT", "DELETE", "PATCH"];
+
+#[tokio::test]
+async fn every_route_for_admins_is_on_the_page_and_refuses_everybody_else() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.person("max").await;
+    let user = server.device("max", "another made-up password").await;
+    // The child is in a profile of an admin: that makes it no admin.
+    let (cookie, profile) = server.child("sam").await;
+    server.db.write().execute("UPDATE user SET role = 'admin' WHERE username = 'sam'", []).unwrap();
+    let child = server.device("sam", "another made-up password").await;
+    let (status, answer) = server.with_token(&child, "POST", &format!("/profiles/{profile}/enter"), &json!({})).await;
+    assert_eq!(status, 200, "{answer}");
+
+    let mut refused = BTreeSet::new();
+    for path in paths() {
+        for method in METHODS {
+            let (status, answer) = server.with_token(&user, method, &real(&path), &json!({})).await;
+            if status == 403 && answer["error"]["code"] == "forbidden" {
+                refused.insert(format!("{method} {path}"));
+            }
+        }
+    }
+    let (admins, anyones) = written();
+    // Somebody who is no admin may ask for a title from AniDB, but not add one; the page of api.md says so.
+    refused.remove("POST /anidb/{aid}/add");
+    let missing: Vec<_> = refused.difference(&admins).collect();
+    let wrong: Vec<_> = admins.difference(&refused).collect();
+    assert!(missing.is_empty() && wrong.is_empty(), "not on the page: {missing:#?}\nnot for admins only: {wrong:#?}");
+    assert!(admins.len() > 140, "{}", admins.len());
+
+    let known = paths();
+    for route in &anyones {
+        let (_, path) = route.split_once(' ').unwrap();
+        assert!(known.contains(path) && !refused.contains(route), "{route}");
+    }
+    for route in &admins {
+        let (method, path) = route.split_once(' ').unwrap();
+        for (device, cookie) in [(child.as_str(), ""), ("", cookie.as_str())] {
+            let (status, answer) = if cookie.is_empty() {
+                server.with_token(device, method, &real(path), &json!({})).await
+            } else {
+                server.call(cookie, method, &real(path), json!({})).await
+            };
+            assert_eq!((status, &answer["error"]["code"]), (403, &json!("child_profile")), "{route}");
+        }
+        let (status, _) = server.with_token("nobody", method, &real(path), &json!({})).await;
+        assert_eq!(status, 401, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_an_admin_signed_in_to_may_call_every_one_of_them() {
+    let server = Server::start().await;
+    server.admin().await;
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    // These go out to the internet, or try the machine's graphics chip.
+    let not_here = [
+        "POST /anidb/test",
+        "POST /subtitles/test",
+        "POST /indexers/definitions",
+        "POST /media-servers/plex/sign-in",
+        "GET /media-servers/plex/sign-in/{pin}",
+        "POST /media-servers/plex/sign-in/{pin}",
+        "POST /play/capabilities",
+    ];
+    let mut wrong = Vec::new();
+    for route in written().0.iter().filter(|route| !not_here.contains(&route.as_str())) {
+        let (method, path) = route.split_once(' ').unwrap();
+        let (status, answer) = server.with_token(&token, method, &real(path), &json!({})).await;
+        // An id that is gone is never a mistake of the server's.
+        if [401, 403, 405, 500].contains(&status) {
+            wrong.push(format!("{route}: {status} {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn only_an_admin_is_told_of_the_admins_parts() {
+    let server = Server::start().await;
+    server.admin().await;
+    let (child, _) = server.child("sam").await;
+    let person = server.person("max").await;
+    let admin = server.device(ADMIN.0, ADMIN.1).await;
+    let parts = |me: &Value| -> Vec<String> {
+        let all = me["capabilities"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string());
+        all.filter(|c| c.starts_with("admin_")).collect()
+    };
+    let told = parts(&server.with_token(&admin, "GET", "/auth/me", &json!({})).await.1);
+    let page = include_str!("../../../../docs/streaming/admin.md");
+    let rows = page.lines().filter_map(|l| l.strip_prefix("| `admin_")?.split('`').next());
+    assert_eq!(told, rows.map(|name| format!("admin_{name}")).collect::<Vec<_>>());
+    for cookie in [&person, &child] {
+        let me = server.get(cookie, "/auth/me").await;
+        assert!(parts(&me).is_empty() && me["capabilities"].as_array().unwrap().len() > 5, "{me}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_hears_of_what_changed_also_when_nobody_asked_for_it() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.person("max").await;
+    let admin = server.device(ADMIN.0, ADMIN.1).await;
+    let user = server.device("max", "another made-up password").await;
+    let (mut app, mut theirs) = (server.listen(&admin).await, server.listen(&user).await);
+    for (kind, sql) in [
+        ("history", "INSERT INTO history (at, kind, message) VALUES (1, 'imported', 'A made-up film arrived')"),
+        (
+            "notices",
+            "INSERT INTO notice (user_id, at, kind, message) SELECT min(id), 1, 'ready', 'It is here' FROM user",
+        ),
+        ("history", "UPDATE history SET message = 'Another'"),
+    ] {
+        // As the work in the background writes.
+        server.db.write().execute(sql, []).unwrap();
+        app.wait_for(kind).await;
+        // Others hear that something changed, and nothing of what.
+        assert_eq!(theirs.wait_for(kind).await, json!({"type": kind}));
+    }
+}
+
+#[tokio::test]
+async fn a_lost_phone_hears_nothing_more_once_an_admin_signs_it_out() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.person("max").await;
+    let admin = server.device(ADMIN.0, ADMIN.1).await;
+    for with in ["the device", "a new password", "switched off"] {
+        let _ = server.db.write().execute("UPDATE user SET disabled = 0", []);
+        let password = if with == "switched off" { "a newer made-up password" } else { "another made-up password" };
+        let phone = server.device("max", password).await;
+        let mut stream = server.listen(&phone).await;
+        let (_, all) = server.with_token(&admin, "GET", "/auth/devices", &json!({})).await;
+        let theirs = all["devices"].as_array().unwrap().iter().find(|d| d["username"] == "max").unwrap();
+        let (_, people) = server.with_token(&admin, "GET", "/users", &json!({})).await;
+        let max = people["users"].as_array().unwrap().iter().find(|u| u["username"] == "max").unwrap()["id"].clone();
+        let (method, path, body) = match with {
+            "the device" => ("DELETE", format!("/auth/devices/{}", theirs["id"]), json!({})),
+            "a new password" => ("PUT", format!("/users/{max}"), json!({"password": "a newer made-up password"})),
+            _ => ("PUT", format!("/users/{max}"), json!({"disabled": true})),
+        };
+        let (status, answer) = server.with_token(&admin, method, &path, &body).await;
+        assert_eq!(status, 200, "{with}: {answer}");
+        // Nothing but the end, though it said nothing itself.
+        while let Some(message) = stream.next().await {
+            assert_ne!(message["type"], "users", "{with}");
+        }
+        assert_eq!(server.with_token(&phone, "GET", "/auth/me", &json!({})).await.0, 401, "{with}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_can_draw_the_settings_from_what_the_server_says() {
+    let server = Server::start().await;
+    server.admin().await;
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    let (_, all) = server.with_token(&token, "GET", "/settings", &json!({})).await;
+    let settings = all["settings"].as_array().unwrap();
+    let groups: BTreeSet<&str> = all["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["groups"].as_array().unwrap())
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(settings.iter().all(|s| groups.contains(s["group"].as_str().unwrap())));
+    let of =
+        |all: &Value, key: &str| all["settings"].as_array().unwrap().iter().find(|s| s["key"] == key).unwrap().clone();
+    // A secret never comes back, and what is shown in its place changes nothing.
+    assert_eq!(of(&all, "metadata.tmdb_api_key")["value"], "********");
+    let (status, _) =
+        server.with_token(&token, "PUT", "/settings/metadata.tmdb_api_key", &json!({"value": "********"})).await;
+    assert_eq!((status, server.settings.get_text("metadata.tmdb_api_key").as_str()), (200, "made-up-key"));
+    // One that is made by the server says how.
+    let action = of(&all, "general.api_key")["action"].clone();
+    assert_eq!(action["label"], "Create key");
+    let (method, path) = (action["method"].as_str().unwrap(), action["path"].as_str().unwrap());
+    let (_, made) = server.with_token(&token, method, path, &json!({})).await;
+    assert!(made["apiKey"].as_str().unwrap().len() > 20);
+    // A choice: one that is not there is refused with the ones that are, and the answer is the whole page again.
+    let put = async |value: &str| {
+        server.with_token(&token, "PUT", "/settings/streaming.hardware", &json!({"value": value})).await
+    };
+    let (status, why) = put("steam").await;
+    assert_eq!((status, &why["error"]["code"]), (400, &json!("bad_request")));
+    assert!(why["error"]["message"].as_str().unwrap().contains("videotoolbox"), "{why}");
+    let (status, now) = put("none").await;
+    assert_eq!((status, &of(&now, "streaming.hardware")["value"]), (200, &json!("none")));
+    assert_eq!(now["sections"], all["sections"]);
+    assert_eq!(of(&now, "general.api_key")["action"]["label"], "Replace key");
+}
+
+#[tokio::test]
+async fn a_download_that_is_over_is_not_stopped_any_more() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.child("sam").await;
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    let id = {
+        let conn = server.db.write();
+        conn.execute(
+            "INSERT INTO download (item_id, protocol, name, state, total_bytes, done_bytes, created_at)
+             VALUES (1, 'usenet', 'A.Made.Up.Film', 'imported', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    // The list on the phone is older than the import.
+    let (status, why) = server.with_token(&token, "POST", &format!("/downloads/{id}/cancel"), &json!({})).await;
+    assert_eq!((status, &why["error"]["message"]), (400, &json!("That download is over already.")));
+    let (state, item): (String, String) = server
+        .db
+        .read()
+        .unwrap()
+        .query_row("SELECT d.state, i.state FROM download d JOIN item i ON i.id = d.item_id", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((state.as_str(), item.as_str()), ("imported", "on_disk"));
+}

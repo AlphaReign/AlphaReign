@@ -26,7 +26,8 @@ the person to update the app.
     `POST /api/v1/auth/devices/code/poll` and `{"pollToken"}`: 202 `{"waiting": true}`, then once 200
     `{"token", "deviceId", "user"}`, or 404 when the code expired.
   - `GET /api/v1/auth/devices`: the person's devices (an admin sees all);
-    `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once.
+    `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once, and so do what plays on
+    it and its event stream.
   - A token stops working when its user is disabled. A 401 means: sign in again.
 - **Is this the server I signed in to?** **Built.** `GET /api/v1/setup` (no sign-in) has `serverId`:
   random, made once, kept in the database. Both sign-in answers above also have `serverId` and
@@ -524,7 +525,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices`, from 0.2.0-pre.19 on `play_larger` (the offer of a larger picture after a stall) |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices`, from 0.2.0-pre.19 on `play_larger` (the offer of a larger picture after a stall). Only for an admin, not in a child's profile: the names that begin with `admin_`, see [admin.md](admin.md) |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover` | anyone, not a child's profile | Lists and search beyond the library, with filters: see Search and Discover. An app that knows `discover` uses this and no longer `GET /search`, which stays as it is |
@@ -761,7 +762,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `POST /media-files/{id}/take-shorter` | Take the `offer`: `{"files"}` says for how many. 400 while another release is on its way, 404 when there is none |
 | `GET`, `PUT /titles/{id}/file-rules` | `{"on"}`: whether the rules hold for the title. `GET` also lists its cases |
 
-  The event stream sends `file_rules` when something of it changed. Apps need nothing of this.
+  The event stream sends `file_rules` when something of it changed. An app needs this only for the admin's pages ([admin.md](admin.md)).
 
   An estimate has `seconds` and `bytes` with a lower and an upper end (`secondsLow`, `secondsHigh`, `bytesLow`, `bytesHigh`),
   `tested` and `made` (from how many files the numbers come; both 0: a rough guess, not to be shown while a test runs),

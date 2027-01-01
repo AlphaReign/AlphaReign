@@ -265,6 +265,7 @@ async fn look_for_releases(
     _admin: Admin,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    state.lifecycle.item_state(id)?;
     let found = state.indexers.search_only(id).await?;
     Ok(Json(json!({"found": found, "releases": state.indexers.releases(id)?})))
 }

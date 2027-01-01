@@ -10,6 +10,7 @@ what other jobs can use and how the branch can merge to main early.
 | `decisions.md` | The owner's answers to the design questions |
 | `shared.md` | What a convert job and the quality check can call; Atmos; merging to main early |
 | `api.md` | Contract draft 1: the session and segment API all clients follow |
+| `admin.md` | Everything an admin does, for an app: routes, fields, errors, events, settings |
 | `playback.md` | Direct play, remux or transcode; what a client says it can play |
 | `engine.md` | The engine interface a Rust engine can replace; sharing one machine; cache |
 | `web-player.md` | The player in the server's web app, and how the web part is cut out on its own |
