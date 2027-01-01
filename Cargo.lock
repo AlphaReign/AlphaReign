@@ -431,6 +431,8 @@ dependencies = [
  "ar-sources",
  "ar-stream",
  "axum",
+ "fs4",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

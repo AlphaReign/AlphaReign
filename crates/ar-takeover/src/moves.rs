@@ -171,6 +171,15 @@ pub fn lying(root: &Path, folders: &[String], videos: &BTreeSet<String>) -> Resu
     Ok(all)
 }
 
+/// Which thing of a title is not where it was to be afterwards.
+pub fn lost(root: &Path, listed: &[Entry]) -> Option<String> {
+    let of = |entry: &&Entry| {
+        let path = entry.becomes.as_ref().unwrap_or(&entry.path);
+        about(&root.join(path)).is_ok_and(|is| is == (entry.size, entry.modified))
+    };
+    listed.iter().find(|entry| !of(entry)).map(|entry| entry.becomes.clone().unwrap_or_else(|| entry.path.clone()))
+}
+
 /// What is different from what the list saw, in a sentence. None when nothing is.
 pub fn difference(listed: &[Entry], now: &[Entry]) -> Option<String> {
     let there: HashMap<&str, &Entry> = now.iter().map(|entry| (entry.path.as_str(), entry)).collect();

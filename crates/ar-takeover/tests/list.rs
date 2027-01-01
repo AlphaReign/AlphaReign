@@ -63,6 +63,7 @@ impl Listed for World {
         let streaming = Streaming::new(self.db.clone(), self.settings.clone(), data_dir(self), Arc::new(|_| None));
         Services {
             db: self.db.clone(),
+            jobs: jobs.clone(),
             settings: self.settings.clone(),
             catalog: self.catalog.clone(),
             lifecycle: self.lifecycle.clone(),

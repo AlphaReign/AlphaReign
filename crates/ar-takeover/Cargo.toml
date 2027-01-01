@@ -15,11 +15,15 @@ ar-mediaservers = { path = "../ar-mediaservers" }
 ar-rules = { path = "../ar-rules" }
 ar-sources = { path = "../ar-sources" }
 ar-stream = { path = "../ar-stream" }
+fs4 = "1.1.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt"] }
 tracing = "0.1.44"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [dev-dependencies]
 axum = "0.8.9"

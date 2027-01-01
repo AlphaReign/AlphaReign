@@ -215,11 +215,19 @@ pub struct Lifecycle {
     jobs: Jobs,
     catalog: Catalog,
     is_active: Option<ActiveCheck>,
+    /// Held while a file gets another name on the disk and in the database.
+    naming: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl Lifecycle {
     pub fn new(db: Db, settings: Settings, jobs: Jobs, catalog: Catalog) -> Self {
-        Self { db, settings, jobs, catalog, is_active: None }
+        Self { db, settings, jobs, catalog, is_active: None, naming: Default::default() }
+    }
+
+    /// While this is held, no look at the disk takes a file for gone. Whoever gives files other names holds it from
+    /// the disk to the database.
+    pub fn hold_names(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.naming.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Register a check that tells whether an item is currently playing.
@@ -2215,6 +2223,11 @@ impl Lifecycle {
             }
             // An item with one file left (an album with a track gone) still counts as on disk.
             for item_id in missing.difference(&present).copied() {
+                let _names = self.hold_names();
+                // It may have got another name since.
+                if self.has_a_file(item_id)? {
+                    continue;
+                }
                 let item = self.item(item_id)?;
                 if !matches!(item.state, ItemState::OnDisk | ItemState::Watched) {
                     continue;
@@ -2244,6 +2257,23 @@ impl Lifecycle {
             report.wanted_again = self.top_up_all(None)?;
         }
         Ok(report)
+    }
+
+    /// Whether a file of an item is there now.
+    fn has_a_file(&self, item_id: i64) -> LifecycleResult<bool> {
+        let files: Vec<(i64, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare("SELECT library_id, path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
+            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (library, path) in files {
+            let root = self.catalog.library_path(&self.catalog.library(library)?);
+            if resolve_inside(&root, &path).is_some_and(|path| path.exists()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// False only for an episode in a library that works a season at a time, while an active
@@ -2379,8 +2409,19 @@ impl Lifecycle {
             && !self.is_item_active(item_id)
             && !self.has_pending_offline_download(item_id)?
             && !hands_off::item(&self.db, item_id)?
+            && !self.still_to_be_asked_for(item_id)?
             // Deleting it would give no room: a torrent that seeds holds the same file.
             && !self.only_linked_files(item_id)?)
+    }
+
+    /// The takeover has reached its title, and has not asked yet for what the old app waited for (docs/takeover.md).
+    fn still_to_be_asked_for(&self, item_id: i64) -> LifecycleResult<bool> {
+        Ok(self.db.read()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM takeover_go_title t JOIN item i ON i.title_id = t.title_id
+                             WHERE i.id = ?1 AND t.state = 'free')",
+            [item_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// The items whose files [`Self::make_room`] deletes, besides `gone`, which free so many bytes by themselves.

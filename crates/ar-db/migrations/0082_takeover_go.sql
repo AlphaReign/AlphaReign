@@ -99,7 +99,8 @@ CREATE TABLE takeover_go_step (
     copies      INTEGER NOT NULL DEFAULT 0,
     size        INTEGER NOT NULL DEFAULT 0,
     modified    INTEGER NOT NULL DEFAULT 0,
-    -- open: the database has the old path. copied: the new one, and the old file may still be there. done; undone.
+    -- open: the database has the old path. copied: a copy on the other disk gets its name. named: the database has the
+    -- new path, and the old file may still be there. done. undone.
     state       TEXT NOT NULL DEFAULT 'open'
 ) STRICT;
 CREATE INDEX takeover_go_step_title ON takeover_go_step(go_title_id, id);

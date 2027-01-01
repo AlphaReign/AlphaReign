@@ -7,6 +7,8 @@
 mod apps;
 mod carry;
 mod disk;
+pub mod go;
+mod hands;
 pub mod list;
 mod marks;
 mod moves;
@@ -60,6 +62,9 @@ pub enum TakeoverError {
     /// It cannot go on, with the reason for the person.
     #[error("{0}")]
     Stopped(String),
+    /// A test broke it off, as a kill does.
+    #[error("It was broken off.")]
+    BrokenOff,
     /// Somebody pressed Stop.
     #[error("It was stopped.")]
     ByHand,
@@ -319,11 +324,12 @@ impl Runs {
             let made = conn.execute(
                 "INSERT INTO takeover_run (user_id, state, sources, created_at)
                  SELECT ?1, 'previewing', ?2, ?3
-                  WHERE NOT EXISTS (SELECT 1 FROM takeover_run WHERE state IN ('previewing', 'importing'))",
+                  WHERE NOT EXISTS (SELECT 1 FROM takeover_run WHERE state IN ('previewing', 'importing'))
+                    AND NOT EXISTS (SELECT 1 FROM takeover_go WHERE state IN ('going', 'paused'))",
                 params![user_id, serde_json::to_string(choice).unwrap_or_default(), now()],
             )?;
             if made == 0 {
-                return Err(TakeoverError::Invalid("An import is going on already.".into()));
+                return Err(TakeoverError::Invalid("An import or the takeover itself is going on already.".into()));
             }
             let id = conn.last_insert_rowid();
             conn.execute(
@@ -341,14 +347,18 @@ impl Runs {
         let started = self.db.write().execute(
             "UPDATE takeover_run SET state = 'importing', error = NULL, finished_at = NULL, step = 'Beginning'
               WHERE id = ?1 AND state IN ('previewed', 'stopped') AND previewed_at IS NOT NULL
-                AND id = (SELECT max(id) FROM takeover_run)",
+                AND id = (SELECT max(id) FROM takeover_run)
+                AND NOT EXISTS (SELECT 1 FROM takeover_go WHERE state IN ('going', 'paused'))",
             [id],
         )?;
         if started == 0 {
             return Err(TakeoverError::Invalid(match run.state.as_str() {
                 "importing" => "This import is going on already.".into(),
                 "previewing" => "The preview is not finished.".into(),
-                "previewed" | "stopped" => "There is a newer preview. Use that one.".into(),
+                "previewed" | "stopped" if self.get(id)?.id < self.list()?.first().map_or(0, |run| run.id) => {
+                    "There is a newer preview. Use that one.".into()
+                }
+                "previewed" | "stopped" => "The takeover is going on. Wait until it is over, or stop it.".into(),
                 _ => "This import is over. Make a new preview.".into(),
             }));
         }

@@ -161,6 +161,16 @@ pub struct ListFile {
     pub bytes: i64,
 }
 
+/// Something that lies beside the files of a title, and where it is after the Go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Beside {
+    pub path: String,
+    /// None: it stays where it is.
+    pub becomes: Option<String>,
+    pub bytes: i64,
+}
+
 /// A title of the list, with how many of its files become what.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -324,6 +334,21 @@ impl Lists {
     }
 }
 
+impl Lists {
+    /// What lies beside the files of a title of a list: what goes with them, and what stays.
+    pub fn beside(&self, id: i64, title_id: i64) -> TakeoverResult<Vec<Beside>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT path, becomes, size FROM takeover_list_entry
+              WHERE list_id = ?1 AND title_id = ?2 AND video = 0 ORDER BY id",
+        )?;
+        let beside = stmt
+            .query_map([id, title_id], |r| Ok(Beside { path: r.get(0)?, becomes: r.get(1)?, bytes: r.get(2)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(beside)
+    }
+}
+
 /// What a list is about, as it was before anything was taken over.
 #[derive(Debug, Clone, Default)]
 pub struct Scope {
@@ -382,8 +407,10 @@ pub struct AppRead {
 }
 
 /// AlphaReign's own services on one database: the real one, or a copy of it.
+#[derive(Clone)]
 pub struct Services {
     pub db: Db,
+    pub jobs: Jobs,
     pub settings: Settings,
     pub catalog: Catalog,
     pub lifecycle: Lifecycle,
@@ -402,8 +429,8 @@ impl Services {
         let importer = Importer::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone());
         let indexers = Indexers::new(db.clone(), jobs.clone(), catalog.clone(), lifecycle.clone());
         let streaming = Streaming::new(db.clone(), settings.clone(), data_dir.to_path_buf(), Arc::new(|_| None));
-        let rules = FileRules::new(db.clone(), jobs, lifecycle.clone(), indexers.clone(), streaming);
-        Ok(Self { db, settings, catalog, lifecycle, importer, indexers, rules })
+        let rules = FileRules::new(db.clone(), jobs.clone(), lifecycle.clone(), indexers.clone(), streaming);
+        Ok(Self { db, jobs, settings, catalog, lifecycle, importer, indexers, rules })
     }
 }
 
@@ -415,13 +442,15 @@ pub struct TakenOver {
     /// Names are AlphaReign's.
     names: bool,
     warnings: Vec<String>,
+    /// With `Stage::Rules`: the items that stay left alone.
+    pub stay: HashSet<i64>,
 }
 
 /// Which part of the takeover is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     All,
-    /// The titles get their rules, and then nothing of them is left alone any more.
+    /// The titles get their rules. They are still left alone; [`end_hands_off`] ends that.
     Rules,
     /// What the apps wait for is asked for.
     Asks,
@@ -438,7 +467,13 @@ pub fn take_over(
     user: i64,
     stage: Stage,
 ) -> TakeoverResult<TakenOver> {
-    let mut out = TakenOver { rules: Vec::new(), requested: HashMap::new(), names: true, warnings: Vec::new() };
+    let mut out = TakenOver {
+        rules: Vec::new(),
+        requested: HashMap::new(),
+        names: true,
+        warnings: Vec::new(),
+        stay: HashSet::new(),
+    };
     let side = |key: &str, beforehand: Side| choices.get(key).copied().unwrap_or(beforehand);
     // A title that two apps keep is the first one's.
     let mut taken: HashSet<i64> = HashSet::new();
@@ -466,10 +501,11 @@ pub fn take_over(
         if !scope.everything {
             // Before anything is asked for, so that what the library does not keep is not taken for it.
             let stay = just_in_time(services, scope, &side, &mut out.rules)?;
+            if stage == Stage::Rules {
+                out.stay = stay;
+                return Ok(out);
+            }
             end_hands_off(services, scope, &stay)?;
-        }
-        if stage == Stage::Rules {
-            return Ok(out);
         }
     }
     for (app, titles) in &by_app {
@@ -810,7 +846,7 @@ fn just_in_time(
 
 /// From here on AlphaReign looks after the scope, but for `stay`. The mark of a library stays for good: a file there
 /// that AlphaReign does not know is never written over.
-fn end_hands_off(services: &Services, scope: &Scope, stay: &HashSet<i64>) -> TakeoverResult<()> {
+pub fn end_hands_off(services: &Services, scope: &Scope, stay: &HashSet<i64>) -> TakeoverResult<()> {
     let mut conn = services.db.write();
     let tx = conn.transaction()?;
     for title in &scope.titles {
