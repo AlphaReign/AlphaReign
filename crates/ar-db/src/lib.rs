@@ -5,6 +5,7 @@ pub mod closed;
 pub mod hands_off;
 mod hidden;
 mod migrate;
+pub mod names;
 pub mod settings;
 
 use std::cell::Cell;

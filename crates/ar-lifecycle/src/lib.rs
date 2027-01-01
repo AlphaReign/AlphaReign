@@ -3036,7 +3036,7 @@ fn copy_file_atomic(source: &Path, target: &Path) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
         return Err(err);
     }
-    if let Err(err) = std::fs::rename(&part, target) {
+    if let Err(err) = ar_db::names::rename_new(&part, target) {
         let _ = std::fs::remove_file(&part);
         return Err(err);
     }
@@ -3066,13 +3066,14 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Move a file or a folder. Libraries share one media folder, so this is a rename; across disks
-/// (`EXDEV`) files and folders are copied safely and removed once whole.
+/// (`EXDEV`) files and folders are copied safely and removed once whole. What is at `target` is never written over.
 fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::rename(source, target) {
+    match ar_db::names::rename_new(source, target) {
         Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
         Err(_) if source.is_file() => {
             copy_file_atomic(source, target)?;
             std::fs::remove_file(source)
