@@ -449,20 +449,16 @@ impl Db {
             return Ok(None);
         }
         closed::create_folder(folder)?;
-        let mut copies: Vec<std::path::PathBuf> = std::fs::read_dir(folder)?
+        // Only those of its own: a copy that a person made stays, and says nothing about when the next one is due.
+        let mut copies: Vec<((String, u32), std::path::PathBuf)> = std::fs::read_dir(folder)?
             .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name().is_some_and(|name| {
-                    let name = name.to_string_lossy();
-                    name.starts_with("alphareign-") && name.ends_with(".db")
-                })
-            })
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| Some((backup_made(entry.file_name().to_str()?)?, entry.path())))
             .collect();
         copies.sort();
         let young = copies
             .last()
-            .and_then(|newest| std::fs::metadata(newest).and_then(|m| m.modified()).ok())
+            .and_then(|(_, newest)| std::fs::metadata(newest).and_then(|m| m.modified()).ok())
             .is_some_and(|written| {
                 std::time::SystemTime::now().duration_since(written).is_ok_and(|age| age.as_secs() < min_age_secs)
             });
@@ -478,9 +474,9 @@ impl Db {
             suffix += 1;
         }
         self.copy_closed(&target)?;
-        copies.push(target.clone());
-        while copies.len() > keep {
-            let _ = std::fs::remove_file(copies.remove(0));
+        // The new one is not in the list, and stays whatever the clock says.
+        for (_, old) in copies.iter().take((copies.len() + 1).saturating_sub(keep)) {
+            let _ = std::fs::remove_file(old);
         }
         Ok(Some(target))
     }
@@ -493,6 +489,25 @@ impl Db {
     pub fn schema_version(&self) -> DbResult<i64> {
         Ok(self.read()?.query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
+}
+
+/// When a backup was made, by its name, and which of that second it is. None: [`Db::backup`] gives no such name, so it is
+/// somebody else's file.
+fn backup_made(name: &str) -> Option<(String, u32)> {
+    let rest = name.strip_prefix("alphareign-")?.strip_suffix(".db")?;
+    let (stamp, number) = rest.split_at_checked("2026-12-31-010203".len())?;
+    let is_stamp = stamp.bytes().enumerate().all(|(at, c)| match at {
+        4 | 7 | 10 => c == b'-',
+        _ => c.is_ascii_digit(),
+    });
+    let number = match number.strip_prefix('-') {
+        None if number.is_empty() => 1,
+        Some(digits) if digits.starts_with(|c: char| ('1'..='9').contains(&c)) => {
+            digits.parse().ok().filter(|number| *number >= 2)?
+        }
+        _ => return None,
+    };
+    is_stamp.then(|| (stamp.to_string(), number))
 }
 
 /// How often it is looked whether the write-ahead log should be copied into the database.
@@ -1156,6 +1171,53 @@ mod tests {
         assert!(
             left.contains(&"notes.txt".to_string()) && !left.iter().any(|name| name.starts_with("alphareign-2020-"))
         );
+    }
+
+    #[test]
+    fn a_copy_made_by_hand_is_not_counted_and_not_removed() {
+        let db = Db::open_temp().unwrap();
+        let folder = db.path().parent().unwrap().join("backups");
+        std::fs::create_dir(&folder).unwrap();
+        // Names a person gives, before and after the dated ones in the alphabet, and nearly the server's own.
+        let by_hand = [
+            "alphareign-before-an-update.db",
+            "before-an-update.db",
+            "alphareign-2020-01-01.db",
+            "alphareign-2020-01-01-000000-old.db",
+            "alphareign-2020-01-01-000000-1.db",
+            "alphareign-2020-01-01-000000-02.db",
+            "alphareign-2020-01-01-00000x.db",
+            "alphareign-2020-01-01-000000.db.bak",
+            "alphareign-9999.db",
+            "alphareign-zz\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}.db",
+        ];
+        for name in by_hand {
+            std::fs::write(folder.join(name), "mine").unwrap();
+        }
+        std::fs::create_dir(folder.join("alphareign-2020-01-01-000000.db")).unwrap();
+        // A young copy made by hand does not put the next one off.
+        db.backup(&folder, 2, 3600).unwrap().expect("there is none of its own");
+        assert_eq!(db.backup(&folder, 2, 3600).unwrap(), None);
+        // Of the same second the higher number is the newer one.
+        for number in ["", "-2", "-9", "-10"] {
+            std::fs::write(folder.join(format!("alphareign-2020-01-08-000000{number}.db")), "old").unwrap();
+        }
+        let ours = || -> Vec<String> {
+            let names = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut ours: Vec<String> = names.filter(|name| !by_hand.contains(&name.as_str())).collect();
+            ours.sort();
+            ours
+        };
+        db.backup(&folder, 4, 0).unwrap().unwrap();
+        let left = ours();
+        assert_eq!(left[..2], ["alphareign-2020-01-01-000000.db", "alphareign-2020-01-08-000000-10.db"], "{left:?}");
+        assert_eq!(left[2], "alphareign-2020-01-08-000000-9.db");
+        assert_eq!(left.len(), 5, "the folder, and four copies: {left:?}");
+        db.backup(&folder, 1, 0).unwrap().unwrap();
+        assert_eq!(ours().len(), 2, "{:?}", ours());
+        for name in by_hand {
+            assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), "mine", "{name}");
+        }
     }
 
     #[test]

@@ -404,7 +404,8 @@ fn backups(state: &AppState) -> Vec<Value> {
             (name.starts_with("alphareign-") && name.ends_with(".db")).then_some((name, meta.len(), written))
         })
         .collect();
-    copies.sort_by(|a, b| b.0.cmp(&a.0));
+    // By their time: one made by hand can have any name.
+    copies.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
     copies.into_iter().map(|(name, size, at)| json!({"name": name, "sizeBytes": size, "at": at})).collect()
 }
 
