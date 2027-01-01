@@ -100,7 +100,7 @@ fn pace(mut runs: Vec<(i64, i64, i64)>) -> Option<f64> {
         seconds += (to - from.max(until)).max(0);
         until = until.max(to);
     }
-    (bytes > 0 && seconds > 0).then(|| bytes as f64 / seconds as f64)
+    (bytes > 0 && seconds > 0).then_some(bytes as f64 / seconds as f64)
 }
 
 /// What came tonight to better a file and did not fail.
