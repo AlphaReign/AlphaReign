@@ -187,6 +187,22 @@ impl From<ar_mediaservers::MediaServerError> for ApiError {
     }
 }
 
+impl From<ar_takeover::TakeoverError> for ApiError {
+    fn from(e: ar_takeover::TakeoverError) -> Self {
+        use ar_takeover::TakeoverError as E;
+        match e {
+            E::Db(inner) => inner.into(),
+            E::Sqlite(inner) => inner.into(),
+            E::Catalog(inner) => inner.into(),
+            E::Lifecycle(inner) => inner.into(),
+            E::Source(inner) => inner.into(),
+            E::Server(inner) => inner.into(),
+            E::NotFound(what) => Self::not_found(format!("{what} was not found.")),
+            other @ (E::Invalid(_) | E::Stopped(_) | E::ByHand | E::Import(_)) => Self::bad_request(other.to_string()),
+        }
+    }
+}
+
 impl From<ar_sources::SourceError> for ApiError {
     fn from(e: ar_sources::SourceError) -> Self {
         use ar_sources::SourceError as E;

@@ -721,6 +721,11 @@ async fn get_title(State(state): State<AppState>, user: User, Path(id): Path<i64
     let title = state.catalog.title(id)?;
     let downloading = title.items.iter().any(|i| i.state == "downloading");
     let mut title = serde_json::to_value(title).unwrap_or(Value::Null);
+    // It came with the import from other apps, or some of its files did, and nothing is changed about them.
+    title["handsOff"] = json!(match ar_db::hands_off::whole_title(&state.db, id)? {
+        Some(_) => Some("title"),
+        None => ar_db::hands_off::title(&state.db, id)?.map(|_| "files"),
+    });
     // How far each download is. The list of downloads is the admin's; this much is for whoever sees
     // the title.
     if downloading {

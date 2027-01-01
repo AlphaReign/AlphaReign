@@ -599,7 +599,22 @@ impl JobHandler for UpdateDefinitions {
     }
 }
 
-/// Looks through a library folder for files AlphaReign does not know yet.
+/// Brings in files and watch marks from Plex, Jellyfin, Sonarr and Radarr, or shows what would come in. Only reads from them.
+struct TakeOver(ar_takeover::Takeover);
+
+#[async_trait]
+impl JobHandler for TakeOver {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let id = payload["runId"].as_i64().ok_or("the job has no runId")?;
+        match self.0.work(id).await {
+            Ok(run) => Ok(json!({"state": run.state})),
+            // Ten newer ones were made since.
+            Err(ar_takeover::TakeoverError::NotFound(_)) => Ok(json!({"state": "gone"})),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
 /// Brings in the titles of a Sonarr, Radarr or Shoko: as requested, as watched or only added. Only reads from the app.
 struct ImportFromApp(ar_sources::Sources);
 
@@ -2047,6 +2062,16 @@ async fn run(
         },
     );
     jobs.register(ar_sources::JOB_IMPORT_APP, ImportFromApp(sources));
+    jobs.register(
+        ar_takeover::JOB_TAKEOVER,
+        TakeOver(ar_takeover::Takeover::new(
+            state.db.clone(),
+            state.catalog.clone(),
+            state.lifecycle.clone(),
+            make_importer(),
+            state.media_servers.clone(),
+        )),
+    );
     jobs.register(
         JOB_IMPORT,
         ImportDownload {

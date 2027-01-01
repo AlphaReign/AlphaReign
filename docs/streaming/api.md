@@ -743,6 +743,21 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
   `{"putBack", "failed": [{"itemId", "why"}], "undone"}`, 400 with the reason when none did. `PUT` and `DELETE
   /api/v1/items/{id}/good-enough`: nothing better is looked for, or again. The event `night_search` says that it changed.
 
+- **Moving over from Plex, Jellyfin, Sonarr and Radarr: built** (not released; [takeover.md](../takeover.md)). Admins only. Apps need nothing of this but
+  `handsOff`.
+
+| Call | What |
+|---|---|
+| `GET /api/v1/takeover` | `{"apps": [{"id", "kind", "name"}], "servers": [{"id", "kind", "name", "people"}], "mediaFolder", "run", "runs"}`: what can be read, the newest import with its `counts`, and the last ten without |
+| `POST /takeover/preview` with `{"apps": [1], "servers": [1]}` | Make a preview: `{"run"}`. 400 while one is going on |
+| `GET /takeover/{id}` | `{"run": {"id", "state", "sources", "createdAt", "previewedAt", "finishedAt", "step", "error", "counts"}}`. `state`: `previewing`, `previewed`, `importing`, `stopped`, `done`, `failed`. `counts`: `[{"part", "plan", "result", "shown", "lines", "bytes"}]` |
+| `GET /takeover/{id}/lines?part=&plan=&failed=&after=&limit=` | `{"lines": [{"id", "part", "plan", "label", "why", "shown", "result", "note", "size", "addedAt"}], "next"}`; `next` goes into `after`, null at the end. `part`: `library`, `title`, `file`, `mark`. `plan`: `take`, `here`, `skip`. `result`: `done`, `skipped`, or null. `shown`: the library, or the person |
+| `POST /takeover/{id}/import` | Carry out the newest preview, or go on with it after it was stopped |
+| `POST /takeover/{id}/stop` | Stop after the line it is at |
+
+  `GET /titles/{id}` has `handsOff`: `title` when all of it came with the import and is left alone, `files` when only some of its files did, else null.
+  What would change such a title or file is answered with 400 and the reason.
+
 ## Media: `/stream/{token}/...` **built**
 
 The token is random (128 bits), belongs to one session, and stops working when the session ends.

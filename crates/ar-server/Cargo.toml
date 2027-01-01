@@ -19,6 +19,7 @@ ar-rules = { path = "../ar-rules" }
 ar-sources = { path = "../ar-sources" }
 ar-stream = { path = "../ar-stream" }
 ar-subtitles = { path = "../ar-subtitles" }
+ar-takeover = { path = "../ar-takeover" }
 ar-torrent = { path = "../ar-torrent" }
 ar-usenet = { path = "../ar-usenet" }
 axum = "0.8.9"

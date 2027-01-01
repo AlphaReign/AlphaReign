@@ -18,6 +18,7 @@ ar-mediaservers = { path = "../ar-mediaservers" }
 ar-rules = { path = "../ar-rules" }
 ar-server = { path = "../ar-server" }
 ar-sources = { path = "../ar-sources" }
+ar-takeover = { path = "../ar-takeover" }
 ar-stream = { path = "../ar-stream" }
 ar-subtitles = { path = "../ar-subtitles" }
 ar-torrent = { path = "../ar-torrent" }

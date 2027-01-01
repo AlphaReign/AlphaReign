@@ -39,6 +39,8 @@ mod offline;
 
 #[path = "discover/mod.rs"]
 mod discover;
+#[path = "takeover/mod.rs"]
+mod takeover;
 mod tracks;
 
 struct Server {
