@@ -96,7 +96,7 @@ from the index), and it is the path most plays will take.
 - Opening ramp (`[1, 1, 1, 1, 2, 2, 2]` s, then 3 s) where the grid allows; measured 260 ms to first frame against 530 to 740 ms for 4 s.
 - Pause and resume: by not reading ffmpeg's output (built). Works the same on every system.
 - Hardware: tested at start-up with a one-second encode per path (VideoToolbox, Quick Sync, VAAPI,
-  NVENC, AMF). A path that fails the test is not offered. A job whose hardware fails mid-way is
+  NVENC). A path that fails the test is not offered. A job whose hardware fails mid-way is
   restarted in software at the same segment without the viewer seeing more than a short wait.
 - The start-up test converts two half-second films (HDR10 and HLG, in `crates/ar-stream/assets`) with
   each way this machine has, and looks at the picture. A way that leaves the colours as they were does
