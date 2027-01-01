@@ -330,3 +330,64 @@ async fn a_download_that_is_over_is_not_stopped_any_more() {
         .unwrap();
     assert_eq!((state.as_str(), item.as_str()), ("imported", "on_disk"));
 }
+
+#[tokio::test]
+async fn no_answer_holds_a_key_a_password_or_a_token_that_was_saved() {
+    let server = Server::start().await;
+    server.admin().await;
+    server.child("sam").await;
+    let person = server.person("max").await;
+    for def in ar_db::settings::definitions().iter().filter(|def| def.kind == ar_db::SettingKind::Secret) {
+        server.settings.set(def.key, json!(format!("hush-setting-{}", def.key))).unwrap();
+    }
+    server
+        .db
+        .write()
+        .execute_batch(
+            "INSERT INTO indexer (id, name, kind, url, api_key, created_at)
+             VALUES (1, 'An indexer', 'newznab', 'http://127.0.0.1:1', 'hush-indexer', 1);
+             INSERT INTO usenet_server (id, name, host, port, username, password, created_at)
+             VALUES (1, 'A news server', '127.0.0.1', 1, 'sample', 'hush-news', 1);
+             INSERT INTO media_server (id, kind, name, url, token, created_at)
+             VALUES (1, 'jellyfin', 'A media server', 'http://127.0.0.1:1', 'hush-media-server', 1);
+             INSERT INTO linked_account (user_id, media_server_id, server_user_id, token)
+             SELECT min(id), 1, 'u1', 'hush-linked' FROM user;
+             INSERT INTO import_source (id, kind, name, url, api_key, created_at)
+             VALUES (1, 'radarr', 'An app', 'http://127.0.0.1:1', 'hush-app', 1);
+             INSERT INTO notification (id, name, kind, url, created_at)
+             VALUES (1, 'A place', 'discord', 'http://127.0.0.1:1/hush-place', 1);
+             UPDATE user SET notify_url = 'http://127.0.0.1:1/hush-own-place';
+             INSERT INTO release (id, item_id, indexer_id, protocol, title, guid, download_url, found_at)
+             VALUES (1, 1, 1, 'torrent', 'A.Made.Up.Film', 'g1', 'http://127.0.0.1:1/get?key=hush-release', 1);
+             INSERT INTO download (id, item_id, release_id, protocol, name, state, created_at)
+             VALUES (1, 1, 1, 'torrent', 'A.Made.Up.Film', 'failed', 1);",
+        )
+        .unwrap();
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    let (mut told, mut answered) = (Vec::new(), 0);
+    for path in paths() {
+        // Both go on for ever, or are the database itself.
+        if path == "/events" || path.starts_with("/backups/") {
+            continue;
+        }
+        let real: Vec<&str> = path.split('/').map(|part| if part.starts_with('{') { "1" } else { part }).collect();
+        for cookie in ["", person.as_str()] {
+            let url = format!("{}/api/v1{}", server.base, real.join("/"));
+            let request = if cookie.is_empty() {
+                server.http.get(url).bearer_auth(&token)
+            } else {
+                server.http.get(url).header("cookie", cookie)
+            };
+            let answer = request.send().await.unwrap();
+            answered += usize::from(answer.status().is_success());
+            let text = String::from_utf8_lossy(&answer.bytes().await.unwrap()).into_owned();
+            let who = if cookie.is_empty() { "admin" } else { "person" };
+            told.extend(
+                text.match_indices("hush-")
+                    .map(|(at, _)| format!("{who} {path}: {}", text[at..].chars().take(30).collect::<String>())),
+            );
+        }
+    }
+    assert!(told.is_empty(), "{told:#?}");
+    assert!(answered > 80, "{answered}");
+}
