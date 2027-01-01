@@ -2098,9 +2098,11 @@ impl Lifecycle {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if hands_off::library(&self.db, library_id)? {
             // The old app put it there: it is left alone like what the import brought.
-            self.db
-                .write()
-                .execute("INSERT OR IGNORE INTO hands_off_item (item_id, at) VALUES (?1, ?2)", [item_id, now()])?;
+            self.db.write().execute(
+                "INSERT OR IGNORE INTO hands_off_item (item_id, at)
+                     SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM hands_off WHERE item_id = ?1)",
+                [item_id, now()],
+            )?;
         }
         self.db.write().execute(
             "INSERT INTO media_file (item_id, library_id, path, size_bytes, release_name, added_at)

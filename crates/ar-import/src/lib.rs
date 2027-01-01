@@ -9,7 +9,7 @@ pub mod rename;
 
 use std::path::{Path, PathBuf};
 
-use ar_catalog::{Catalog, CatalogError};
+use ar_catalog::{Catalog, CatalogError, Found};
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, hands_off, now};
 use ar_jobs::Jobs;
@@ -2142,7 +2142,7 @@ impl Importer {
             });
         };
         let file_name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match self.record_found(library_id, item.id, relative, &file, &file_name) {
+        match self.record_found(library_id, item.id, relative, &file, &file_name, None) {
             Ok(()) => Ok(title_id),
             Err(ScanMiss::Skip(reason)) => Err(reason),
             Err(ScanMiss::Stop(error)) => Err(error.to_string()),
@@ -2184,6 +2184,54 @@ impl Importer {
         }
     }
 
+    /// Which title a folder or file name tells of, in the library or else at TMDB. Nothing is added. The inner error
+    /// says why no title fits; the outer one that TMDB could not be asked.
+    pub async fn find_by_name(
+        &self,
+        library_id: Option<i64>,
+        series: bool,
+        key: &str,
+    ) -> Result<Result<Found, String>, CatalogError> {
+        let (name, year) = name_and_year(key);
+        let tmdb = self.catalog.tmdb();
+        if name.is_empty() {
+            return Ok(Err("its name could not be read".to_string()));
+        }
+        // A title of that name that is in this library already is the one: TMDB is not asked.
+        if let Some(library_id) = library_id {
+            match self.title_in_library(library_id, series, &name, year) {
+                Ok(Some(id)) => return Ok(Ok(Found::Here(id))),
+                Ok(None) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        // (TMDB id, name, original name, year) of each search result.
+        let results: Vec<(i64, String, Option<String>, Option<i64>)> = if series {
+            let shows = tmdb.search_shows(&name).await?;
+            shows.into_iter().map(|s| (s.id, s.name.clone(), s.original_name.clone(), s.year())).collect()
+        } else {
+            let movies = tmdb.search_movies(&name).await?;
+            movies.into_iter().map(|m| (m.id, m.title.clone(), m.original_title.clone(), m.year())).collect()
+        };
+        let year_fits = |candidate: Option<i64>| match (year, candidate) {
+            (Some(want), Some(got)) => (want - got).abs() <= 1,
+            // With no year in the name, the name alone must decide.
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        Ok(results
+            .iter()
+            .find(|(_, title, original, y)| {
+                year_fits(*y) && (same_name(title, &name) || original.as_deref().is_some_and(|o| same_name(o, &name)))
+            })
+            // A name written a little differently is taken when the year is given and fits.
+            .or_else(|| results.iter().find(|(_, _, _, y)| year.is_some() && year_fits(*y)))
+            .map(|found| Found::AtTmdb(found.0))
+            .ok_or_else(|| {
+                format!("TMDB has no title “{name}”{}", year.map(|y| format!(" of {y}")).unwrap_or_default())
+            }))
+    }
+
     /// The catalogue title for a name, added from TMDB when it is new. Remembered by `key`.
     async fn title_for(
         &self,
@@ -2195,53 +2243,19 @@ impl Importer {
         if let Some(found) = titles.get(key) {
             return found.clone().map_err(ScanMiss::Skip);
         }
-        let (name, year) = name_and_year(key);
-        let tmdb = self.catalog.tmdb();
         let found: Result<i64, String> = async {
-            if name.is_empty() {
-                return Err("its name could not be read".to_string());
-            }
-            // A title of that name that is in this library already is the one: TMDB is not asked.
-            if let Some(id) = self.title_in_library(library_id, series, &name, year)? {
-                return Ok(id);
-            }
-            // (TMDB id, name, original name, year) of each search result.
-            let results: Vec<(i64, String, Option<String>, Option<i64>)> = if series {
-                tmdb.search_shows(&name)
-                    .await
-                    .map_err(|e| format!("TMDB could not be asked: {e}"))?
-                    .into_iter()
-                    .map(|s| (s.id, s.name.clone(), s.original_name.clone(), s.year()))
-                    .collect()
-            } else {
-                tmdb.search_movies(&name)
-                    .await
-                    .map_err(|e| format!("TMDB could not be asked: {e}"))?
-                    .into_iter()
-                    .map(|m| (m.id, m.title.clone(), m.original_title.clone(), m.year()))
-                    .collect()
+            let found = self
+                .find_by_name(Some(library_id), series, key)
+                .await
+                .map_err(|e| format!("TMDB could not be asked: {e}"))??;
+            let tmdb = match found {
+                Found::Here(id) => return Ok(id),
+                Found::AtTmdb(tmdb) => tmdb,
             };
-            let year_fits = |candidate: Option<i64>| match (year, candidate) {
-                (Some(want), Some(got)) => (want - got).abs() <= 1,
-                // With no year in the name, the name alone must decide.
-                (None, _) => true,
-                (Some(_), None) => false,
-            };
-            let chosen = results
-                .iter()
-                .find(|(_, title, original, y)| {
-                    year_fits(*y)
-                        && (same_name(title, &name) || original.as_deref().is_some_and(|o| same_name(o, &name)))
-                })
-                // A name written a little differently is taken when the year is given and fits.
-                .or_else(|| results.iter().find(|(_, _, _, y)| year.is_some() && year_fits(*y)))
-                .ok_or_else(|| {
-                    format!("TMDB has no title “{name}”{}", year.map(|y| format!(" of {y}")).unwrap_or_default())
-                })?;
             let title = if series {
-                self.catalog.add_series(chosen.0, library_id).await
+                self.catalog.add_series(tmdb, library_id).await
             } else {
-                self.catalog.add_movie(chosen.0, library_id).await
+                self.catalog.add_movie(tmdb, library_id).await
             }
             .map_err(|e| format!("the title could not be added: {e}"))?;
             Ok(title.id)
@@ -2249,6 +2263,46 @@ impl Importer {
         .await;
         titles.insert(key.to_string(), found.clone());
         found.map_err(ScanMiss::Skip)
+    }
+
+    /// Take a file where it is for an item, for the import (docs/takeover.md). `added_at` is the day it was added as
+    /// the apps tell it. Whoever calls this has marked the library as one the import took files from, so the item is
+    /// left alone before its file is known. The inner error says why it was not taken.
+    pub fn take_where_it_is(
+        &self,
+        library_id: i64,
+        item_id: i64,
+        relative: &str,
+        added_at: Option<i64>,
+    ) -> ImportResult<Result<(), String>> {
+        let library = self.catalog.library(library_id)?;
+        let root = self.catalog.library_path(&library);
+        let file = root.join(relative);
+        if !file.is_file() {
+            return Ok(Err("the file is not there any more".into()));
+        }
+        if hands_off::item(&self.db, item_id)? {
+            // The old app replaced or renamed what it had. Nothing is deleted: the old file is gone already.
+            let old: Vec<(i64, String)> = {
+                let conn = self.db.read()?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, path FROM media_file WHERE item_id = ?1 AND library_id = ?2 AND deleted_at IS NULL",
+                )?;
+                stmt.query_map([item_id, library_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (id, path) in old {
+                if path != relative && !root.join(path).exists() {
+                    self.db.write().execute("UPDATE media_file SET deleted_at = ?1 WHERE id = ?2", [now(), id])?;
+                }
+            }
+        }
+        let release = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match self.record_found(library_id, item_id, relative, &file, &release, added_at) {
+            Ok(()) => Ok(Ok(())),
+            Err(ScanMiss::Skip(why)) => Ok(Err(why)),
+            Err(ScanMiss::Stop(error)) => Err(error),
+        }
     }
 
     /// Record a file that is already in its place for an item, and mark the item on disk.
@@ -2259,6 +2313,7 @@ impl Importer {
         relative: &str,
         file: &Path,
         release: &str,
+        added_at: Option<i64>,
     ) -> Result<(), ScanMiss> {
         let stop = |e: ImportError| ScanMiss::Stop(e);
         let state = self.lifecycle.item_state(item_id).map_err(|e| stop(e.into()))?;
@@ -2273,14 +2328,20 @@ impl Importer {
         if has_file > 0 {
             return Err(ScanMiss::Skip("AlphaReign already has another file for this title or episode".into()));
         }
-        if !state.can_become(ItemState::OnDisk) {
+        // On disk without a file: the one it had was replaced by the old app.
+        let replaced = matches!(state, ItemState::OnDisk | ItemState::Watched);
+        if !replaced && !state.can_become(ItemState::OnDisk) {
             return Err(ScanMiss::Skip(format!("the title is {} in AlphaReign", state.as_str().replace('_', " "))));
         }
         if hands_off::library(&self.db, library_id).map_err(|e| stop(e.into()))? {
             // The old app put it there: it is left alone like what the import brought.
             self.db
                 .write()
-                .execute("INSERT OR IGNORE INTO hands_off_item (item_id, at) VALUES (?1, ?2)", [item_id, now()])
+                .execute(
+                    "INSERT OR IGNORE INTO hands_off_item (item_id, at)
+                     SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM hands_off WHERE item_id = ?1)",
+                    [item_id, now()],
+                )
                 .map_err(|e| stop(e.into()))?;
         }
         let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
@@ -2299,11 +2360,13 @@ impl Importer {
                     quality,
                     release,
                     parsed.and_then(|p| p.release_group),
-                    file_date(file)
+                    added_at.unwrap_or_else(|| file_date(file))
                 ],
             )
             .map_err(|e| stop(e.into()))?;
-        self.lifecycle.transition(item_id, ItemState::OnDisk, None).map_err(|e| stop(e.into()))?;
+        if !replaced {
+            self.lifecycle.transition(item_id, ItemState::OnDisk, None).map_err(|e| stop(e.into()))?;
+        }
         Ok(())
     }
 
@@ -2323,7 +2386,7 @@ impl Importer {
         let Some(item) = title.items.first() else {
             return Err(ScanMiss::Skip("the title has no item".into()));
         };
-        self.record_found(library.id, item.id, relative, file, file_name)
+        self.record_found(library.id, item.id, relative, file, file_name, None)
     }
 
     async fn scan_episode(
@@ -2340,16 +2403,7 @@ impl Importer {
             return Err(ScanMiss::Skip("the file name names no season and episode".into()));
         };
         // The series folder names the series; a loose file is named by the start of its own name.
-        let key = match top_folder {
-            Some(folder) => folder.to_string(),
-            None => match ar_parser::parse_episode(file_name) {
-                Some(parsed) => match parsed.release.year {
-                    Some(year) => format!("{} ({year})", parsed.release.title),
-                    None => parsed.release.title.clone(),
-                },
-                None => ar_parser::parse_anime(file_name).map(|p| p.title).unwrap_or_default(),
-            },
-        };
+        let key = top_folder.map(str::to_string).unwrap_or_else(|| series_named(file_name));
         let title_id = self.title_for(library.id, true, &key, titles).await?;
         let title = self.catalog.title(title_id).map_err(|e| ScanMiss::Stop(e.into()))?;
         let mut placed = 0;
@@ -2373,7 +2427,7 @@ impl Importer {
                     Some(ScanMiss::Skip(format!("{} has no {season_text}episode {number} at TMDB", title.name)));
                 continue;
             };
-            match self.record_found(library.id, item.id, relative, file, file_name) {
+            match self.record_found(library.id, item.id, relative, file, file_name, None) {
                 Ok(()) => placed += 1,
                 Err(ScanMiss::Stop(error)) => return Err(ScanMiss::Stop(error)),
                 Err(miss) => last_miss = Some(miss),
@@ -2386,8 +2440,19 @@ impl Importer {
     }
 }
 
+/// The series a loose file names: the start of its own name.
+pub fn series_named(file_name: &str) -> String {
+    match ar_parser::parse_episode(file_name) {
+        Some(parsed) => match parsed.release.year {
+            Some(year) => format!("{} ({year})", parsed.release.title),
+            None => parsed.release.title.clone(),
+        },
+        None => ar_parser::parse_anime(file_name).map(|p| p.title).unwrap_or_default(),
+    }
+}
+
 /// The episodes a file name tells of.
-enum Named {
+pub enum Named {
     /// A season and the numbers in it: S01E02.
     InSeason(i64, Vec<i64>),
     /// Numbers counted from the first episode of the series, the anime way: "- 30".
@@ -2396,7 +2461,7 @@ enum Named {
 
 /// Read which episodes a file holds. The anime way of naming is only tried when `anime` says
 /// the library is one, since a plain number in a name can be many other things.
-fn episodes_named(name: &str, anime: bool) -> Option<Named> {
+pub fn episodes_named(name: &str, anime: bool) -> Option<Named> {
     if let Some(parsed) = ar_parser::parse_episode(name).filter(|p| !p.full_season && !p.episodes.is_empty()) {
         return Some(Named::InSeason(
             i64::from(parsed.season),

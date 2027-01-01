@@ -12,14 +12,14 @@ pub mod anidb_series;
 pub mod apps;
 pub mod theintrodb;
 
-use ar_catalog::{Catalog, CatalogError, Library};
+use ar_catalog::{Catalog, CatalogError, CatalogResult, Found, Library};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, now};
+use ar_db::{Db, DbError, hands_off, now};
 use ar_import::Importer;
 use ar_lifecycle::{Lifecycle, LifecycleError, RequestScope};
 use serde::Serialize;
 
-pub use apps::{AppClient, AppKind, AppTitle};
+pub use apps::{AppClient, AppFile, AppKind, AppTitle};
 
 /// Job that imports from one Sonarr, Radarr or Shoko. Payload: `sourceId`, `userId`.
 pub const JOB_IMPORT_APP: &str = "import_app";
@@ -247,11 +247,52 @@ impl ImportReport {
 
 /// The ids a title is known by in another app.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-struct Ids {
-    series: bool,
-    tmdb: Option<i64>,
-    tvdb: Option<i64>,
-    imdb: Option<String>,
+pub struct Ids {
+    pub series: bool,
+    pub tmdb: Option<i64>,
+    pub tvdb: Option<i64>,
+    pub imdb: Option<String>,
+}
+
+impl Ids {
+    /// The ids as the catalogue keeps them, the best first.
+    pub fn known(&self) -> Vec<(&'static str, String)> {
+        let mut known = vec![];
+        if let Some(tmdb) = self.tmdb {
+            known.push((if self.series { "tmdb_tv" } else { "tmdb_movie" }, tmdb.to_string()));
+        }
+        if let Some(tvdb) = self.tvdb.filter(|_| self.series) {
+            known.push(("tvdb", tvdb.to_string()));
+        }
+        if let Some(imdb) = &self.imdb {
+            known.push(("imdb", imdb.clone()));
+        }
+        known
+    }
+}
+
+/// Which title a set of ids is, in the catalogue or else at TMDB. Nothing is added, and never by name.
+/// `None` when nobody knows them.
+pub async fn find_title(catalog: &Catalog, ids: &Ids) -> CatalogResult<Option<Found>> {
+    for (source, value) in ids.known() {
+        if let Some(id) = catalog.title_id_for(source, &value)? {
+            let kind = catalog.title(id)?.kind;
+            if (kind == "series") == ids.series {
+                return Ok(Some(Found::Here(id)));
+            }
+        }
+    }
+    if let Some(tmdb) = ids.tmdb {
+        return Ok(Some(Found::AtTmdb(tmdb)));
+    }
+    for (source, value) in ids.known() {
+        let (movies, shows) = catalog.tmdb().find(source, &value).await?;
+        if let Some(tmdb) = if ids.series { shows.first() } else { movies.first() } {
+            let here = catalog.title_id_for(if ids.series { "tmdb_tv" } else { "tmdb_movie" }, &tmdb.to_string())?;
+            return Ok(Some(here.map_or(Found::AtTmdb(*tmdb), Found::Here)));
+        }
+    }
+    Ok(None)
 }
 
 /// Does the imports.
@@ -452,6 +493,10 @@ impl Sources {
                             for (title_id, from) in wanted {
                                 // The other app has it and AlphaReign does not see it: most likely the
                                 // folders differ. Asking for it would download a whole library again.
+                                if let Some(why) = hands_off::whole_title(&self.db, *title_id)? {
+                                    report.skip(from.name.clone(), format!("it was not requested: {why}"));
+                                    continue;
+                                }
                                 if from.has_file && !self.has_any_file(*title_id)? {
                                     report.skip(
                                         from.name.clone(),
@@ -682,51 +727,21 @@ impl Sources {
 
     /// The catalogue title for a set of ids, added from TMDB when it is new. Never by name.
     async fn title_for(&self, ids: &Ids, library_id: i64) -> Result<(i64, bool), String> {
-        let tmdb_source = if ids.series { "tmdb_tv" } else { "tmdb_movie" };
-        let mut known = vec![];
-        if let Some(tmdb) = ids.tmdb {
-            known.push((tmdb_source, tmdb.to_string()));
-        }
-        if let Some(tvdb) = ids.tvdb.filter(|_| ids.series) {
-            known.push(("tvdb", tvdb.to_string()));
-        }
-        if let Some(imdb) = &ids.imdb {
-            known.push(("imdb", imdb.clone()));
-        }
-        if known.is_empty() {
+        if ids.known().is_empty() {
             return Err("it has no TMDB, TVDB or IMDb id".into());
         }
-        for (source, value) in &known {
-            if let Some(id) = self.catalog.title_id_for(source, value).map_err(|e| e.to_string())? {
-                let kind = self.catalog.title(id).map_err(|e| e.to_string())?.kind;
-                if (kind == "series") == ids.series {
-                    return Ok((id, false));
-                }
-            }
-        }
-        let mut tmdb = ids.tmdb;
-        let tmdb_api = self.catalog.tmdb();
-        for (source, value) in
-            [("tvdb", ids.tvdb.filter(|_| ids.series).map(|v| v.to_string())), ("imdb", ids.imdb.clone())]
-        {
-            if tmdb.is_some() {
-                break;
-            }
-            let Some(value) = value else { continue };
-            let (movies, shows) =
-                tmdb_api.find(source, &value).await.map_err(|e| format!("TMDB could not be asked: {e}"))?;
-            tmdb = if ids.series { shows.first() } else { movies.first() }.copied();
-        }
-        let Some(tmdb) = tmdb else {
-            return Err("TMDB does not know its TVDB or IMDb id".into());
+        let tmdb = match find_title(&self.catalog, ids).await {
+            Ok(Some(Found::Here(id))) => return Ok((id, false)),
+            Ok(Some(Found::AtTmdb(tmdb))) => tmdb,
+            Ok(None) => return Err("TMDB does not know its TVDB or IMDb id".into()),
+            Err(e) => return Err(format!("TMDB could not be asked: {e}")),
         };
-        let before = self.catalog.title_id_for(tmdb_source, &tmdb.to_string()).map_err(|e| e.to_string())?;
         let added = if ids.series {
             self.catalog.add_series(tmdb, library_id).await
         } else {
             self.catalog.add_movie(tmdb, library_id).await
         }
         .map_err(|e| format!("the title could not be added from TMDB: {e}"))?;
-        Ok((added.id, before.is_none()))
+        Ok((added.id, true))
     }
 }

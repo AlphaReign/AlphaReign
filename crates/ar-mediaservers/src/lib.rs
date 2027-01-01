@@ -672,8 +672,20 @@ impl MediaServers {
                     }
                     (all, here)
                 };
+                // What the import read already. Without a mark here somebody took it off, and it does not come back.
+                let imported: HashMap<i64, i64> = {
+                    let conn = self.db.read()?;
+                    let mut stmt = conn.prepare(
+                        "SELECT item_id, played_at FROM play_elsewhere WHERE user_id = ?1 AND played_at > 0",
+                    )?;
+                    stmt.query_map([account.user_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
                 for (&item, &played_at) in &played_items {
                     match known.get(&item) {
+                        None if imported
+                            .get(&item)
+                            .is_some_and(|&read| played_at <= read || !timed.contains(&item)) => {}
                         // Left alone since the import, and seen before it.
                         None if hands_off::since(&self.db, item)?
                             .is_some_and(|since| played_at < since || !timed.contains(&item)) =>

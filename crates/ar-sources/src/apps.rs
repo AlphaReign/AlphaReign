@@ -1,4 +1,5 @@
-//! What AlphaReign reads from Sonarr, Radarr and Shoko: their titles and ids, never their files.
+//! What AlphaReign reads from Sonarr, Radarr and Shoko: their titles and ids, and for the move to AlphaReign
+//! (docs/takeover.md) which title each of their files is. The files themselves are never read from there.
 //! Every call is a GET: nothing in the other app changes.
 
 use std::collections::HashMap;
@@ -69,6 +70,16 @@ pub struct AppTitle {
     pub profile: Option<String>,
     /// Whether the source app reports at least one file on disk for this title.
     pub has_file: bool,
+}
+
+/// A file an app keeps, as the app sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppFile {
+    pub path: String,
+    pub size: Option<u64>,
+    pub added_at: Option<i64>,
+    /// Season and number of each episode in it. Empty for a movie.
+    pub episodes: Vec<(i64, i64)>,
 }
 
 #[derive(Clone)]
@@ -150,56 +161,66 @@ impl AppClient {
             .collect())
     }
 
+    /// Every movie or series of Sonarr or Radarr with its files.
+    pub async fn titles_and_files(&self) -> Result<Vec<(AppTitle, Vec<AppFile>)>, SourceError> {
+        let profiles = self.profiles().await?;
+        let mut all = Vec::new();
+        match self.kind {
+            AppKind::Radarr => {
+                let movies = self.get("/api/v3/movie", &[]).await?;
+                for m in list_of(&movies)? {
+                    let file = &m["movieFile"];
+                    let files = match file["path"].as_str() {
+                        Some(path) => vec![app_file(path, file, vec![])],
+                        None => vec![],
+                    };
+                    all.push((radarr_title(m, &profiles), files));
+                }
+            }
+            AppKind::Sonarr => {
+                let series = self.get("/api/v3/series", &[]).await?;
+                for s in list_of(&series)? {
+                    let title = sonarr_title(s, &profiles);
+                    let mut files = Vec::new();
+                    if title.has_file {
+                        let id = text(&s["id"]);
+                        let found = self.get("/api/v3/episodefile", &[("seriesId", &id)]).await?;
+                        let episodes = self.get("/api/v3/episode", &[("seriesId", &id)]).await?;
+                        let mut of_file: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+                        for e in list_of(&episodes)? {
+                            if let (Some(file), Some(season), Some(number)) =
+                                (positive(&e["episodeFileId"]), e["seasonNumber"].as_i64(), e["episodeNumber"].as_i64())
+                            {
+                                of_file.entry(file).or_default().push((season, number));
+                            }
+                        }
+                        for file in list_of(&found)? {
+                            let mut episodes =
+                                positive(&file["id"]).and_then(|id| of_file.remove(&id)).unwrap_or_default();
+                            episodes.sort_unstable();
+                            if let Some(path) = file["path"].as_str() {
+                                files.push(app_file(path, file, episodes));
+                            }
+                        }
+                    }
+                    all.push((title, files));
+                }
+            }
+            AppKind::Shoko => return Err(SourceError::Invalid("Shoko is not asked for its files.".into())),
+        }
+        Ok(all)
+    }
+
     async fn sonarr(&self) -> Result<Vec<AppTitle>, SourceError> {
         let profiles = self.profiles().await?;
         let series = self.get("/api/v3/series", &[]).await?;
-        let mut titles = Vec::new();
-        for s in series.as_array().into_iter().flatten() {
-            let seasons: Vec<&Value> = s["seasons"].as_array().into_iter().flatten().collect();
-            titles.push(AppTitle {
-                series: true,
-                name: text(&s["title"]),
-                year: positive(&s["year"]),
-                tmdb: positive(&s["tmdbId"]),
-                tvdb: positive(&s["tvdbId"]),
-                imdb: s["imdbId"].as_str().filter(|v| !v.is_empty()).map(str::to_string),
-                anime: s["seriesType"].as_str() == Some("anime"),
-                monitored: s["monitored"].as_bool().unwrap_or(false),
-                seasons: seasons
-                    .iter()
-                    .filter(|season| season["monitored"].as_bool().unwrap_or(false))
-                    .filter_map(|season| positive(&season["seasonNumber"]))
-                    .collect(),
-                season_count: seasons.iter().filter(|season| positive(&season["seasonNumber"]).is_some()).count(),
-                root_folder: s["rootFolderPath"].as_str().map(str::to_string),
-                profile: s["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
-                has_file: s["statistics"]["episodeFileCount"].as_i64().unwrap_or(0) > 0,
-                ..Default::default()
-            });
-        }
-        Ok(titles)
+        Ok(series.as_array().into_iter().flatten().map(|s| sonarr_title(s, &profiles)).collect())
     }
 
     async fn radarr(&self) -> Result<Vec<AppTitle>, SourceError> {
         let profiles = self.profiles().await?;
         let movies = self.get("/api/v3/movie", &[]).await?;
-        Ok(movies
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|m| AppTitle {
-                series: false,
-                name: text(&m["title"]),
-                year: positive(&m["year"]),
-                tmdb: positive(&m["tmdbId"]),
-                imdb: m["imdbId"].as_str().filter(|v| !v.is_empty()).map(str::to_string),
-                monitored: m["monitored"].as_bool().unwrap_or(false),
-                root_folder: m["rootFolderPath"].as_str().map(str::to_string),
-                profile: m["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
-                has_file: m["hasFile"].as_bool().unwrap_or(false),
-                ..Default::default()
-            })
-            .collect())
+        Ok(movies.as_array().into_iter().flatten().map(|m| radarr_title(m, &profiles)).collect())
     }
 
     /// Shoko lists its series a page at a time. It has no "monitored": every series counts as
@@ -241,6 +262,59 @@ impl AppClient {
         }
         Ok(titles)
     }
+}
+
+fn sonarr_title(s: &Value, profiles: &HashMap<i64, String>) -> AppTitle {
+    let seasons: Vec<&Value> = s["seasons"].as_array().into_iter().flatten().collect();
+    AppTitle {
+        series: true,
+        name: text(&s["title"]),
+        year: positive(&s["year"]),
+        tmdb: positive(&s["tmdbId"]),
+        tvdb: positive(&s["tvdbId"]),
+        imdb: s["imdbId"].as_str().filter(|v| !v.is_empty()).map(str::to_string),
+        anime: s["seriesType"].as_str() == Some("anime"),
+        monitored: s["monitored"].as_bool().unwrap_or(false),
+        seasons: seasons
+            .iter()
+            .filter(|season| season["monitored"].as_bool().unwrap_or(false))
+            .filter_map(|season| positive(&season["seasonNumber"]))
+            .collect(),
+        season_count: seasons.iter().filter(|season| positive(&season["seasonNumber"]).is_some()).count(),
+        root_folder: s["rootFolderPath"].as_str().map(str::to_string),
+        profile: s["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
+        has_file: s["statistics"]["episodeFileCount"].as_i64().unwrap_or(0) > 0,
+        ..Default::default()
+    }
+}
+
+fn radarr_title(m: &Value, profiles: &HashMap<i64, String>) -> AppTitle {
+    AppTitle {
+        series: false,
+        name: text(&m["title"]),
+        year: positive(&m["year"]),
+        tmdb: positive(&m["tmdbId"]),
+        imdb: m["imdbId"].as_str().filter(|v| !v.is_empty()).map(str::to_string),
+        monitored: m["monitored"].as_bool().unwrap_or(false),
+        root_folder: m["rootFolderPath"].as_str().map(str::to_string),
+        profile: m["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
+        has_file: m["hasFile"].as_bool().unwrap_or(false),
+        ..Default::default()
+    }
+}
+
+fn app_file(path: &str, file: &Value, episodes: Vec<(i64, i64)>) -> AppFile {
+    let added_at = file["dateAdded"]
+        .as_str()
+        .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+        .map(|date| date.timestamp())
+        .filter(|at| *at > 0);
+    AppFile { path: path.to_string(), size: file["size"].as_u64(), added_at, episodes }
+}
+
+/// An answer that must be a list. One that is not would look like an app that keeps nothing.
+fn list_of(answer: &Value) -> Result<&Vec<Value>, SourceError> {
+    answer.as_array().ok_or_else(|| SourceError::BadAnswer("it is not a list".into()))
 }
 
 /// A JSON string or number as text.

@@ -38,6 +38,14 @@ pub enum CatalogError {
 
 pub type CatalogResult<T> = Result<T, CatalogError>;
 
+/// Where a title was found: in the catalogue already, or only at TMDB, by its id there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Found {
+    Here(i64),
+    AtTmdb(i64),
+}
+
 /// The qualities a profile may hold, best first. The same names the parser gives.
 pub const KNOWN_QUALITIES: &[&str] = &[
     "Remux-2160p",
