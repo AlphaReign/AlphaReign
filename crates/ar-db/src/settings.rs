@@ -73,6 +73,196 @@ pub const ADVANCED: &[&str] = &[
     "music.check_complete",
 ];
 
+/// Shown in place of a secret that is set.
+const HIDDEN: &str = "********";
+
+/// Settings that apply only after AlphaReign is started again.
+const RESTART: &[&str] = &[
+    "port",
+    "network.announce",
+    "network.proxy_url",
+    "torrents.listen_port",
+    "torrents.announce_port",
+    "torrents.upnp",
+    "torrents.max_download_kbps",
+    "torrents.max_upload_kbps",
+];
+
+/// How a value is written, where its kind alone does not say it, for an app that draws the field: `hour` (0 to
+/// 23), `port`, `path` (on the server's machine), `address`, `list` (with commas between) and `lines` (one on
+/// each line).
+const FORMATS: &[(&str, &str)] = &[
+    ("port", "port"),
+    ("torrents.listen_port", "port"),
+    ("torrents.announce_port", "port"),
+    ("storage.media_dir", "path"),
+    ("streaming.cache_dir", "path"),
+    ("streaming.ffmpeg_path", "path"),
+    ("network.proxy_url", "address"),
+    ("indexers.flaresolverr_url", "address"),
+    ("network.trusted_proxies", "list"),
+    ("network.local_networks", "list"),
+    ("releases.languages", "list"),
+    ("subtitles.languages", "list"),
+    ("music.album_kinds", "list"),
+    ("torrents.trackers", "lines"),
+    ("usenet.slow_from_hour", "hour"),
+    ("usenet.slow_to_hour", "hour"),
+    ("nightly.hour", "hour"),
+    ("streaming.night_from_hour", "hour"),
+    ("streaming.night_to_hour", "hour"),
+];
+
+type Choices = &'static [(&'static str, &'static str)];
+
+/// The values a setting may have, with a name for each. With the format `list` it may have several of them.
+const CHOICES: &[(&str, Choices)] = &[
+    (
+        "streaming.hardware",
+        &[
+            ("auto", "Automatic"),
+            ("none", "The processor"),
+            ("videotoolbox", "VideoToolbox (Mac)"),
+            ("qsv", "Quick Sync (Intel)"),
+            ("vaapi", "VAAPI (Linux)"),
+            ("nvenc", "NVENC (Nvidia)"),
+        ],
+    ),
+    (
+        "subtitles.hearing_impaired",
+        &[("avoid", "Only when there is no other"), ("prefer", "First"), ("only", "No others")],
+    ),
+    (
+        "music.album_kinds",
+        &[
+            ("album", "Studio albums"),
+            ("ep", "EPs"),
+            ("single", "Singles"),
+            ("live", "Live"),
+            ("compilation", "Compilations"),
+            ("soundtrack", "Soundtracks"),
+            ("remix", "Remixes"),
+            ("demo", "Demos"),
+            ("dj-mix", "DJ mixes"),
+            ("mixtape/street", "Mixtapes"),
+            ("spokenword", "Spoken word"),
+            ("interview", "Interviews"),
+            ("audiobook", "Audiobooks"),
+            ("audio drama", "Audio dramas"),
+            ("field recording", "Field recordings"),
+            ("broadcast", "Broadcasts"),
+            ("other", "Others"),
+        ],
+    ),
+];
+
+fn of<T: Copy>(list: &[(&str, T)], key: &str) -> Option<T> {
+    list.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// Settings shown together under one name.
+#[derive(Debug, Clone, Serialize)]
+pub struct Group {
+    /// The `group` of its settings.
+    pub name: &'static str,
+    pub help: Option<&'static str>,
+    /// Tries what is saved in this group.
+    pub test: Option<Action>,
+}
+
+/// Something a button does: a route of the API that takes `{}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Action {
+    pub label: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+}
+
+/// A page of the settings, in the order they are shown. One without groups has only things with routes of their
+/// own, such as the accounts an import comes from.
+#[derive(Debug, Clone, Serialize)]
+pub struct Section {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub groups: Vec<Group>,
+}
+
+/// Where every group of settings is shown. An app draws the settings from this and from `list`.
+pub fn sections() -> Vec<Section> {
+    let group = |name, help| Group { name, help: Some(help), test: None };
+    let plain = |name| Group { name, help: None, test: None };
+    let tested =
+        |name, help, label, path| Group { name, help: Some(help), test: Some(Action { label, method: "POST", path }) };
+    let section = |id, name, groups| Section { id, name, groups };
+    vec![
+        section(
+            "general",
+            "General",
+            vec![
+                group("General", "How this AlphaReign shows itself."),
+                group("Security", "Sign-in and access."),
+                tested(
+                    "Metadata",
+                    "Where titles, posters and descriptions come from.",
+                    "Test the TMDB key",
+                    "/tmdb/test",
+                ),
+                group("System", "Housekeeping."),
+            ],
+        ),
+        section("libraries", "Libraries", vec![group("Music", "For music libraries.")]),
+        section("quality", "Quality", vec![plain("Quality")]),
+        section(
+            "storage",
+            "Storage",
+            vec![
+                group(
+                    "Just-in-time",
+                    "Keep only what is about to be watched. With the switch off, AlphaReign keeps every file.",
+                ),
+                group("Storage", "Disk space rules."),
+            ],
+        ),
+        section(
+            "downloads",
+            "Downloads",
+            vec![
+                group("Downloads", "For Usenet and torrents alike."),
+                group("Torrents", "How AlphaReign downloads and seeds torrents."),
+                group("Night search", "What is missing and what could be better is looked for once a night."),
+            ],
+        ),
+        section(
+            "subtitles",
+            "Subtitles",
+            vec![tested(
+                "Subtitles",
+                "Subtitles from OpenSubtitles.com, with your own key and account.",
+                "Test the OpenSubtitles key",
+                "/subtitles/test",
+            )],
+        ),
+        section("streaming", "Streaming", vec![plain("Streaming")]),
+        section(
+            "anime",
+            "Anime",
+            vec![tested(
+                "AniDB",
+                "AniDB knows anime files by their content: which anime, episode and release group a file is.",
+                "Test the AniDB sign-in",
+                "/anidb/test",
+            )],
+        ),
+        section(
+            "connections",
+            "Connections",
+            vec![group("Torrent sites", "For the torrent sites AlphaReign searches with a definition.")],
+        ),
+        section("import", "Import", vec![]),
+        section("users", "Users", vec![group("Requests", "Limits for household users.")]),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingDef {
     pub key: &'static str,
@@ -1118,7 +1308,12 @@ impl Settings {
                 ),
             });
         }
+        // What a list of the settings shows in place of a secret, sent back: it stays what it is.
+        if def.kind == SettingKind::Secret && value == HIDDEN {
+            return Ok(());
+        }
         validate(def, &value)?;
+        let value = chosen(def, value)?;
         let raw = serde_json::to_string(&value)?;
         {
             let conn = self.db.write();
@@ -1140,7 +1335,7 @@ impl Settings {
                 let value = self.get(def.key).unwrap_or(Value::Null);
                 let shown = if def.kind == SettingKind::Secret {
                     match value.as_str() {
-                        Some(s) if !s.is_empty() => json!("********"),
+                        Some(s) if !s.is_empty() => json!(HIDDEN),
                         _ => json!(""),
                     }
                 } else {
@@ -1156,6 +1351,11 @@ impl Settings {
                     "help": def.help,
                     "min": def.min,
                     "max": def.max,
+                    "format": of(FORMATS, def.key),
+                    "choices": of(CHOICES, def.key).map(|all| {
+                        all.iter().map(|(value, label)| json!({"value": value, "label": label})).collect::<Vec<_>>()
+                    }),
+                    "restart": RESTART.contains(&def.key),
                     "default": if def.kind == SettingKind::Secret { json!("") } else { (def.default)() },
                     "value": shown,
                 })
@@ -1191,6 +1391,22 @@ fn validate(def: &SettingDef, value: &Value) -> DbResult<()> {
     Ok(())
 }
 
+/// One of the choices, where there are some, however it was written. What is stored already, or given where
+/// AlphaReign was started, is not held to it: that must not keep it from starting.
+fn chosen(def: &SettingDef, value: Value) -> DbResult<Value> {
+    let (Some(all), Some(text)) = (of(CHOICES, def.key), value.as_str()) else { return Ok(value) };
+    let several = of(FORMATS, def.key) == Some("list");
+    let text = text.trim().to_lowercase();
+    let named: Vec<&str> =
+        if several { text.split(',').map(str::trim).filter(|v| !v.is_empty()).collect() } else { vec![&text] };
+    if let Some(wrong) = named.iter().find(|v| all.iter().all(|(known, _)| known != *v)) {
+        let known: Vec<&str> = all.iter().map(|(known, _)| *known).collect();
+        let reason = format!("cannot be \u{201c}{wrong}\u{201d}; it is one of: {}", known.join(", "));
+        return Err(DbError::InvalidSetting { key: def.key.to_string(), reason });
+    }
+    Ok(json!(named.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,6 +1427,52 @@ mod tests {
         assert!(settings.set("jit.keep_ahead", json!("three")).is_err());
         assert!(settings.set("jit.keep_ahead", json!(0)).is_err());
         assert!(settings.set("jit.keep_ahead", json!(5)).is_ok());
+    }
+
+    #[test]
+    fn everything_an_app_needs_to_draw_the_settings_is_there() {
+        let shown: Vec<&str> = sections().iter().flat_map(|s| s.groups.iter().map(|g| g.name)).collect();
+        for def in definitions() {
+            assert_eq!(shown.iter().filter(|g| **g == def.group).count(), 1, "{} is in one section", def.group);
+            assert!(!def.label.is_empty() && !def.help.is_empty(), "{}", def.key);
+            if let Some(choices) = of(CHOICES, def.key) {
+                let value = (def.default)();
+                let words: Vec<&str> = value.as_str().unwrap().split(", ").collect();
+                assert!(words.iter().all(|w| choices.iter().any(|(v, _)| v == w)), "the default of {}", def.key);
+            }
+            let says = ["restart", "started again", "AlphaReign again"].iter().any(|w| def.help.contains(w));
+            assert_eq!(RESTART.contains(&def.key), says, "{} says what its help says", def.key);
+            assert_eq!(
+                of(FORMATS, def.key) == Some("hour"),
+                def.label.contains("hour,") || def.label.contains("hour of")
+            );
+        }
+        assert!(shown.iter().all(|g| definitions().iter().any(|d| d.group == *g)));
+        let named = FORMATS.iter().map(|f| f.0).chain(CHOICES.iter().map(|c| c.0));
+        for key in named.chain(RESTART.iter().copied()).chain(ADVANCED.iter().copied()) {
+            assert!(Settings::def(key).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_choice_is_one_of_those_there_are() {
+        let settings = Settings::load(Db::open_temp().unwrap()).unwrap();
+        settings.set("streaming.hardware", json!(" QSV ")).unwrap();
+        assert_eq!(settings.get_text("streaming.hardware"), "qsv");
+        let refused = settings.set("streaming.hardware", json!("cuda")).unwrap_err().to_string();
+        assert!(refused.contains("cuda") && refused.contains("nvenc"), "{refused}");
+        settings.set("music.album_kinds", json!("album,Live")).unwrap();
+        assert_eq!(settings.get_text("music.album_kinds"), "album, live");
+        assert!(settings.set("music.album_kinds", json!("album, tape")).is_err());
+        assert!(settings.set("subtitles.hearing_impaired", json!("")).is_err());
+    }
+
+    #[test]
+    fn a_secret_that_is_sent_back_as_it_was_shown_stays() {
+        let settings = Settings::load(Db::open_temp().unwrap()).unwrap();
+        settings.set("metadata.tmdb_api_key", json!("a-made-up-key")).unwrap();
+        settings.set("metadata.tmdb_api_key", json!("********")).unwrap();
+        assert_eq!(settings.get_text("metadata.tmdb_api_key"), "a-made-up-key");
     }
 
     #[test]

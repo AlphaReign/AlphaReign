@@ -250,6 +250,34 @@ export interface Setting {
   max: number | null
   default: SettingValue
   value: SettingValue
+  /** How a value is written, where the kind alone does not say it. */
+  format: 'hour' | 'port' | 'path' | 'address' | 'list' | 'lines' | null
+  /** The values it may have. With the format `list` it may have several. */
+  choices: { value: string; label: string }[] | null
+  /** It applies only after AlphaReign is started again. */
+  restart: boolean
+  /** What else there is to say about it now, such as the folder in use. */
+  note: string | null
+  /** It is not set but made by this route. */
+  action: SettingAction | null
+}
+
+export interface SettingAction {
+  label: string
+  method: string
+  path: string
+}
+
+/** A page of the settings with the groups of settings on it, in order. */
+export interface SettingSection {
+  id: string
+  name: string
+  groups: { name: string; help: string | null; test: SettingAction | null }[]
+}
+
+export interface Settings {
+  settings: Setting[]
+  sections: SettingSection[]
 }
 
 export interface Job {
@@ -1738,12 +1766,12 @@ export const api = {
   siteSettings: (id: number) => request<{ definitionId: string; config: Record<string, string>; savedSecrets: string[] }>('GET', `/indexers/${id}/site`),
   updateSite: (id: number, body: SiteInput) => request<{ indexer: Indexer }>('PUT', `/indexers/${id}/site`, body),
   createSite: (body: SiteInput) => request<{ indexer: Indexer }>('POST', '/indexers/sites', body),
-  testAniDb: () => request<{ ok: boolean; message: string }>('POST', '/anidb/test'),
+  /** A button the server describes, such as a test of what is saved. */
+  settingAction: (action: SettingAction) => request<{ message: string }>(action.method, action.path, {}),
   testTmdb: (key?: string) => request<{ ok: boolean; message: string }>('POST', '/tmdb/test', { key: key ?? '' }),
-  testSubtitles: () => request<{ ok: boolean; message: string }>('POST', '/subtitles/test'),
   folders: (path: string) => request<FolderList>('GET', `/system/folders?path=${encodeURIComponent(path)}`),
-  settings: () => request<{ settings: Setting[] }>('GET', '/settings'),
-  updateSetting: (key: string, value: SettingValue) => request<{ settings: Setting[] }>('PUT', `/settings/${encodeURIComponent(key)}`, { value }),
+  settings: () => request<Settings>('GET', '/settings'),
+  updateSetting: (key: string, value: SettingValue) => request<Settings>('PUT', `/settings/${encodeURIComponent(key)}`, { value }),
   regenerateApiKey: () => request<{ apiKey: string }>('POST', '/settings/api-key'),
   jobs: () => request<{ jobs: Job[]; schedules: Schedule[] }>('GET', '/jobs'),
 }

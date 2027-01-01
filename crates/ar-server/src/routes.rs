@@ -156,6 +156,37 @@ async fn logout(
     Ok((jar.add(auth::expired_cookie_for(&headers)), Json(json!({"ok": true}))))
 }
 
+const CAPABILITIES: &[&str] = &[
+    "request_items",
+    "avatars",
+    "profiles",
+    "offline_downloads",
+    "play_retry",
+    "skip_marks",
+    "previews",
+    "library_views",
+    "discover",
+    "track_choices",
+    "play_larger",
+];
+
+/// What an app can do for an admin, one name for each part of docs/streaming/admin.md. Nobody else gets them, and
+/// neither does an admin in a child's profile.
+const ADMIN_CAPABILITIES: &[&str] = &[
+    "admin_requests",
+    "admin_activity",
+    "admin_missing",
+    "admin_releases",
+    "admin_night_search",
+    "admin_settings",
+    "admin_libraries",
+    "admin_titles",
+    "admin_people",
+    "admin_rules",
+    "admin_connections",
+    "admin_import",
+];
+
 async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
     let mut person = serde_json::to_value(&user).unwrap_or(Value::Null);
     person["avatar"] = crate::avatars::of(&state.db, user.id)?;
@@ -163,12 +194,15 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
     let profile = user.child.as_ref().map(|c| json!({"id": c.profile_id, "name": user.username, "child": true}));
     // Whether watching in AlphaReign is on, so the page shows its Play buttons only then.
     // `capabilities`: what an app cannot see otherwise and must know before it asks.
+    let mut capabilities = CAPABILITIES.to_vec();
+    if user.is_admin() {
+        capabilities.extend(ADMIN_CAPABILITIES);
+    }
     Ok(Json(json!({
         "user": person,
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
-        "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks",
-            "previews", "library_views", "discover", "track_choices", "play_larger"],
+        "capabilities": capabilities,
     })))
 }
 
@@ -615,7 +649,34 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
 }
 
 async fn list_settings(State(state): State<AppState>, _admin: Admin) -> Json<Value> {
-    Json(json!({"settings": state.settings.list()}))
+    Json(all_settings(&state))
+}
+
+/// The settings with the sections they are shown in. `note`: what else there is to say about one now.
+fn all_settings(state: &AppState) -> Value {
+    let mut list = state.settings.list();
+    for setting in &mut list {
+        let (mut note, mut action) = (Value::Null, Value::Null);
+        match setting["key"].as_str() {
+            Some("storage.media_dir") => {
+                let folder = state.media_dir().display().to_string();
+                if state.catalog.media_folder_is_fixed() {
+                    // Given with --media-dir or AR_MEDIA_DIR, which goes before the setting.
+                    (setting["fixedBy"], setting["value"]) = (json!("AR_MEDIA_DIR"), json!(folder));
+                } else {
+                    note = json!(format!("In use now: {folder}"));
+                }
+            }
+            // Made by the server, and shown once in the answer (`apiKey`). It is not set like the others.
+            Some("general.api_key") => {
+                let label = if setting["value"] == "" { "Create key" } else { "Replace key" };
+                action = json!({"label": label, "method": "POST", "path": "/settings/api-key"});
+            }
+            _ => {}
+        }
+        (setting["note"], setting["action"]) = (note, action);
+    }
+    json!({"settings": list, "sections": ar_db::settings::sections()})
 }
 
 #[derive(Deserialize)]
@@ -953,7 +1014,7 @@ async fn update_setting(
         });
     }
     state.publish("settings", json!({"key": key}));
-    Ok(Json(json!({"settings": state.settings.list()})))
+    Ok(Json(all_settings(&state)))
 }
 
 /// Make a new API key and show it once.
@@ -961,6 +1022,7 @@ async fn regenerate_api_key(State(state): State<AppState>, Admin(admin): Admin) 
     let key = auth::random_token();
     state.settings.set("general.api_key", json!(key))?;
     tracing::info!(by = %admin.username, "API key regenerated");
+    state.publish("settings", json!({"key": "general.api_key"}));
     Ok(Json(json!({"apiKey": key})))
 }
 

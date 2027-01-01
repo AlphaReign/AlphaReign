@@ -27,25 +27,9 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Credits } from '@/components/credits'
 import { TmdbTest } from '@/components/tmdb-test'
-import { api, type Setting, type SettingValue, type User } from '@/lib/api'
+import { selectClass } from '@/lib/styles'
+import { api, type Setting, type SettingAction, type SettingValue, type User } from '@/lib/api'
 import { useAdvanced } from '@/hooks/use-advanced'
-
-const GROUP_HELP: Record<string, string> = {
-  General: 'How this AlphaReign shows itself.',
-  Security: 'Sign-in and access.',
-  'Just-in-time': 'Keep only what is about to be watched. With the switch off, AlphaReign keeps every file.',
-  Requests: 'Limits for household users.',
-  Metadata: 'Where titles, posters and descriptions come from.',
-  Storage: 'Disk space rules.',
-  Downloads: 'For Usenet and torrents alike.',
-  'Night search': 'What is missing and what could be better is looked for once a night.',
-  Torrents: 'How AlphaReign downloads and seeds torrents.',
-  'Torrent sites': 'For the torrent sites AlphaReign searches with a definition.',
-  Music: 'For music libraries.',
-  Subtitles: 'Subtitles from OpenSubtitles.com, with your own key and account.',
-  AniDB: 'AniDB knows anime files by their content: which anime, episode and release group a file is.',
-  System: 'Housekeeping.',
-}
 
 function useSaveSetting() {
   const queryClient = useQueryClient()
@@ -112,6 +96,7 @@ function ValueRow({ setting }: { setting: Setting }) {
           {setting.help}
           {isInt && setting.min !== null && setting.max !== null && ` ${setting.min} to ${setting.max}.`}
         </p>
+        {setting.note && <p className="text-xs text-muted-foreground">{setting.note}</p>}
       </div>
       <form
         className="flex gap-2"
@@ -161,7 +146,7 @@ function ApiKeyRow({ setting }: { setting: Setting }) {
         </div>
         <Button variant="outline" disabled={regenerate.isPending} onClick={() => regenerate.mutate()}>
           {regenerate.isPending ? <Loader2Icon className="animate-spin" /> : <KeyRoundIcon />}
-          {hasKey ? 'Replace key' : 'Create key'}
+          {setting.action?.label ?? 'Replace key'}
         </Button>
       </div>
       {shown && (
@@ -227,64 +212,47 @@ function SecretRow({ setting }: { setting: Setting }) {
   )
 }
 
-/** Sign in to AniDB with what is saved. AniDB wants few sign-ins, so this is a button and not done on every change. */
-function AniDbTest() {
+/** Tries what is saved in a group. A button, and not done on every change: AniDB wants few sign-ins. */
+function SavedTest({ action }: { action: SettingAction }) {
   const test = useMutation({
-    mutationFn: api.testAniDb,
+    mutationFn: () => api.settingAction(action),
     onSuccess: ({ message }) => toast.success(message),
     onError: (error) => toast.error(error.message),
   })
   return (
     <Button variant="outline" className="w-fit" disabled={test.isPending} onClick={() => test.mutate()}>
-      {test.isPending && <Loader2Icon className="animate-spin" />} Test the AniDB sign-in
+      {test.isPending && <Loader2Icon className="animate-spin" />} {action.label}
     </Button>
   )
 }
 
-/** Try the OpenSubtitles key and sign-in that are saved. */
-function SubtitlesTest() {
-  const test = useMutation({
-    mutationFn: api.testSubtitles,
-    onSuccess: ({ message }) => toast.success(message),
-    onError: (error) => toast.error(error.message),
-  })
+/** One of a few values. */
+function ChoiceRow({ setting, choices }: { setting: Setting; choices: { value: string; label: string }[] }) {
+  const save = useSaveSetting()
+  const id = useId()
+  const value = String(setting.value)
   return (
-    <Button variant="outline" className="w-fit" disabled={test.isPending} onClick={() => test.mutate()}>
-      {test.isPending && <Loader2Icon className="animate-spin" />} Test the OpenSubtitles key
-    </Button>
+    <div className="grid gap-2 sm:grid-cols-[1fr_12rem] sm:items-start sm:gap-6">
+      <div className="grid gap-1">
+        <Label htmlFor={id}>{setting.label}</Label>
+        <p className="text-sm text-muted-foreground">{setting.help}</p>
+      </div>
+      <select
+        id={id}
+        className={`${selectClass} w-full`}
+        value={value}
+        disabled={save.isPending}
+        onChange={(e) => save.mutate({ key: setting.key, value: e.target.value })}
+      >
+        {!choices.some((choice) => choice.value === value) && <option value={value}>{value}</option>}
+        {choices.map((choice) => (
+          <option key={choice.value} value={choice.value}>
+            {choice.label}
+          </option>
+        ))}
+      </select>
+    </div>
   )
-}
-
-type Tab = 'general' | 'libraries' | 'quality' | 'storage' | 'downloads' | 'subtitles' | 'streaming' | 'anime' | 'connections' | 'import' | 'users'
-
-const TABS: { value: Tab; label: string }[] = [
-  { value: 'general', label: 'General' },
-  { value: 'libraries', label: 'Libraries' },
-  { value: 'quality', label: 'Quality' },
-  { value: 'storage', label: 'Storage' },
-  { value: 'downloads', label: 'Downloads' },
-  { value: 'subtitles', label: 'Subtitles' },
-  { value: 'streaming', label: 'Streaming' },
-  { value: 'anime', label: 'Anime' },
-  { value: 'connections', label: 'Connections' },
-  { value: 'import', label: 'Import' },
-  { value: 'users', label: 'Users' },
-]
-
-/** The tab each group of plain settings is shown on. A group not named here is shown on General. */
-const GROUP_TAB: Record<string, Tab> = {
-  'Just-in-time': 'storage',
-  Storage: 'storage',
-  Downloads: 'downloads',
-  'Night search': 'downloads',
-  Torrents: 'downloads',
-  'Torrent sites': 'connections',
-  Music: 'libraries',
-  Quality: 'quality',
-  Subtitles: 'subtitles',
-  Streaming: 'streaming',
-  AniDB: 'anime',
-  Requests: 'users',
 }
 
 /** A setting that was given where AlphaReign was started. It is shown, with the variable that sets it, and cannot be changed here. */
@@ -301,42 +269,14 @@ function FixedRow({ setting }: { setting: Setting }) {
   )
 }
 
-/**
- * The top folder for media. When AlphaReign was started with the folder given on the command line or
- * in its environment, that wins, and the field says so and cannot be changed here.
- */
-function MediaFolderRow({ setting }: { setting: Setting }) {
-  const status = useQuery({ queryKey: ['system-status'], queryFn: api.systemStatus, staleTime: 30_000 })
-  if (status.data?.mediaDirFixed) {
-    return (
-      <div className="grid gap-1.5">
-        <p className="text-sm font-medium">{setting.label}</p>
-        <p className="font-mono text-sm">{status.data.mediaDir}</p>
-        <p className="text-xs text-muted-foreground">
-          This folder was given when AlphaReign was started (<span className="font-mono">--media-dir</span> or <span className="font-mono">AR_MEDIA_DIR</span>),
-          and that goes before a setting. To change it here, start AlphaReign without it.
-        </p>
-      </div>
-    )
-  }
-  return (
-    <div className="grid gap-1.5">
-      <ValueRow setting={setting} />
-      {status.data && <p className="text-xs text-muted-foreground">In use now: {status.data.mediaDir}</p>}
-    </div>
-  )
-}
-
-/** Groups that have a set place on their tab, in that order. The others follow in the order the server gives. */
-const GROUP_ORDER = ['Downloads', 'Torrents']
-const groupRank = (group: string) => (GROUP_ORDER.includes(group) ? GROUP_ORDER.indexOf(group) : GROUP_ORDER.length)
-
 export function SettingsPage({ user }: { user: User }) {
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   // The tab is kept in the address, so a refresh or a shared link opens the same one.
   const [params, setParams] = useSearchParams()
-  const tab = TABS.find((option) => option.value === params.get('tab'))?.value ?? 'general'
-  const setTab = (value: Tab) => setParams(value === 'general' ? {} : { tab: value }, { replace: true })
+  const sections = settings.data?.sections ?? []
+  const section = sections.find((option) => option.id === params.get('tab')) ?? sections[0]
+  const tab = section?.id ?? 'general'
+  const setTab = (value: string) => setParams(value === 'general' ? {} : { tab: value }, { replace: true })
   const [advanced, toggleAdvanced] = useAdvanced()
   const groups = new Map<string, Setting[]>()
   // Lists with their own card are not shown again as a plain field.
@@ -351,16 +291,16 @@ export function SettingsPage({ user }: { user: User }) {
       <PageHeader title="Settings" description="Changes are saved as you make them." />
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div role="tablist" aria-label="Settings sections" className="inline-flex flex-wrap gap-1 rounded-xl bg-muted/60 p-1">
-          {TABS.map((option) => (
+          {sections.map((option) => (
             <Button
-              key={option.value}
+              key={option.id}
               role="tab"
-              aria-selected={tab === option.value}
+              aria-selected={tab === option.id}
               size="sm"
-              variant={tab === option.value ? 'default' : 'ghost'}
-              onClick={() => setTab(option.value)}
+              variant={tab === option.id ? 'default' : 'ghost'}
+              onClick={() => setTab(option.id)}
             >
-              {option.label}
+              {option.name}
             </Button>
           ))}
         </div>
@@ -408,14 +348,14 @@ export function SettingsPage({ user }: { user: User }) {
           </>
         )}
         {tab === 'users' && <UsersCard me={user} />}
-        {[...groups.entries()]
-          .filter(([group]) => (GROUP_TAB[group] ?? 'general') === tab)
-          .sort(([a], [b]) => groupRank(a) - groupRank(b))
-          .map(([group, items]) => (
-            <Card key={group} className="bg-card/60 backdrop-blur">
+        {(section?.groups ?? [])
+          .map((group) => ({ group, items: groups.get(group.name) ?? [] }))
+          .filter(({ items }) => items.length > 0)
+          .map(({ group, items }) => (
+            <Card key={group.name} className="bg-card/60 backdrop-blur">
               <CardHeader>
-                <CardTitle>{group}</CardTitle>
-                {GROUP_HELP[group] && <CardDescription>{GROUP_HELP[group]}</CardDescription>}
+                <CardTitle>{group.name}</CardTitle>
+                {group.help && <CardDescription>{group.help}</CardDescription>}
               </CardHeader>
               <CardContent className="grid gap-6">
                 {items.map((setting) =>
@@ -425,19 +365,17 @@ export function SettingsPage({ user }: { user: User }) {
                     <BoolRow key={setting.key} setting={setting} />
                   ) : setting.key === 'general.api_key' ? (
                     <ApiKeyRow key={setting.key} setting={setting} />
-                  ) : setting.key === 'storage.media_dir' ? (
-                    <MediaFolderRow key={`${setting.key}:${String(setting.value)}`} setting={setting} />
                   ) : setting.kind === 'secret' ? (
                     <SecretRow key={setting.key} setting={setting} />
+                  ) : setting.choices && setting.format !== 'list' ? (
+                    <ChoiceRow key={setting.key} setting={setting} choices={setting.choices} />
                   ) : (
                     // The key includes the value so the field resets when the stored value changes.
                     <ValueRow key={`${setting.key}:${String(setting.value)}`} setting={setting} />
                   ),
                 )}
-                {group === 'Metadata' && <TmdbTest />}
-                {group === 'Metadata' && <Credits />}
-                {group === 'Subtitles' && <SubtitlesTest />}
-                {group === 'AniDB' && <AniDbTest />}
+                {group.test && (group.name === 'Metadata' ? <TmdbTest /> : <SavedTest action={group.test} />)}
+                {group.name === 'Metadata' && <Credits />}
               </CardContent>
             </Card>
           ))}
