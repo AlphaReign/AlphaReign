@@ -174,33 +174,51 @@ Nothing is replaced.
 
 ---
 
-# Part 2: the list (not built)
+# Part 2: the list
 
-Shows, before anything happens, what AlphaReign will do with what was imported. It reads the old apps' rules and runs AlphaReign's own decisions over the files.
+Shows, before anything happens, what AlphaReign will do with what was imported. It reads the old apps' rules and runs AlphaReign's own decisions over the files. It starts nothing: that is part 3.
 
-**Rules side by side**: for each, theirs, ours, and *the same*, *differs* or *not in AlphaReign*. Where they differ there is a choice, to use ours or to take theirs over.
+**How it is made.** AlphaReign copies its database into a file of its own, and in that copy the takeover has already happened: nothing is left alone any more, and the rules are as they were chosen. The
+functions of the real run then say what they would do there. They work on the copy, so nothing they write reaches the real database, and no job that they ask for ever runs. Where a function decides and
+does in one, the two are taken apart, and both sides call the same decision. The copy holds passwords as the database does, lies beside it with the same rights, and goes when the list is ready, or at the next start.
 
-| Theirs | Ours |
-|---|---|
-| Quality profile with its cut-off, upgrades allowed | Quality profile |
-| Custom formats and scores, size limits | Custom formats, size limits |
-| Naming of files and folders | Fixed in AlphaReign, so it can only differ |
-| Root folders, monitored seasons, series type, tags | Library, request and its seasons, anime library. Tags have no counterpart |
+**What it shows**, from above: first in plain words how many files stay as they are, are renamed, moved, converted, looked for in better quality, fetched and deleted, with GB. Then the rules side by side. Then
+the files, by library and title, each with the rule that causes it. A file can have more than one line: renamed, and looked for better.
 
-**Files**: each is *left alone*, *renamed*, *moved*, *converted*, *looked for better*, *fetched* or *deleted*, with the rule that causes it, and with numbers and GB for each library and title.
+**Rules side by side**: for each, theirs, ours, and *the same*, *differs* or *not in AlphaReign*. Where they differ and AlphaReign can do both, there is a choice.
 
-| Rule | Test, to be written with it |
+| Rule | Theirs | Ours | Chosen beforehand |
+|---|---|---|---|
+| Quality profile, with its cut-off, upgrades and the scores of its custom formats | Becomes a new profile, for the titles that use it there | The profile of the library | Theirs, if all of it can be taken over. Else ours, and it says what is missing |
+| What the app looks out for: monitored titles and seasons | Becomes requests of the person who makes the list; what is missing is fetched | Nobody asks for anything | Theirs |
+| Names of files and folders | They stay | AlphaReign's | Ours |
+| A library that is just-in-time | Its files are kept | They are deleted once everybody who asked has watched them | Theirs: nothing is deleted |
+| Size limits for each quality, language of a profile, root folders, series type, tags | Shown | The nearest there is, or *not in AlphaReign* | No choice |
+| The search for a dub, rules for files, conversion, looking for better at night | Not there | Shown | No choice |
+
+A quality or condition is taken over only when it means the same here. A custom format that cannot be taken over whole is not taken over at all, and is named. Ours takes one list of qualities, so two
+that are equally good there have an order here; the cut-off is then the lesser of them, so that neither is replaced.
+
+| Rule | Test |
 |---|---|
 | The list asks the same functions as the real run. None has a second copy of a decision | `the_list_and_the_run_decide_the_same` |
-| Nothing starts from it, and it writes nothing but itself | `the_list_writes_nothing` |
-| A just-in-time library says first how many files would be deleted, and that is never chosen beforehand | `deleting_is_never_chosen_beforehand` |
-| Marks from before the import do not put a file under *deleted* | `history_deletes_nothing_in_the_list` |
+| Nothing starts from it, and it writes nothing but itself. The old apps are only read, no indexer is asked, and the copy is gone afterwards | `the_list_writes_nothing` |
+| Nothing that deletes is chosen beforehand. For a just-in-time library it says first how many files would go | `deleting_is_never_chosen_beforehand` |
+| A file that waits only for the delay, or for its season, before it is deleted counts as deleted | `what_waits_to_be_deleted_counts_as_deleted` |
+| Marks from before the import delete nothing by themselves. They count only where somebody chooses just-in-time and asks for the title, and the list says so | `history_deletes_nothing_in_the_list` |
 | A rule taken over makes a new profile. One that is there, and is used by other libraries, is not changed | `taking_a_rule_over_changes_no_profile_in_use` |
-| It warns while an old app still looks after the same folder | `the_list_warns_while_the_old_app_is_at_work` |
-| Once the takeover is over the same page is only for looking | `later_the_list_is_only_for_looking` |
+| What means something else here is not taken over, and is named | `what_cannot_be_taken_over_is_named` |
+| A title that AlphaReign looked after before keeps its own rules, also when a file of it came with the import | `a_title_of_alphareign_keeps_its_rules` |
+| What the app does not look out for is not asked for, and what it has in a folder AlphaReign does not see neither | `only_what_the_old_app_waits_for_is_fetched` |
+| Two names that would become one are held back, and the line says so | `a_name_that_is_taken_is_held_back` |
+| Files nobody has read yet are counted, as they could still be converted or lack a dub | `files_not_read_yet_are_named` |
+| A large number of files to look for is shown as the nights it takes at the limits of the search at night | `many_better_files_are_shown_as_nights` |
+| It warns while an old app still looks after the same files | `the_list_warns_while_the_old_app_is_at_work` |
+| An app that does not answer is named, and nothing is decided in its name | `an_app_that_does_not_answer_is_named` |
+| Once the takeover is over the same page shows every title with the rules of today, without choices | `later_the_list_is_only_for_looking` |
 
 **Where a proposal of #256 cannot hold:** it wants the exact upgrades in the list. Which better file there is only an indexer can say, and asking for a whole library would use up
-its limit for weeks. So the list says what will be *looked for*, and why, and how much at most; not what will be found.
+its limit for weeks. So the list says what will be *looked for*, and why, and about how much; not what will be found.
 
 ---
 
