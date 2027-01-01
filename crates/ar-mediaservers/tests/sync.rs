@@ -26,6 +26,10 @@ struct Fake {
     /// When Plex says the movies were watched.
     viewed_at: Arc<std::sync::atomic::AtomicI64>,
     scans: Arc<AtomicUsize>,
+    /// How often the whole film library of Plex was listed, not only what was played.
+    listed: Arc<AtomicUsize>,
+    /// The list of the whole library cannot be read.
+    no_list: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn authorised(headers: &HeaderMap, header: &str) -> Result<(), StatusCode> {
@@ -78,6 +82,12 @@ async fn plex(fake: Fake) -> String {
                     }));
                 }
                 assert_eq!(key, "3");
+                if !q.contains_key("unwatched") {
+                    fake.listed.fetch_add(1, Ordering::SeqCst);
+                    if fake.no_list.load(Ordering::SeqCst) {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                }
                 let played = fake.played.lock().unwrap().clone();
                 let metadata: Vec<Value> = played
                     .iter()
@@ -271,6 +281,54 @@ async fn a_mark_stays_when_the_server_no_longer_has_the_item() {
     let report = w.servers.sync_watched().await.unwrap();
     assert_eq!((report.no_longer_watched, report.errors.len()), (0, 0));
     assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
+}
+
+#[tokio::test]
+async fn the_whole_library_is_listed_only_when_another_mark_is_missing() {
+    let fake = Fake::default();
+    let url = plex(fake.clone()).await;
+    let w = world();
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, w.library, Some("3")).unwrap();
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+    let played = |ids: &[&'static str]| *fake.played.lock().unwrap() = ids.to_vec();
+    let look = async |times: usize| {
+        for _ in 0..times {
+            w.servers.sync_watched().await.unwrap();
+        }
+        fake.listed.load(Ordering::SeqCst)
+    };
+    fake.viewed_at.store(now(), Ordering::SeqCst);
+    played(&["100", "200"]);
+    assert_eq!(look(3).await, 0);
+
+    // One film is gone from the server for good: asked about once, not every minute.
+    played(&["200"]);
+    assert_eq!(look(5).await, 1);
+
+    // The other one is marked as not played: asked at once, and the mark goes.
+    played(&[]);
+    fake.unplayed.lock().unwrap().push("200");
+    assert_eq!(w.servers.sync_watched().await.unwrap().no_longer_watched, 1);
+    assert_eq!(look(5).await, 2);
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
+
+    // The first comes back, and is then marked as not played.
+    played(&["100"]);
+    assert_eq!(look(2).await, 2);
+    played(&[]);
+    fake.unplayed.lock().unwrap().push("100");
+    assert_eq!(w.servers.sync_watched().await.unwrap().no_longer_watched, 1);
+    assert_eq!(look(3).await, 3);
+
+    // A list that cannot be read takes nothing back and is not tried every minute either.
+    fake.viewed_at.store(now() + 5, Ordering::SeqCst);
+    played(&["100"]);
+    w.servers.sync_watched().await.unwrap();
+    played(&[]);
+    fake.no_list.store(true, Ordering::SeqCst);
+    assert_eq!(w.servers.sync_watched().await.unwrap().errors.len(), 1);
+    assert_eq!(look(3).await, 4);
 }
 
 #[tokio::test]

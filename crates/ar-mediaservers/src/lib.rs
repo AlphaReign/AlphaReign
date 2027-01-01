@@ -114,6 +114,28 @@ pub struct MediaServers {
     lifecycle: Lifecycle,
     /// Plex sign-ins in progress: PIN id to (account token, time approved). Kept in memory only.
     plex_signins: Arc<Mutex<HashMap<i64, (String, i64)>>>,
+    /// What each library did not name among the played, by library and person. In memory: after a start it is asked once.
+    not_said: Arc<Mutex<HashMap<LookedAt, NotSaid>>>,
+}
+
+/// Server, its library, the library here, and the person here and there.
+type LookedAt = (i64, String, i64, i64, String);
+
+/// Items with a mark from a server that it does not name among the played any more.
+struct NotSaid {
+    items: HashSet<i64>,
+    /// When to ask about the same ones again.
+    again_at: i64,
+}
+
+/// The whole library is listed again after this long while nothing changed, and sooner when it could not be read.
+const LIST_AGAIN_SECONDS: i64 = 24 * 3600;
+const LIST_AFTER_ERROR_SECONDS: i64 = 3600;
+
+/// Whether to list a whole library to learn why it does not name these items. One that is gone from the server stays
+/// unnamed for good, so the same ones are not asked about at every look.
+fn must_list(last: Option<&NotSaid>, items: &HashSet<i64>, now: i64) -> bool {
+    !items.is_empty() && last.is_none_or(|last| now >= last.again_at || !items.is_subset(&last.items))
 }
 
 /// How long an approved Plex sign-in can still be used to add a server.
@@ -121,7 +143,7 @@ const PLEX_SIGNIN_SECONDS: i64 = 15 * 60;
 
 impl MediaServers {
     pub fn new(db: Db, lifecycle: Lifecycle) -> Self {
-        Self { db, lifecycle, plex_signins: Arc::default() }
+        Self { db, lifecycle, plex_signins: Arc::default(), not_said: Arc::default() }
     }
 
     pub fn list(&self) -> MediaServerResult<Vec<MediaServer>> {
@@ -706,17 +728,36 @@ impl MediaServers {
                         Some(_) => {}
                     }
                 }
-                let not_said: Vec<i64> =
+                let mut not_said: HashSet<i64> =
                     known_here.iter().copied().filter(|item| !played_items.contains_key(item)).collect();
-                if not_said.is_empty() {
-                    continue;
+                let looked_at = (
+                    server.id,
+                    link.server_key.clone(),
+                    link.library_id,
+                    account.user_id,
+                    account.server_user_id.clone(),
+                );
+                {
+                    let mut all = self.not_said.lock().unwrap_or_else(|e| e.into_inner());
+                    if !must_list(all.get(&looked_at), &not_said, now()) {
+                        // One that is named again is asked about anew when it goes missing once more.
+                        if let Some(last) = all.get_mut(&looked_at) {
+                            last.items = not_said;
+                        }
+                        continue;
+                    }
                 }
+                let remember = |items: HashSet<i64>, seconds: i64| {
+                    let last = NotSaid { items, again_at: now() + seconds };
+                    self.not_said.lock().unwrap_or_else(|e| e.into_inner()).insert(looked_at.clone(), last);
+                };
                 // Not among what was played: marked as not played, or gone from the server, which says nothing
                 // about the person. Only the first takes the mark back.
                 let there = match asked.items(&link.server_key, series_library, Some(&account.server_user_id)).await {
                     Ok(there) => there,
                     Err(error) => {
                         report.errors.push(format!("{}: {error}", server.name));
+                        remember(not_said, LIST_AFTER_ERROR_SECONDS);
                         continue;
                     }
                 };
@@ -729,12 +770,32 @@ impl MediaServers {
                             .find_map(|(source, id)| items.get(&(source.to_string(), id?, entry.episode)).copied())
                     })
                     .collect();
-                for item in not_said.into_iter().filter(|item| not_played.contains(item)) {
+                for item in not_said.extract_if(|item| not_played.contains(item)) {
                     self.lifecycle.record_unwatched(account.user_id, item)?;
                     report.no_longer_watched += 1;
                 }
+                remember(not_said, LIST_AGAIN_SECONDS);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_missing_items_are_asked_about_once_a_day() {
+        let set = |ids: &[i64]| ids.iter().copied().collect::<HashSet<i64>>();
+        let last = NotSaid { items: set(&[1, 2]), again_at: 1000 };
+        assert!(must_list(None, &set(&[1]), 0));
+        assert!(!must_list(None, &set(&[]), 0));
+        assert!(!must_list(Some(&last), &set(&[1, 2]), 999));
+        assert!(must_list(Some(&last), &set(&[1, 2]), 1000));
+        // One more is new. One less is no question.
+        assert!(must_list(Some(&last), &set(&[1, 2, 3]), 0));
+        assert!(!must_list(Some(&last), &set(&[2]), 0));
+        assert!(!must_list(Some(&last), &set(&[]), 2000));
     }
 }
