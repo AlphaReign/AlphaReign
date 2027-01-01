@@ -1,9 +1,11 @@
-//! Puts a converted file in the place of its original, so that at no moment the library has no file, or the database
-//! names one that is not there (docs/takeover.md, *Nothing is deleted*).
+//! Puts a new file in the place of another, so that at no moment the library has no file, or the database names one
+//! that is not there (docs/takeover.md, *Nothing is deleted*): a converted file in that of its original, and what an
+//! import brings in that of a file with the same name that is kept.
 //!
 //! What is meant is written down first, and is on the disk itself. Then the original is kept, where that is asked for,
 //! the new file gets its name, and the database follows in one transaction. If a step fails, the original is back in its
-//! place at once. If the server is killed, its next start looks at the files and goes to the end, or back.
+//! place at once. If the server is killed, its next start looks at the files and goes to the end, or back. An import
+//! always goes back: it is done again then.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,6 +21,8 @@ use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER};
 /// The steps, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum At {
+    /// The file of a download gets a second name in the library. Many network disks refuse that.
+    Bringing,
     /// It is written down what is meant.
     Written,
     /// The original gets a second name in the folder for kept files. Many network disks refuse that.
@@ -81,6 +85,29 @@ struct Meant {
     kept: Option<String>,
     old: Mark,
     new: Mark,
+    brought: Option<Brought>,
+}
+
+/// What an import puts in the place of another file. It is never lost: the import needs it again after a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Brought {
+    /// The file of the download itself.
+    Itself,
+    /// Another name of it, or a copy.
+    Copy,
+}
+
+impl Brought {
+    fn as_str(self) -> &'static str {
+        match self {
+            Brought::Itself => "itself",
+            Brought::Copy => "copy",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        if text == "itself" { Brought::Itself } else { Brought::Copy }
+    }
 }
 
 /// A new file that takes the place of an original.
@@ -91,7 +118,7 @@ pub(crate) struct New<'a> {
     pub becomes: &'a str,
     pub working: &'a Path,
     pub keep: bool,
-    pub info: Option<Value>,
+    pub brought: Option<Brought>,
 }
 
 /// What became of files that were between two names.
@@ -145,8 +172,8 @@ fn bring_back(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The copies of subtitles that were laid beside a kept file go, as long as the original ones are there.
-fn drop_subtitles(kept: &Path, source: &Path) {
+/// The subtitles beside a file go, as far as the same lie beside another one.
+pub(crate) fn drop_subtitles(kept: &Path, source: &Path) {
     let (from, to) = (source.with_extension(""), kept.with_extension(""));
     for subtitle in ar_catalog::subtitle_siblings(kept) {
         let name = subtitle.to_string_lossy().into_owned();
@@ -179,11 +206,59 @@ impl Importer {
         }
     }
 
-    /// Put the new file in the place of the original. An error says that the original is where it was, or will be
+    /// Put a converted file in the place of its original. An error says that the original is where it was, or will be
     /// again with the next look. Some: in words why it was left as it is.
-    pub(crate) fn switch(&self, new: New<'_>) -> ImportResult<Option<String>> {
-        let _one = one();
-        let source = new.root.join(new.path);
+    pub(crate) fn switch(&self, new: New<'_>, info: Option<&Value>) -> ImportResult<Option<String>> {
+        self.carry(new, |meant| self.note(meant, info))
+    }
+
+    /// Put the file of a download in the place of another, which is kept. `note` writes what the database then knows,
+    /// with the path of the kept file, in the transaction that ends it. An error says that both files are where they
+    /// were, or will be again with the next look.
+    pub(crate) fn replace(
+        &self,
+        new: New<'_>,
+        note: impl Fn(&rusqlite::Transaction<'_>, &str) -> rusqlite::Result<()>,
+    ) -> ImportResult<()> {
+        let why = self.carry(new, |meant| {
+            self.db.write_through(|tx| {
+                note(tx, meant.kept.as_deref().unwrap_or_default())?;
+                tx.execute("DELETE FROM file_switch WHERE id = ?1", [meant.id])?;
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        why.map_or(Ok(()), |why| Err(ImportError::Unusable(why)))
+    }
+
+    /// The file of a download, ready to take a place in a library on the same disk: under a second name, as a copy from
+    /// another disk, or itself where the disk knows no second names and nobody else needs it.
+    pub(crate) fn bring(&self, source: &Path, target: &Path, stays: bool) -> ImportResult<(PathBuf, Brought)> {
+        let part = crate::temp_part_path(target);
+        let linked = match self.turn(At::Bringing) {
+            Ok(()) => std::fs::hard_link(source, &part),
+            Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+        };
+        if let Err(error) = linked {
+            if !stays && error.kind() != std::io::ErrorKind::CrossesDevices {
+                return Ok((source.to_path_buf(), Brought::Itself));
+            }
+            self.copy_in(source, &part)?;
+        }
+        Ok((part, Brought::Copy))
+    }
+
+    /// A copy of the file of a download on the disk of the library.
+    pub(crate) fn copy_in(&self, source: &Path, part: &Path) -> ImportResult<()> {
+        if let Err(error) = std::fs::copy(source, part) {
+            let _ = std::fs::remove_file(part);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Write down what is meant.
+    fn begin(&self, new: &New<'_>, source: &Path) -> ImportResult<Meant> {
         let inside = |path: &Path| path.strip_prefix(new.root).map(|path| path.to_string_lossy().into_owned());
         let outside = |_| ImportError::Unusable("the file is not in its library".into());
         let gone = || ImportError::Unusable("the file is not there now".into());
@@ -201,29 +276,45 @@ impl Importer {
             library: new.library,
             path: new.path.into(),
             becomes: new.becomes.into(),
-            working: inside(new.working).map_err(outside)?,
+            working: match new.brought {
+                // It lies in the folder of the download.
+                Some(Brought::Itself) => new.working.to_string_lossy().into_owned(),
+                _ => inside(new.working).map_err(outside)?,
+            },
             kept: kept.as_deref().map(inside).transpose().map_err(outside)?,
-            old: mark(&source).ok_or_else(gone)?,
+            old: mark(source).ok_or_else(gone)?,
             new: mark(new.working).ok_or_else(gone)?,
+            brought: new.brought,
         };
         meant.id = self.db.write_through(|tx| {
             tx.execute(
-                "INSERT INTO file_switch (library_id, path, becomes, working, kept, old_size, old_modified, new_size, new_modified, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO file_switch (library_id, path, becomes, working, kept, old_size, old_modified, new_size, new_modified, brought, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     meant.library, meant.path, meant.becomes, meant.working, meant.kept,
-                    meant.old.0, meant.old.1, meant.new.0, meant.new.1, now()
+                    meant.old.0, meant.old.1, meant.new.0, meant.new.1, meant.brought.map(Brought::as_str), now()
                 ],
             )?;
             Ok(tx.last_insert_rowid())
         })?;
+        Ok(meant)
+    }
+
+    fn carry(&self, new: New<'_>, finish: impl Fn(&Meant) -> ImportResult<()>) -> ImportResult<Option<String>> {
+        let _one = one();
+        let source = new.root.join(new.path);
+        let meant = self.begin(&new, &source).inspect_err(|_| {
+            if new.brought == Some(Brought::Copy) {
+                let _ = std::fs::remove_file(new.working);
+            }
+        })?;
         // From the moment a name changes until the database has followed, no look at the disk takes a file for gone.
         let mut names = None;
         let why = match self.steps(&meant, new.root, &mut names) {
-            Ok(None) => {
-                self.note(&meant, new.info.as_ref())?;
-                return Ok(None);
-            }
+            Ok(None) => match finish(&meant) {
+                Ok(()) => return Ok(None),
+                Err(error) => Err(error),
+            },
             Ok(Some(why)) => Ok(Some(why)),
             Err(Broken::Killed) => return Err(ImportError::Unusable("it was broken off".into())),
             Err(Broken::Error(error)) => Err(error),
@@ -233,7 +324,7 @@ impl Importer {
             // It failed when the new file was in place already.
             Ok(Settled::Forward) => return Ok(None),
             Ok(Settled::Later) => {
-                tracing::error!(file = %source.display(), "the disk went away while a converted file was put in place; the next look settles it");
+                tracing::error!(file = %source.display(), "the disk went away while a new file was put in place; the next look settles it");
             }
             Ok(_) => {}
             Err(error) => {
@@ -282,7 +373,9 @@ impl Importer {
             crate::copy_subtitles(&source, kept);
         }
         self.turn(At::Kept)?;
-        if let Some(why) = self.left_alone(meant)? {
+        if meant.brought.is_none()
+            && let Some(why) = self.left_alone(meant)?
+        {
             return Ok(Some(why));
         }
         self.turn(At::Placing)?;
@@ -299,7 +392,7 @@ impl Importer {
     /// Keep the original as a copy, when there is room for it.
     fn copied(&self, source: &Path, kept: &Path) -> Result<(), Broken> {
         let bytes = std::fs::metadata(source).map_err(ImportError::from)?.len();
-        if (self.room)(kept.parent().unwrap_or(kept)).is_some_and(|free| free < self.room_to_keep(bytes)) {
+        if (self.room)(kept.parent().unwrap_or(kept)).is_some_and(|free| free < self.room_to_keep(bytes, None)) {
             return Err(Broken::Error(ImportError::Unusable("there is no room to keep the original".into())));
         }
         copy(source, kept).map_err(|error| Broken::Error(error.into()))
@@ -372,7 +465,11 @@ impl Importer {
         let (source, target, working) = (root.join(&meant.path), root.join(&meant.becomes), root.join(&meant.working));
         let kept = meant.kept.as_ref().map(|kept| root.join(kept));
         let is_kept = kept.as_ref().is_none_or(|kept| is(mark(kept), meant.old));
-        if is(mark(&target), meant.new) && mark(&working).is_none() && is_kept {
+        // The new file has its name when it has no other any more.
+        let is_placed = is(mark(&target), meant.new) && mark(&working).is_none() && is_kept;
+        if is_placed && meant.brought.is_some() {
+            std::fs::rename(&target, &working)?;
+        } else if is_placed {
             remove_old(&source, &target, meant)?;
             self.note(meant, None)?;
             return Ok(Settled::Forward);
@@ -394,7 +491,7 @@ impl Importer {
             ar_db::remove_hidden_folder(&top);
         }
         // Only beside the original. Else it may be the last one there is.
-        if source.is_file() && is(mark(&working), meant.new) {
+        if meant.brought != Some(Brought::Itself) && source.is_file() && is(mark(&working), meant.new) {
             std::fs::remove_file(&working)?;
         }
         self.db.write().execute("DELETE FROM file_switch WHERE id = ?1", [meant.id])?;
@@ -410,7 +507,7 @@ impl Importer {
             let open: Vec<Meant> = {
                 let conn = self.db.read()?;
                 let mut stmt = conn.prepare(
-                    "SELECT id, library_id, path, becomes, working, kept, old_size, old_modified, new_size, new_modified
+                    "SELECT id, library_id, path, becomes, working, kept, old_size, old_modified, new_size, new_modified, brought
                        FROM file_switch ORDER BY id",
                 )?;
                 stmt.query_map([], |r| {
@@ -423,6 +520,7 @@ impl Importer {
                         kept: r.get(5)?,
                         old: (r.get(6)?, r.get(7)?),
                         new: (r.get(8)?, r.get(9)?),
+                        brought: r.get::<_, Option<String>>(10)?.as_deref().map(Brought::parse),
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?
@@ -433,14 +531,14 @@ impl Importer {
                 match self.settle(&meant, &root) {
                     Ok(Settled::Forward) => placed.push((meant.library, root.join(&meant.becomes), meant.becomes)),
                     Ok(Settled::Back) => {
-                        tracing::info!(file = %meant.path, "a conversion was broken off; the original is in its place")
+                        tracing::info!(file = %meant.path, "putting a new file in place was broken off; the one from before is there")
                     }
                     Ok(Settled::Later) => {
-                        tracing::warn!(file = %meant.path, "a conversion was broken off, and its library is not there now")
+                        tracing::warn!(file = %meant.path, "putting a new file in place was broken off, and its library is not there now")
                     }
                     // The others are looked at all the same.
                     Err(error) => {
-                        tracing::error!(file = %meant.path, %error, "a conversion that was broken off is not settled")
+                        tracing::error!(file = %meant.path, %error, "putting a new file in place was broken off, and that is not settled")
                     }
                 }
             }

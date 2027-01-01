@@ -2,6 +2,8 @@
 //! (docs/takeover.md): no file of it is changed, replaced or deleted, and nothing is fetched for it.
 //! The view `hands_off` decides that, and everything that can change a file asks here.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Db, DbResult};
@@ -99,6 +101,34 @@ pub fn keeps_replaced(db: &Db, library_id: i64) -> DbResult<Keeps> {
         (Some(_), None) => Keeps::UntilDone,
         (Some(_), Some(at)) => Keeps::DoneSince(at),
     })
+}
+
+/// The items whose file came with the import and was taken over, in libraries whose takeover is not done yet.
+pub fn came_and_not_done(db: &Db) -> DbResult<HashSet<i64>> {
+    let files: Vec<(i64, i64)> = {
+        let conn = db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.item_id, f.library_id FROM media_file f JOIN item i ON i.id = f.item_id
+               JOIN takeover_go_title t ON t.title_id = i.title_id
+              WHERE f.deleted_at IS NULL AND t.state IN ('free', 'done') AND f.added_at <= t.changed_at",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    let (mut open, mut out) = (HashMap::new(), HashSet::new());
+    for (item, library) in files {
+        let not_done = match open.get(&library) {
+            Some(known) => *known,
+            None => {
+                let not_done = keeps_replaced(db, library)? == Keeps::UntilDone;
+                open.insert(library, not_done);
+                not_done
+            }
+        };
+        if not_done {
+            out.insert(item);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the file of an item came with the import and was taken over, so that its original is kept when it changes.

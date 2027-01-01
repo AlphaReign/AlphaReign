@@ -299,7 +299,7 @@ async fn to_convert(container: &str, taken_over: bool) -> (World, PathBuf) {
 }
 
 /// The steps of a switch that do not go well.
-fn goes_wrong(steps: &[(At, Turn)]) -> Turns {
+pub(super) fn goes_wrong(steps: &[(At, Turn)]) -> Turns {
     let steps = steps.to_vec();
     Arc::new(move |at| steps.iter().find(|(step, _)| *step == at).map_or(Turn::Go, |(_, turn)| *turn))
 }
@@ -441,6 +441,22 @@ async fn converting_what_was_taken_over_stops_before_the_disk_is_full() {
     assert!(importer.convert_item(1).await.unwrap().contains("waits for room"));
     assert!(whole(&w, &there, true, "not begun"));
 
+    // What downloads still fetch and unpack is left to them: 4 GB, and for the other protocol twice that.
+    for (protocol, enough) in [("torrent", 55), ("usenet", 59)] {
+        w.run(&format!(
+            "INSERT INTO download (id, item_id, protocol, name, state, total_bytes, done_bytes, created_at)
+             VALUES (900, 1, '{protocol}', 'x', 'downloading', 5 * {GB}, {GB}, 1)"
+        ));
+        free.store(enough * GB - GB, SeqCst);
+        assert!(importer.items_to_convert(9).unwrap().is_empty(), "{protocol}");
+        assert!(importer.convert_item(1).await.unwrap().contains("waits for room"), "{protocol}");
+        let said = importer.conversions_wait_for_room().unwrap().unwrap();
+        assert!(said.contains("GB are for what is on its way"), "{said}");
+        free.store((enough + 1) * GB, SeqCst);
+        assert_eq!(importer.items_to_convert(9).unwrap(), [1], "{protocol}");
+        w.run("DELETE FROM download WHERE id = 900");
+    }
+
     // The disk fills up while it is converted.
     free.store(60 * GB, SeqCst);
     assert!(importer.conversions_wait_for_room().unwrap().is_none());
@@ -450,16 +466,23 @@ async fn converting_what_was_taken_over_stops_before_the_disk_is_full() {
     {
         let begun = asked.load(SeqCst);
         let filler = free.clone();
+        let (lifecycle, bytes) = (w.state.lifecycle.clone(), std::fs::metadata(&there).unwrap().len());
         let fills = tokio::spawn(async move {
             while asked.load(SeqCst) < begun + 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+            // Meanwhile nobody else counts on the room it still needs.
+            assert_eq!(
+                lifecycle.room_spoken_for(None).unwrap() - lifecycle.least_free(),
+                bytes - "half\n".len() as u64
+            );
             filler.store(50 * GB, SeqCst);
         });
         let said =
             importer.clone().with_tools(move || slow.clone(), || "ffprobe".into()).convert_item(1).await.unwrap();
         fills.await.unwrap();
         assert!(said.contains("it was stopped"), "{said}");
+        assert_eq!(w.state.lifecycle.room_spoken_for(None).unwrap(), 50 * GB, "its room is free again");
         assert!(whole(&w, &there, true, "stopped"));
     }
 
@@ -500,4 +523,61 @@ async fn kept_files_of_the_takeover_outlive_it() {
         now + 1000
     ));
     assert_eq!(keeps_replaced(&w.state.db, 1).unwrap(), Keeps::UntilDone);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_night_leaves_the_room_to_a_file_that_is_being_converted() {
+    let w = World::new().await;
+    w.state.settings.set("storage.min_free_gb", json!(0)).unwrap();
+    let free = || w.state.lifecycle.free_beside_kept_files(1).unwrap().unwrap();
+    assert!(free() > 0);
+    let room = w.state.lifecycle.room_for_file(&w.data.join("made.up.converting.mp4"), 1 << 60);
+    assert!(free() < 0, "a tenth of it is no file at all");
+    assert!(!w.state.lifecycle.fits_beside_kept_files(1, 1, false).unwrap(), "nor a season pack");
+    drop(room);
+    assert!(free() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_go_has_handed_over_takes_no_place_of_the_night_from_others() {
+    let w = World::new().await;
+    w.run("DELETE FROM request; UPDATE item SET state = 'not_on_disk'");
+    w.films_below(4);
+    w.went(500);
+    w.run(
+        "INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at)
+             VALUES (1, 501, 1, 'Low Film 501 (2020)', 'free', unixepoch());
+         -- The others were looked for before, and these two never.
+         UPDATE item SET night_at = 5 WHERE id IN (502, 503);",
+    );
+    let better = |id: i64| format!("Low.Film.{id}.2020.1080p.BluRay.H.265-UP");
+    let all: Vec<String> = (500..504).map(better).collect();
+    w.has(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    w.state.settings.set("nightly.most_files", json!(2)).unwrap();
+    w.night().await;
+    assert_eq!(w.open(), [better(502), better(503)]);
+    let why = |id: i64| w.text(&format!("SELECT detail FROM night_item WHERE item_id = {id}"));
+    assert!(why(500).starts_with("2 better files are enough") && why(501) == why(500));
+
+    // They get the places that nobody else needs.
+    w.run("UPDATE download SET state = 'imported'; UPDATE item SET good_enough = 1 WHERE id IN (502, 503)");
+    w.run("UPDATE night_run SET started_at = started_at - 86400");
+    w.night().await;
+    assert_eq!(w.open(), [better(500), better(501)]);
+}
+
+#[tokio::test]
+async fn a_title_counts_as_handed_over_until_its_takeover_is_done() {
+    use ar_db::hands_off::came_and_not_done;
+    let w = World::new().await;
+    w.films_below(2);
+    assert!(came_and_not_done(&w.state.db).unwrap().is_empty());
+    w.went(500);
+    assert_eq!(came_and_not_done(&w.state.db).unwrap(), [500].into());
+    // A file that came later is no file of the takeover.
+    w.run("UPDATE media_file SET added_at = unixepoch() + 100 WHERE item_id = 500");
+    assert!(came_and_not_done(&w.state.db).unwrap().is_empty());
+    w.run("UPDATE media_file SET added_at = 1");
+    w.run("INSERT INTO takeover_done (at, report) VALUES (unixepoch() + 1, '{}')");
+    assert!(came_and_not_done(&w.state.db).unwrap().is_empty());
 }

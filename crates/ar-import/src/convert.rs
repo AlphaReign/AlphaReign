@@ -183,6 +183,7 @@ impl Importer {
                 .collect::<rusqlite::Result<_>>()?
         };
         let (mut libraries, mut waits) = (HashMap::new(), HashMap::new());
+        let taken = self.room_to_keep(0, None);
         for (item, library, path, bytes, info) in files {
             let (convert, free) = match libraries.entry(library) {
                 std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
@@ -196,7 +197,7 @@ impl Importer {
             let as_it_should_be = info
                 .and_then(|info| serde_json::from_str::<Value>(&info).ok())
                 .is_some_and(|info| !needed(convert, &info, &extension_of(Path::new(&path))).anything());
-            if !as_it_should_be && *free < self.room_to_keep(bytes.max(0) as u64) {
+            if !as_it_should_be && *free < taken.saturating_add(bytes.max(0) as u64) {
                 waits.insert(item, *free);
             }
         }
@@ -346,15 +347,18 @@ impl Importer {
         let folder = source.parent().unwrap_or(root).to_path_buf();
         // What came with a takeover is never lost by this: the original is kept, as a replaced file is.
         let keep = self.came_with_a_takeover(library.id, relative)?;
+        let working: PathBuf = folder.join(format!("{stem}.converting.{}", convert.container));
+        let _ = std::fs::remove_file(&working);
+        let bytes = std::fs::metadata(&source)?.len();
+        // The night and other conversions leave it this room.
+        let room = self.lifecycle.room_for_file(&working, bytes);
         if keep
             && let Some(free) = (self.room)(&folder)
-            && free < self.room_to_keep(std::fs::metadata(&source)?.len())
+            && free < self.room_to_keep(bytes, Some(&working))
         {
             return Ok(format!("it waits for room: the original is kept, and {}", self.rooms(free)));
         }
-        let full = || keep && (self.room)(&folder).is_some_and(|free| free < self.room_to_keep(0));
-        let working: PathBuf = folder.join(format!("{stem}.converting.{}", convert.container));
-        let _ = std::fs::remove_file(&working);
+        let full = || keep && (self.room)(&folder).is_some_and(|free| free < self.room_to_keep(0, Some(&working)));
         let target: PathBuf = folder.join(format!("{stem}.{}", convert.container));
         let ffmpeg = (self.ffmpeg)();
         tracing::info!(file = %source.display(), ?needed, "converting");
@@ -363,6 +367,7 @@ impl Importer {
         if result.as_ref().is_err_and(|why| why != NO_ROOM) && convert.container == "mp4" {
             result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, false), &working, &full).await;
         }
+        drop(room);
         if let Err(reason) = result {
             let _ = std::fs::remove_file(&working);
             if reason == NO_ROOM {
@@ -429,15 +434,16 @@ impl Importer {
         let (importer, root_now, path) = (self.clone(), root.to_path_buf(), relative.to_string());
         let (library_id, file) = (library.id, working.clone());
         let switched = tokio::task::spawn_blocking(move || {
-            importer.switch(crate::switch::New {
+            let new = crate::switch::New {
                 library: library_id,
                 root: &root_now,
                 path: &path,
                 becomes: &new_relative,
                 working: &file,
                 keep,
-                info,
-            })
+                brought: None,
+            };
+            importer.switch(new, info.as_ref())
         })
         .await
         .map_err(|error| ImportError::Unusable(format!("it broke off: {error}")))?;
@@ -460,14 +466,22 @@ impl Importer {
     }
 
     /// The room there has to be for a file of this size beside its original, in bytes: what is to stay free stays so,
-    /// with a little more, as a disk fills up between two looks at it.
-    pub(crate) fn room_to_keep(&self, bytes: u64) -> u64 {
-        self.lifecycle.least_free().saturating_add(bytes).saturating_add(ROOM_BETWEEN_LOOKS)
+    /// what downloads and other files still need is there for them, and a little more, as a disk fills up between two
+    /// looks at it. `own`: the file itself, when it is being written.
+    pub(crate) fn room_to_keep(&self, bytes: u64, own: Option<&Path>) -> u64 {
+        let taken = self.lifecycle.room_spoken_for(own).unwrap_or_else(|error| {
+            tracing::warn!(%error, "what downloads still need could not be looked up");
+            self.lifecycle.least_free()
+        });
+        taken.saturating_add(bytes).saturating_add(ROOM_BETWEEN_LOOKS)
     }
 
     fn rooms(&self, free: u64) -> String {
         const GB: u64 = 1024 * 1024 * 1024;
-        format!("{} GB are free, of which {} GB are to stay free", free / GB, self.lifecycle.least_free() / GB)
+        let least = self.lifecycle.least_free();
+        let others = self.lifecycle.room_spoken_for(None).map_or(0, |all| all.saturating_sub(least)) / GB;
+        let others = if others > 0 { format!(" and {others} GB are for what is on its way") } else { String::new() };
+        format!("{} GB are free, of which {} GB are to stay free{others}", free / GB, least / GB)
     }
 
     /// Whether files wait for room before they are converted, in words. None when none does.

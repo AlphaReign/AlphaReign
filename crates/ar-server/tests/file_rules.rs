@@ -16,6 +16,9 @@ mod night_places;
 #[path = "night/left_alone.rs"]
 mod left_alone;
 
+#[path = "night/broken_off.rs"]
+mod broken_off;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;

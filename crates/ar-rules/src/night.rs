@@ -171,6 +171,9 @@ impl Row {
     }
 }
 
+/// What a night looks for: what lacks the dub, and the rest.
+type Line = (Vec<i64>, Vec<(i64, Wish)>);
+
 impl FileRules {
     fn dub_languages(&self, title_id: i64) -> RuleResult<DubLanguages> {
         let original: Option<String> =
@@ -369,8 +372,18 @@ impl FileRules {
         missing.sort_by_key(waited);
         let files =
             if self.streaming.settings().get_bool("nightly.files") { self.files_to_better()? } else { Vec::new() };
-        let (dubs, mut others): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, wish)| *wish == Wish::Dub);
-        let dubs = self.by_season(dubs.into_iter().map(|(id, _)| id).collect(), waited)?;
+        // What a Go has just handed over goes behind all that was here, or a whole library would take every place of many
+        // nights. So it is until its takeover is done.
+        let handed_over = ar_db::hands_off::came_and_not_done(&self.db)?;
+        let (handed_over, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(id, _)| handed_over.contains(id));
+        let due = |id: &i64| last.get(id).is_none_or(|(night, misses)| is_due(*misses, *night, at));
+        let in_line = |files: Vec<(i64, Wish)>| -> RuleResult<Line> {
+            let (dubs, mut others): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, wish)| *wish == Wish::Dub);
+            others.retain(|(id, _)| due(id));
+            others.sort_by_key(|(id, _)| waited(id));
+            Ok((self.by_season(dubs.into_iter().map(|(id, _)| id).collect(), waited)?, others))
+        };
+        let (dubs, others) = in_line(files)?;
         // What is missing and what lacks the dub is looked for every night, the rest with what is left.
         let (mut missing, mut dubs) = (missing.into_iter().peekable(), dubs.into_iter().peekable());
         let mut plan: Vec<(i64, &str)> = Vec::new();
@@ -378,8 +391,9 @@ impl FileRules {
             plan.extend(missing.by_ref().take(2).map(|id| (id, "missing")));
             plan.extend(dubs.by_ref().take(1).map(|id| (id, Wish::Dub.as_str())));
         }
-        others.retain(|(id, _)| last.get(id).is_none_or(|(night, misses)| is_due(*misses, *night, at)));
-        others.sort_by_key(|(id, _)| waited(id));
+        plan.extend(others.into_iter().map(|(id, wish)| (id, wish.as_str())));
+        let (dubs, others) = in_line(handed_over)?;
+        plan.extend(dubs.into_iter().map(|id| (id, Wish::Dub.as_str())));
         plan.extend(others.into_iter().map(|(id, wish)| (id, wish.as_str())));
         let mut conn = self.db.write();
         let tx = conn.transaction()?;

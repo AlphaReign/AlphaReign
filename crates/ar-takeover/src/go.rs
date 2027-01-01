@@ -1094,9 +1094,9 @@ impl Go {
             let copied: i64 = steps.iter().filter(|step| step.copies).map(|step| step.size).sum();
             if copied > 0 {
                 let target = steps.iter().find(|step| step.copies).map(|step| root.join(&step.becomes));
-                let least = self.services.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+                let taken = self.services.lifecycle.room_spoken_for(None).map_err(TakeoverError::from)?;
                 let free = target.as_deref().and_then(Path::parent).and_then(|folder| (self.room)(folder));
-                if free.is_some_and(|free| free < copied as u64 + least) {
+                if free.is_some_and(|free| free < taken.saturating_add(copied as u64)) {
                     return Err(Halt::Pause(format!(
                         "The disk has too little room for the copy of {}. Make some, and go on.",
                         title.title
@@ -1393,7 +1393,9 @@ impl Go {
             broken.set(broken.get() || self.at(Point::PartCopied).is_err());
             broken.get()
         };
+        let room = self.services.lifecycle.room_for_file(&hidden, step.size.max(0) as u64);
         let copied = hands::copy(from, &hidden, &part);
+        drop(room);
         if broken.get() {
             return Err(TakeoverError::BrokenOff.into());
         }

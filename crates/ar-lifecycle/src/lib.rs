@@ -217,11 +217,27 @@ pub struct Lifecycle {
     is_active: Option<ActiveCheck>,
     /// Held while a file gets another name on the disk and in the database.
     naming: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Files that are being written beside others that stay, each with the size it may get.
+    writing: Writing,
+}
+
+type Writing = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>>;
+
+/// The room for a file that is being written. Nobody else counts on it until this is dropped.
+pub struct RoomForFile {
+    writing: Writing,
+    file: PathBuf,
+}
+
+impl Drop for RoomForFile {
+    fn drop(&mut self) {
+        self.writing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.file);
+    }
 }
 
 impl Lifecycle {
     pub fn new(db: Db, settings: Settings, jobs: Jobs, catalog: Catalog) -> Self {
-        Self { db, settings, jobs, catalog, is_active: None, naming: Default::default() }
+        Self { db, settings, jobs, catalog, is_active: None, naming: Default::default(), writing: Default::default() }
     }
 
     /// While this is held, no look at the disk takes a file for gone. Whoever gives files other names holds it from
@@ -2347,14 +2363,40 @@ impl Lifecycle {
         Ok(has_room(&self.catalog.libraries_root()) && has_room(&library))
     }
 
-    /// What the downloads on their way still have to fetch.
+    /// What the downloads on their way still have to fetch, and what is still to be written of other files.
     fn bytes_to_come(&self) -> LifecycleResult<i64> {
-        Ok(self.db.read()?.query_row(
+        let fetched: i64 = self.db.read()?.query_row(
             "SELECT coalesce(sum(max(total_bytes - done_bytes, 0)), 0) FROM download
               WHERE state NOT IN ('imported', 'failed', 'cancelled')",
             [],
             |r| r.get(0),
-        )?)
+        )?;
+        Ok(fetched.saturating_add(i64::try_from(self.still_written(None)).unwrap_or(i64::MAX)))
+    }
+
+    /// Keep room for a file that is about to be written, such as a conversion whose original stays.
+    pub fn room_for_file(&self, file: &Path, bytes: u64) -> RoomForFile {
+        self.writing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(file.to_path_buf(), bytes);
+        RoomForFile { writing: self.writing.clone(), file: file.to_path_buf() }
+    }
+
+    fn still_written(&self, except: Option<&Path>) -> u64 {
+        let writing = self.writing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let others = writing.iter().filter(|(file, _)| except != Some(file.as_path()));
+        others.map(|(file, bytes)| bytes.saturating_sub(std::fs::metadata(file).map_or(0, |meta| meta.len()))).sum()
+    }
+
+    /// How much of the free room is not there for a file that is written beside one that stays: what is to stay free,
+    /// what the downloads still fetch and unpack, and what other files that are being written still need.
+    pub fn room_spoken_for(&self, own: Option<&Path>) -> LifecycleResult<u64> {
+        // An archive lies there twice from its unpacking to its import.
+        let downloads: i64 = self.db.read()?.query_row(
+            "SELECT coalesce(sum(max(total_bytes - done_bytes, 0) + iif(protocol = 'usenet' AND state != 'importing', total_bytes, 0)), 0)
+               FROM download WHERE state NOT IN ('imported', 'failed', 'cancelled')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(self.least_free().saturating_add(downloads.max(0) as u64).saturating_add(self.still_written(own)))
     }
 
     /// How many bytes are free for a library beside the minimum free space and what is still to come: on its own disk or on that

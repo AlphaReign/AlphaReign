@@ -5,8 +5,10 @@ ALTER TABLE takeover_list ADD COLUMN apps TEXT;
 ALTER TABLE takeover_list ADD COLUMN rules TEXT;
 ALTER TABLE takeover_list_file ADD COLUMN item_id INTEGER;
 
--- A converted file that takes the place of its original: what is meant, from before the disk is touched until the
--- database has followed. Paths are inside the library. kept: where the original goes, NULL when it is not kept.
+-- A new file that takes the place of another: what is meant, from before the disk is touched until the database has
+-- followed. Paths are inside the library. kept: where the old file goes, NULL when it is not kept.
+-- brought: NULL for a converted file. An import is done again when it was broken off, so it is always taken back: itself
+-- (working is the file of the download, which gets it back) or copy (working is another name or a copy of it).
 CREATE TABLE file_switch (
     id           INTEGER PRIMARY KEY,
     library_id   INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
@@ -18,6 +20,7 @@ CREATE TABLE file_switch (
     old_modified INTEGER NOT NULL,
     new_size     INTEGER NOT NULL,
     new_modified INTEGER NOT NULL,
+    brought      TEXT,
     at           INTEGER NOT NULL
 ) STRICT;
 

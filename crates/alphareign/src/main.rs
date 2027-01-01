@@ -2092,7 +2092,7 @@ async fn run(
         tracing::error!(%error, "the files of a takeover that was broken off could not be looked at");
     }
     if let Err(error) = make_importer().settle_switches().await {
-        tracing::error!(%error, "the files of a conversion that was broken off could not be looked at");
+        tracing::error!(%error, "files that were to be replaced when the server stopped could not be looked at");
     }
     jobs.register(ar_takeover::go::JOB_GO, go);
     jobs.schedule(ar_takeover::go::JOB_GO, 300)?;

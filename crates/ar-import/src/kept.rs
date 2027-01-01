@@ -52,16 +52,26 @@ fn inside(path: &str) -> bool {
     !path.split(['/', '\\']).any(|part| part == "..") && !Path::new(path).is_absolute()
 }
 
+/// Note where the replaced file `path` of a library is kept, as a path in it.
+pub(crate) fn note_kept(
+    conn: &rusqlite::Connection,
+    library_id: i64,
+    path: &str,
+    kept: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE media_file SET kept_path = ?1
+          WHERE library_id = ?2 AND path = ?3 AND deleted_at IS NOT NULL AND kept_path IS NULL
+            AND deleted_at = (SELECT max(x.deleted_at) FROM media_file x WHERE x.item_id = media_file.item_id)",
+        params![kept, library_id, path],
+    )
+}
+
 impl Importer {
     /// Note where the replaced file `path` of a library is kept, for each item whose last file it was.
     pub(crate) fn note_kept(&self, library_id: i64, root: &Path, path: &str, aside: &Path) -> ImportResult<()> {
         let Ok(kept) = aside.strip_prefix(root) else { return Ok(()) };
-        self.db.write().execute(
-            "UPDATE media_file SET kept_path = ?1
-              WHERE library_id = ?2 AND path = ?3 AND deleted_at IS NOT NULL AND kept_path IS NULL
-                AND deleted_at = (SELECT max(x.deleted_at) FROM media_file x WHERE x.item_id = media_file.item_id)",
-            params![kept.to_string_lossy(), library_id, path],
-        )?;
+        note_kept(&self.db.write(), library_id, path, &kept.to_string_lossy())?;
         Ok(())
     }
 

@@ -1320,28 +1320,48 @@ impl Importer {
         // Subtitles the download brought go beside the video, under its new name.
         let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
         let same_file = source == target.as_path();
-        // Another file already where this one goes is kept aside, when files are kept.
-        let aside = match &place.keep_replaced {
-            Some(aside) if !same_file && target.is_file() => Some(set_aside(&place.library_root, &relative, aside)?),
-            _ => None,
-        };
-        let placed = if same_file {
-            // Named as AlphaReign names it already: it stays where it is.
-            Ok(())
-        } else if place.keep_source {
-            link_or_copy(source, &target)
-        } else {
-            move_file(source, &target)
-        };
-        if let Err(error) = placed {
-            // The new one did not come: the one from before goes back to its place.
-            if let Some(aside) = &aside
-                && !target.exists()
-                && let Err(error) = put_back(aside, &target)
-            {
-                tracing::error!(file = %aside.display(), %error, "a file that was set aside could not be put back");
+        let note = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<()> {
+            for item_id in item_ids {
+                // A file imported earlier for this item is replaced by this one.
+                tx.execute(
+                    "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
+                    params![now(), item_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, media_info, added_at, unjudged)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        item_id,
+                        place.library_id,
+                        relative,
+                        size_bytes as i64,
+                        place.quality,
+                        place.release_name,
+                        place.release_group,
+                        media_info.as_ref().map(|v| v.to_string()),
+                        now(),
+                        place.unjudged
+                    ],
+                )?;
             }
-            return Err(error.into());
+            Ok(())
+        };
+        // Another file already where this one goes is kept aside, when files are kept. The two change places so that a
+        // stop at any moment leaves one of them there.
+        if place.keep_replaced.is_some() && !same_file && target.is_file() && !is_one_file(source, &target) {
+            self.change_places(place, source, &relative, &note)?;
+        } else {
+            if same_file {
+                // Named as AlphaReign names it already: it stays where it is.
+            } else if place.keep_source {
+                link_or_copy(source, &target)?;
+            } else {
+                move_file(source, &target)?;
+            }
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            note(&tx)?;
+            tx.commit()?;
         }
         let target_stem = target.with_extension("");
         for (subtitle, ending) in subtitles {
@@ -1351,36 +1371,6 @@ impl Importer {
             if let Err(error) = placed {
                 tracing::warn!(file = %subtitle.display(), %error, "a subtitle file could not be put in the library");
             }
-        }
-        let mut conn = self.db.write();
-        let tx = conn.transaction()?;
-        for item_id in item_ids {
-            // A file imported earlier for this item is replaced by this one.
-            tx.execute(
-                "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
-                params![now(), item_id],
-            )?;
-            tx.execute(
-                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, media_info, added_at, unjudged)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    item_id,
-                    place.library_id,
-                    relative,
-                    size_bytes as i64,
-                    place.quality,
-                    place.release_name,
-                    place.release_group,
-                    media_info.as_ref().map(|v| v.to_string()),
-                    now(),
-                    place.unjudged
-                ],
-            )?;
-        }
-        tx.commit()?;
-        drop(conn);
-        if let Some(aside) = &aside {
-            self.note_kept(place.library_id, &place.library_root, &relative, aside)?;
         }
         for old in replaced.iter().filter(|old| **old != relative) {
             // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
@@ -1418,6 +1408,68 @@ impl Importer {
         }
         Ok((relative, size_bytes, file_name))
     }
+
+    /// Put the file of a download in the place of the one that has its name, which is kept with its subtitles.
+    fn change_places(
+        &self,
+        place: &Place,
+        source: &Path,
+        relative: &str,
+        note: &dyn Fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+    ) -> ImportResult<()> {
+        let target = place.library_root.join(relative);
+        let kept_at = std::cell::RefCell::new(String::new());
+        let change = |working: &Path, brought: switch::Brought| {
+            readable_by_all(working);
+            let new = switch::New {
+                library: place.library_id,
+                root: &place.library_root,
+                path: relative,
+                becomes: relative,
+                working,
+                keep: true,
+                brought: Some(brought),
+            };
+            self.replace(new, |tx, kept| {
+                note(tx)?;
+                kept::note_kept(tx, place.library_id, relative, kept)?;
+                *kept_at.borrow_mut() = kept.to_string();
+                Ok(())
+            })
+        };
+        let (working, brought) = self.bring(source, &target, place.keep_source)?;
+        match change(&working, brought) {
+            // The download lies on another disk, and that showed only now.
+            Err(ImportError::Io(error)) if brought == switch::Brought::Itself && source.is_file() => {
+                tracing::debug!(%error, "a download could not be moved into the library; it is copied");
+                let part = temp_part_path(&target);
+                self.copy_in(source, &part)?;
+                change(&part, switch::Brought::Copy)?;
+            }
+            done => done?,
+        }
+        // The subtitles from before lie beside the kept file now.
+        switch::drop_subtitles(&target, &place.library_root.join(kept_at.into_inner()));
+        if !place.keep_source
+            && source.exists()
+            && let Err(error) = std::fs::remove_file(source)
+        {
+            tracing::warn!(file = %source.display(), %error, "a file that came into the library could not be removed from its old place");
+        }
+        Ok(())
+    }
+}
+
+/// Whether two names are one file on the disk, so that nothing is replaced by giving it the other.
+fn is_one_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return (a.dev(), a.ino()) == (b.dev(), b.ino());
+        }
+    }
+    crate::rename::same_entry(a, b)
 }
 
 /// Write the artist, the album and the year in a sound file's tags. The track's own title,

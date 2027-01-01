@@ -75,6 +75,9 @@ What is missing does not count here. For the others the smallest of these holds,
 - A season pack counts with all its files. The first of a night may be of any length, or a long season would never get one. One that would go over the
   limit waits, and goes first the next night.
 - What has no place keeps its place in the line.
+- **What a Go of the takeover has handed over goes last**, behind all that was there before, whatever it lacks: a whole library that comes over at once
+  would else take every place of many nights. It gets the places that nobody else needs, until its takeover is done ([takeover.md](takeover.md)).
+- **Everything still to come** is what the downloads still fetch, and what a conversion or a copy of the takeover still writes beside an original that stays.
 - **A download that fails gives its places back**, and so does one episode of a pack whose file was refused. The night then looks first for the same
   episodes again: it takes the next best release it knows, which costs no call, and searches only for what had no search of its own in this night.
   Then comes what was left out because there was no place. A night that had looked for everything goes on for this, until its six hours are over.
@@ -84,7 +87,8 @@ What is missing does not count here. For the others the smallest of these holds,
 Tests: `a_download_that_fails_gives_its_places_back_and_the_next_best_comes_first`, `a_night_brings_no_more_than_a_tenth_of_the_free_room`,
 `a_slow_line_brings_what_it_can_in_the_hours_that_are_left`, `the_report_says_what_failed_for_something_missing_and_what_came_instead`,
 `a_night_whose_hours_are_over_does_not_go_on_and_a_stopped_download_is_not_replaced`, and in `night/places.rs` of ar-rules
-`a_night_takes_three_whole_seasons_or_as_many_files_as_the_setting_says`.
+`a_night_takes_three_whole_seasons_or_as_many_files_as_the_setting_says`. With the takeover: `what_a_go_has_handed_over_takes_no_place_of_the_night_from_others`,
+`a_title_counts_as_handed_over_until_its_takeover_is_done`, `the_night_leaves_the_room_to_a_file_that_is_being_converted`.
 
 ## A season pack for the dub
 
@@ -199,6 +203,11 @@ Files that were replaced before this version are in the same folder but not in t
 Tests: `an_old_file_is_put_back_and_the_search_for_it_ends`, `a_title_is_put_back_with_all_its_episodes`,
 `a_kept_file_of_two_episodes_comes_back_for_both`,
 `an_old_file_is_not_put_back_while_somebody_watches_or_when_it_is_gone`.
+
+**A file that has the name of the new one** changes places with it: it gets a second name among the kept files, and the new one takes its name in one step. If
+something fails, or the server is killed in between, the old file is there, the download has its own again, and the import is done anew. Only on a disk that knows
+no second names is there a moment without a file, which the next start mends. Where the two have different names, the new file is there before the old one goes.
+Tests: `an_import_that_is_broken_off_leaves_the_file_from_before_and_is_done_again`, `a_switch_that_goes_well_on_every_kind_of_disk`.
 
 ## What keeping the old files costs
 
