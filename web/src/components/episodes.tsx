@@ -274,7 +274,7 @@ function Season({
                 </div>
                 {releasesFor === episode.id && (
                   <div className="mt-2 rounded-lg border border-border/60 bg-background/60 p-3">
-                    <ReleasesPanel itemId={episode.id} state={episode.state} />
+                    <ReleasesPanel itemId={episode.id} state={episode.state} kind="episode" />
                   </div>
                 )}
               </li>

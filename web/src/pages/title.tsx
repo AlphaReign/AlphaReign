@@ -442,7 +442,7 @@ function ManageFile({ itemId, state }: { itemId: number; state: ItemState }) {
       </CardHeader>
       {open && (
         <CardContent>
-          <ReleasesPanel itemId={itemId} state={state} />
+          <ReleasesPanel itemId={itemId} state={state} kind="movie" />
         </CardContent>
       )}
     </Card>

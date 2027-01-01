@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { api, type ItemState, type Release } from '@/lib/api'
 import { formatBytes, formatRelative } from '@/lib/format'
 import { isSafeHttpUrl } from '@/lib/server'
+import { foundLine } from '@/lib/releases'
 
 function Row({ release, itemId, canGrab, replaces }: { release: Release; itemId: number; canGrab: boolean; replaces: boolean }) {
   const queryClient = useQueryClient()
@@ -163,7 +164,7 @@ function FileActions({ itemId, refresh }: { itemId: number; refresh: () => void 
  * Everything an admin can do by hand for one movie or episode: delete its file, search again, and choose a
  * release from all that the indexers have, best first, with the reason when one was not taken.
  */
-export function ReleasesPanel({ itemId, state }: { itemId: number; state: ItemState }) {
+export function ReleasesPanel({ itemId, state, kind }: { itemId: number; state: ItemState; kind: 'movie' | 'episode' }) {
   const queryClient = useQueryClient()
   const refresh = () => {
     for (const queryKey of [['releases', itemId], ['title'], ['titles'], ['downloads'], ['home'], ['history']]) void queryClient.invalidateQueries({ queryKey })
@@ -205,7 +206,7 @@ export function ReleasesPanel({ itemId, state }: { itemId: number; state: ItemSt
             ? 'Loading…'
             : all.length === 0
               ? 'No releases have been looked up yet.'
-              : `${ofThis.length} found for this episode, ${usable} allowed by the quality profile and rules.`}
+              : foundLine(kind, ofThis.length, usable)}
           {others > 0 && (
             <>
               {' '}
