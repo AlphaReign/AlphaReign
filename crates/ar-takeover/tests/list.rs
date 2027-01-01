@@ -674,3 +674,133 @@ async fn one_list_is_made_at_a_time_and_can_be_stopped() {
     assert_eq!((page.len(), next.len()), (2, 2));
     assert!(next[0].title != page[1].title);
 }
+
+/// How long a list takes for a library of ten thousand files, and that it stays complete. Run by hand, in a release
+/// build: `cargo test --release -p ar-takeover --test list -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes long; for measuring"]
+async fn a_library_of_ten_thousand_files() {
+    const FILMS: i64 = 1000;
+    const SHOWS: i64 = 450;
+    let w = world().await;
+    let films = w.catalog.create_library("Films", "movie", "keep", 1).unwrap();
+    let shows = w.catalog.create_library("Shows", "series", "jit", 1).unwrap();
+    let stream = |kind: &str, language: &str| ar_stream::facts::Stream {
+        kind: kind.into(),
+        codec: if kind == "video" { "h264" } else { "aac" }.into(),
+        language: Some(language.into()),
+        ..Default::default()
+    };
+    let facts = ar_stream::facts::MediaFacts {
+        container: "matroska,webm".into(),
+        duration: 1300.0,
+        streams: std::iter::once(stream("video", "und"))
+            .chain((0..3).map(|_| stream("audio", "jpn")))
+            .chain((0..12).map(|_| stream("subtitle", "eng")))
+            .collect(),
+        ..Default::default()
+    };
+    let facts = serde_json::to_string(&facts).unwrap();
+    let qualities = ["Bluray-1080p", "WEB-1080p", "HDTV-720p", "SDTV"];
+    let (mut radarr, mut sonarr) = (Vec::new(), Vec::new());
+    {
+        let mut conn = w.db.write();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE library SET preferences = ?1 WHERE id = ?2",
+            params![json!([ar_catalog::DUAL_AUDIO]).to_string(), shows.id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE library SET convert = '{\"video\":\"h265\",\"max_height\":0,\"audio\":\"keep\",\"container\":\"mkv\",\"quality\":\"medium\"}' WHERE id = ?1",
+            [films.id],
+        )
+        .unwrap();
+        let title = |id: i64, kind: &str, library: i64, name: &str| {
+            tx.execute(
+                "INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at, original_language) VALUES (?1, ?2, ?3, ?4, ?4, 2001, 1, 'ja')",
+                params![id, kind, library, name],
+            )
+            .unwrap();
+            let source = if kind == "movie" { "tmdb_movie" } else { "tvdb" };
+            tx.execute(
+                "INSERT INTO external_id (title_id, source, value) VALUES (?1, ?2, ?3)",
+                params![id, source, (id + 50_000).to_string()],
+            )
+            .unwrap();
+            tx.execute("INSERT INTO hands_off_title (title_id, at) VALUES (?1, 1)", [id]).unwrap();
+        };
+        let file = |title: i64, library: i64, episode: Option<(i64, i64)>, path: String, n: i64| {
+            tx.execute(
+                "INSERT INTO item (title_id, kind, season_number, episode_number, name, air_date, state, state_changed_at)
+                 VALUES (?1, ?2, ?3, ?4, 'A name of some length', '2001-02-03', 'on_disk', 1)",
+                params![title, if episode.is_some() { "episode" } else { "movie" }, episode.map(|e| e.0), episode.map(|e| e.1)],
+            )
+            .unwrap();
+            let item = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, media_info, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{\"videoCodec\":\"h264\",\"height\":1080,\"audioCodec\":\"aac\"}', 1)",
+                params![item, library, path, 1_000_000_000 + n, qualities[n as usize % 4], format!("Made.Up.{n}.1080p.WEB.H264-ONE")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO media_facts (media_file_id, size_bytes, modified_at, read_at, facts) VALUES (?1, ?2, 1, 1, ?3)",
+                params![tx.last_insert_rowid(), 1_000_000_000 + n, facts],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO watch_state (user_id, item_id, played_at, history_at) VALUES (?1, ?2, 5, 6)",
+                params![w.sam, item],
+            )
+            .unwrap();
+        };
+        for n in 1..=FILMS {
+            let name = format!("Made Up Film {n:04}");
+            title(n, "movie", films.id, &name);
+            file(n, films.id, None, format!("{name}/made.up.film.{n}.mkv"), n);
+            radarr.push(json!({"id": n, "title": name, "tmdbId": n + 50_000, "monitored": true, "hasFile": true,
+                               "rootFolderPath": "/movies", "qualityProfileId": 7}));
+        }
+        for show in 1..=SHOWS {
+            let (id, name) = (FILMS + show, format!("Made Up Show {show:03}"));
+            title(id, "series", shows.id, &name);
+            for n in 0..20 {
+                let (season, number) = (n / 10 + 1, n % 10 + 1);
+                let path = format!("{name}/Season {season:02}/made.up.show.{show}.s{season:02}e{number:02}.mkv");
+                file(id, shows.id, Some((season, number)), path, show * 20 + n);
+            }
+            sonarr.push(
+                json!({"id": show, "title": name, "tvdbId": id + 50_000, "seriesType": "standard", "monitored": true,
+                "rootFolderPath": "/tv", "qualityProfileId": 4, "statistics": {"episodeFileCount": 20},
+                "seasons": [{"seasonNumber": 1, "monitored": true}, {"seasonNumber": 2, "monitored": true}]}),
+            );
+        }
+        tx.commit().unwrap();
+    }
+    for n in 1..=FILMS {
+        w.file(&format!("Films/Made Up Film {n:04}/made.up.film.{n}.mkv"), 0);
+    }
+    {
+        let mut apps = w.fake.apps.lock().unwrap();
+        (apps.radarr, apps.sonarr) = (radarr, sonarr);
+    }
+    let best = ["Bluray-1080p", "WEBDL-1080p", "HDTV-720p", "SDTV"];
+    says(&w, "radarr", "qualityprofile", json!([app_profile(7, "HD", &best, "WEBDL-1080p")]));
+    says(&w, "sonarr", "qualityprofile", json!([app_profile(4, "TV", &best, "WEBDL-1080p")]));
+    let begun = std::time::Instant::now();
+    let (list, summary) = w.list(&[]).await;
+    println!("the list of {} files took {:.1} s", summary.files.files, begun.elapsed().as_secs_f64());
+    println!("{:?}\n{:?}", summary.counts, summary.search);
+    assert_eq!(summary.files.files as i64, FILMS + SHOWS * 20);
+    let begun = std::time::Instant::now();
+    let lists = Lists::new(w.db.clone());
+    let (mut after, mut titles) = (0, 0);
+    loop {
+        let page = lists.titles(list.id, None, after, 100).unwrap();
+        let Some(last) = page.last() else { break };
+        (after, titles) = (last.place, titles + page.len() as i64);
+    }
+    println!("all {titles} titles in pages of 100 took {:.2} s", begun.elapsed().as_secs_f64());
+    assert_eq!(titles, FILMS + SHOWS);
+}

@@ -951,7 +951,8 @@ impl Lifecycle {
     fn watched_for(&self, request: &Request) -> LifecycleResult<std::collections::HashSet<i64>> {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
+            // The items of the title first: somebody can have thousands of marks.
+            "SELECT w.item_id FROM item i CROSS JOIN watch_state w ON i.id = w.item_id
                LEFT JOIN request_item ri ON ri.item_id = i.id AND ri.request_id = ?4
               WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= coalesce(ri.picked_at, ?3)
                 AND (w.history_at IS NULL OR w.history_at <= ?5)",

@@ -35,3 +35,6 @@ CREATE TABLE takeover_list_file (
 ) STRICT;
 CREATE INDEX takeover_list_file_title ON takeover_list_file(list_id, title_id, id);
 CREATE INDEX takeover_list_file_what ON takeover_list_file(list_id, what, title_id);
+
+-- Which file of a library has a path: asked for each file by what looks at whole libraries.
+CREATE INDEX IF NOT EXISTS media_file_path ON media_file(library_id, path) WHERE deleted_at IS NULL;

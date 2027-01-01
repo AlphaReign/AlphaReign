@@ -136,11 +136,12 @@ impl Importer {
         let mut moved_folder: Option<String> = None;
         // A folder that also holds another title's files is never moved as a whole.
         let shared = |folder: &str| -> ImportResult<bool> {
-            let prefix = format!("{folder}/");
+            // Every path in the folder is between these two, as "0" comes right after "/". An index finds them.
+            let (from, to) = (format!("{folder}/"), format!("{folder}0"));
             Ok(self.db.read()?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
-                  WHERE f.library_id = ?1 AND f.deleted_at IS NULL AND substr(f.path, 1, length(?2)) = ?2 AND i.title_id != ?3)",
-                params![library.id, prefix, title_id],
+                  WHERE f.library_id = ?1 AND f.deleted_at IS NULL AND f.path >= ?2 AND f.path < ?4 AND i.title_id != ?3)",
+                params![library.id, from, title_id, to],
                 |r| r.get(0),
             )?)
         };
