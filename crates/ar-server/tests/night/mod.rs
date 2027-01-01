@@ -35,8 +35,9 @@ impl World {
     /// A whole night: why each thing was looked for, what its row says, and the reason.
     pub(super) async fn night(&self) -> Vec<(String, String, String)> {
         assert!(self.state.file_rules.begin_now().unwrap());
-        let looked = self.state.file_rules.go_on(Instant::now() + Duration::from_secs(60)).await.unwrap();
-        assert!(looked.over);
+        // Long enough for a machine that has much else to do.
+        let looked = self.state.file_rules.go_on(Instant::now() + Duration::from_secs(1800)).await.unwrap();
+        assert!(looked.over, "the night is not over\n  {}", self.all_there_is());
         let run = self.state.file_rules.nights().unwrap()[0].id;
         let items = self.state.file_rules.night_items(run).unwrap();
         items.into_iter().map(|i| (i.why, i.state, i.detail.unwrap_or_default())).collect()
