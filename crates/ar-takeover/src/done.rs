@@ -204,6 +204,10 @@ impl Done {
     /// What is still left alone, and a Go that is open. Returns how many files stay so as it was chosen, and the titles
     /// that wait.
     fn left_alone(&self, left: &mut Vec<Left>) -> TakeoverResult<(usize, HashSet<i64>)> {
+        // Those the page offers the Go for, with the newest list. Asked first: each question holds a connection, and one
+        // that waits for a second while it has the first can wait for ever.
+        let list = Lists::new(self.db().clone()).all()?.into_iter().find(|list| list.state == "ready");
+        let list = list.filter(|list| list.summary.as_ref().is_some_and(|summary| !summary.only_looking));
         let conn = self.db().read()?;
         let going: i64 = conn.query_row(
             "SELECT (SELECT count(*) FROM takeover_go WHERE state IN ('going', 'paused')) +
@@ -238,9 +242,6 @@ impl Done {
         )?;
         let mut rows = stmt.query([])?;
         let (mut stays, mut held, mut waits) = (0, Vec::new(), Vec::new());
-        // Those the page offers the Go for, with the newest list.
-        let list = Lists::new(self.db().clone()).all()?.into_iter().find(|list| list.state == "ready");
-        let list = list.filter(|list| list.summary.as_ref().is_some_and(|summary| !summary.only_looking));
         let can_go: HashSet<i64> = match &list {
             Some(list) => titles_for(&conn, list.id, Only::Everything)?.into_iter().map(|title| title.0).collect(),
             None => HashSet::new(),

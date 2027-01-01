@@ -326,3 +326,14 @@ async fn files_that_were_left_alone_on_purpose_do_not_hold_it_up() {
     s.through(Only::Everything).await;
     assert_eq!((status(&s).state, status(&s).stays), (State::Done, 0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_question_needs_one_connection_at_a_time() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let usual = status(&s);
+    // Seven of the eight are with others. One that asked for a second while it has the last would wait until it fails.
+    let _others: Vec<_> = (0..7).map(|_| s.services.db.read().unwrap()).collect();
+    let now = status(&s);
+    assert_eq!((now.state, now.left.len()), (usual.state, usual.left.len()));
+}
