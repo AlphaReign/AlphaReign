@@ -976,8 +976,15 @@ impl Go {
                     // Files of a title that AlphaReign looked after before are not the list's matter.
                     let known: HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
                     let whole = before.whole.is_some();
-                    let is: Vec<Entry> =
-                        is.into_iter().filter(|e| whole || !e.video || known.contains(e.path.as_str())).collect();
+                    let videos: HashSet<&str> =
+                        entries.iter().filter(|entry| entry.video).map(|entry| entry.path.as_str()).collect();
+                    let in_its_own =
+                        |path: &str| path.split_once('/').is_some_and(|(top, _)| folders.iter().any(|f| f == top));
+                    let is: Vec<Entry> = is
+                        .into_iter()
+                        .filter(|e| whole || known.contains(e.path.as_str()) || in_its_own(&e.path))
+                        .map(|e| Entry { video: if whole { e.video } else { videos.contains(e.path.as_str()) }, ..e })
+                        .collect();
                     if let Some(what) = moves::difference(&entries, &is) {
                         return Err(Halt::Why(format!("It is not as the list saw it: {what}")));
                     }

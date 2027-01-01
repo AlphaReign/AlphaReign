@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ar_takeover::TakeoverError;
-use ar_takeover::go::{Only, Point};
+use ar_takeover::go::{Only, Point, Pressed};
 use ar_takeover::list::{ListMaker, Lists, Side};
 use serde_json::json;
 use stand::*;
@@ -566,4 +566,342 @@ async fn hard_links_stay_linked() {
         assert_eq!(about(&seeded), before);
         assert!(old.is_file());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_after_the_go_unless_it_was_chosen() {
+    let w = household().await;
+    w.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    // The library of the shows is just-in-time, and Sam has watched every episode, now and long ago.
+    w.db.write()
+        .execute_batch(&format!(
+            "UPDATE library SET retention = 'jit' WHERE folder = 'Shows';
+             INSERT OR REPLACE INTO watch_state (user_id, item_id, played_at)
+                 SELECT {sam}, f.item_id, {SEEN} FROM media_file f;
+             -- AlphaReign looked after the show before: Sam asked for it, and its files came with the import.
+             DELETE FROM hands_off_title WHERE title_id = {show};
+             INSERT INTO request (user_id, title_id, state, created_at) VALUES ({sam}, {show}, 'active', {ADDED});
+             INSERT INTO request_item (request_id, item_id)
+                 SELECT (SELECT max(id) FROM request), i.id FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};
+             INSERT INTO hands_off_item (item_id, at)
+                 SELECT i.id, {ADDED} FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};",
+            sam = w.sam,
+            show = w.find("Invented Show").unwrap()
+        ))
+        .unwrap();
+    let library = w.count("SELECT id FROM library WHERE folder = 'Shows'");
+    let key = format!("jit:{library}");
+    list_of(&w, &[]).await;
+    let theirs = {
+        let_go(&w);
+        Stand::of(&w)
+    };
+    assert_eq!(theirs.through(Only::Everything).await.titles["done"], 5);
+    let all = theirs.disk();
+    for _ in 0..2 {
+        theirs.services.lifecycle.sweep().unwrap();
+        theirs.services.lifecycle.make_room().unwrap();
+        theirs.services.lifecycle.top_up_all(None).unwrap();
+    }
+    assert!(theirs.disk() == all, "nothing goes");
+
+    // Chosen, with the number in front of them: just these go.
+    let list = list_of(&w, &[(&key, Side::Ours)]).await;
+    let rule = list.summary.unwrap().rules.into_iter().find(|rule| rule.key == key).unwrap();
+    let ours = Stand::of(&w);
+    assert_eq!(ours.through(Only::Everything).await.titles["done"], 5);
+    let before = ours.disk();
+    ours.services.lifecycle.sweep().unwrap();
+    let after = ours.disk();
+    let videos = |disk: &BTreeMap<String, About>| {
+        disk.keys().filter(|path| path.starts_with("Shows") && path.ends_with("mkv")).count()
+    };
+    assert_eq!(rule.deletes.unwrap().0, videos(&before) - videos(&after));
+    assert!(rule.deletes.unwrap().0 > 0);
+    assert!(before.keys().filter(|path| path.starts_with("Films")).all(|path| after.contains_key(path)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_look_for_gone_files_waits_for_a_step() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let (old, new) = (s.root.join(show(E1)), s.root.join("Shows/Invented Show/Season 01/new name.mkv"));
+    let lifecycle = s.services.lifecycle.clone();
+    let names = s.services.lifecycle.hold_names();
+    std::fs::rename(&old, &new).unwrap();
+    let look = std::thread::spawn(move || lifecycle.forget_vanished_files().unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!look.is_finished(), "it waits");
+    s.db()
+        .write()
+        .execute("UPDATE media_file SET path = 'Invented Show/Season 01/new name.mkv' WHERE path = ?1", [E1])
+        .unwrap();
+    drop(names);
+    assert_eq!(look.join().unwrap().gone, 0);
+    assert_eq!(s.count("SELECT count(*) FROM media_file WHERE deleted_at IS NOT NULL"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_go_while_the_old_app_is_at_work() {
+    let w = household().await;
+    list_of(&w, &[]).await;
+    let s = Stand::of(&w);
+    let before = (s.disk(), s.rules());
+    let refused = |only: Only, off: Vec<i64>| {
+        let go = s.go();
+        let (sam, list) = (s.sam, s.list);
+        async move {
+            match go.begin(sam, list, only, &off).await.unwrap() {
+                Pressed::Refused { apps } => apps,
+                Pressed::Begun { .. } => vec![],
+            }
+        }
+    };
+    let apps = refused(Only::Everything, vec![]).await;
+    assert_eq!(
+        apps.iter().map(|app| (app.name.as_str(), app.answers, app.titles)).collect::<Vec<_>>(),
+        [("Radarr", true, 4), ("Sonarr", true, 1)]
+    );
+    assert!(apps[0].some.contains(&"Waiting Film".to_string()));
+    // Saying that it is off does not help while it answers.
+    assert_eq!(refused(Only::Everything, vec![w.radarr, w.sonarr]).await.len(), 2);
+    // Only the titles of this Go count.
+    let show = w.find("Invented Show").unwrap();
+    assert_eq!(refused(Only::Title(show), vec![]).await.len(), 1);
+    assert_eq!(s.count("SELECT count(*) FROM takeover_go"), 0);
+    let_go(&w);
+    w.fake.apps.lock().unwrap().down.insert("radarr");
+    let apps = refused(Only::Everything, vec![]).await;
+    assert_eq!(apps.iter().map(|app| (app.name.as_str(), app.answers)).collect::<Vec<_>>(), [("Radarr", false)]);
+    assert!((s.disk(), s.rules()) == before);
+    assert!(refused(Only::Everything, vec![w.radarr]).await.is_empty());
+
+    // It is switched on again and looks after one, before the Go was at it: that stops it.
+    w.fake.apps.lock().unwrap().down.clear();
+    monitored(&w, 0);
+    s.go().work().await.unwrap();
+    let go = s.goes().all().unwrap().remove(0);
+    assert!(go.state == "paused" && go.why.as_ref().unwrap().starts_with("Radarr looks after 1"), "{go:?}");
+    assert!(s.disk() == before.0);
+    assert!(matches!(s.go().resume(go.id, &[]).await.unwrap(), Pressed::Refused { .. }));
+    let_go(&w);
+    assert_eq!(s.go().resume(go.id, &[]).await.unwrap(), Pressed::Begun { id: go.id });
+    s.go().work().await.unwrap();
+    assert_eq!(s.goes().get(go.id).unwrap().titles["done"], 5);
+    // Nothing was ever written to them.
+    assert!(w.fake.seen.lock().unwrap().iter().all(|request| request.starts_with("GET ")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_stay_while_plex_finds_the_files_again() {
+    let w = household().await;
+    w.db.write()
+        .execute(
+            "INSERT OR REPLACE INTO watch_state (user_id, item_id, played_at) SELECT ?1, item_id, unixepoch() FROM media_file",
+            [w.sam],
+        )
+        .unwrap();
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    let marks = "SELECT user_id || ' ' || item_id || ' ' || played_at FROM watch_state ORDER BY user_id, item_id";
+    let before = s.rows(marks);
+    assert!(!before.is_empty());
+    s.through(Only::Everything).await;
+    // Plex looks at its folders again: for a while it has none of the items, and then it has them as never watched.
+    let servers = ar_mediaservers::MediaServers::new(s.db().clone(), s.services.lifecycle.clone());
+    let had = std::mem::take(&mut w.fake.apps.lock().unwrap().plex);
+    for _ in 0..3 {
+        servers.sync_watched().await.unwrap();
+        assert_eq!(s.rows(marks), before);
+    }
+    w.fake.apps.lock().unwrap().plex = had;
+    let played = s.count("SELECT count(*) FROM watch_state WHERE played_at IS NOT NULL");
+    assert_eq!(played as usize, before.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_stop_and_going_on() {
+    let w = ready().await;
+    // Pressed while the third title is at work: that one is finished, and no more.
+    for stop in [false, true] {
+        let s = Stand::of(&w);
+        let go = s.press(Only::Everything).await;
+        let (goes, many) = (s.goes(), AtomicUsize::new(0));
+        let hook = Arc::new(move |at: Point| {
+            if at == Point::Noted && many.fetch_add(1, Ordering::SeqCst) == 2 {
+                if stop {
+                    goes.stop(go).unwrap()
+                } else {
+                    goes.pause(go).unwrap()
+                };
+            }
+            false
+        });
+        s.go().with_hook(hook).work().await.unwrap();
+        let is = s.goes().get(go).unwrap();
+        if stop {
+            assert_eq!((is.state.as_str(), is.titles["done"], is.titles["left"]), ("stopped", 3, 2));
+            assert!(is.finished_at.is_some());
+            // Nothing goes on by itself.
+            let disk = s.disk();
+            s.go().work().await.unwrap();
+            assert!(s.disk() == disk);
+            // The same list does for the rest.
+            let more = s.through(Only::Everything).await;
+            assert_eq!((more.state.as_str(), more.titles["done"]), ("done", 2));
+        } else {
+            assert_eq!((is.state.as_str(), is.titles["free"], is.titles["waits"]), ("paused", 3, 2));
+            assert_eq!(s.count("SELECT count(*) FROM request"), 0);
+            s.go().work().await.unwrap();
+            assert_eq!(s.goes().get(go).unwrap().titles, is.titles);
+            // A start of the server does not change that.
+            s.go().recover().unwrap();
+            s.go().work().await.unwrap();
+            assert_eq!(s.goes().get(go).unwrap().titles, is.titles);
+            s.go().resume(go, &[]).await.unwrap();
+            s.go().work().await.unwrap();
+            assert_eq!(s.goes().get(go).unwrap().titles["done"], 5);
+        }
+        s.nothing_is_lost();
+        assert_eq!(s.count("SELECT count(*) FROM hands_off"), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_go_at_a_time() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let film = w.find("Invented Film").unwrap();
+    let go = s.press(Only::Title(film)).await;
+    assert_eq!(s.goes().get(go).unwrap().only_for.as_deref(), Some("Invented Film (1999)"));
+    assert!(s.go().begin(s.sam, s.list, Only::Everything, &[]).await.is_err());
+    // No list, and no import meanwhile.
+    assert!(Lists::new(s.db().clone()).begin(s.sam, &Default::default()).is_err());
+    assert!(ar_takeover::Runs::new(s.db().clone()).preview(s.sam, &w.everything()).is_err());
+    s.go().work().await.unwrap();
+    // Only that title.
+    let changed: Vec<String> = s.disk().into_keys().filter(|path| path.contains("Bluray-1080p")).collect();
+    assert_eq!(changed, ["Films/Invented Film (1999)/Invented Film (1999) Bluray-1080p.mkv"]);
+    assert!(s.root.join(show(E1)).is_file() && s.root.join("Films").join(FILM2).is_file());
+    assert_eq!(s.count("SELECT count(*) FROM hands_off_title"), 4);
+    // Then a library.
+    let library = s.count("SELECT id FROM library WHERE folder = 'Shows'");
+    let go = s.through(Only::Library(library)).await;
+    assert_eq!((go.only_for.as_deref(), go.titles["done"]), (Some("Shows"), 1));
+    assert!(s.root.join("Films").join(FILM2).is_file());
+    // And the list that was carried out stays, beside a newer one.
+    listed_again(&s).await;
+    listed_again(&s).await;
+    assert_eq!(s.count(&format!("SELECT count(*) FROM takeover_list WHERE id = {}", s.list)), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_pauses_the_go() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    s.copies();
+    let before = s.disk();
+    let id = s.press(Only::Everything).await;
+    s.go().with_room(Arc::new(|_| Some(10))).work().await.unwrap();
+    let go = s.goes().get(id).unwrap();
+    assert!(go.state == "paused" && go.why.as_ref().unwrap().contains("too little room"), "{go:?}");
+    assert!(s.disk() == before, "nothing was begun");
+    s.go().resume(id, &[]).await.unwrap();
+    s.go().work().await.unwrap();
+    assert_eq!(s.goes().get(id).unwrap().titles["done"], 5);
+
+    // The disk of the library is gone: every file would look deleted.
+    let s = Stand::of(&w);
+    let id = s.press(Only::Everything).await;
+    std::fs::rename(s.root.join("Films"), s.dir.join("unplugged")).unwrap();
+    std::fs::create_dir(s.root.join("Films")).unwrap();
+    s.go().work().await.unwrap();
+    let go = s.goes().get(id).unwrap();
+    assert!(go.state == "paused" && go.why.as_ref().unwrap().contains("Is its disk connected"), "{go:?}");
+    assert_eq!(go.titles["waits"], 5);
+    std::fs::remove_dir(s.root.join("Films")).unwrap();
+    std::fs::rename(s.dir.join("unplugged"), s.root.join("Films")).unwrap();
+    s.go().resume(id, &[]).await.unwrap();
+    s.go().work().await.unwrap();
+    assert_eq!(s.goes().get(id).unwrap().titles["done"], 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_there_before_is_not_touched() {
+    let w = world().await;
+    for path in [FILM, FILM2] {
+        small(&w.root.join("Films").join(path));
+    }
+    for path in [E1, E2] {
+        small(&w.root.join("Shows").join(path));
+    }
+    // A library of AlphaReign's own, with a film under a name of its own, its request and its rules; and in the library
+    // of the shows a show that AlphaReign looks after already.
+    let profile = w.catalog.quality_profiles().unwrap()[1].id;
+    let own = w.catalog.create_library("My films", "movie", "jit", profile).unwrap();
+    let shows = w.catalog.create_library("Shows", "series", "keep", profile).unwrap();
+    let folder = |library: &ar_catalog::Library| w.catalog.library_path(library);
+    small(&folder(&own).join("odd name/odd.mkv"));
+    small(&folder(&shows).join("long show/long.s01e01.mkv"));
+    w.db.write()
+        .execute_batch(&format!(
+            "INSERT INTO title (id, kind, name, sort_name, year, library_id, added_at) VALUES
+                 (900, 'movie', 'Odd Film', 'odd film', 2001, {}, 1), (901, 'series', 'Long Show', 'long show', 2015, {}, 1);
+             INSERT INTO item (id, title_id, kind, season_number, episode_number, state, state_changed_at) VALUES
+                 (900, 900, 'movie', NULL, NULL, 'on_disk', 1), (901, 901, 'episode', 1, 1, 'on_disk', 1);
+             INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES
+                 (900, {}, 'odd name/odd.mkv', 15, 1), (901, {}, 'long show/long.s01e01.mkv', 23, 1);
+             INSERT INTO request (id, user_id, title_id, state, created_at) VALUES (900, {}, 900, 'active', 1);
+             INSERT INTO request_item (request_id, item_id) VALUES (900, 900);",
+            own.id, shows.id, own.id, shows.id, w.kim
+        ))
+        .unwrap();
+    w.import().await;
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    let of_ours = |lines: Vec<String>| -> Vec<String> {
+        let ours = |line: &String| ["odd", "long show", " 900 ", " 901 "].iter().any(|what| line.contains(what));
+        lines.into_iter().filter(ours).collect()
+    };
+    let disk = |s: &Stand| -> Vec<(String, About)> {
+        s.disk().into_iter().filter(|(path, _)| path.contains("odd") || path.contains("long")).collect()
+    };
+    let libraries =
+        "SELECT json_array(name, retention, quality_profile_id, is_default, preferences) FROM library ORDER BY id";
+    let before = (of_ours(s.rules()), disk(&s), s.rows(libraries));
+    assert!(before.0.len() >= 7 && before.1.len() == 2, "{before:?}");
+    let go = s.through(Only::Everything).await;
+    assert_eq!(go.titles["done"], 4, "{:?}", s.titles(go.id));
+    assert!((of_ours(s.rules()), disk(&s), s.rows(libraries)) == before, "{:#?}", of_ours(s.rules()));
+    s.undone(go.id).await;
+    assert!((of_ours(s.rules()), disk(&s), s.rows(libraries)) == before);
+}
+
+/// Of a title that AlphaReign looked after before, only the file that came with the import is the matter of the Go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_of_alphareign_gets_only_the_names_of_what_came() {
+    let w = household().await;
+    let id = w.find("Invented Show").unwrap();
+    let item = w.item("Invented Show", Some((1, 1)));
+    w.db.write()
+        .execute_batch(&format!(
+            "DELETE FROM hands_off_title WHERE title_id = {id};
+             INSERT INTO hands_off_item (item_id, at) VALUES ({item}, 1);"
+        ))
+        .unwrap();
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    let before = s.disk();
+    let go = s.through(Only::Title(id)).await;
+    assert_eq!(go.titles["done"], 1, "{:?}", s.titles(go.id));
+    let after = s.disk();
+    let gone: Vec<&String> = before.keys().filter(|path| !after.contains_key(*path)).collect();
+    assert_eq!(gone, [&show(SUBTITLE), &show(E1)]);
+    assert!(after.contains_key(expected()[show(E1).as_str()]));
+    s.nothing_is_lost();
+    s.undone(go.id).await;
+    assert!(s.disk() == before);
 }
