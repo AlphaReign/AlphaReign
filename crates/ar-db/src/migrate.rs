@@ -171,6 +171,88 @@ mod copy_tests {
         conn.query_row("SELECT value FROM setting WHERE key = 'mark'", [], |r| r.get(0)).unwrap()
     }
 
+    /// Every table, column and index, as it says it itself.
+    fn shape(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.type || ' ' || m.name,
+                        coalesce((SELECT group_concat(format('%s %s %s %s %s', c.name, c.type, c.[notnull], c.pk, c.dflt_value))
+                                    FROM pragma_table_xinfo(m.name) c), '')
+                   FROM sqlite_master m ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn a_database_of_version_81_with_data_comes_to_the_takeover_and_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("ar-migrate-81-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alphareign.db");
+        let mut conn = Connection::open(&path).unwrap();
+        for (_, sql) in MIGRATIONS.iter().filter(|m| m.0 <= 81) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 81).unwrap();
+        conn.execute_batch(
+            "INSERT INTO library (id, name, kind, folder, retention, quality_profile_id, created_at)
+                 SELECT 1, 'Films', 'movie', 'Films', 'keep', min(id), 1 FROM quality_profile;
+             INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', 1, 'Made Up Film', 'made up film', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 1);
+             INSERT INTO media_file (id, item_id, library_id, path, size_bytes, added_at) VALUES (1, 1, 1, 'Made Up Film.mkv', 7, 1);
+             INSERT INTO hands_off_title (title_id, at) VALUES (1, 1);
+             INSERT INTO hands_off_library (library_id, at) VALUES (1, 1);
+             INSERT INTO takeover_run (id, state, sources, created_at, finished_at) VALUES (1, 'done', '{}', 1, 2);
+             INSERT INTO takeover_list (id, state, created_at, finished_at, summary) VALUES (1, 'ready', 3, 4, '{}');
+             INSERT INTO takeover_list_file (id, list_id, library, title_id, title, media_file_id, label, what, rule, why, bytes)
+                 VALUES (1, 1, 'Films', 1, 'Made Up Film', 1, 'Made Up Film', 'stays', 'none', 'Because.', 7);
+             INSERT INTO night_run (id, day, started_at, most, most_why) VALUES (1, '2026-01-01', 1, 3, 'room');
+             INSERT INTO night_item (run_id, place, item_id, why, state, no_place) VALUES (1, 0, 1, 'quality', 'skipped', 1);
+             INSERT INTO night_failed (run_id, item_id, download_id, release, why, at) VALUES (1, 1, 5, 'x', 'y', 1);",
+        )
+        .unwrap();
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let rows = |conn: &Connection| -> Vec<(String, i64)> {
+            let many =
+                |table: &String| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            tables.iter().map(|table| (table.clone(), many(table))).collect()
+        };
+        let before = rows(&conn);
+        run(&mut conn, &path).unwrap();
+        assert_eq!(rows(&conn), before);
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, latest_version());
+        assert!(dir.join("alphareign.v81.bak").is_file());
+        let left: (i64, String, Option<String>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT n.most, f.path, l.apps, x.item_id, r.people
+                   FROM night_run n, media_file f, takeover_list l, takeover_list_file x, takeover_run r",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(left, (3, "Made Up Film.mkv".into(), None, None, None));
+        // It is still left alone, and the new tables can be written to.
+        conn.execute_batch(
+            "INSERT INTO takeover_go (id, list_id, state, created_at) SELECT 1, id, 'done', 5 FROM takeover_list;
+             INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at)
+                 SELECT 1, h.item_id, 1, 'Made Up Film', 'waits', 5 FROM hands_off h;",
+        )
+        .unwrap();
+
+        // A new database is the same as one that came from there.
+        let new = dir.join("new.db");
+        let mut fresh = Connection::open(&new).unwrap();
+        run(&mut fresh, &new).unwrap();
+        assert_eq!(shape(&conn), shape(&fresh));
+        drop((conn, fresh));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_upgrade_after_a_failed_one_or_after_going_back_starts_and_keeps_both_copies() {
         let dir = std::env::temp_dir().join(format!("ar-migrate-{}", std::process::id()));

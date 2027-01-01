@@ -152,7 +152,7 @@ impl Stand {
         let dir = std::env::temp_dir().join(format!("ar-go-{}-{many}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        w.db.copy_to(&dir.join("alphareign.db")).unwrap();
+        w.db.copy_closed(&dir.join("alphareign.db")).unwrap();
         copy_folder(&w.root, &dir.join("media"));
         let mut stand = Self::open(&dir);
         stand.remove = true;

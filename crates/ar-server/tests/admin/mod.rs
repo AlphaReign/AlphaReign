@@ -400,6 +400,62 @@ async fn no_answer_holds_a_key_a_password_or_a_token_that_was_saved() {
             );
         }
     }
+    // The takeover says why an app or a player does not answer: with a list, a Go that is paused, and a title that is held.
+    server
+        .db
+        .write()
+        .execute_batch(
+            "INSERT INTO library (id, name, kind, folder, retention, quality_profile_id, created_at)
+                 SELECT 70, 'Made up', 'movie', 'Made up', 'keep', min(id), 1 FROM quality_profile;
+             INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (70, 'movie', 70, 'Made Up Film', 'x', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (70, 70, 'movie', 'on_disk', 1);
+             INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at) VALUES (70, 70, 'x.mkv', 1, 1);
+             INSERT INTO hands_off_title (title_id, at) VALUES (70, 1);
+             INSERT INTO hands_off_library (library_id, at) VALUES (70, 1);
+             INSERT INTO takeover_run (id, state, sources, created_at, finished_at) VALUES (70, 'done', '{\"apps\": [1], \"servers\": [1]}', 1, 2);",
+        )
+        .unwrap();
+    let data_dir = server.db.path().parent().unwrap().to_path_buf();
+    let lists = ar_takeover::list::Lists::new(server.db.clone());
+    let list = lists.begin(1, &Default::default()).unwrap().id;
+    let made =
+        ar_takeover::list::ListMaker::new(server.db.clone(), &data_dir, &data_dir.join("media")).work(list).await;
+    assert_eq!(made.unwrap().state, "ready");
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "INSERT INTO takeover_go (id, list_id, user_id, state, created_at) VALUES (70, {list}, 1, 'paused', 1);
+             INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, why, changed_at)
+                 VALUES (70, 70, 70, 'Made Up Film', 'held', 'Because.', 1);"
+        ))
+        .unwrap();
+    let mut why = String::new();
+    for (method, path, body) in [
+        ("GET", "/takeover".to_string(), json!({})),
+        ("GET", "/takeover-list".to_string(), json!({})),
+        ("GET", format!("/takeover-list/{list}/titles"), json!({})),
+        ("GET", format!("/takeover-list/{list}/titles/70"), json!({})),
+        ("GET", format!("/takeover-list/{list}/titles/70/beside"), json!({})),
+        ("GET", "/takeover-go".to_string(), json!({})),
+        ("GET", format!("/takeover-go/check?listId={list}"), json!({})),
+        ("GET", "/takeover-go/players".to_string(), json!({})),
+        ("GET", "/takeover-go/70/titles".to_string(), json!({})),
+        ("POST", "/takeover-go".to_string(), json!({"listId": list})),
+        ("POST", "/takeover-go/70/resume".to_string(), json!({})),
+        ("POST", "/takeover-go/70/stop".to_string(), json!({})),
+        ("GET", "/takeover-done".to_string(), json!({})),
+        ("POST", "/takeover-done/may-stay".to_string(), json!({})),
+    ] {
+        let (status, answer) = server.with_token(&token, method, &path, &body).await;
+        let text = answer.to_string();
+        assert!(status == 200 || method == "POST" && status == 400, "{method} {path} {status}: {text}");
+        if text.contains("hush") {
+            told.push(format!("{method} {path}: {text}"));
+        }
+        why.push_str(&text);
+    }
+    assert!(why.contains("An app") && why.contains("A media server"), "both were asked: {why}");
     assert!(told.is_empty(), "{told:#?}");
     assert!(answered > 80, "{answered}");
 }

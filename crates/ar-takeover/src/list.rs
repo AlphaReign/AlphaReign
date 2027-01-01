@@ -1402,7 +1402,7 @@ impl Copy {
     fn again(&self, data_dir: &Path) -> TakeoverResult<Self> {
         let copy = Self(data_dir.join(SECOND_COPY));
         copy.remove();
-        std::fs::copy(&self.0, &copy.0).map_err(DbError::from)?;
+        ar_db::closed::copy_file(&self.0, &copy.0).map_err(DbError::from)?;
         Ok(copy)
     }
 
@@ -1847,4 +1847,25 @@ fn only_ours(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Rule>> {
         );
     }
     Ok(out)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn nobody_else_can_read_the_copies_of_the_database() {
+        let db = Db::open_temp().unwrap();
+        let data_dir = db.path().parent().unwrap();
+        // The database itself is open to others, as on a server from before.
+        std::fs::set_permissions(db.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let copy = Copy::of(&db, data_dir).unwrap();
+        std::fs::set_permissions(&copy.0, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let second = copy.again(data_dir).unwrap();
+        let rights = |copy: &Copy| std::fs::metadata(&copy.0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(rights(&second), 0o600);
+        copy.remove();
+        assert_eq!(rights(&Copy::of(&db, data_dir).unwrap()), 0o600);
+    }
 }
