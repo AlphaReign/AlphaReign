@@ -19,6 +19,84 @@ const RAR5: &[u8] = b"Rar!\x1a\x07\x01\x00";
 /// No more headers than this are read: the first part is enough to judge an archive.
 const MOST_HEADERS: usize = 500;
 
+/// Which part of a set a RAR file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volume {
+    /// An archive in one file.
+    Alone,
+    /// One of several, counted from 0, where it says which.
+    Number(Option<u64>),
+}
+
+/// Whether a RAR file is a volume of several, by its own headers. `None` when it is not a RAR file, or its headers
+/// cannot be read.
+pub fn volume(path: &Path) -> Option<Volume> {
+    let mut file = File::open(path).ok()?;
+    let mut start = [0u8; 8];
+    file.read_exact(&mut start).ok()?;
+    if start == *RAR5 {
+        // The checksum and the size of the archive header, then the header.
+        let mut head = [0u8; 64];
+        let got = file.read(&mut head).ok()?;
+        let (head, mut at) = (&head[..got], 4);
+        vint(head, &mut at)?;
+        // With hidden names nothing is said.
+        if vint(head, &mut at)? != 1 {
+            return Some(Volume::Number(None));
+        }
+        if vint(head, &mut at)? & 1 != 0 {
+            vint(head, &mut at)?;
+        }
+        let flags = vint(head, &mut at)?;
+        return Some(match flags & 3 {
+            0 | 2 => Volume::Alone,
+            1 => Volume::Number(Some(0)),
+            _ => Volume::Number(Some(vint(head, &mut at)?)),
+        });
+    }
+    if start[..7] != *RAR4 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(7)).ok()?;
+    let mut first = false;
+    for _ in 0..MOST_HEADERS {
+        let at = file.stream_position().ok()?;
+        let mut head = [0u8; 7];
+        if file.read_exact(&mut head).is_err() {
+            break;
+        }
+        let flags = u16::from_le_bytes([head[3], head[4]]);
+        let size = u64::from(u16::from_le_bytes([head[5], head[6]]));
+        let mut rest = vec![0u8; size.checked_sub(7)? as usize];
+        if file.read_exact(&mut rest).is_err() {
+            break;
+        }
+        let long = |at: usize| rest.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let mut data = 0u64;
+        match head[2] {
+            0x73 if flags & 1 == 0 => return Some(Volume::Alone),
+            0x73 => first = flags & 0x0100 != 0,
+            0x74 => {
+                data = u64::from(long(0)?);
+                if flags & 0x0100 != 0 {
+                    data |= u64::from(long(25)?) << 32;
+                }
+            }
+            // The end of a volume can say which one it is, after its checksum.
+            0x7b => {
+                let place = if flags & 2 != 0 { 4 } else { 0 };
+                let number = rest.get(place..place + 2).filter(|_| flags & 8 != 0);
+                let number = number.map(|n| u64::from(u16::from_le_bytes([n[0], n[1]])));
+                return Some(Volume::Number(number.or(first.then_some(0))));
+            }
+            _ if flags & 0x8000 != 0 => data = u64::from(long(0)?),
+            _ => {}
+        }
+        file.seek(SeekFrom::Start(at.checked_add(size)?.checked_add(data)?)).ok()?;
+    }
+    Some(Volume::Number(first.then_some(0)))
+}
+
 /// Read the headers of a RAR file. `None` when it is not a RAR file or cannot be read.
 pub fn peek(path: &Path) -> Option<Peek> {
     let mut file = File::open(path).ok()?;
@@ -195,10 +273,13 @@ fn peek_rar5(file: &mut File) -> Peek {
 /// Programs and scripts: what a fake release holds in place of a video.
 const UNWANTED: &[&str] = &["exe", "scr", "lnk", "bat", "cmd", "com", "pif", "vbs", "msi", "ps1", "jar"];
 
+/// Why an archive cannot be opened.
+pub const NEEDS_PASSWORD: &str = "the archive needs a password and the release does not give one";
+
 /// Why a download whose first archive part looks like this is not worth finishing, if so.
 pub fn problem(peek: &Peek, has_password: bool) -> Option<String> {
     if peek.encrypted && !has_password {
-        return Some("the archive needs a password and the release does not give one".into());
+        return Some(NEEDS_PASSWORD.into());
     }
     let ending = |name: &str| name.rsplit('.').next().unwrap_or_default().to_lowercase();
     let unwanted = peek.names.iter().find(|name| UNWANTED.contains(&ending(name).as_str()))?;

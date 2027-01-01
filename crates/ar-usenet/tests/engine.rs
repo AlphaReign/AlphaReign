@@ -420,3 +420,138 @@ async fn a_post_without_its_par2_index_is_repaired_from_the_recovery_volumes() {
     let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
     assert_eq!(std::fs::read(folder.join("show.part1.bin")).unwrap(), read("show.part1.bin"));
 }
+
+const SEASON: &str = "[Group] Made Up Show (2023) - S01 [Bluray-1080p][HEVC]";
+
+impl World {
+    /// The download is this season pack.
+    fn is_the_season(&self) {
+        self.db.write().execute("UPDATE download SET name = ?1", [SEASON]).unwrap();
+    }
+}
+
+fn video(first: &[u8], len: usize, seed: u8) -> Vec<u8> {
+    [first, &data(len - first.len(), seed)].concat()
+}
+
+const MATROSKA: &[u8] = &[0x1a, 0x45, 0xdf, 0xa3, 0x88, 0x42, 0x82, 0x85, b'm', b'a', b't', b'r', b'o'];
+
+fn served(fake: &FakeServer) -> usize {
+    fake.bodies_served.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_that_cannot_be_used_is_refused_after_the_first_article_of_each_file() {
+    let mut fake = FakeServer::default();
+    let mut entries: Vec<String> = (1..=5)
+        .map(|n| fake.post(&format!("{SEASON}.part{n:02}"), &data(400_000 + n * 7_000, 0x91), 20_000).nzb_entry)
+        .collect();
+    entries.push(fake.post("made up.nfo", b"words", 20_000).nzb_entry);
+    let (fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&entries.iter().map(String::as_str).collect::<Vec<_>>(), None), news).await;
+    w.is_the_season();
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason, lasting } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert_eq!(reason, "the post cannot be used: none of its 5 files begins like a video or an archive");
+    assert!(lasting, "it is the release, not the moment");
+    assert_eq!(served(&fake), 6, "one article of each file and no more");
+    assert_eq!(std::fs::read_dir(w.data_dir.join("downloads/usenet")).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn videos_without_an_ending_arrive_whole_and_with_the_names_in_their_articles() {
+    const MB: usize = 1024 * 1024;
+    let mut fake = FakeServer::default();
+    let whole: Vec<Vec<u8>> = (1..=2).map(|n| video(MATROSKA, 15 * MB + n * 1000, n as u8)).collect();
+    // The subject calls them parts, and the articles know which episode each is.
+    let entries: Vec<String> = whole
+        .iter()
+        .enumerate()
+        .map(|(n, bytes)| {
+            let name = format!("Made.Up.Show.S01E0{}.1080p.BluRay-ONE.mkv", n + 1);
+            let entry = fake.post(&name, bytes, 700_000).nzb_entry;
+            entry.replacen(&name, &format!("{SEASON}.part0{}", n + 1), 1)
+        })
+        .collect();
+    let (fake, news) = fake.start().await;
+    let (mut w, id) = world(nzb_document(&[&entries[0], &entries[1]], None), news).await;
+    w.is_the_season();
+    let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let told: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>> = Default::default();
+    w.usenet = w
+        .usenet
+        .clone()
+        .with_files_check({
+            let asked = asked.clone();
+            std::sync::Arc::new(move |_, names| {
+                asked.lock().unwrap().extend(names.to_vec());
+                None
+            })
+        })
+        .with_files_known({
+            let (told, fake) = (told.clone(), fake.clone());
+            std::sync::Arc::new(move |_, videos| told.lock().unwrap().push((videos, served(&fake))))
+        });
+
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+    let names = ["Made.Up.Show.S01E01.1080p.BluRay-ONE.mkv", "Made.Up.Show.S01E02.1080p.BluRay-ONE.mkv"];
+    assert_eq!(*asked.lock().unwrap(), names);
+    assert_eq!(*told.lock().unwrap(), [(2, 2)], "two videos, known after two articles");
+    for (name, bytes) in names.iter().zip(&whole) {
+        assert!(std::fs::read(folder.join(name)).unwrap() == *bytes, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_of_other_episodes_is_stopped_after_the_first_articles_and_not_blamed() {
+    const MB: usize = 1024 * 1024;
+    let mut fake = FakeServer::default();
+    let entries: Vec<String> = (1..=2)
+        .map(|n| fake.post(&format!("Made.Up.Show.S01E0{n}.mkv"), &video(MATROSKA, 15 * MB, n), 700_000).nzb_entry)
+        .collect();
+    let (fake, news) = fake.start().await;
+    let (mut w, id) = world(nzb_document(&[&entries[0], &entries[1]], None), news).await;
+    w.is_the_season();
+    w.usenet =
+        w.usenet.clone().with_files_check(std::sync::Arc::new(|_, _| Some("The release holds no file for it.".into())));
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason, lasting } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert_eq!((reason.as_str(), lasting), ("The release holds no file for it.", false));
+    assert_eq!(served(&fake), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_without_an_ending_is_unpacked() {
+    let Some(tool) = ar_usenet::post::find_tool(&["7zz", "7z", "7za"]) else { return };
+    let dir = std::env::temp_dir().join(format!("alphareign-nameless-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The video in it has no ending either. Without compression, and in volumes.
+    let film = video(MATROSKA, 300_000, 3);
+    std::fs::write(dir.join("film"), &film).unwrap();
+    let made = std::process::Command::new(tool)
+        .current_dir(&dir)
+        .args(["a", "-mx0", "-v100000b", "set.7z", "film"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let mut fake = FakeServer::default();
+    let entries: Vec<String> = (1..=4)
+        .map(|n| {
+            let bytes = std::fs::read(dir.join(format!("set.7z.{n:03}"))).unwrap();
+            fake.post(&format!("made up.part{n:02}"), &bytes, 30_000).nzb_entry
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (_fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&entries.iter().map(String::as_str).collect::<Vec<_>>(), None), news).await;
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Ready { folder } = outcome else { panic!("expected Ready, got {outcome:?}") };
+    let names: Vec<String> =
+        std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["film.mkv"]);
+    assert!(std::fs::read(folder.join("film.mkv")).unwrap() == film);
+}

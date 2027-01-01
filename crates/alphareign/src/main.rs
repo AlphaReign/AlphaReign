@@ -194,6 +194,7 @@ const JOB_SEEDING: &str = "torrent_seeding";
 struct Download {
     usenet: ar_usenet::Usenet,
     indexers: ar_indexers::Indexers,
+    rules: ar_rules::FileRules,
     jobs: Jobs,
     db: ar_db::Db,
     settings: ar_db::Settings,
@@ -964,6 +965,16 @@ impl JobHandler for Download {
             ar_usenet::Outcome::Ready { .. } => {
                 self.jobs.enqueue(JOB_IMPORT, json!({"downloadId": id}), 15).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "ready"}))
+            }
+            // Its first articles name only other episodes: as with a torrent, the release is good for those.
+            ar_usenet::Outcome::Failed { reason, .. } if reason.starts_with(ar_indexers::NO_FILE_FOR_EPISODE) => {
+                if !self.rules.pack_held_none(id).map_err(|e| e.to_string())? {
+                    self.indexers.refuse_packs_for_download(id).map_err(|e| e.to_string())?;
+                    self.indexers
+                        .download_failed(id, &reason, ar_indexers::Blame::NotTheRelease)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(json!({"outcome": "failed", "reason": reason}))
             }
             ar_usenet::Outcome::Failed { reason, lasting } => {
                 let blame = if lasting { ar_indexers::Blame::Release } else { ar_indexers::Blame::Moment };
@@ -1871,6 +1882,7 @@ async fn run(
         Download {
             usenet: state.usenet.clone(),
             indexers: state.indexers.clone(),
+            rules: state.file_rules.clone(),
             jobs: jobs.clone(),
             db: state.db.clone(),
             settings: state.settings.clone(),

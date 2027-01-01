@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+use crate::content::Beginning;
 use crate::nntp::{Connection, NntpError, Server};
 use crate::nzb::{NzbFile, safe_file_name};
 use crate::{UsenetError, yenc};
@@ -21,6 +22,8 @@ pub struct FetchedFile {
     pub missing: usize,
     /// Articles that arrived but failed their size or CRC check.
     pub damaged: usize,
+    /// The name its articles give it, which the NZB may give otherwise.
+    pub inner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -73,6 +76,8 @@ struct Slot {
     /// Whether the NZB gave a real file name, which then wins over the yEnc header.
     named_by_nzb: bool,
     file: Mutex<Option<(Arc<File>, PathBuf, String)>>,
+    /// The name in its articles.
+    inner: Mutex<Option<String>>,
     missing: AtomicUsize,
     damaged: AtomicUsize,
 }
@@ -88,6 +93,10 @@ struct Shared<'a> {
     slots: Vec<Slot>,
     folder: &'a Path,
     queue: Mutex<VecDeque<Task>>,
+    /// All but the first article of each file, as long as those were not looked at. The connections wait for it.
+    held: Mutex<Option<VecDeque<Task>>>,
+    /// Articles that were taken from the queue and are not settled yet.
+    under_way: AtomicUsize,
     /// Articles this tier's servers could not supply, to try on the next tier.
     leftover: Mutex<Vec<Task>>,
     /// Parts that arrived with a failed CRC, kept in case no server has a good copy.
@@ -102,12 +111,17 @@ struct Shared<'a> {
     lost: AtomicU64,
     allowance: Option<u64>,
     /// Why the download was stopped before its end, when it was.
-    stopped: Mutex<Option<String>>,
+    stopped: Mutex<Option<UsenetError>>,
 }
 
+/// Looks at the beginnings of the files of a post, and says why the rest is not worth fetching.
+pub type FirstLook = Arc<dyn Fn(Vec<Beginning>) -> Result<(), UsenetError> + Send + Sync>;
+
 /// What a download is checked for while it runs, so one that cannot end well stops early.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Checks {
+    /// Asked once the first article of every file is here, before anything else is fetched.
+    pub first_look: Option<FirstLook>,
     /// How many bytes repair can make good: the size of the recovery files. More lost than
     /// this and the download stops. `None` does not check.
     pub allowance: Option<u64>,
@@ -156,7 +170,7 @@ impl Shared<'_> {
         if lost > allowance && self.server_errors.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             let mut stopped = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
             if stopped.is_none() {
-                *stopped = Some(if allowance == 0 {
+                *stopped = Some(UsenetError::Incomplete(if allowance == 0 {
                     "articles are missing and the post has nothing to repair it with".into()
                 } else {
                     format!(
@@ -164,7 +178,7 @@ impl Shared<'_> {
                         lost / 1_048_576,
                         allowance / 1_048_576
                     )
-                });
+                }));
             }
             self.cancelled.store(true, Ordering::Relaxed);
         }
@@ -180,6 +194,42 @@ impl Shared<'_> {
         self.slots[index].file.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|(_, path, _)| path.clone())
     }
 
+    /// Whether every first article that is to be had from the servers of this pass is here, and they wait to be looked at.
+    fn beginnings_are_here(&self) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.is_empty()
+            && self.under_way.load(Ordering::SeqCst) == 0
+            && self.held.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    fn beginnings(&self) -> Vec<Beginning> {
+        let done: std::collections::HashSet<usize> = {
+            let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+            // An NZB that lacks the first article of a file begins with a later one.
+            done.iter()
+                .filter(|(file, segment)| *segment == 0 && self.files[*file].segments[0].number <= 1)
+                .map(|(file, _)| *file)
+                .collect()
+        };
+        let about = |(index, (slot, file)): (usize, (&Slot, &NzbFile))| {
+            let made = slot.file.lock().unwrap_or_else(|p| p.into_inner());
+            Beginning {
+                name: made.as_ref().map_or_else(|| slot.fallback_name.clone(), |(_, _, name)| name.clone()),
+                inner: slot.inner.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                path: made.as_ref().filter(|_| done.contains(&index)).map(|(_, path, _)| path.clone()),
+                bytes: file.bytes(),
+            }
+        };
+        self.slots.iter().zip(self.files).enumerate().map(about).collect()
+    }
+
+    fn take(&self) -> Option<Task> {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        let task = queue.pop_front()?;
+        self.under_way.fetch_add(1, Ordering::SeqCst);
+        Some(task)
+    }
+
     fn store(&self, task: Task, part: &yenc::Part) -> std::io::Result<()> {
         let end_offset = part
             .offset
@@ -192,6 +242,7 @@ impl Shared<'_> {
             ));
         }
         let slot = &self.slots[task.file];
+        slot.inner.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| part.name.clone());
         let file = {
             let mut guard = slot.file.lock().unwrap_or_else(|p| p.into_inner());
             if guard.is_none() {
@@ -254,6 +305,15 @@ fn pause_for(bytes: u64) -> Option<std::time::Duration> {
     })
 }
 
+/// Counts an article that is under way until it is settled.
+struct UnderWay<'a>(&'a AtomicUsize);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 async fn worker(shared: &Shared<'_>, server: &Server, last_tier: bool) {
     let mut connection: Option<Connection> = None;
     let mut failures_in_a_row = 0;
@@ -267,7 +327,17 @@ async fn worker(shared: &Shared<'_>, server: &Server, last_tier: bool) {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
         }
-        let Some(task) = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front() else { break };
+        let Some(task) = shared.take() else {
+            let waits = shared.held.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+            if !waits {
+                break;
+            }
+            // The beginnings are looked at; the connection is kept for what may follow.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        // Settled when this round ends, whichever way.
+        let _settled = UnderWay(&shared.under_way);
 
         if connection.is_none() {
             match Connection::open(server).await {
@@ -363,8 +433,8 @@ pub fn can_resume(files: &[NzbFile], folder: &Path) -> bool {
     read_note(files, folder).is_some()
 }
 
-/// The note: for each file its path and name once it was made, and the articles on disk.
-type Note = (Vec<Option<(PathBuf, String)>>, Vec<(usize, usize)>);
+/// The note: for each file its path, its name and the one in its articles once it was made, and the articles on disk.
+type Note = (Vec<Option<(PathBuf, String, Option<String>)>>, Vec<(usize, usize)>);
 
 fn read_note(files: &[NzbFile], folder: &Path) -> Option<Note> {
     let raw = std::fs::read_to_string(folder.join(PROGRESS_NOTE)).ok()?;
@@ -372,14 +442,14 @@ fn read_note(files: &[NzbFile], folder: &Path) -> Option<Note> {
     if note["signature"].as_str() != Some(signature(files).as_str()) {
         return None;
     }
-    let made: Vec<Option<(PathBuf, String)>> = note["files"]
+    let made: Vec<Option<(PathBuf, String, Option<String>)>> = note["files"]
         .as_array()?
         .iter()
         .map(|entry| {
             let name = entry["name"].as_str()?;
             // Only a file directly in the download folder, under the name the note gives.
             let path = folder.join(safe_file_name(entry["file"].as_str()?)?);
-            path.is_file().then(|| (path, name.to_string()))
+            path.is_file().then(|| (path, name.to_string(), entry["inner"].as_str().map(str::to_string)))
         })
         .collect();
     if made.len() != files.len() {
@@ -404,6 +474,7 @@ fn write_note(shared: &Shared<'_>) {
             Some((_, path, name)) => serde_json::json!({
                 "file": path.file_name().map(|n| n.to_string_lossy().into_owned()),
                 "name": name,
+                "inner": slot.inner.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             }),
             None => serde_json::Value::Null,
         })
@@ -473,6 +544,7 @@ async fn fetch_with(
             fallback_name: file.name.clone(),
             named_by_nzb: file.named_by_subject,
             file: Mutex::new(None),
+            inner: Mutex::new(None),
             missing: AtomicUsize::new(0),
             damaged: AtomicUsize::new(0),
         })
@@ -487,9 +559,10 @@ async fn fetch_with(
     if resumable && let Some((made, done)) = read_note(files, folder) {
         let mut opened = vec![false; files.len()];
         for (index, entry) in made.into_iter().enumerate() {
-            if let Some((path, name)) = entry
+            if let Some((path, name, inner)) = entry
                 && let Ok(file) = File::options().write(true).open(&path)
             {
+                *slots[index].inner.lock().unwrap_or_else(|p| p.into_inner()) = inner;
                 *slots[index].file.lock().unwrap_or_else(|p| p.into_inner()) = Some((Arc::new(file), path, name));
                 opened[index] = true;
             }
@@ -501,11 +574,19 @@ async fn fetch_with(
         progress.fetch_add(bytes, Ordering::Relaxed);
         tracing::info!(articles = already.len(), left = all.len(), "going on with a download that was cut off");
     }
+    // The first article of each file comes first, and is looked at before the others are fetched.
+    let held = checks.first_look.is_some().then(|| {
+        let (first, rest) = all.iter().partition(|task| task.segment == 0);
+        all = first;
+        rest
+    });
     let shared = Shared {
         files,
         slots,
         folder,
         queue: Mutex::new(all),
+        held: Mutex::new(held),
+        under_way: AtomicUsize::new(0),
         leftover: Mutex::new(Vec::new()),
         damaged_parts: Mutex::new(BTreeMap::new()),
         progress,
@@ -542,7 +623,8 @@ async fn fetch_with(
     }
     let tier_count = passes.len();
     for (index, tier) in passes.into_iter().enumerate() {
-        let waiting = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let waiting = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).len()
+            + shared.held.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map_or(0, VecDeque::len);
         if waiting == 0 {
             break;
         }
@@ -555,10 +637,25 @@ async fn fetch_with(
         tokio::pin!(run);
         let mut note = tokio::time::interval(std::time::Duration::from_secs(5));
         let mut look = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut first = tokio::time::interval(std::time::Duration::from_millis(20));
+        let mut looking = true;
         loop {
             tokio::select! {
                 _ = &mut run => break,
                 _ = note.tick(), if resumable => write_note(&shared),
+                _ = first.tick(), if looking => {
+                    if shared.held.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+                        looking = false;
+                    } else if shared.beginnings_are_here() {
+                        looking = false;
+                        if let Some(reason) = look_at_beginnings(&shared, checks).await {
+                            *shared.stopped.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+                            shared.cancelled.store(true, Ordering::Relaxed);
+                        }
+                        let rest = shared.held.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        shared.queue.lock().unwrap_or_else(|p| p.into_inner()).extend(rest.unwrap_or_default());
+                    }
+                }
                 _ = look.tick(), if to_inspect.is_some() => {
                     if let Some(path) = to_inspect.and_then(|index| shared.finished_path(index)) {
                         to_inspect = None;
@@ -571,7 +668,8 @@ async fn fetch_with(
                         .ok()
                         .flatten();
                         if let Some(reason) = found {
-                            *shared.stopped.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
+                            *shared.stopped.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(UsenetError::Incomplete(reason));
                             shared.cancelled.store(true, Ordering::Relaxed);
                         }
                     }
@@ -586,7 +684,7 @@ async fn fetch_with(
         if shared.cancelled.load(Ordering::Relaxed) {
             // Stopped because it cannot end well: that is a failed release, not a cancelled download.
             if let Some(reason) = shared.stopped.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                return Err(UsenetError::Incomplete(reason));
+                return Err(reason);
             }
             if resumable {
                 write_note(&shared);
@@ -608,7 +706,8 @@ async fn fetch_with(
         }
     }
     // Whatever is still queued could not be had from any server.
-    let unfetched: Vec<Task> = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect();
+    let mut unfetched: Vec<Task> = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect();
+    unfetched.extend(shared.held.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default());
     let mut damaged_parts = std::mem::take(&mut *shared.damaged_parts.lock().unwrap_or_else(|p| p.into_inner()));
     for task in unfetched {
         tracing::warn!(
@@ -642,11 +741,18 @@ async fn fetch_with(
                 segments: file.segments.len(),
                 missing: slot.missing.load(Ordering::Relaxed),
                 damaged: slot.damaged.load(Ordering::Relaxed),
+                inner: slot.inner.lock().unwrap_or_else(|p| p.into_inner()).take(),
             }
         })
         .collect();
     let server_errors = std::mem::take(&mut *shared.server_errors.lock().unwrap_or_else(|p| p.into_inner()));
     Ok(FetchReport { files, server_errors })
+}
+
+/// Why the rest of a post is not worth fetching, by how its files begin.
+async fn look_at_beginnings(shared: &Shared<'_>, checks: &Checks) -> Option<UsenetError> {
+    let (look, files) = (checks.first_look.clone()?, shared.beginnings());
+    tokio::task::spawn_blocking(move || look(files)).await.ok()?.err()
 }
 
 /// Run all futures to the end, side by side on the current task.
@@ -664,7 +770,14 @@ mod extra_tests {
     use super::*;
 
     fn file(name: &str, missing: usize) -> FetchedFile {
-        FetchedFile { name: name.into(), path: Some(PathBuf::from(name)), segments: 3, missing, damaged: 0 }
+        FetchedFile {
+            name: name.into(),
+            path: Some(PathBuf::from(name)),
+            segments: 3,
+            missing,
+            damaged: 0,
+            inner: None,
+        }
     }
 
     #[test]

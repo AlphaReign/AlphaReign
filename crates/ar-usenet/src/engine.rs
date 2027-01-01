@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
 
+use crate::content::{self, Beginning, Look};
 use crate::fetch::{FetchReport, fetch};
 use crate::nntp::{self, Server};
 use crate::nzb::{self, Nzb, NzbFile, safe_file_name};
@@ -123,11 +124,9 @@ pub enum Outcome {
 /// download's id and the count. A "season pack" that holds one video is one episode.
 pub type FilesKnown = Arc<dyn Fn(i64, usize) + Send + Sync>;
 
-/// Whether a file name is a video, by its extension.
-fn is_video_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm", ".mpg"].iter().any(|ext| lower.ends_with(ext))
-}
+/// Asked with the names of the videos a download holds, before they are fetched: the reason to stop when they are
+/// all other episodes than those it was taken for.
+pub type FilesCheck = Arc<dyn Fn(i64, &[String]) -> Option<String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Usenet {
@@ -149,6 +148,7 @@ pub struct Usenet {
     /// How often a download came incomplete while a server did not answer. See [`Usenet::later_or_lost`].
     short: Arc<Mutex<HashMap<i64, u32>>>,
     files_known: Option<FilesKnown>,
+    files_check: Option<FilesCheck>,
     events: broadcast::Sender<Value>,
     /// Held by the one download that is fetching articles, so it has every connection the
     /// servers allow. Repair and unpacking need no connection and do not hold it.
@@ -195,6 +195,7 @@ impl Usenet {
             resumed: Arc::default(),
             short: Arc::default(),
             files_known: None,
+            files_check: None,
             events,
             fetch_slot: Arc::default(),
             starting: Arc::default(),
@@ -231,6 +232,30 @@ impl Usenet {
     pub fn with_files_known(mut self, told: FilesKnown) -> Self {
         self.files_known = Some(told);
         self
+    }
+
+    /// Be asked whether a download whose videos have these names may go on.
+    pub fn with_files_check(mut self, check: FilesCheck) -> Self {
+        self.files_check = Some(check);
+        self
+    }
+
+    /// Whether a download goes on after the beginnings of its files were looked at.
+    fn judge(&self, id: i64, look: &Look) -> Result<(), UsenetError> {
+        if let Some(why) = &look.useless {
+            return Err(UsenetError::Useless(why.clone()));
+        }
+        if !look.all_known {
+            return Ok(());
+        }
+        if let Some(why) = self.files_check.as_ref().and_then(|check| check(id, &look.videos)) {
+            return Err(UsenetError::OtherEpisodes(why));
+        }
+        // Without archives, its videos are what it holds.
+        if let Some(told) = &self.files_known {
+            told(id, look.videos.len());
+        }
+        Ok(())
     }
 
     pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
@@ -690,6 +715,7 @@ impl Usenet {
                     error,
                     UsenetError::Incomplete(_)
                         | UsenetError::Unpack(_)
+                        | UsenetError::Useless(_)
                         | UsenetError::BadNzb(_)
                         | UsenetError::BadArticle(_)
                         | UsenetError::Invalid(_)
@@ -722,19 +748,6 @@ impl Usenet {
             return Err(UsenetError::NoServer);
         }
         let nzb = self.fetch_nzb(url).await?;
-        // The NZB lists the files. Without archives, its videos are what it holds.
-        if let Some(told) = &self.files_known {
-            let archived = nzb.files.iter().any(|f| {
-                let lower = f.name.to_ascii_lowercase();
-                [".rar", ".7z", ".zip", ".001"].iter().any(|ext| lower.ends_with(ext))
-                    || lower.rsplit_once('.').is_some_and(|(_, ext)| {
-                        ext.len() == 3 && ext.starts_with('r') && ext[1..].chars().all(|c| c.is_ascii_digit())
-                    })
-            });
-            if !archived {
-                told(id, nzb.files.iter().filter(|f| is_video_name(&f.name) && f.bytes() >= 15 * 1024 * 1024).count());
-            }
-        }
         // One download fetches at a time. Waiting for the turn can be cancelled.
         let slot = {
             let mut stop = cancel.clone();
@@ -779,7 +792,12 @@ impl Usenet {
         }
         // Stop early when more is missing than the recovery files can make good, or when the
         // first part of the archive shows a password or a fake.
+        let first_look = {
+            let (engine, release, has_password) = (self.clone(), name.to_string(), nzb.password.is_some());
+            Arc::new(move |files: Vec<Beginning>| engine.judge(id, &content::look(&files, &release, has_password)))
+        };
         let checks = crate::fetch::Checks {
+            first_look: Some(first_look),
             allowance: Some(recovery.iter().map(NzbFile::bytes).sum()),
             inspect_archive: true,
             has_password: nzb.password.is_some(),
@@ -796,8 +814,9 @@ impl Usenet {
                 return Err(error);
             }
         };
-        let outcome =
-            self.finish(id, &folder, report, &recovery, &servers, &progress, cancel, nzb.password.as_deref()).await;
+        let outcome = self
+            .finish(id, name, &folder, report, &recovery, &servers, &progress, cancel, nzb.password.as_deref())
+            .await;
         ticker.abort();
         self.db.write().execute(
             "UPDATE download SET done_bytes = ?1 WHERE id = ?2",
@@ -822,6 +841,7 @@ impl Usenet {
     async fn finish(
         &self,
         id: i64,
+        release: &str,
         folder: &Path,
         report: FetchReport,
         recovery: &[NzbFile],
@@ -844,8 +864,14 @@ impl Usenet {
                 let _ = std::fs::remove_file(path);
             }
         }
+        // The names in the articles, by those on disk.
+        let inner: HashMap<String, String> = report
+            .files
+            .iter()
+            .filter_map(|f| Some((f.path.as_ref()?.file_name()?.to_string_lossy().into_owned(), f.inner.clone()?)))
+            .collect();
         // Hidden names are put right first: repair and unpacking go by the names.
-        let renamed = post::restore_names(folder);
+        let renamed = content::name_recovery(folder) + post::restore_names(folder);
         if renamed > 0 {
             // The note names files that are gone now: a restart from here begins anew.
             crate::fetch::clear_resume_note(folder);
@@ -916,6 +942,17 @@ impl Usenet {
         if *cancel.borrow() {
             return Err(UsenetError::Cancelled);
         }
+        // What still has no name that says what it is gets one by how it begins.
+        let name_files = || -> Result<(), UsenetError> {
+            // The note names files that are gone then.
+            let named = content::name_files(folder, &inner, release)?;
+            if named > 0 {
+                crate::fetch::clear_resume_note(folder);
+                tracing::info!(download = id, named, "files got a name by what is in them");
+            }
+            Ok(())
+        };
+        name_files()?;
         if !post::archives(folder).is_empty() {
             self.set_state(id, "unpacking", None)?;
             crate::fetch::clear_resume_note(folder);
@@ -948,9 +985,12 @@ impl Usenet {
                     return Err(UsenetError::Cancelled);
                 }
                 self.set_state(id, "unpacking", None)?;
+                name_files()?;
                 post::even_volume_numbers(folder);
                 post::unpack(folder, password).await.map_err(UsenetError::Unpack)?;
             }
+            // What came out of an archive can have no ending either.
+            name_files()?;
         }
         post::remove_par2(folder);
         crate::fetch::clear_resume_note(folder);

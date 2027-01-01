@@ -1,5 +1,6 @@
 //! AlphaReign's Usenet engine: NZB files, NNTP connections, yEnc decoding and file assembly.
 
+pub mod content;
 pub mod engine;
 pub mod fake;
 pub mod fetch;
@@ -44,6 +45,12 @@ pub enum UsenetError {
     Incomplete(String),
     #[error("{0}")]
     Unpack(String),
+    /// Its files begin like nothing that could be used.
+    #[error("the post cannot be used: {0}")]
+    Useless(String),
+    /// Its videos are other episodes than the one it was taken for.
+    #[error("{0}")]
+    OtherEpisodes(String),
 }
 
 pub use engine::{Download, Outcome, QueueSummary, ServerInfo, ServerInput, Usenet};

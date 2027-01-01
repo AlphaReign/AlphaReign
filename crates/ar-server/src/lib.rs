@@ -133,26 +133,27 @@ impl AppState {
                 }
             })
         };
+        // A download taken for an episode whose videos are all named as other ones stops before they are fetched.
+        let files_check = {
+            let indexers = indexers.clone();
+            std::sync::Arc::new(move |download_id: i64, videos: &[String]| {
+                indexers.pack_lacks_episode(download_id, videos).unwrap_or_else(|error| {
+                    tracing::warn!(download = download_id, %error, "the files of a download could not be checked");
+                    None
+                })
+            })
+        };
         let mut torrents = Torrents::new(db.clone(), settings.clone(), &data_dir)
             .with_default_downloads_root(downloads.join("torrents"))
             .with_files_known(pack_check.clone())
-            // A torrent taken for an episode whose file list names only other episodes stops before
-            // its data is fetched.
-            .with_files_check({
-                let indexers = indexers.clone();
-                std::sync::Arc::new(move |download_id: i64, videos: &[String]| {
-                    indexers.pack_lacks_episode(download_id, videos).unwrap_or_else(|error| {
-                        tracing::warn!(download = download_id, %error, "a torrent's file list could not be checked");
-                        None
-                    })
-                })
-            });
+            .with_files_check(files_check.clone());
         if let Some(media) = &media_dir {
             torrents = torrents.with_downloads_root(media.join("downloads").join("torrents"));
         }
         let mut usenet = Usenet::new(db.clone(), settings.clone(), &data_dir)
             .with_default_downloads_root(downloads.join("usenet"))
-            .with_files_known(pack_check);
+            .with_files_known(pack_check)
+            .with_files_check(files_check);
         if let Some(media) = &media_dir {
             usenet = usenet.with_downloads_root(media.join("downloads").join("usenet"));
         }
