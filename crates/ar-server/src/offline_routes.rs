@@ -299,69 +299,71 @@ struct UpsertDownload<'a> {
     version_id: Option<i64>,
 }
 
-/// Insert or refresh one `offline_download` row and advance it if the file is already on disk.
-async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResult<i64> {
-    let ts = now();
-    let existing: Option<(i64, String, String, i64, Option<i64>)> = state
-        .db
-        .read()?
+/// State, quality, tries and the chosen version of a download that was there before.
+type DownloadBefore = (String, String, i64, Option<i64>);
+
+/// The row of this item on this device, added when there is none. Looking and adding hold the one
+/// writer, so that two requests at the same time get the same row.
+fn find_or_add_download(state: &AppState, d: &UpsertDownload<'_>, ts: i64) -> ApiResult<(i64, Option<DownloadBefore>)> {
+    let token = hex::encode(rand::random::<[u8; 16]>());
+    let conn = state.db.write();
+    let existing = conn
         .query_row(
             "SELECT id, state, quality, attempts, wanted_version FROM offline_download
               WHERE user_id = ?1 AND device_key = ?2 AND item_id = ?3",
             params![d.user_id, d.device_key, d.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))),
         )
         .optional()?;
+    if let Some((id, before)) = existing {
+        return Ok((id, Some(before)));
+    }
+    // Never the number of one that was withdrawn: its device would take this one for that.
+    conn.execute(
+        "INSERT INTO offline_download (
+            id, token, user_id, device_id, device_key, rule_id, title_id, item_id,
+            quality, profile_json, state, created_at, updated_at, wanted_version
+         ) VALUES ((SELECT 1 + max(coalesce((SELECT max(id) FROM offline_download), 0),
+                                   coalesce((SELECT max(download_id) FROM offline_withdrawn), 0))),
+                   ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10, ?11)",
+        params![
+            token,
+            d.user_id,
+            d.device_id,
+            d.device_key,
+            d.rule_id,
+            d.title_id,
+            d.item_id,
+            d.quality,
+            d.profile_json,
+            ts,
+            d.version_id
+        ],
+    )?;
+    Ok((conn.last_insert_rowid(), None))
+}
 
-    let row_id = match existing {
-        Some((id, prev_state, prev_quality, attempts, prev_version)) => {
-            let version = if d.asked { d.version_id } else { prev_version };
-            if prev_quality != d.quality
-                || version != prev_version
-                || (d.asked && (prev_state == "failed" || attempts > 0))
-            {
-                state.db.write().execute(
-                    "UPDATE offline_download SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3,
-                            wanted_version = ?5 WHERE id = ?4",
-                    params![d.rule_id, d.quality, d.profile_json, id, version],
-                )?;
-                state.streaming.reset_download(id)?;
-            } else if d.rule_id.is_some() {
-                state.db.write().execute(
-                    "UPDATE offline_download SET rule_id = ?1, updated_at = ?2 WHERE id = ?3 AND rule_id IS NULL",
-                    params![d.rule_id, ts, id],
-                )?;
-            }
-            id
-        }
-        None => {
-            let token = hex::encode(rand::random::<[u8; 16]>());
-            let conn = state.db.write();
-            // Never the number of one that was withdrawn: its device would take this one for that.
-            conn.execute(
-                "INSERT INTO offline_download (
-                    id, token, user_id, device_id, device_key, rule_id, title_id, item_id,
-                    quality, profile_json, state, created_at, updated_at, wanted_version
-                 ) VALUES ((SELECT 1 + max(coalesce((SELECT max(id) FROM offline_download), 0),
-                                           coalesce((SELECT max(download_id) FROM offline_withdrawn), 0))),
-                           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting_for_server', ?10, ?10, ?11)",
-                params![
-                    token,
-                    d.user_id,
-                    d.device_id,
-                    d.device_key,
-                    d.rule_id,
-                    d.title_id,
-                    d.item_id,
-                    d.quality,
-                    d.profile_json,
-                    ts,
-                    d.version_id
-                ],
+/// Insert or refresh one `offline_download` row and advance it if the file is already on disk.
+async fn upsert_download_row(state: &AppState, d: UpsertDownload<'_>) -> ApiResult<i64> {
+    let ts = now();
+    let (row_id, existing) = find_or_add_download(state, &d, ts)?;
+    if let Some((prev_state, prev_quality, attempts, prev_version)) = existing {
+        let version = if d.asked { d.version_id } else { prev_version };
+        if prev_quality != d.quality || version != prev_version || (d.asked && (prev_state == "failed" || attempts > 0))
+        {
+            state.db.write().execute(
+                "UPDATE offline_download SET rule_id = coalesce(?1, rule_id), quality = ?2, profile_json = ?3,
+                        wanted_version = ?5 WHERE id = ?4",
+                params![d.rule_id, d.quality, d.profile_json, row_id, version],
             )?;
-            conn.last_insert_rowid()
+            state.streaming.reset_download(row_id)?;
+        } else if d.rule_id.is_some() {
+            state.db.write().execute(
+                "UPDATE offline_download SET rule_id = ?1, updated_at = ?2 WHERE id = ?3 AND rule_id IS NULL",
+                params![d.rule_id, ts, row_id],
+            )?;
         }
-    };
+    }
     advance_download_row(state, row_id, d.item_id, d.quality, d.profile).await?;
     Ok(row_id)
 }
@@ -456,7 +458,7 @@ pub async fn advance_download_row(
     }
 
     if state.streaming.place_download(download_id, item_id, quality, profile).await? {
-        let _ = state.jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
+        let _ = state.jobs.enqueue_unique(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
     }
     Ok(())
 }
@@ -491,7 +493,7 @@ pub async fn notify_items_imported(
         for (download_id, quality, profile_json) in rows {
             let profile: Profile = serde_json::from_str(&profile_json).unwrap_or_default();
             if let Ok(true) = streaming.place_download(download_id, item_id, &quality, &profile).await {
-                let _ = jobs.enqueue(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
+                let _ = jobs.enqueue_unique(JOB_PREPARE_OFFLINE, json!({"offlineDownloadId": download_id}), 15);
             }
         }
     }
@@ -987,9 +989,9 @@ async fn create_download(
             }
             let ts = now();
             let original = body.version_id.filter(|v| *v == 0);
-            let existing_rule: Option<i64> = state
-                .db
-                .read()?
+            // Looking and adding in one step: the same season asked for twice at once is one rule.
+            let conn = state.db.write();
+            let existing_rule: Option<i64> = conn
                 .query_row(
                     "SELECT id FROM offline_rule
                       WHERE user_id = ?1 AND device_key = ?2 AND title_id = ?3 AND scope = ?4
@@ -1000,16 +1002,15 @@ async fn create_download(
                 .optional()?;
             rule_id = Some(match existing_rule {
                 Some(id) => {
-                    state.db.write().execute(
+                    conn.execute(
                         "UPDATE offline_rule SET keep_count = ?1, quality = ?2, profile_json = ?3, updated_at = ?4,
                                 wanted_version = ?6 WHERE id = ?5",
                         params![keep_num, quality, profile_json, ts, id, original],
                     )?;
-                    state.db.write().execute("DELETE FROM offline_skip WHERE rule_id = ?1", [id])?;
+                    conn.execute("DELETE FROM offline_skip WHERE rule_id = ?1", [id])?;
                     id
                 }
                 None => {
-                    let conn = state.db.write();
                     conn.execute(
                         "INSERT INTO offline_rule (
                             user_id, device_id, device_key, title_id, scope, season_number,

@@ -909,3 +909,22 @@ async fn what_is_prepared_outlives_its_original_and_gives_way_to_a_new_file() {
     home.prepare().await;
     assert_eq!((home.list().await.remove(0)["state"].as_str(), home.runs()), (Some("ready"), 2));
 }
+
+/// A tap that came twice, or an app that asks again because the answer took long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_season_asked_for_many_times_at_once_is_one_download() {
+    let home = Home::new(20).await;
+    for body in [json!({"scope": "season", "seasonNumber": 1}), json!({"itemIds": home.episodes})] {
+        home.sql("DELETE FROM offline_download; DELETE FROM offline_rule;");
+        let answers = futures_util::future::join_all((0..8).map(|_| home.want(body.clone()))).await;
+        for answer in answers {
+            assert_eq!(answer["downloads"].as_array().unwrap().len(), 20);
+        }
+        assert_eq!(home.number("SELECT count(*) FROM offline_download"), 20);
+        let rules = if body["scope"] == "season" { 1 } else { 0 };
+        assert_eq!(home.number("SELECT count(*) FROM offline_rule"), rules);
+        // And once more when it is there already.
+        home.want(body).await;
+        assert_eq!(home.number("SELECT count(*) FROM offline_download"), 20);
+    }
+}
