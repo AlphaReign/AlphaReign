@@ -1,0 +1,313 @@
+//! Done (docs/takeover.md, part 4): a test for each rule.
+
+mod stand;
+mod world;
+
+use ar_takeover::done::{DONE, Done, Left, State, Status};
+use ar_takeover::go::Only;
+use ar_takeover::list::Side;
+use serde_json::json;
+use stand::*;
+use world::*;
+
+async fn ready() -> World {
+    let w = household().await;
+    list_of(&w, &[]).await;
+    let_go(&w);
+    w
+}
+
+fn done(s: &Stand) -> Done {
+    Done::new(s.services.clone())
+}
+
+fn status(s: &Stand) -> Status {
+    done(s).status().unwrap()
+}
+
+fn left<'a>(status: &'a Status, kind: &str) -> Option<&'a Left> {
+    status.left.iter().find(|left| left.kind == kind)
+}
+
+fn messages(s: &Stand) -> (i64, i64) {
+    (
+        s.count(&format!("SELECT count(*) FROM notice WHERE kind = '{DONE}'")),
+        s.count(&format!("SELECT count(*) FROM history WHERE kind = '{DONE}'")),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_is_said_only_when_it_is_true() {
+    // Nothing was imported: there is nothing to say.
+    let empty = world().await;
+    let s = Stand::open_at(empty.db.path(), &empty.root);
+    let is = status(&s);
+    assert!(is.state == State::None && is.left.is_empty() && is.report.is_none());
+    assert!(!done(&s).say().unwrap());
+
+    let w = ready().await;
+    let s = Stand::of(&w);
+    // Before the Go, while it goes on, and after a part of it.
+    assert_eq!((status(&s).state, left(&status(&s), "waits").unwrap().many), (State::Almost, 5));
+    let film = w.find("Invented Film").unwrap();
+    let go = s.press(Only::Title(film)).await;
+    assert!(left(&status(&s), "going").is_some());
+    s.go().work().await.unwrap();
+    assert_eq!((status(&s).state, left(&status(&s), "waits").unwrap().many), (State::Almost, 4));
+    assert!(!done(&s).say().unwrap());
+    // All of it.
+    s.through(Only::Everything).await;
+    let is = status(&s);
+    assert!(is.state == State::Done && is.left.is_empty(), "{is:#?}");
+    assert!(done(&s).say().unwrap());
+    assert!(status(&s).since.is_some());
+    // One title is undone: it is not done any more.
+    s.goes().undo(go, None).unwrap();
+    assert!(left(&status(&s), "going").is_some());
+    s.go().work().await.unwrap();
+    let is = status(&s);
+    assert_eq!((is.state, is.since, is.told.len()), (State::Almost, None, 1));
+    assert!(left(&is, "waits").unwrap().some[0].contains("undone"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn almost_done_says_what_is_left() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    // One title is different from the list.
+    std::fs::write(s.root.join("Films").join(FILM), "another one").unwrap();
+    s.through(Only::Everything).await;
+    let is = status(&s);
+    let held = left(&is, "held").unwrap();
+    assert_eq!((is.state, held.many, is.left.len()), (State::Almost, 1, 1));
+    assert!(held.some[0].starts_with("Invented Film") && held.some[0].contains("not as the list saw it"), "{held:?}");
+    assert!(held.todo.contains("Make the list again") && !held.may_stay);
+
+    // Kim was linked after the import: the marks are still to come.
+    w.servers.link_account(w.jellyfin, w.kim, Some(("k1", "kim"))).unwrap();
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let is = status(&s);
+    let people = left(&is, "people").unwrap();
+    assert_eq!((people.many, people.some[0].as_str(), people.may_stay), (1, "kim from Attic", true));
+    // An import with them in it, and it is over.
+    let both = ar_takeover::Choice { servers: vec![w.plex, w.jellyfin], ..w.everything() };
+    let run = w.preview_of(&both).await;
+    w.runs.start(run.id).unwrap();
+    assert_eq!(w.takeover.work(run.id).await.unwrap().state, "done");
+    list_of(&w, &[]).await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    assert_eq!(status(&s).state, State::Done, "{:#?}", status(&s).left);
+    // An import that was stopped in the middle is open.
+    s.db()
+        .write()
+        .execute_batch(
+            "UPDATE takeover_run SET state = 'stopped' WHERE id = (SELECT max(id) FROM takeover_run);
+             INSERT INTO takeover_line (run_id, part, plan, label) SELECT max(id), 'title', 'take', 'One' FROM takeover_run;",
+        )
+        .unwrap();
+    assert_eq!(left(&status(&s), "import").unwrap().many, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unmatched_files_are_named_before_done() {
+    let w = household().await;
+    w.file("Films/What Is This.mkv", 60);
+    w.fake.apps.lock().unwrap().radarr.push(radarr_movie(999, "Unknown Film", Some("Unknown/unknown.mkv")));
+    w.import().await;
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let is = status(&s);
+    let files = left(&is, "files").unwrap();
+    assert!(files.some.iter().any(|name| name.contains("What Is This")), "{files:?}");
+    assert!(files.some.iter().any(|name| name.contains("Unknown Film")), "{files:?}");
+    assert!(files.may_stay && !done(&s).say().unwrap());
+    // Somebody has seen them.
+    let before = s.disk();
+    done(&s).may_stay().unwrap();
+    assert_eq!(status(&s).state, State::Done, "{:#?}", status(&s).left);
+    assert!(done(&s).say().unwrap());
+    assert!(s.disk() == before, "nothing of them is touched");
+
+    // One that is not there any more is not named.
+    let s = Stand::of(&w);
+    std::fs::remove_file(s.root.join("Films/What Is This.mkv")).unwrap();
+    assert!(!left(&status(&s), "files").unwrap().some.iter().any(|name| name.contains("What Is This")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_old_app_gets_its_own_answer() {
+    let w = ready().await;
+    let connections = ar_sources::Connections::new(w.db.clone());
+    connections.save(None, "shoko", "Shoko", "http://127.0.0.1:1", "key").unwrap();
+    let s = Stand::of(&w);
+    let films = w.count("SELECT id FROM library WHERE folder = 'Films'");
+    s.through(Only::Library(films)).await;
+    let is = status(&s);
+    let app = |kind: &str| is.apps.iter().find(|app| app.kind == kind).unwrap();
+    // Every film is taken over, and the show is not.
+    assert!(!app("radarr").needed && app("radarr").says[0].contains("Not needed any more"), "{:?}", app("radarr"));
+    assert!(app("radarr").off.as_ref().unwrap().contains("deletes nothing"));
+    assert!(app("sonarr").needed && app("sonarr").says[0].contains("1 title"), "{:?}", app("sonarr"));
+    assert!(app("sonarr").off.is_none());
+    // Shoko does what nobody else does yet.
+    assert!(app("shoko").says[0].contains("Only Shoko asks AniDB"));
+    w.settings.set("anidb.enabled", json!(true)).unwrap();
+    let s = Stand::of(&w);
+    let shoko = status(&s).apps.into_iter().find(|app| app.kind == "shoko").unwrap();
+    assert!(shoko.says[0].contains("AlphaReign knows") && shoko.says[1].contains("MyList"), "{shoko:?}");
+    // An app that was added later, and never read.
+    connections.save(None, "radarr", "Second", "http://127.0.0.1:1", "key").unwrap();
+    let s = Stand::of(&w);
+    let is = status(&s);
+    let second = is.apps.iter().find(|app| app.name == "Second").unwrap();
+    assert!(second.needed && second.says[0].contains("never imported"), "{second:?}");
+    assert!(left(&is, "apps").unwrap().what.contains("Second"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plex_may_stay() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    for after in [false, true] {
+        if after {
+            s.through(Only::Everything).await;
+            assert!(done(&s).say().unwrap());
+        }
+        let is = status(&s);
+        assert_eq!(is.players.len(), 2);
+        assert!(is.players.iter().all(|player| player.says.contains("can stay for as long as you like")));
+        assert!(!is.apps.iter().any(|app| matches!(app.kind.as_str(), "plex" | "jellyfin")));
+    }
+    let said = s.rows("SELECT message FROM notice UNION ALL SELECT message FROM history");
+    assert!(said.iter().any(|message| message.contains("is done")));
+    for message in said {
+        assert!(!["Plex", "Jellyfin", "Den", "Attic"].iter().any(|name| message.contains(name)), "{message}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_removes_nothing() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let what = |s: &Stand| {
+        let counts =
+            ["import_source", "media_server", "linked_account", "takeover_app", "media_file", "request", "title"]
+                .map(|table| s.count(&format!("SELECT count(*) FROM {table}")));
+        (s.disk(), s.folders(), s.rules(), counts)
+    };
+    let before = what(&s);
+    let asked = w.fake.seen.lock().unwrap().len();
+    assert!(done(&s).say().unwrap());
+    done(&s).may_stay().unwrap();
+    assert!(what(&s) == before);
+    assert_eq!(w.fake.seen.lock().unwrap().len(), asked, "no app is asked or told");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_stays() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    assert!(done(&s).say().unwrap());
+    let is = status(&s);
+    let report = is.report.unwrap();
+    let of = |what: &str| {
+        let beside = report.files.iter().find(|beside| beside.what == what).unwrap();
+        (beside.planned, beside.done)
+    };
+    assert_eq!((report.titles, report.states["done"]), (5, 5));
+    assert_eq!((of("renamed"), of("moved")), ((2, 2), (4, 4)));
+    // Asked for, and not there yet: that does not hold it up.
+    assert_eq!(of("fetched"), (2, 0));
+    assert_eq!(is.told[0].report, report);
+    // One arrives. The report says so, and the one that was kept is as it was.
+    s.db()
+        .write()
+        .execute_batch(
+            "INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+             SELECT i.id, t.library_id, 'New/new.mkv', 5, 4000000000 FROM item i JOIN title t ON t.id = i.title_id
+              WHERE i.state = 'wanted' LIMIT 1;",
+        )
+        .unwrap();
+    // The lists of a Go are never thrown away.
+    for _ in 0..8 {
+        s.db().write().execute("INSERT INTO takeover_list (state, created_at) VALUES ('ready', 1)", []).unwrap();
+    }
+    ar_takeover::list::Lists::new(s.db().clone()).begin(s.sam, &Default::default()).unwrap();
+    let is = status(&s);
+    let now = is.report.unwrap();
+    let fetched = now.files.iter().find(|beside| beside.what == "fetched").unwrap();
+    assert_eq!((fetched.planned, fetched.done), (2, 1));
+    assert_eq!(is.told[0].report, report);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn done_is_told_once() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    s.db()
+        .write()
+        .execute(
+            "INSERT INTO notification (name, kind, url, events, enabled, created_at) VALUES ('x', 'webhook', 'http://127.0.0.1:1', '[]', 1, 1)",
+            [],
+        )
+        .unwrap();
+    let go = s.through(Only::Everything).await.id;
+    for _ in 0..3 {
+        done(&s).say().unwrap();
+    }
+    assert_eq!(messages(&s), (1, 1));
+    let told = format!("SELECT count(*) FROM job WHERE kind = 'notify' AND payload LIKE '%{DONE}%'");
+    assert_eq!(s.count(&told), 1);
+    // The server stopped before it was said: it is said at the next look.
+    s.db()
+        .write()
+        .execute_batch("UPDATE takeover_done SET told = 0; DELETE FROM notice; DELETE FROM history;")
+        .unwrap();
+    assert!(done(&s).say().unwrap());
+    assert!(!done(&s).say().unwrap());
+    assert_eq!(messages(&s), (1, 1));
+    // Something else is taken over later: once more.
+    s.db()
+        .write()
+        .execute_batch("UPDATE takeover_done SET at = at - 100; UPDATE takeover_go SET created_at = created_at - 100;")
+        .unwrap();
+    s.undone(go).await;
+    assert!(!done(&s).say().unwrap());
+    s.through(Only::Everything).await;
+    assert!(done(&s).say().unwrap());
+    assert!(!done(&s).say().unwrap());
+    assert_eq!((messages(&s), status(&s).told.len()), ((2, 2), 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_were_left_alone_on_purpose_do_not_hold_it_up() {
+    let w = household().await;
+    // The show was AlphaReign's before, just-in-time; one file of it came with the import.
+    w.db.write()
+        .execute_batch(&format!(
+            "UPDATE library SET retention = 'jit' WHERE folder = 'Shows';
+             DELETE FROM hands_off_title WHERE title_id = {show};
+             INSERT INTO hands_off_item (item_id, at)
+                 SELECT min(i.id), {ADDED} FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};",
+            show = w.find("Invented Show").unwrap()
+        ))
+        .unwrap();
+    list_of(&w, &[]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let is = status(&s);
+    assert_eq!((is.state, is.stays), (State::Done, 1), "{:#?}", is.left);
+    // Chosen otherwise, none stays.
+    let library = w.count("SELECT id FROM library WHERE folder = 'Shows'");
+    list_of(&w, &[(&format!("jit:{library}"), Side::Ours)]).await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    assert_eq!((status(&s).state, status(&s).stays), (State::Done, 0));
+}

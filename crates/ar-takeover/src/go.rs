@@ -379,7 +379,7 @@ impl Made {
     }
 }
 
-fn ids_of(title: &AppTitle) -> Ids {
+pub(crate) fn ids_of(title: &AppTitle) -> Ids {
     Ids { series: title.series, tmdb: title.tmdb, tvdb: title.tvdb, imdb: title.imdb.clone() }
 }
 

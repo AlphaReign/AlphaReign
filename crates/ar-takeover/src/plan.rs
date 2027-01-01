@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ar_catalog::{Catalog, CatalogError, Found, Library};
 use ar_db::now;
+use ar_db::rusqlite::params;
 use ar_import::Named;
 use ar_mediaservers::{MediaServerError, ServerItem};
 use ar_sources::{AppFile, AppKind, AppTitle, Ids};
@@ -12,6 +13,9 @@ use crate::disk::{Disk, MIN_EPISODE_BYTES, MIN_MOVIE_BYTES, Tie, folder_of, part
 use crate::marks::{Mark, Resume, change};
 use crate::titles::{Episode, TitleRef, Titles, code, label};
 use crate::{Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData};
+
+/// The group of the files that an app has and that are not in the media folder.
+pub const NOT_ON_THE_DISK: &str = "Not found on the disk";
 
 /// What an app says about a file.
 struct Claim {
@@ -164,6 +168,7 @@ impl<'a> Planner<'a> {
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         let mut read = Vec::new();
+        let mut everybody: BTreeSet<(i64, i64)> = BTreeSet::new();
         for id in &choice.servers {
             let server = self.on.servers.get(*id)?;
             let failed =
@@ -187,7 +192,10 @@ impl<'a> Planner<'a> {
                         }
                     };
                     match theirs {
-                        Ok(theirs) => people.push((account.user_id, name, theirs)),
+                        Ok(theirs) => {
+                            everybody.insert((server.id, account.user_id));
+                            people.push((account.user_id, name, theirs));
+                        }
                         // A library that is not shared with this person, or a share that was taken back.
                         Err(MediaServerError::Refused(why)) if account.token.is_some() => {
                             let why = format!("{} does not show this library to {name}: {why}", server.name);
@@ -207,6 +215,10 @@ impl<'a> Planner<'a> {
                 });
             }
         }
+        self.on.db.write().execute(
+            "UPDATE takeover_run SET people = ?2 WHERE id = ?1",
+            params![self.run_id, serde_json::to_string(&everybody).unwrap_or_default()],
+        )?;
         Ok(read)
     }
 
@@ -371,7 +383,7 @@ impl<'a> Planner<'a> {
         if let Some(example) = example {
             why.push_str(&format!(", such as {example}"));
         }
-        self.line(Part::File, Plan::Skip, title.to_string(), Some(why), "Not found on the disk".into(), Data::None);
+        self.line(Part::File, Plan::Skip, title.to_string(), Some(why), NOT_ON_THE_DISK.into(), Data::None);
     }
 
     async fn claim_from_servers(&mut self, servers: &[ServerLibraryItems]) -> Result<(), TakeoverError> {

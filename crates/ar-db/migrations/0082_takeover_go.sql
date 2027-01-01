@@ -109,7 +109,14 @@ CREATE INDEX takeover_go_step_title ON takeover_go_step(go_title_id, id);
 CREATE TABLE takeover_done (
     id      INTEGER PRIMARY KEY,
     at      INTEGER NOT NULL,
-    report  TEXT NOT NULL
+    report  TEXT NOT NULL,
+    -- People were told.
+    told    INTEGER NOT NULL DEFAULT 0
 ) STRICT;
--- Files that could not be matched, and may stay as they are: the import whose list of them somebody has seen.
-ALTER TABLE takeover_run ADD COLUMN may_stay INTEGER NOT NULL DEFAULT 0;
+-- What the import could not bring in, and may stay as it is: somebody has seen it and said so.
+CREATE TABLE takeover_may_stay (
+    what TEXT PRIMARY KEY,
+    at   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+-- Whose watch marks an import read: [[server, person]], as JSON. NULL: an import from before this was written down.
+ALTER TABLE takeover_run ADD COLUMN people TEXT;

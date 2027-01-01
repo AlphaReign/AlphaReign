@@ -34,6 +34,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("removed", "A title was removed from the library"),
     ("file_rule", "A file rule met a file, or found another release for it"),
     ("problem", "Somebody reported a problem with a file"),
+    ("takeover_done", "The takeover from Sonarr and Radarr is done"),
 ];
 
 #[derive(Debug, Clone, Serialize)]

@@ -7,6 +7,7 @@
 mod apps;
 mod carry;
 mod disk;
+pub mod done;
 pub mod go;
 mod hands;
 pub mod list;
