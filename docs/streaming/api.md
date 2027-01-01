@@ -71,7 +71,7 @@ Remote use is through the owner's own reverse proxy or VPN; there is no relay se
 }
 ```
 
-`mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional. Without `start` the
+`mediaFileId`, `audioTrack`, `subtitleTrack`, `start` and `quality` are optional; `remembered` too, see "Subtitles and sound that hold for the whole show". Without `start` the
 server uses the person's resume position. Without `audioTrack` it picks an Atmos track the client plays
 as Atmos (`"atmos": true` on that codec), else the file's default. When a file rule replaced the file, only tracks in the
 language the file before began with count, if there are any: play the track in `audio.index`, not the one marked `default`. `quality` is `auto` (the best the
@@ -268,6 +268,75 @@ the answer to a start:
 
 In the web app the choice is on My settings, one line for each kind, and in the player's menu, where a child's profile finds it too. How the
 server finds the marks: `engine.md`, "Openings and credits".
+
+### Subtitles and sound that hold for the whole show (0.2.0-pre.17)
+
+With `track_choices` in `capabilities`. Who picks a subtitle or a sound in one episode gets it in every episode, on every device. The
+server keeps the choice for each profile and title (a show, or a film) as what was chosen, never as a track number, because files differ.
+Everything here is added. A start without `remembered` is what it was before.
+
+**1. Every track says what it is.** `tracks.subtitles[].kind`: `full`, `forced` (signs, songs and foreign lines only) or `hearing_impaired`.
+`tracks.audio[].kind`: `main`, `commentary` or `described` (for the blind). The server reads it from the file's marks and the track's title.
+The tracks of device downloads have it too.
+
+**2. When the person picks a track in the menu,** the client says so, whatever else it does (a new start, or a change inside the stream):
+
+```json
+PUT /api/v1/play/titles/{titleId}/choice
+{ "subtitle": { "language": "eng", "kind": "full", "title": "Full subtitles" }, "audio": { "language": "jpn", "kind": "main", "title": null } }
+```
+
+- `language`, `kind` and `title`: copy them from the track in `tracks`. `language` may be null, as in the track; `kind` left out is `full` or `main`;
+  `title` only decides between two tracks that are alike otherwise.
+- `"subtitle": "off"`: no subtitles, a choice like any other. `null`: forget the choice, the show is as never chosen for. Left out: unchanged.
+  The sound cannot be `off`.
+- Only for what the **person** picked, never for what a client or the server picked by itself. It holds from there on, in whichever episode it was made.
+- `at`, optional (unix seconds): when it was made, for a choice made offline. One older than what is kept changes nothing.
+- Answer: `{"choice": {"titleId": 45, "subtitle": ..., "audio": ..., "updatedAt": ...}, "remember": true}`. With `remember` false the person has switched
+  remembering off, and nothing was kept. 404 for a title the person may not see; 400 for an unknown `kind`.
+- `GET /api/v1/play/choices`: `{"remember": true, "choices": [...]}`, all of this profile, for a client that plays downloads offline.
+
+**3. The first start of an item** (Play, the next episode) has `"remembered": true` and no `audioTrack` and `subtitleTrack`. The server then puts in what
+fits best in this file. A track that is named in the start always counts before it.
+
+Every **further start in the same play** (another quality, `previous`, a new track) leaves `remembered` out and names the tracks that play now, as
+before; no `subtitleTrack` then means no subtitles. So "off" stays off.
+
+**4. The answer** is as always: play `audio.index`, show `subtitle`. Besides, `choice` says how they came about; it is null without `remembered`:
+
+```json
+"choice": {
+  "subtitle": { "wanted": { "language": "eng", "kind": "hearing_impaired", "title": null }, "from": "show", "match": "language", "track": 3 },
+  "audio": { "wanted": { "language": "jpn", "kind": "main", "title": null }, "from": "show", "match": "exact", "track": 1 },
+  "message": "This file has no English subtitles for the hard of hearing. Other English subtitles are shown."
+}
+```
+
+- `subtitle` and `audio` are each null when the person never chose and has no default: then everything is as before, and a client may still do what it did by
+  itself, such as showing a forced track.
+- `wanted`: the choice, or `"off"`. `from`: `show`, or `default` (the person's default language).
+- `match`: `exact` (language and kind), `language` (the same language, another kind), `none` (nothing fits: no subtitles, and the sound as if never chosen),
+  `off`. `track`: the number in `tracks`, null for `none` and `off`.
+- `message`: one sentence when it is not `exact` or `off`, else null. Show it for some seconds; nothing has to be pressed.
+
+**How the best track is found** (a client that plays offline does the same with `tracks`):
+
+1. The same language (`en`, `eng` and `en-US` are one) and the same kind. Among several: one the device draws itself, or that the server sends as text,
+   before one that must be drawn into the picture; then the same `title`; then the file's default; then the first.
+2. The same language, another kind: `hearing_impaired` for `full` and the other way round first, `forced` last; for `forced`, `full` first. Commentary and
+   described sound are never taken in place of `main`.
+3. Nothing.
+
+**No conversion because of it:** a track that must be drawn into the picture is taken only when the person chose subtitles for this show and no track of that
+language except `forced` can be drawn by the device. When the server cannot convert at that moment, it plays without subtitles and says so in `message`, instead of refusing. For
+a default language it is never taken.
+
+**The settings of the person,** the same on every device, each child's profile with its own:
+`PUT /api/v1/auth/preferences` with `{"tracks": {"remember": true, "subtitle": {"language": "eng", "kind": "full"}, "audio": {"language": "jpn"}}}`. Only what is named changes.
+
+- `remember`: keep the choice for each show; true when nothing was chosen. With false every episode starts with the defaults. What was kept is not deleted
+  and counts again when it is switched on.
+- `subtitle`: for shows never chosen for: a language and kind, `"off"`, or null (as before). `audio`: a language, or null.
 
 ### Small pictures while seeking (built, 0.2.0-pre.15)
 
