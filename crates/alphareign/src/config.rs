@@ -218,7 +218,9 @@ impl Config {
 
     /// Create the folders AlphaReign manages.
     pub fn create_layout(&self) -> Result<()> {
-        let mut folders: Vec<PathBuf> = ["logs", "cache"].iter().map(|dir| self.data_dir.join(dir)).collect();
+        let logs = self.logs_dir();
+        ar_db::closed::create_folder(&logs).with_context(|| format!("cannot create {}", logs.display()))?;
+        let mut folders = vec![self.data_dir.join("cache")];
         // Downloads sit beside the libraries, on the same disk, so an import is a move and not a copy.
         let media = self.media_dir.as_ref().unwrap_or(&self.default_media_dir);
         folders.extend(["downloads/usenet", "downloads/torrents"].iter().map(|dir| media.join(dir)));

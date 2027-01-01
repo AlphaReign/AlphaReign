@@ -110,6 +110,7 @@ Small enough for the box in the cupboard, and plain enough to back up with a fil
 | --- | --- |
 | **One program** | A single file with the web page inside it. Put it in a folder and start it. Or run the Docker image. |
 | **Two folders** | `data/` holds the database, backups and logs. `media/` holds the libraries and the downloads. Nothing else is kept. |
+| **Closed to others** | The database holds passwords and keys. On Linux and macOS only the account AlphaReign runs as can read it, its copies and backups, the notes on torrents and the logs. On Windows, and on a share that keeps no rights, whoever may open the data folder can read them: let only that account in. |
 | **No other services** | SQLite inside. No database server, no message queue, no cache to run beside it. |
 | **Set up as code** | Every setting is also an `AR_` environment variable, with `_FILE` for secrets. A YAML file can list libraries, indexers and servers. |
 | **Safe to update** | Before a new version changes the database it keeps a copy of the old one. A weekly backup runs by itself. |

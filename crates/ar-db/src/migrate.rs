@@ -108,7 +108,6 @@ pub(crate) fn keep_copy(conn: &Connection, path: &Path, current: i64) -> DbResul
         std::fs::remove_file(&partial)?;
     }
     crate::vacuum_closed(conn, &partial)?;
-    std::fs::set_permissions(&partial, std::fs::metadata(path)?.permissions())?;
     std::fs::rename(&partial, &backup)?;
     Ok(backup)
 }

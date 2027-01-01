@@ -1,5 +1,6 @@
 //! SQLite storage for AlphaReign: connection handling, migrations and typed settings.
 
+pub mod closed;
 pub mod hands_off;
 mod hidden;
 mod migrate;
@@ -258,6 +259,11 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // SQLite writes into an empty file, and gives what it keeps beside the database the same rights. Where it
+        // cannot be made, SQLite says why.
+        if !path.exists() {
+            let _ = closed::create_file(path);
+        }
         let mut writer = Connection::open(path)?;
         configure(&writer)?;
         migrate::run(&mut writer, path)?;
@@ -386,15 +392,7 @@ impl Db {
         &self.path
     }
 
-    /// Copy the whole database as it is now into a new file, with the rights of this one. While it is written nobody
-    /// else can read it: the database holds passwords.
-    pub fn copy_to(&self, target: &Path) -> DbResult<()> {
-        self.copy_closed(target)?;
-        std::fs::set_permissions(target, std::fs::metadata(self.path.as_ref())?.permissions())?;
-        Ok(())
-    }
-
-    /// The same, and it stays closed to everybody else.
+    /// Copy the whole database as it is now into a new file. Nobody else can read it: the database holds passwords.
     pub fn copy_closed(&self, target: &Path) -> DbResult<()> {
         // In WAL mode VACUUM INTO only needs a consistent read snapshot: running it on its own
         // connection avoids holding the single global WriteGate across multi-second disk syncs.
@@ -410,7 +408,7 @@ impl Db {
         if keep == 0 {
             return Ok(None);
         }
-        std::fs::create_dir_all(folder)?;
+        closed::create_folder(folder)?;
         let mut copies: Vec<std::path::PathBuf> = std::fs::read_dir(folder)?
             .flatten()
             .map(|entry| entry.path())
@@ -439,7 +437,7 @@ impl Db {
             target = folder.join(format!("alphareign-{stamp}-{suffix}.db"));
             suffix += 1;
         }
-        self.copy_to(&target)?;
+        self.copy_closed(&target)?;
         copies.push(target.clone());
         while copies.len() > keep {
             let _ = std::fs::remove_file(copies.remove(0));
@@ -526,11 +524,7 @@ fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
 /// Write the database behind `conn` into a new file that only its owner can read, from its first byte on. SQLite
 /// writes into a file that is there as long as it is empty.
 fn vacuum_closed(conn: &Connection, target: &Path) -> DbResult<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(target)?;
+    closed::create_file(target)?;
     conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
     Ok(())
 }
@@ -581,14 +575,10 @@ mod tests {
                  INSERT INTO much SELECT randomblob(4000) FROM n;",
             )
             .unwrap();
-        // The database itself is open to others: that is no reason for the copy of a list to be.
+        // The database itself is open to others: that is no reason for a copy to be.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let copy = dir.path().join("copy.db");
         assert_eq!(rights(&copy, || db.copy_closed(&copy).unwrap()), closed);
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let backup = dir.path().join("backup.db");
-        assert_eq!(rights(&backup, || db.copy_to(&backup).unwrap()), closed);
 
         // The one before a migration, under the name it has while it is written.
         let before = migrate::latest_version();

@@ -3,6 +3,8 @@
 # environment variable goes before what is here.
 
 # Where the database, backups, logs and cache are kept. Default: data, beside the program.
+# On Linux and macOS only the account AlphaReign runs as can read the database, its copies and the logs.
+# This file is yours: when you write passwords in it, let only that account read it (chmod 600).
 # data_dir: /srv/alphareign/data
 
 # One folder for the libraries and the downloads. Default: media, beside the program.

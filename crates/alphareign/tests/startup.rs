@@ -495,3 +495,68 @@ fn a_restore_keeps_the_newest_changes_of_a_database_that_was_not_closed() {
     assert_eq!(users("data/alphareign.db.before-restore"), 1);
     assert_eq!(users("data/alphareign.db"), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn what_an_older_version_left_open_to_others_is_closed_at_the_start_and_said_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = Install::new("closed");
+    let port = free_port();
+    let args = ["--host", "127.0.0.1", "--port", &port.to_string()];
+    let rights = |file: &str| std::fs::metadata(install.path(file)).unwrap().permissions().mode() & 0o777;
+    let open = |file: &str, mode| {
+        std::fs::set_permissions(install.path(file), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let said = || {
+        let said = std::fs::read_to_string(install.cwd.join("said.txt")).unwrap();
+        (
+            said.matches("other accounts on this computer could read").count(),
+            said.matches("could not change that").count(),
+        )
+    };
+
+    // A new one is closed from the beginning.
+    let running = install.start(port, &args, &[]);
+    assert_eq!(said(), (0, 0));
+    for file in ["data/alphareign.db", "data/alphareign.db-wal", "data/alphareign.db-shm"] {
+        assert_eq!(rights(file), 0o600, "{file}");
+    }
+    assert_eq!(rights("data/logs"), 0o700);
+    // Killed, so that the log of the database stays.
+    drop(running);
+
+    std::fs::copy(install.path("data/alphareign.db"), install.path("data/alphareign.v70.bak")).unwrap();
+    std::fs::create_dir_all(install.path("media/Films")).unwrap();
+    for (file, mode) in [
+        ("data/alphareign.db", 0o644),
+        ("data/alphareign.db-wal", 0o644),
+        ("data/alphareign.v70.bak", 0o644),
+        ("data/logs", 0o755),
+        ("data", 0o755),
+        ("media/Films", 0o775),
+    ] {
+        open(file, mode);
+    }
+    install.start(port, &args, &[]).stop();
+    assert_eq!(said(), (1, 0));
+    for (file, mode) in [
+        ("data/alphareign.db", 0o600),
+        ("data/alphareign.v70.bak", 0o600),
+        ("data/logs", 0o700),
+        ("data", 0o755),
+        ("media/Films", 0o775),
+    ] {
+        assert_eq!(rights(file), mode, "{file}");
+    }
+    install.start(port, &args, &[]).stop();
+    assert_eq!(said(), (0, 0));
+
+    // A backup that came back from a stick, readable by everybody.
+    std::fs::copy(install.path("data/alphareign.db"), install.path("backup.db")).unwrap();
+    open("backup.db", 0o644);
+    let backup = install.path("backup.db");
+    let restored = install.run(&["--restore", backup.to_str().unwrap()], &[]);
+    assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
+    assert_eq!((rights("data/alphareign.db"), rights("data/alphareign.db.before-restore")), (0o600, 0o600));
+    install.start(port, &args, &[]).stop();
+}

@@ -188,6 +188,7 @@ dependencies = [
 name = "ar-db"
 version = "0.2.0-pre.20"
 dependencies = [
+ "libc",
  "r2d2",
  "r2d2_sqlite",
  "rusqlite",

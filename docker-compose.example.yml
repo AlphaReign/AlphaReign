@@ -29,6 +29,8 @@ services:
       # Everything AlphaReign keeps is in these two folders on the host, so the container can be
       # removed and the image updated without losing anything.
       # The database, settings, backups, logs and cache. Make the folder before the first start.
+      # Only the user above can read the database, its copies, the backups and the logs in it: they hold
+      # passwords and keys. A program that copies them elsewhere must run as that user, or as root.
       - ./data:/data
       # Libraries and downloads. Point Plex and Jellyfin at the library folders in it, or give
       # the folder they read already.

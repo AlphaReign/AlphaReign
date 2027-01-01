@@ -306,7 +306,7 @@ impl Torrents {
                 let root = self.downloads_root();
                 std::fs::create_dir_all(&root)
                     .map_err(|e| TorrentError::Engine(format!("the folder {} cannot be made: {e}", root.display())))?;
-                std::fs::create_dir_all(&self.state_dir).map_err(|e| {
+                ar_db::closed::create_folder(&self.state_dir).map_err(|e| {
                     TorrentError::Engine(format!("the folder {} cannot be made: {e}", self.state_dir.display()))
                 })?;
                 let port = self.settings.get_int("torrents.listen_port").clamp(1024, 65535) as u16;

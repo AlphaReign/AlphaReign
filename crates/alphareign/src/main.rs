@@ -1532,6 +1532,7 @@ fn main() -> Result<()> {
     // their log lines are never lost.
     let _log_guard = init_logging(&config)?;
     let lock = lock_data_dir(&config.data_dir)?;
+    ar_db::closed::close_data_folder(&config.data_dir);
     let db = Db::open(&config.database_path()).context("cannot open the database")?;
     let settings = config.settings(db.clone()).context("cannot load the settings")?;
     use_proxy(&settings);
@@ -1723,19 +1724,20 @@ fn restore_database(config: &Config, backup: &std::path::Path) -> Result<()> {
             for extra in ["-wal", "-shm"] {
                 let from = config.data_dir.join(format!("alphareign.db{extra}"));
                 if from.exists() {
-                    let _ = std::fs::copy(&from, config.data_dir.join(format!("alphareign.db.before-restore{extra}")));
+                    let kept = config.data_dir.join(format!("alphareign.db.before-restore{extra}"));
+                    let _ = ar_db::closed::copy_file(&from, &kept);
                 }
             }
         }
         let kept = config.data_dir.join("alphareign.db.before-restore");
-        std::fs::copy(&database, &kept).context("cannot keep a copy of the database of now")?;
+        ar_db::closed::copy_file(&database, &kept).context("cannot keep a copy of the database of now")?;
         println!("The database of now is kept as {}.", kept.display());
     }
     // What was not yet written into the old database belongs to it, not to the backup.
     for extra in ["alphareign.db-wal", "alphareign.db-shm"] {
         let _ = std::fs::remove_file(config.data_dir.join(extra));
     }
-    std::fs::copy(backup, &database).context("cannot put the backup in place")?;
+    ar_db::closed::copy_file(backup, &database).context("cannot put the backup in place")?;
     println!("Restored {}. Start AlphaReign again.", backup.display());
     Ok(())
 }
