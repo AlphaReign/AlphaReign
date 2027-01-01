@@ -36,7 +36,8 @@ profile**, so an app needs no check of its own:
 - A lost phone: `DELETE /auth/devices/{id}` (anyone), from any device of the admin. Its token stops, what plays on it ends, and its event stream
   closes, all at once. The same happens when the account is switched off or gets a new password.
 - Nothing asks again on the server. The app asks before what cannot be taken back; those routes are marked **asks first**.
-- No secret comes back, ever: a key or password that is set is shown as `********` or as `hasPassword`, `hasApiKey`. The one exception
+- No secret comes back, ever: a key or password that is set is shown as `********` or as `hasPassword`, `hasApiKey`. A password inside an address
+  too: `http://name:********@host:port`. Sent back like that, it stays; with another scheme, host or port it is 400, and the person types it again. The one exception
   is a new API key, once, in the answer that makes it.
 
 **Errors** are `{"error": {"code", "message"}}`; `message` is a sentence to show as it is.

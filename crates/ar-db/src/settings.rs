@@ -74,7 +74,12 @@ pub const ADVANCED: &[&str] = &[
 ];
 
 /// Shown in place of a secret that is set.
-const HIDDEN: &str = "********";
+pub(crate) const HIDDEN: &str = "********";
+
+/// True for a setting that is the address of another program.
+fn is_address(key: &str) -> bool {
+    FORMATS.iter().any(|(name, format)| *name == key && *format == "address")
+}
 
 /// Settings that apply only after AlphaReign is started again.
 const RESTART: &[&str] = &[
@@ -1312,6 +1317,14 @@ impl Settings {
         if def.kind == SettingKind::Secret && value == HIDDEN {
             return Ok(());
         }
+        // The same for the password in an address.
+        let value = match value.as_str() {
+            Some(sent) if is_address(key) => json!(
+                crate::address::kept(sent, &self.get_text(key))
+                    .map_err(|why| { DbError::InvalidSetting { key: key.to_string(), reason: why.to_string() } })?
+            ),
+            _ => value,
+        };
         validate(def, &value)?;
         let value = chosen(def, value)?;
         let raw = serde_json::to_string(&value)?;
@@ -1327,7 +1340,7 @@ impl Settings {
         Ok(())
     }
 
-    /// All settings with their current values. Secrets are masked.
+    /// All settings with their current values. Secrets are masked, also the password in an address.
     pub fn list(&self) -> Vec<Value> {
         definitions()
             .iter()
@@ -1338,6 +1351,8 @@ impl Settings {
                         Some(s) if !s.is_empty() => json!(HIDDEN),
                         _ => json!(""),
                     }
+                } else if is_address(def.key) {
+                    json!(crate::address::shown(value.as_str().unwrap_or_default()))
                 } else {
                     value
                 };

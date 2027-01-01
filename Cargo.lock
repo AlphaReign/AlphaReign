@@ -59,6 +59,7 @@ dependencies = [
  "clap",
  "libc",
  "mdns-sd",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -196,6 +197,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "url",
 ]
 
 [[package]]

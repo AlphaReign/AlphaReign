@@ -340,23 +340,26 @@ async fn no_answer_holds_a_key_a_password_or_a_token_that_was_saved() {
     for def in ar_db::settings::definitions().iter().filter(|def| def.kind == ar_db::SettingKind::Secret) {
         server.settings.set(def.key, json!(format!("hush-setting-{}", def.key))).unwrap();
     }
+    for key in ["network.proxy_url", "indexers.flaresolverr_url"] {
+        server.settings.set(key, json!("http://sample:hush-login-6@127.0.0.1:1")).unwrap();
+    }
     server
         .db
         .write()
         .execute_batch(
             "INSERT INTO indexer (id, name, kind, url, api_key, created_at)
-             VALUES (1, 'An indexer', 'newznab', 'http://127.0.0.1:1', 'hush-indexer', 1);
+             VALUES (1, 'An indexer', 'newznab', 'http://sample:hush-login-1@127.0.0.1:1', 'hush-indexer', 1);
              INSERT INTO usenet_server (id, name, host, port, username, password, created_at)
              VALUES (1, 'A news server', '127.0.0.1', 1, 'sample', 'hush-news', 1);
              INSERT INTO media_server (id, kind, name, url, token, created_at)
-             VALUES (1, 'jellyfin', 'A media server', 'http://127.0.0.1:1', 'hush-media-server', 1);
+             VALUES (1, 'jellyfin', 'A media server', 'http://sample:hush-login-2@127.0.0.1:1', 'hush-media-server', 1);
              INSERT INTO linked_account (user_id, media_server_id, server_user_id, token)
              SELECT min(id), 1, 'u1', 'hush-linked' FROM user;
              INSERT INTO import_source (id, kind, name, url, api_key, created_at)
-             VALUES (1, 'radarr', 'An app', 'http://127.0.0.1:1', 'hush-app', 1);
+             VALUES (1, 'radarr', 'An app', 'http://sample:hush-login-3@127.0.0.1:1', 'hush-app', 1);
              INSERT INTO notification (id, name, kind, url, created_at)
-             VALUES (1, 'A place', 'discord', 'http://127.0.0.1:1/hush-place', 1);
-             UPDATE user SET notify_url = 'http://127.0.0.1:1/hush-own-place';
+             VALUES (1, 'A place', 'discord', 'http://sample:hush-login-4@127.0.0.1:1/hush-place', 1);
+             UPDATE user SET notify_url = 'http://hush-login-5@127.0.0.1:1/hush-own-place';
              INSERT INTO release (id, item_id, indexer_id, protocol, title, guid, download_url, found_at)
              VALUES (1, 1, 1, 'torrent', 'A.Made.Up.Film', 'g1', 'http://127.0.0.1:1/get?key=hush-release', 1);
              INSERT INTO download (id, item_id, release_id, protocol, name, state, created_at)
@@ -390,4 +393,92 @@ async fn no_answer_holds_a_key_a_password_or_a_token_that_was_saved() {
     }
     assert!(told.is_empty(), "{told:#?}");
     assert!(answered > 80, "{answered}");
+}
+
+#[tokio::test]
+async fn a_password_in_an_address_is_hidden_kept_and_sent_to_no_other_host() {
+    let server = Server::start().await;
+    server.admin().await;
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    const WHOLE: &str = "http://sample:hush@127.0.0.1:1";
+    const SHOWN: &str = "http://sample:********@127.0.0.1:1";
+    const ELSEWHERE: [&str; 3] = [
+        "http://sample:********@127.0.0.1:2",
+        "http://sample:********@localhost:1",
+        "https://sample:********@127.0.0.1:1",
+    ];
+    server
+        .db
+        .write()
+        .execute_batch(&format!(
+            "INSERT INTO indexer (id, name, kind, url, api_key, created_at) VALUES (1, 'One', 'newznab', '{WHOLE}', 'k', 1);
+             INSERT INTO media_server (id, kind, name, url, token, created_at) VALUES (1, 'jellyfin', 'One', '{WHOLE}', 'k', 1);
+             INSERT INTO import_source (id, kind, name, url, api_key, created_at) VALUES (1, 'radarr', 'One', '{WHOLE}', 'k', 1);"
+        ))
+        .unwrap();
+    for (path, list, table) in [
+        ("/indexers", "indexers", "indexer"),
+        ("/media-servers", "mediaServers", "media_server"),
+        ("/import/sources", "sources", "import_source"),
+    ] {
+        let saved = || -> String {
+            let conn = server.db.read().unwrap();
+            conn.query_row(&format!("SELECT url FROM {table}"), [], |r| r.get(0)).unwrap()
+        };
+        let (_, all) = server.with_token(&token, "GET", path, &json!({})).await;
+        assert_eq!(all[list][0]["url"], SHOWN, "{path}: {all}");
+        // The form as it was opened, with another name.
+        let form =
+            |url: &str, key: &str| json!({"name": "Two", "url": url, "apiKey": key, "token": key, "enabled": true});
+        let one = format!("{path}/1");
+        let (status, answer) = server.with_token(&token, "PUT", &one, &form(SHOWN, "")).await;
+        assert_eq!((status, saved().as_str()), (200, WHOLE), "{path}: {answer}");
+        assert!(answer.to_string().contains("********") && !answer.to_string().contains("hush"), "{answer}");
+        for url in ELSEWHERE {
+            // Also when the key beside it is typed anew: that is another secret.
+            let (status, answer) = server.with_token(&token, "PUT", &one, &form(url, "a new key")).await;
+            assert_eq!(status, 400, "{path} {url}: {answer}");
+            assert!(answer["error"]["message"].as_str().unwrap().contains("password in the address"), "{answer}");
+            assert_eq!(saved(), WHOLE);
+        }
+    }
+    // Trying an indexer before it is saved goes by the same rule.
+    for url in ELSEWHERE {
+        let body = json!({"name": "One", "url": url, "apiKey": "a new key", "indexerId": 1});
+        let (status, answer) = server.with_token(&token, "POST", "/indexers/test", &body).await;
+        assert_eq!(status, 400, "{answer}");
+    }
+    // One with the password typed is saved as it is.
+    let body = json!({"name": "Two", "url": "http://sample:hush2@127.0.0.1:2", "apiKey": "k", "enabled": true});
+    let (status, answer) = server.with_token(&token, "PUT", "/indexers/1", &body).await;
+    assert_eq!((status, &answer["indexer"]["url"]), (200, &json!("http://sample:********@127.0.0.1:2")));
+
+    // The settings that describe themselves: whatever says it is an address.
+    let (_, all) = server.with_token(&token, "GET", "/settings", &json!({})).await;
+    let addresses: Vec<String> = all["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["format"] == "address")
+        .map(|s| s["key"].as_str().unwrap().to_string())
+        .collect();
+    assert!(addresses.iter().any(|key| key == "network.proxy_url"), "{addresses:?}");
+    for key in &addresses {
+        let path = format!("/settings/{key}");
+        let put = async |value: &str| server.with_token(&token, "PUT", &path, &json!({"value": value})).await;
+        let of = |all: &Value| {
+            all["settings"].as_array().unwrap().iter().find(|s| s["key"] == **key).unwrap()["value"].clone()
+        };
+        let (status, now) = put(WHOLE).await;
+        assert_eq!((status, of(&now)), (200, json!(SHOWN)));
+        let (status, now) = put(SHOWN).await;
+        assert_eq!((status, of(&now), server.settings.get_text(key).as_str()), (200, json!(SHOWN), WHOLE));
+        for url in ELSEWHERE {
+            let (status, why) = put(url).await;
+            assert_eq!(status, 400, "{why}");
+            assert_eq!(server.settings.get_text(key), WHOLE);
+        }
+        let (status, now) = put("").await;
+        assert_eq!((status, of(&now)), (200, json!("")));
+    }
 }

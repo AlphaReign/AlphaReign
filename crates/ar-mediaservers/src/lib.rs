@@ -78,6 +78,7 @@ pub struct MediaServer {
     pub id: i64,
     pub kind: String,
     pub name: String,
+    #[serde(serialize_with = "ar_db::address::serialize")]
     pub url: String,
     pub enabled: bool,
     pub last_error: Option<String>,
@@ -416,6 +417,7 @@ impl MediaServers {
         enabled: bool,
     ) -> MediaServerResult<MediaServer> {
         let current = self.get(id)?;
+        let url = &ar_db::address::kept(url, &current.url).map_err(|why| MediaServerError::Invalid(why.to_string()))?;
         Self::check(&current.kind, name, url)?;
         let same_origin = {
             let origin = |u: &str| {
@@ -538,7 +540,10 @@ impl MediaServers {
             let Some(link) = server.links.iter().find(|l| l.library_id == library_id) else { continue };
             // A server that does not answer only means there is no link to it now.
             match server.client()?.play_link(&link.server_key, series, &ids).await {
-                Ok(Some(url)) => links.push((server.name.clone(), server.kind.clone(), url)),
+                Ok(Some(url)) => {
+                    // Whoever may watch gets the link: a name and password in it are the admin's.
+                    links.push((server.name.clone(), server.kind.clone(), ar_db::address::without_login(&url)))
+                }
                 Ok(None) => {}
                 Err(error) => tracing::debug!(server = %server.name, %error, "no play link from this server"),
             }

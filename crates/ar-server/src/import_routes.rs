@@ -64,7 +64,8 @@ async fn update(
 ) -> ApiResult<Json<Value>> {
     let saved = state.import_sources.get(id)?;
     if !body.api_key.trim().is_empty() {
-        state.import_sources.check(&saved.kind, &body.url, &body.api_key).await?;
+        let url = state.import_sources.whole_address(Some(id), &body.url)?;
+        state.import_sources.check(&saved.kind, &url, &body.api_key).await?;
     }
     let source = state.import_sources.save(Some(id), &saved.kind, &body.name, &body.url, &body.api_key)?;
     Ok(Json(json!({"source": source})))

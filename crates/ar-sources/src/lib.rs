@@ -62,6 +62,7 @@ pub struct Source {
     pub id: i64,
     pub kind: String,
     pub name: String,
+    #[serde(serialize_with = "ar_db::address::serialize")]
     pub url: String,
     #[serde(skip)]
     api_key: String,
@@ -114,13 +115,20 @@ impl Connections {
         AppClient::new(kind, url, api_key).check().await
     }
 
+    /// The address from a form, with the password that is saved for this app where the form shows it hidden.
+    pub fn whole_address(&self, id: Option<i64>, url: &str) -> SourceResult<String> {
+        let saved = id.map(|id| self.get(id)).transpose()?.map(|source| source.url).unwrap_or_default();
+        ar_db::address::kept(url, &saved).map_err(|why| SourceError::Invalid(why.to_string()))
+    }
+
     /// Save a connection. A key left empty keeps the one saved before, when there is one.
     pub fn save(&self, id: Option<i64>, kind: &str, name: &str, url: &str, api_key: &str) -> SourceResult<Source> {
         let kind =
             AppKind::parse(kind).ok_or_else(|| SourceError::Invalid("Choose Sonarr, Radarr or Shoko.".into()))?;
         let name = name.trim();
         let name = if name.is_empty() { kind.label() } else { name };
-        let url = url.trim().trim_end_matches('/');
+        let url = self.whole_address(id, url)?;
+        let url = url.trim_end_matches('/');
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(SourceError::Invalid("The address must start with http:// or https://.".into()));
         }

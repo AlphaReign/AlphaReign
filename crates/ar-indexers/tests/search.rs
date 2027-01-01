@@ -244,8 +244,8 @@ impl World {
 #[tokio::test]
 async fn the_best_allowed_release_is_grabbed() {
     let w = world().await;
-    w.indexers.test("newznab", &w.url, "key").await.unwrap();
-    assert!(w.indexers.test("newznab", &w.url, "wrong").await.is_err());
+    w.indexers.test("newznab", &w.url, "key", None).await.unwrap();
+    assert!(w.indexers.test("newznab", &w.url, "wrong", None).await.is_err());
     w.indexers.create("newznab", "Fake", &w.url, "key").unwrap();
 
     let outcome = w.indexers.search_item(w.item, 0).await.unwrap();

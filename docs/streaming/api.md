@@ -126,8 +126,17 @@ knows every way, and the client has no ladder of its own. Without it, a client k
 - What to send as `failed`: `open` when no picture came, or not within 45 s after the answer to the start, and nothing arrived in the last 10 s of
   them or what arrived shows nothing; `stalled` when after 45 s without a picture the first piece is still arriving (the line is slow: the server
   then takes a smaller picture, and does not remember that the device could not play this); `decode` when the player gave up
-  later, or a piece was answered 500; `stalled` when a piece was answered 409 `too_slow`, or the picture stood still three times
-  within a minute, or once for 45 s, while the server answers (not after a jump); `network` when the server cannot be reached.
+  later, or a piece was answered 500; `stalled` at once when a piece was answered 409 `too_slow`; `network` when the server cannot be reached.
+- **When the picture stands still while it plays,** a client need not wait 45 s. That time is for the start and for after a jump, where nothing has played yet.
+  The Apple app, from build 16 on:
+
+  | The picture stands | After | First | Again |
+  |---|---|---|---|
+  | With enough of the film loaded: the player froze | 9 s | `network`, with the `detail` "the picture stood still, with enough of the movie loaded": the same way comes again, in the same size | In the same play: `decode` |
+  | With nothing coming | 9 s; 20 s while the server converts and sends nothing | `network` | Without a minute of playing between: `stalled` |
+  | Three times within a minute | At the third | `network` | The same: `stalled` |
+
+  The web app waits 45 s for one that stands, and sends `stalled` then and at the third within a minute.
   A piece answered 500 or 409 will not come right by asking again: go on at once, without the player's own retries.
 - **A device with two players** may send the profile of the other one with `previous`, after one failed: when that takes the file as it is and it was
   only given repackaged, the file as it is comes next (0.2.0-pre.16). So a client need not start anew without `previous`.

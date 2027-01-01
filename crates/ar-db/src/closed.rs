@@ -33,18 +33,10 @@ pub fn create_folder(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Copy a file that holds secrets. The rights of `from` do not come along. A file that is there is written over and
-/// keeps its owner: who puts a backup back is not always the account AlphaReign runs as.
+/// Copy a file that holds secrets to one that is not there yet. The rights of `from` do not come along.
 pub fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
     let mut source = File::open(from)?;
-    let mut target = match create_file(to) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            #[cfg(unix)]
-            let _ = unix::close(to, unix::me(), &unix::set_rights);
-            OpenOptions::new().write(true).truncate(true).open(to)?
-        }
-        made => made?,
-    };
+    let mut target = create_file(to)?;
     io::copy(&mut source, &mut target)?;
     target.sync_all()
 }
@@ -78,8 +70,18 @@ fn is_database(name: &str) -> bool {
     let of_a_version = name.strip_prefix("alphareign.v").is_some_and(|rest| {
         rest.starts_with(|c: char| c.is_ascii_digit()) && (rest.ends_with(".bak") || rest.ends_with(".bak.part"))
     });
-    of_a_version
-        || ["alphareign.db", "alphareign.db.before-restore", "takeover-list.db", "takeover-list-2.db"].contains(&name)
+    // The last ones are of a restore that was cut off.
+    let others = [
+        "alphareign.db",
+        "alphareign.db.before-restore",
+        "takeover-list.db",
+        "takeover-list-2.db",
+        "alphareign.db.restoring",
+        "alphareign.db.replaced",
+        "alphareign.db.before-restore.new",
+        "alphareign.db.before-restore.old",
+    ];
+    of_a_version || others.contains(&name)
 }
 
 /// Close what an older version left open to others. It never fails: where rights cannot be changed, that is said
@@ -367,13 +369,10 @@ mod tests {
     #[test]
     fn a_copy_does_not_take_the_rights_of_what_it_is_of() {
         let dir = TempFolder::new();
-        let (from, new, there) = (dir.path().join("from"), dir.path().join("new"), dir.path().join("there"));
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
         write(&from, 0o644);
-        write(&there, 0o644);
-        std::fs::write(&there, "something longer than that").unwrap();
-        for to in [&new, &there] {
-            copy_file(&from, to).unwrap();
-            assert_eq!((std::fs::read_to_string(to).unwrap().as_str(), rights(to)), ("made up", 0o600));
-        }
+        copy_file(&from, &to).unwrap();
+        assert_eq!((std::fs::read_to_string(&to).unwrap().as_str(), rights(&to)), ("made up", 0o600));
+        assert!(copy_file(&from, &to).is_err(), "one that is there is not written over");
     }
 }

@@ -3,6 +3,8 @@
 
 mod announce;
 mod config;
+mod log_lines;
+mod restore;
 mod seed;
 
 use std::net::SocketAddr;
@@ -1521,7 +1523,7 @@ fn main() -> Result<()> {
     }
     config.create_layout()?;
     if let Some(file) = restore {
-        return restore_database(&config, &file);
+        return restore::restore(&config.data_dir, &config.database_path(), &file);
     }
     if let Some(username) = reset_password {
         return reset_password_of(&config, &username);
@@ -1695,53 +1697,6 @@ fn use_proxy(settings: &Settings) {
     }
 }
 
-/// Put a backup back in place of the database. AlphaReign must not be running.
-fn restore_database(config: &Config, backup: &std::path::Path) -> Result<()> {
-    use std::io::Read;
-    let mut start = Vec::new();
-    std::fs::File::open(backup)
-        .and_then(|file| file.take(16).read_to_end(&mut start))
-        .with_context(|| format!("cannot read {}", backup.display()))?;
-    if start != b"SQLite format 3\0" {
-        anyhow::bail!("{} is not a database of AlphaReign.", backup.display());
-    }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(config.data_dir.join("alphareign.lock"))?;
-    if lock.try_lock().is_err() {
-        anyhow::bail!("AlphaReign is running with this data folder. Stop it first, then restore.");
-    }
-    let database = config.database_path();
-    if database.exists() {
-        // After a stop that was not clean, the newest changes are still in the write-ahead log
-        // beside the database. They are written into it first, so that the kept copy has them.
-        let merged = ar_db::rusqlite::Connection::open(&database)
-            .and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)));
-        if !matches!(merged, Ok(0)) {
-            // It could not be done: the log is kept beside the copy, where SQLite finds it.
-            for extra in ["-wal", "-shm"] {
-                let from = config.data_dir.join(format!("alphareign.db{extra}"));
-                if from.exists() {
-                    let kept = config.data_dir.join(format!("alphareign.db.before-restore{extra}"));
-                    let _ = ar_db::closed::copy_file(&from, &kept);
-                }
-            }
-        }
-        let kept = config.data_dir.join("alphareign.db.before-restore");
-        ar_db::closed::copy_file(&database, &kept).context("cannot keep a copy of the database of now")?;
-        println!("The database of now is kept as {}.", kept.display());
-    }
-    // What was not yet written into the old database belongs to it, not to the backup.
-    for extra in ["alphareign.db-wal", "alphareign.db-shm"] {
-        let _ = std::fs::remove_file(config.data_dir.join(extra));
-    }
-    ar_db::closed::copy_file(backup, &database).context("cannot put the backup in place")?;
-    println!("Restored {}. Start AlphaReign again.", backup.display());
-    Ok(())
-}
-
 /// Give a user a new password and print it. The user's sign-ins on other devices end.
 fn reset_password_of(config: &Config, username: &str) -> Result<()> {
     let db = Db::open(&config.database_path()).context("cannot open the database")?;
@@ -1775,6 +1730,13 @@ fn reset_password_of(config: &Config, username: &str) -> Result<()> {
     Ok(())
 }
 
+/// What is written to the log, by the level from the settings.
+fn log_filter(level: &str) -> Result<EnvFilter> {
+    EnvFilter::try_new(format!("{level},{}", log_lines::QUIET))
+        .or_else(|_| EnvFilter::try_new("info"))
+        .context("invalid log level")
+}
+
 fn init_logging(config: &Config) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let file = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -1784,18 +1746,16 @@ fn init_logging(config: &Config) -> Result<tracing_appender::non_blocking::Worke
         .build(config.logs_dir())
         .context("cannot open the log folder")?;
     let (file, guard) = tracing_appender::non_blocking(file);
-    let filter = EnvFilter::try_new(format!("{},tower_http=warn,hyper=warn", config.log_level))
-        .or_else(|_| EnvFilter::try_new("info"))
-        .context("invalid log level")?;
     tracing_subscriber::registry()
-        .with(filter)
+        .with(log_filter(&config.log_level)?)
         // Colours only for a person at a terminal: `docker logs` and a service's journal get plain
         // text. So does Windows, whose console window shows the colour codes as signs.
         .with(
             tracing_subscriber::fmt::layer()
-                .with_ansi(!cfg!(windows) && std::io::IsTerminal::is_terminal(&std::io::stdout())),
+                .with_ansi(!cfg!(windows) && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+                .with_writer(log_lines::Shortened(std::io::stdout)),
         )
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file))
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(log_lines::Shortened(file)))
         .init();
     Ok(guard)
 }

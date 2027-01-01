@@ -103,6 +103,7 @@ pub struct Indexer {
     pub id: i64,
     pub name: String,
     pub kind: String,
+    #[serde(serialize_with = "ar_db::address::serialize")]
     pub url: String,
     /// The key itself is never sent to a browser.
     pub has_api_key: bool,
@@ -607,7 +608,7 @@ impl Indexers {
         url: &str,
         config: &std::collections::BTreeMap<String, String>,
     ) -> IndexerResult<Indexer> {
-        let url = url.trim();
+        let url = &self.whole_address(None, url)?;
         Self::check(name, if url.is_empty() { "https://unset" } else { url })?;
         let definition = self
             .definitions
@@ -706,7 +707,7 @@ impl Indexers {
         url: &str,
         config: &std::collections::BTreeMap<String, String>,
     ) -> IndexerResult<Indexer> {
-        let url = url.trim();
+        let url = &self.whole_address(Some(id), url)?;
         Self::check(name, if url.is_empty() { "https://unset" } else { url })?;
         let merged = self.merged_site_config(id, config)?;
         self.refuse_secrets_elsewhere(id, url, config, &merged)?;
@@ -735,6 +736,7 @@ impl Indexers {
         config: &std::collections::BTreeMap<String, String>,
         saved: Option<i64>,
     ) -> IndexerResult<usize> {
+        let url = &self.whole_address(saved, url)?;
         // For a saved site, secrets that were left empty are the saved ones.
         let merged;
         let config = match saved {
@@ -850,13 +852,20 @@ impl Indexers {
         Ok(())
     }
 
-    /// Check an address and key without saving them.
+    /// The address from a form, with the password that is saved for this indexer where the form shows it hidden.
+    fn whole_address(&self, id: Option<i64>, url: &str) -> IndexerResult<String> {
+        let saved = id.map(|id| self.get(id)).transpose()?.map(|indexer| indexer.url).unwrap_or_default();
+        ar_db::address::kept(url, &saved).map_err(|why| IndexerError::Invalid(why.to_string()))
+    }
+
     /// The API key saved for an indexer, to test a change that leaves the key as it is.
     pub fn saved_key(&self, id: i64) -> IndexerResult<String> {
         Ok(self.get(id)?.api_key)
     }
 
-    pub async fn test(&self, kind: &str, url: &str, api_key: &str) -> IndexerResult<()> {
+    /// Check an address and key without saving them. `saved` is the indexer this is a change of.
+    pub async fn test(&self, kind: &str, url: &str, api_key: &str, saved: Option<i64>) -> IndexerResult<()> {
+        let url = &self.whole_address(saved, url)?;
         Self::check("test", url)?;
         match kind {
             "nyaa" => nyaa::test(&self.http, url).await,
@@ -866,6 +875,7 @@ impl Indexers {
 
     /// Add an indexer. `kind` is `newznab` (Usenet) or `torznab` (torrents).
     pub fn create(&self, kind: &str, name: &str, url: &str, api_key: &str) -> IndexerResult<Indexer> {
+        let url = &self.whole_address(None, url)?;
         Self::check(name, url)?;
         if !matches!(kind, "newznab" | "torznab" | "nyaa") {
             return Err(IndexerError::Invalid("The kind of an indexer is newznab, torznab or nyaa.".into()));
@@ -904,6 +914,7 @@ impl Indexers {
         enabled: bool,
     ) -> IndexerResult<Indexer> {
         let current = self.get(id)?;
+        let url = &self.whole_address(Some(id), url)?;
         // A site with a definition may have no address of its own: the definition names it.
         let needs_address = current.kind != "definition" || !url.trim().is_empty();
         Self::check(name, if needs_address { url } else { "https://unset" })?;

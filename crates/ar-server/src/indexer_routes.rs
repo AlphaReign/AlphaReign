@@ -206,7 +206,7 @@ async fn test(State(state): State<AppState>, _admin: Admin, Json(body): Json<Ind
         None => String::new(),
     };
     let key = if body.api_key.trim().is_empty() { &saved } else { &body.api_key };
-    state.indexers.test(&body.kind, &body.url, key).await?;
+    state.indexers.test(&body.kind, &body.url, key, body.indexer_id).await?;
     Ok(Json(json!({"ok": true})))
 }
 

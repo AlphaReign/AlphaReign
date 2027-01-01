@@ -50,6 +50,7 @@ pub struct Notification {
 }
 
 pub(crate) fn host_of(url: &str) -> String {
+    let url = ar_db::address::without_login(url);
     url.split("://").nth(1).and_then(|rest| rest.split(['/', '?']).next()).unwrap_or("").to_string()
 }
 
