@@ -158,8 +158,14 @@ impl Device {
     }
 
     pub fn key_of(user_id: i64, viewer: &crate::plays::Viewer) -> String {
-        viewer.device_id.map_or_else(|| format!("u:{user_id}:{}", viewer.device), |id| format!("d:{id}"))
+        device_key(user_id, viewer.device_id, &viewer.device)
     }
+}
+
+/// The one name of a device for everything kept about it: what it could not play, and its downloads. A
+/// browser has no number, so it is the person's browser of that name.
+pub fn device_key(user_id: i64, device_id: Option<i64>, name: &str) -> String {
+    device_id.map_or_else(|| format!("u:{user_id}:{name}"), |id| format!("d:{id}"))
 }
 
 pub(crate) fn kind_of(profile: &plan::Profile) -> String {

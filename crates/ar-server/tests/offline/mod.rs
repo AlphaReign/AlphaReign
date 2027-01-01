@@ -638,6 +638,42 @@ async fn a_download_is_the_kept_version_when_the_device_plays_it_as_it_is() {
 }
 
 #[tokio::test]
+async fn a_browser_gets_no_version_for_keeps_that_it_could_not_play() {
+    let home = Home::new(2).await;
+    home.ffmpeg(MAKES);
+    let (first, second) = (home.episodes[0], home.episodes[1]);
+    let version = home.add_version(first);
+    let login = json!({"username": "sam", "password": "another made-up password"});
+    let answer = home.server.http.post(format!("{}/api/v1/auth/login", home.server.base)).json(&login).send().await;
+    let cookie = answer.unwrap().headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let ask = async |browser: &str, method: &str, path: &str, body: Value| -> Value {
+        let url = format!("{}/api/v1{path}", home.server.base);
+        let request = home.server.http.request(method.parse().unwrap(), url).header("cookie", &cookie);
+        let answer = request.header("user-agent", format!("{browser}/1.0 (Mac OS X)")).json(&body).send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{method} {path}");
+        answer.json().await.unwrap()
+    };
+    // Chrome plays the version, and it fails.
+    let start = |previous: Value| json!({"itemId": first, "profile": phone(), "previous": previous});
+    let session = ask("Chrome", "POST", "/play/sessions", start(Value::Null)).await;
+    assert_eq!(session["versionId"], version, "{session}");
+    let previous = json!({"sessionId": session["sessionId"], "failed": "decode"});
+    ask("Chrome", "POST", "/play/sessions", start(previous)).await;
+    for (browser, gets) in [("Chrome", 0), ("Firefox", version)] {
+        let answer = ask(browser, "POST", "/play/downloads", json!({"itemId": first, "profile": phone()})).await;
+        let list = answer["downloads"].as_array().unwrap();
+        assert_eq!((list.len(), &list[0]["versionId"]), (1, &json!(gets)), "{browser}: each browser has its own");
+    }
+    // What was kept while all browsers were one is not lost: the first that asks gets it.
+    let keys = "UPDATE offline_download SET device_key = 'u:' || user_id, item_id =";
+    home.sql(&format!("{keys} {second} WHERE device_key LIKE '%Firefox%'"));
+    let count = async |browser: &str| {
+        ask(browser, "GET", "/play/downloads", json!({})).await["downloads"].as_array().unwrap().len()
+    };
+    assert_eq!((count("Chrome").await, count("Firefox").await, count("Chrome").await), (2, 0, 2));
+}
+
+#[tokio::test]
 async fn a_device_is_told_what_it_may_choose_from() {
     let home = Home::new(1).await;
     let item = home.episodes[0];

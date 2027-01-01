@@ -55,11 +55,38 @@ fn device_identity(state: &AppState, user: &User, headers: &HeaderMap) -> ApiRes
         Some((id, name)) => (Some(id), name),
         None => (None, crate::devices::browser_name(headers)),
     };
-    let key = match device_id {
-        Some(id) => format!("d:{id}"),
-        None => format!("u:{}", user.id),
-    };
+    let key = ar_stream::versions::device_key(user.id, device_id, &device_name);
+    if device_id.is_none() {
+        take_over_old_key(state, user.id, &key)?;
+    }
     Ok((device_id, key, device_name))
+}
+
+/// Until 0.2.0-pre.19 all browsers of a person had one key for their downloads, which was not the one
+/// they play with. The first browser that asks gets what is kept under it.
+fn take_over_old_key(state: &AppState, user_id: i64, key: &str) -> ApiResult<()> {
+    let old = format!("u:{user_id}");
+    let any: bool = state.db.read()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM offline_download WHERE user_id = ?1 AND device_key = ?2)
+             OR EXISTS(SELECT 1 FROM offline_rule WHERE user_id = ?1 AND device_key = ?2)
+             OR EXISTS(SELECT 1 FROM offline_withdrawn WHERE user_id = ?1 AND device_key = ?2)",
+        params![user_id, old],
+        |r| r.get(0),
+    )?;
+    if !any {
+        return Ok(());
+    }
+    let mut conn = state.db.write();
+    let tx = conn.transaction()?;
+    for table in ["offline_rule", "offline_download", "offline_withdrawn"] {
+        // One this browser has asked for itself meanwhile stays, and the older one of the same item goes.
+        tx.execute(
+            &format!("UPDATE OR REPLACE {table} SET device_key = ?1 WHERE user_id = ?2 AND device_key = ?3"),
+            params![key, user_id, old],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn normalize_quality(raw: Option<&str>) -> ApiResult<&'static str> {
