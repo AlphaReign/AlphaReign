@@ -127,7 +127,7 @@ fn videos_without_an_ending_get_one_and_the_episode_they_say_they_are() {
     let dir = folder("videos");
     let part = |n: u32| format!("{PACK}.part{n:02}");
     for n in 1..=4 {
-        std::fs::write(dir.join(part(n)), matroska(&["", "05 - Name", "Name", "S01E09"][n as usize - 1])).unwrap();
+        std::fs::write(dir.join(part(n)), matroska(["", "05 - Name", "Name", "S01E09"][n as usize - 1])).unwrap();
     }
     std::fs::write(dir.join("made up.nfo"), "words").unwrap();
     // The articles of the first know its name; the third says nothing anywhere.

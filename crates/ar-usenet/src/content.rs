@@ -211,7 +211,7 @@ pub struct Look {
 
 /// Look at the beginning of every file of a post. `release`: its name. Nothing is changed.
 pub fn look(files: &[Beginning], release: &str, has_password: bool) -> Look {
-    let has_par2 = files.iter().any(|f| is_par2(f));
+    let has_par2 = files.iter().any(is_par2);
     let needed: Vec<(&Beginning, Option<Kind>)> = files
         .iter()
         .filter(|f| !is_extra_file(&f.name) && !is_par2(f))
