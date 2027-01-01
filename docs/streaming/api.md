@@ -807,9 +807,20 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `POST /takeover-list/{id}/stop` | Stop making it |
 | `GET /takeover-list/{id}/titles?what=&after=&limit=` | `{"titles": [{"titleId", "title", "library", "counts", "place"}], "next"}`. `what`: `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted` |
 | `GET /takeover-list/{id}/titles/{titleId}?what=` | `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path", "becomes", "bytes"}]}` |
+| `GET /takeover-list/{id}/titles/{titleId}/beside` | `{"beside": [{"path", "becomes", "bytes"}]}`: what lies beside its files. `becomes` is null for what stays |
+| `GET /takeover-go` | `{"goes", "waiting": [{"id", "name", "titles"}]}`: every Go, newest first, and how many titles wait, by library. A Go is `{"id", "listId", "onlyFor", "state", "step", "why", "createdAt", "finishedAt", "titles", "renamed"}`; `state`: `going`, `paused`, `stopped`, `done`. `titles` counts by state: `waits`, `moving`, `moved`, `free`, `done`, `held`, `backing`, `undoing`, `undone`, `left` |
+| `GET /takeover-go/check?listId=&libraryId=&titleId=` | `{"ahead": {"titles", "deleted", "deletedBytes", "held"}, "apps"}`: what a Go for these would take and delete, and the old apps in the way, asked now: `[{"sourceId", "name", "kind", "answers", "titles", "some"}]` |
+| `GET /takeover-go/players` | `{"players": [{"id", "kind", "name", "error", "folders": [{"library", "folder", "theirs", "reads", "fits"}]}]}`: the folders Plex and Jellyfin must have |
+| `POST /takeover-go` with `{"listId": 1, "libraryId": 2, "titleId": 3, "off": [1]}` | Carry out the newest list, for a library, a title, or without both for everything. `off`: apps that do not answer and are switched off, as the person says. `{"outcome": "begun", "id"}` or `{"outcome": "refused", "apps"}`. 400 when the list or its rules are old, or one is going on |
+| `GET /takeover-go/{id}/titles?state=&after=&limit=` | `{"titles": [{"id", "titleId", "title", "state", "why", "canUndo"}], "next"}` |
+| `POST /takeover-go/{id}/pause`, `/stop` | After the title it is at: `{"go"}` |
+| `POST /takeover-go/{id}/resume` with `{"off": [1]}` | Go on. Answers as `POST /takeover-go` |
+| `POST /takeover-go/{id}/undo` with `{"titleId": 3}`, or `{}` for all | Give the old names back: `{"titles"}`, how many |
+| `GET /takeover-done` | `{"state", "since", "left", "stays", "apps", "players", "report", "told"}`. `state`: `none`, `almost`, `done`. `left`: `[{"kind", "many", "what", "todo", "some", "mayStay"}]`. `report`: `files` with `planned` and `done` for each `what` |
+| `POST /takeover-done/may-stay` | What could not come in may stay as it is. Answers as `GET /takeover-done` |
 
   `GET /titles/{id}` has `handsOff`: `title` when all of it came with the import and is left alone, `files` when only some of its files did, else null.
-  What would change such a title or file is answered with 400 and the reason.
+  What would change such a title or file is answered with 400 and the reason. People can be told of `takeover_done`, as of the other events.
 
 ## Media: `/stream/{token}/...` **built**
 

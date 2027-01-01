@@ -1,14 +1,14 @@
 # Moving over from Plex, Sonarr and Radarr, and every way it could change something
 
 Somebody has a library that Sonarr and Radarr look after and Plex or Jellyfin plays. They want to move to AlphaReign without losing a file, a
-watch mark or a rule. That happens in four parts, which can be released one after the other:
+watch mark or a rule. That happens in four parts:
 
 | Part | What it does | Writes to a file | State |
 |---|---|---|---|
-| 1. Import | Files, titles and watch marks become known to AlphaReign. Nothing else happens with them | Never | First |
-| 2. List | Shows what AlphaReign would do with them: its rules beside theirs, and the result for each file | Never | Later |
-| 3. Go | Does what the list says, after one yes | Yes, only what the list shows | Later |
-| 4. Done | Says when the old apps are not needed any more | Never | Later |
+| 1. Import | Files, titles and watch marks become known to AlphaReign. Nothing else happens with them | Never | Built |
+| 2. List | Shows what AlphaReign would do with them: its rules beside theirs, and the result for each file | Never | Built |
+| 3. Go | Does what the list says, after one yes | Yes, only what the list shows | Built |
+| 4. Done | Says when the old apps are not needed any more | Never | Built |
 
 Each part is useful alone. After part 1 a household can watch everything in AlphaReign, while the old apps go on as before.
 
@@ -221,7 +221,7 @@ that are equally good there have an order here; the cut-off is then the lesser o
 | Once the takeover is over the same page shows every title with the rules of today, without choices. It says that files which are there get another name only by hand | `later_the_list_is_only_for_looking` |
 
 **The page** is the card *What AlphaReign will do with your files* in the settings, under *Import*. Another choice changes nothing by itself: the list is made again with it. The last list stays
-to look at, and a new import is named. There is no Go on it, and it says so.
+to look at, and a new import is named. Nothing happens by it: *Go* is the card below. An opened title says what lies beside its files, and can be taken over alone.
 
 **How long it takes:** ten thousand files of 1450 titles take about 6 seconds and 150 MB on a computer of today (`a_library_of_ten_thousand_files`, run by hand). A slow disk takes longer, and so does an old app that answers slowly.
 
@@ -238,7 +238,12 @@ Carries out the list, and nothing else. One yes for everything, or for one libra
 The list also keeps what the old apps said and the rules it was made with.
 
 **Order.** First every title is moved and renamed, one after the other. Each leaves *hands off* as soon as its own files have their names. When all are through, what the old apps waited for is asked for, and from then on the search by day and at night goes on by its limits.
-A title that has left *hands off* may be looked for while others still move: its own files are in place.
+A title that has left *hands off* may be looked for while others still move: its own files are in place. When only titles are left that somebody is watching, the others are asked for meanwhile.
+(`the_go_does_what_the_list_says`, `a_file_somebody_watches_waits`)
+
+A title that AlphaReign looked after before, and that got files by the import, keeps its folder and its rules. Only what came gets a name (`a_title_of_alphareign_gets_only_the_names_of_what_came`).
+
+A file that just-in-time deletes gets no new name. If nothing of its title stays, the folder keeps its name too. Else it goes along with the folder until it is deleted, and the list says where it is then (`what_is_deleted_later_is_where_the_list_says`).
 
 ## What is held back
 
@@ -250,8 +255,8 @@ Before the first step of a title everything in its folders is compared with the 
 | The rules were changed since: a library, a quality profile, a rule for files, just-in-time. Then the Go stops, and asks for a new list | `changed_rules_stop_the_go` |
 | The new name is taken, by a file or folder nobody knew of. Nothing is ever written over | `nothing_is_written_over` |
 | Two names that the disk takes for one: capitals, or an accent written in two ways | `names_that_differ_in_letters_or_accents_lose_nothing` |
-| Two titles that would get one folder, or a folder in which files of another title lie | `two_titles_never_share_a_folder_by_the_go` |
-| A folder without rights, or any other error of the disk. What was done of the title is taken back | `a_folder_without_rights_is_held_back` |
+| Two titles that would get one folder, or a folder in which files of another title lie. The list says so already | `two_titles_never_share_a_folder_by_the_go` |
+| A folder without rights, or one that cannot be read, or any other error of the disk. What was done of the title is taken back | `a_folder_without_rights_is_held_back` |
 | Somebody is watching it: it waits, and is tried again at the end and then every few minutes | `a_file_somebody_watches_waits` |
 
 ## What lies beside a file
@@ -282,7 +287,7 @@ A file is moved by renaming it, in one step that refuses a name that exists. So 
 | 8 | It has its rules | Finished | Profile and *kept* are written, still left alone | Once more, which changes nothing |
 | 9 | Hands off has ended | Finished | Not left alone, title still *moved* | The same, then marks it *free* |
 | 10 | All titles are free | Finished | What was waited for is not asked for yet | Asks for it |
-| 11 | A title was asked for | Finished | A request, title still *free* | Sees the request, makes no second one |
+| 11 | A title was asked for | Finished | A request, title still *free* | Sees the request, makes no second one. If what it asks for was not written down yet, that is added (`a_request_that_was_cut_short_is_made_whole`) |
 | 12 | The last title is through | Finished | The Go is *going*, all titles *done* | Asks the media servers to look again, and ends it |
 
 On another disk step 4 is:
@@ -291,25 +296,30 @@ On another disk step 4 is:
 |---|---|---|---|---|
 | 4a | A part was copied | Old, and a part under a hidden name | Step *open* | Deletes the part, copies again |
 | 4b | The copy is whole, was flushed, and is the same byte by byte | Old, and the copy under the hidden name | Step *open* | The same |
-| 4c | It has its name | Old and new | Step *open*, old path | Compares both byte by byte, and goes on |
-| 4d | The database knows the new one | Old and new | Step *copied*, new path | Compares both byte by byte, and removes the old one |
-| 4e | The old one is removed | New | Step *copied* | Step *done* |
+| 4c | It has its name | Old and new | Step *copied*, old path. It was written down before the copy got its name, so a file of that name can only be the copy | Compares both byte by byte, and goes on |
+| 4d | The database knows the new one | Old and new | Step *named*, new path | Compares both byte by byte, and removes the old one |
+| 4e | The old one is removed | New | Step *named* | Step *done* |
 
 Taking back (an error in a title, or *Undo*) goes the same way from the last step to the first, and can be killed at the same points. A title that is being taken back is taken back to the end by the next start, never forwards again.
 
+Killed at random as well, with `kill -9`, and everything compared afterwards: `a_server_that_is_killed_loses_nothing` with some hundred files every time, `a_server_that_is_killed_at_any_moment_loses_nothing` with some thousand by hand. So are
+`a_library_goes_and_comes_back_as_it_was` and `thousands_of_files_go_and_come_back_as_they_were` (every byte, date, right and name), and `a_real_other_disk_and_a_full_one` (real small disks, on a Mac only). By hand:
+`cargo test -p ar-takeover --test go_big -- --ignored`.
+
 ## Undo
 
-- Of one title, or of all of it, as long as the files are there. The names and folders are the old ones again, byte for byte, with their dates (`undo_gives_every_name_back`).
+- Of one title, or of all of it, as long as the files are there. The names and folders are the old ones again, byte for byte, with the dates of the files (`undo_gives_every_name_back`). Folders the Go made are removed when nothing is in them.
 - The title is left alone again, has the quality profile from before, and what the Go asked for is not asked for any more. So nothing else happens to it, and the next list shows it again.
 - A file that was replaced, renamed or deleted since is passed over, and it says so (`undo_passes_over_what_is_not_there`). What was fetched stays. A replaced one is undone with *Put back*.
 - If the old name is taken meanwhile, nothing of the title is undone.
+- A title can be undone while others still move. It waits only for the title that is at work (`a_title_can_be_undone_while_the_others_move`).
 
 ## Nothing is deleted
 
 | Way a file could go | What prevents it | Test |
 |---|---|---|
 | The everyday rules delete it once hands off ends | The title is set to *kept* before, unless just-in-time was chosen in the list, which said the number | `nothing_goes_after_the_go_unless_it_was_chosen` |
-| Its library converts files, which today replaces the original | The original of a file of the takeover goes to `.alphareign-replaced`, and can be put back | `a_converted_file_of_the_takeover_keeps_its_original` |
+| Its library converts files, which today replaces the original | The original of a file of the takeover goes to `.alphareign-replaced`, and can be put back. So converting a library needs up to twice its room until *Done* and 30 days more. A conversion never writes over a name that exists, and leaves a file alone whose takeover was undone meanwhile | `a_converted_file_of_the_takeover_keeps_its_original` |
 | A better file replaces it | As every night: it was checked, and the old one goes to `.alphareign-replaced` | `an_upgrade_passes_the_checks_of_the_night` |
 | The replaced ones are deleted after 30 days, before anybody looked | Those of a library of the takeover stay until *Done* and 30 days more. Only a full disk deletes the oldest earlier, as everywhere | `kept_files_of_the_takeover_outlive_it` |
 | The look for files that are gone meets a file between two names | Both take the same lock for a step | `the_look_for_gone_files_waits_for_a_step` |
@@ -333,11 +343,19 @@ Watch marks in AlphaReign stay: one is not taken back because the item is gone f
 ## Going on, pause and stop
 
 It runs in the background and says at which title it is. *Pause* and *Stop* let the title it is at be finished. After a pause or a restart it goes on with the next one. After *Stop* the rest waits, and can be begun later with the same list. One Go at a time; no list is made and no import runs meanwhile
-(`pause_stop_and_going_on`, `one_go_at_a_time`).
+(`pause_stop_and_going_on`, `one_go_at_a_time`). Two jobs never work at it together (`two_jobs_at_once_are_one`).
 
 It pauses by itself, and says why, when the folder of a library is not there or a disk has no room for a copy (`a_full_disk_pauses_the_go`).
 
 What was there before the import, other libraries, requests and files found by *Find files* are not touched (`what_was_there_before_is_not_touched`).
+
+## Where it stops
+
+- A folder is renamed as a whole. Where the system says that this crosses a disk, as with disks that are merged into one, the title is held back. Nothing is lost, and it keeps its names.
+- Rights and dates go along to another disk. Access lists and extra attributes of a system do not.
+- A network disk may not know a rename that refuses a name that exists. There AlphaReign looks first and renames then. In the moment between, another program could make a file of that name.
+- A folder in which only files of a system are left (`.DS_Store`, `@eaDir`) stays. The dates of folders change.
+- Files that came in count in the room that is set for the libraries, as all others.
 
 ---
 
@@ -348,8 +366,9 @@ Said when it is true, once, in the app and by the notifications that exist. The 
 | Rule | Test |
 |---|---|
 | *Done* is said only when nothing is left alone any more except what was chosen to stay so, no title is held back, no Go is open, the marks of every linked person came in, and every file of the old apps is known | `done_is_said_only_when_it_is_true` |
-| Else it says *almost done*, with what is left and what to do about it | `almost_done_says_what_is_left` |
-| Files that could not be matched count as left, until somebody says that they may stay as they are | `unmatched_files_are_named_before_done` |
+| Else it says *almost done*, with what is left and what to do about it. An import that was only previewed, or stopped, is among it | `almost_done_says_what_is_left` |
+| Files that could not be matched count as left, until somebody says that they may stay as they are. So do people without an account here, and apps that were never imported from. It is remembered for each of them | `unmatched_files_are_named_before_done` |
+| Files that stay left alone because just-in-time was not chosen do not hold it up | `files_that_were_left_alone_on_purpose_do_not_hold_it_up` |
 | For Sonarr, Radarr and Shoko each: not needed any more, or what only it still does | `each_old_app_gets_its_own_answer` |
 | Plex and Jellyfin may stay for good. Nothing tells people to remove them | `plex_may_stay` |
 | AlphaReign removes nothing. It says how to switch the app off so that it does not delete the files | `done_removes_nothing` |
