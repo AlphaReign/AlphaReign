@@ -99,7 +99,7 @@ pub fn latest_version() -> i64 {
 /// Copy the database to `<name>.vN.bak`. When that copy is there already, because an earlier
 /// upgrade failed or an older database was put back, it stays and the new one is `<name>.vN.2.bak`:
 /// the first and the latest are kept, so a start that fails over and over does not fill the disk.
-fn keep_copy(conn: &Connection, path: &Path, current: i64) -> DbResult<PathBuf> {
+pub(crate) fn keep_copy(conn: &Connection, path: &Path, current: i64) -> DbResult<PathBuf> {
     let first = path.with_extension(format!("v{current}.bak"));
     let backup = if first.exists() { path.with_extension(format!("v{current}.2.bak")) } else { first };
     // SQLite does not write over a file. A copy cut off half-way never gets the name of a whole one.
@@ -107,7 +107,8 @@ fn keep_copy(conn: &Connection, path: &Path, current: i64) -> DbResult<PathBuf> 
     if partial.exists() {
         std::fs::remove_file(&partial)?;
     }
-    conn.execute("VACUUM INTO ?1", [partial.to_string_lossy().as_ref()])?;
+    crate::vacuum_closed(conn, &partial)?;
+    std::fs::set_permissions(&partial, std::fs::metadata(path)?.permissions())?;
     std::fs::rename(&partial, &backup)?;
     Ok(backup)
 }

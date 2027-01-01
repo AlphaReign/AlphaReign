@@ -333,15 +333,21 @@ impl Db {
         &self.path
     }
 
-    /// Copy the whole database as it is now into a new file, with the rights of this one.
+    /// Copy the whole database as it is now into a new file, with the rights of this one. While it is written nobody
+    /// else can read it: the database holds passwords.
     pub fn copy_to(&self, target: &Path) -> DbResult<()> {
+        self.copy_closed(target)?;
+        std::fs::set_permissions(target, std::fs::metadata(self.path.as_ref())?.permissions())?;
+        Ok(())
+    }
+
+    /// The same, and it stays closed to everybody else.
+    pub fn copy_closed(&self, target: &Path) -> DbResult<()> {
         // In WAL mode VACUUM INTO only needs a consistent read snapshot: running it on its own
         // connection avoids holding the single global WriteGate across multi-second disk syncs.
         let reader = Connection::open(self.path.as_ref())?;
         reader.busy_timeout(Duration::from_secs(10))?;
-        reader.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
-        std::fs::set_permissions(target, std::fs::metadata(self.path.as_ref())?.permissions())?;
-        Ok(())
+        vacuum_closed(&reader, target)
     }
 
     /// Write a copy of the whole database to `folder`, named by the day, and keep the newest
@@ -464,6 +470,18 @@ fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
     });
 }
 
+/// Write the database behind `conn` into a new file that only its owner can read, from its first byte on. SQLite
+/// writes into a file that is there as long as it is empty.
+fn vacuum_closed(conn: &Connection, target: &Path) -> DbResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(target)?;
+    conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+    Ok(())
+}
+
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -475,6 +493,60 @@ fn configure(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy holds the passwords too. So nobody else may read it, also not while it is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_closed_to_others_from_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Every right the file has while `work` goes on.
+        fn rights(file: &Path, work: impl FnOnce()) -> std::collections::BTreeSet<u32> {
+            let over = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let seen = scope.spawn(|| {
+                    let mut seen = std::collections::BTreeSet::new();
+                    while !over.load(Ordering::Relaxed) {
+                        seen.extend(std::fs::metadata(file).map(|m| m.permissions().mode() & 0o777));
+                    }
+                    seen
+                });
+                work();
+                over.store(true, Ordering::Relaxed);
+                seen.join().unwrap()
+            })
+        }
+        let closed = std::collections::BTreeSet::from([0o600]);
+        let dir = TempFolder::new();
+        let path = dir.path().join("alphareign.db");
+        let db = Db::open(&path).unwrap();
+        db.write()
+            .execute_batch(
+                "CREATE TABLE much (x BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+                 INSERT INTO much SELECT randomblob(4000) FROM n;",
+            )
+            .unwrap();
+        // The database itself is open to others: that is no reason for the copy of a list to be.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let copy = dir.path().join("copy.db");
+        assert_eq!(rights(&copy, || db.copy_closed(&copy).unwrap()), closed);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let backup = dir.path().join("backup.db");
+        assert_eq!(rights(&backup, || db.copy_to(&backup).unwrap()), closed);
+
+        // The one before a migration, under the name it has while it is written.
+        let before = migrate::latest_version();
+        let partial = path.with_extension(format!("v{before}.bak.part"));
+        let kept = std::cell::RefCell::new(PathBuf::new());
+        let seen = rights(&partial, || {
+            *kept.borrow_mut() = migrate::keep_copy(&Connection::open(&path).unwrap(), &path, before).unwrap();
+        });
+        assert_eq!(seen, closed);
+        assert_eq!(std::fs::metadata(&*kept.borrow()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn a_write_that_answers_a_person_goes_before_background_writes() {

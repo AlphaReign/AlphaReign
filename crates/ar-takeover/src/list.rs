@@ -1240,7 +1240,7 @@ impl Copy {
     fn of(db: &Db, data_dir: &Path) -> TakeoverResult<Self> {
         let copy = Self(data_dir.join(COPY));
         copy.remove();
-        db.copy_to(&copy.0)?;
+        db.copy_closed(&copy.0)?;
         Ok(copy)
     }
 
