@@ -339,7 +339,10 @@ impl FileRules {
         let waited = |id: &i64| last.get(id).map_or(0, |(night, _)| *night);
         let mut missing: Vec<i64> = {
             let conn = self.db.read()?;
-            let mut stmt = conn.prepare("SELECT id FROM item WHERE state IN ('wanted', 'unavailable') ORDER BY id")?;
+            let mut stmt = conn.prepare(
+                "SELECT id FROM item WHERE state IN ('wanted', 'unavailable')
+                    AND id NOT IN (SELECT item_id FROM hands_off) ORDER BY id",
+            )?;
             stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         missing.sort_by_key(waited);

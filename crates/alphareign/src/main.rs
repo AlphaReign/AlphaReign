@@ -308,32 +308,7 @@ impl JobHandler for IdentifyAnime {
         if !self.anidb.is_configured() {
             return Ok(json!({"outcome": "AniDB is switched off or not filled in"}));
         }
-        // Files in anime libraries that were never asked about, or that AniDB did not know a
-        // week ago: a new release is often added to AniDB some days after it comes out.
-        // A few at a time: each question takes four seconds.
-        type Row = (i64, i64, String, Option<String>, i64, i64);
-        let pending: Vec<Row> = {
-            let conn = self.db.read().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT f.id, f.library_id, f.path, f.ed2k, i.title_id, i.id FROM media_file f
-                       JOIN library l ON l.id = f.library_id JOIN item i ON i.id = f.item_id
-                      WHERE l.kind = 'anime' AND f.deleted_at IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
-                        AND coalesce(json_extract(l.type_settings, '$.anidb'), 1) = 1
-                        AND (f.anidb_checked_at IS NULL
-                             OR (f.anidb_fid IS NULL AND f.anidb_checked_at < ?1 AND f.added_at > ?2))
-                      ORDER BY f.anidb_checked_at IS NOT NULL, f.id LIMIT 15",
-                )
-                .map_err(|e| e.to_string())?;
-            let now = ar_db::now();
-            stmt.query_map([now - 7 * 86_400, now - 60 * 86_400], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<_, _>>()
-            .map_err(|e| e.to_string())?
-        };
+        let pending = self.files_to_ask()?;
         let (mut known, mut unknown) = (0, 0);
         // Series that got their AniDB anime in this run: their other names are asked for once.
         let mut new_anime: Vec<(i64, i64)> = Vec::new();
@@ -442,7 +417,36 @@ fn add_alias(conn: &ar_db::rusqlite::Connection, title_id: i64, name: &str) -> R
     .map_err(|e| e.to_string())
 }
 
+/// A file to ask AniDB about: its id, library, path and hash, and the title and item it is of.
+type FileToAsk = (i64, i64, String, Option<String>, i64, i64);
+
 impl IdentifyAnime {
+    /// Files in anime libraries that were never asked about, or that AniDB did not know a
+    /// week ago: a new release is often added to AniDB some days after it comes out.
+    /// A few at a time: each question takes four seconds.
+    fn files_to_ask(&self) -> Result<Vec<FileToAsk>, String> {
+        let conn = self.db.read().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.id, f.library_id, f.path, f.ed2k, i.title_id, i.id FROM media_file f
+                       JOIN library l ON l.id = f.library_id JOIN item i ON i.id = f.item_id
+                      WHERE l.kind = 'anime' AND f.deleted_at IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
+                        AND coalesce(json_extract(l.type_settings, '$.anidb'), 1) = 1
+                        AND (f.anidb_checked_at IS NULL
+                             OR (f.anidb_fid IS NULL AND f.anidb_checked_at < ?1 AND f.added_at > ?2))
+                      ORDER BY f.anidb_checked_at IS NOT NULL, f.id LIMIT 15",
+            )
+            .map_err(|e| e.to_string())?;
+        let now = ar_db::now();
+        stmt.query_map([now - 7 * 86_400, now - 60 * 86_400], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+    }
+
     /// Tell the AniDB MyList which files an admin has watched. Only with the MyList switch on.
     async fn send_watched_marks(&self) -> Result<usize, String> {
         if !self.settings.get_bool("anidb.mylist") {
@@ -2300,5 +2304,49 @@ mod thread_tests {
         .unwrap();
         drop(page_runtime);
         assert!(background >= on_page + super::BACKGROUND_NICE.min(19 - on_page), "{background} {on_page}");
+    }
+}
+
+#[cfg(test)]
+mod anidb_tests {
+    use super::IdentifyAnime;
+    use serde_json::json;
+
+    /// What came by the import is left alone until its takeover (docs/takeover.md).
+    #[tokio::test]
+    async fn nothing_of_it_is_told_to_anidb() {
+        let db = ar_db::Db::open_temp().unwrap();
+        let data_dir = db.path().parent().unwrap().to_path_buf();
+        let settings = ar_db::Settings::load(db.clone()).unwrap();
+        settings.set("anidb.mylist", json!(true)).unwrap();
+        let catalog = ar_catalog::Catalog::new(db.clone(), settings.clone(), &data_dir);
+        let jobs = ar_jobs::Jobs::new(db.clone(), 1);
+        let lifecycle = ar_lifecycle::Lifecycle::new(db.clone(), settings.clone(), jobs, catalog.clone());
+        // Nobody listens there: a question that is asked fails.
+        let anidb = ar_anidb::AniDb::with_server(settings.clone(), "127.0.0.1:1");
+        catalog.create_library("Anime", "anime", "keep", 1).unwrap();
+        db.write()
+            .execute_batch(
+                "INSERT INTO user (id, username, role, created_at) VALUES (1, 'sam', 'admin', 1);
+                 INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'series', 1, 'Made Up', 'x', 1);
+                 INSERT INTO item (id, title_id, kind, season_number, episode_number, state_changed_at)
+                   VALUES (1, 1, 'episode', 1, 1, 1), (2, 1, 'episode', 1, 2, 1), (3, 1, 'episode', 1, 3, 1);
+                 INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at, anidb_fid, deleted_at)
+                   VALUES (1, 1, 'a.mkv', 1, 1, NULL, NULL), (2, 1, 'b.mkv', 1, 1, 7, NULL), (3, 1, 'c.mkv', 1, 1, 8, 1);
+                 UPDATE media_file SET anidb_checked_at = 1 WHERE anidb_fid IS NOT NULL;
+                 INSERT INTO watch_state (user_id, item_id, played_at) VALUES (1, 2, 5);
+                 INSERT INTO hands_off_title (title_id, at) VALUES (1, 1);",
+            )
+            .unwrap();
+        let asks = IdentifyAnime { db: db.clone(), settings, catalog, lifecycle, anidb, data_dir };
+        assert!(asks.files_to_ask().unwrap().is_empty());
+        assert_eq!(asks.send_watched_marks().await, Ok(0));
+        assert_eq!(asks.send_deleted_marks().await, Ok(0));
+        db.write().execute("DELETE FROM hands_off_title", []).unwrap();
+        assert_eq!(asks.files_to_ask().unwrap().len(), 1);
+        assert!(asks.send_watched_marks().await.is_err() && asks.send_deleted_marks().await.is_err());
+        // Nor is a viewing from before the import, also later.
+        db.write().execute("UPDATE watch_state SET history_at = 1", []).unwrap();
+        assert_eq!(asks.send_watched_marks().await, Ok(0));
     }
 }

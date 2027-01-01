@@ -1580,3 +1580,146 @@ fn on_a_full_disk_replaced_files_go_before_anything_else() {
         assert!(watched.exists() != jit && kept.exists());
     }
 }
+
+// ----- what came by the import and is left alone (docs/takeover.md) ---------------------------
+
+fn leave_alone(w: &World, title: i64) {
+    w.db.write().execute("INSERT INTO hands_off_title (title_id, at) VALUES (?1, ?2)", [title, now()]).unwrap();
+}
+
+fn take_over(w: &World) {
+    w.db.write().execute_batch("DELETE FROM hands_off_title; DELETE FROM hands_off_item").unwrap();
+}
+
+#[test]
+fn a_title_left_alone_cannot_be_requested() {
+    let w = world(true);
+    let (admin, ana) = (w.user("admin", "admin"), w.user("ana", "user"));
+    let (title, items) = w.series("Made Up Show", w.series_library("Shows", "jit"), 3, "Ended");
+    leave_alone(&w, title);
+    let refused = w.lifecycle.request_title(admin, true, title).unwrap_err().to_string();
+    assert!(refused.starts_with("Made Up Show came with the import and is left alone until its takeover"), "{refused}");
+    assert!(w.lifecycle.request_episodes(ana, false, title, &items).is_err());
+    assert!(w.lifecycle.requests(None).unwrap().is_empty());
+
+    // One that waits for a yes cannot get it.
+    take_over(&w);
+    w.settings.set("requests.need_approval", json!(true)).unwrap();
+    let waiting = w.lifecycle.request_title(ana, false, title).unwrap();
+    leave_alone(&w, title);
+    assert!(w.lifecycle.approve_request(waiting.id, admin).is_err());
+    assert_eq!(w.states(&items), ["not_on_disk"; 3]);
+    take_over(&w);
+    w.lifecycle.approve_request(waiting.id, admin).unwrap();
+    assert!(w.states(&items).contains(&"wanted"));
+}
+
+#[test]
+fn nothing_makes_a_missing_item_of_it_wanted() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let (title, items) = w.series("Made Up Show", w.series_library("Shows", "keep"), 3, "Ended");
+    // The request was there first, and one episode came by the import.
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    w.db.write().execute("UPDATE item SET state = 'not_on_disk'", []).unwrap();
+    w.db.write().execute("INSERT INTO hands_off_item (item_id, at) VALUES (?1, 1)", [items[0]]).unwrap();
+    w.lifecycle.top_up_all(None).unwrap();
+    assert_eq!(w.states(&items), ["not_on_disk", "wanted", "wanted"]);
+    assert!(w.lifecycle.transition(items[0], ItemState::Wanted, None).is_err());
+    assert!(!w.lifecycle.want_item(items[0]).unwrap());
+    w.lifecycle.search_items(&items).unwrap();
+    assert_eq!(w.states(&items)[0], "not_on_disk");
+
+    // All of it: neither by hand nor by a request that is still open.
+    w.db.write().execute("UPDATE item SET state = 'not_on_disk'", []).unwrap();
+    leave_alone(&w, title);
+    w.lifecycle.top_up_all(None).unwrap();
+    assert!(w.lifecycle.want_item(items[1]).is_err());
+    assert_eq!(w.states(&items), ["not_on_disk"; 3]);
+    take_over(&w);
+    w.lifecycle.top_up_all(None).unwrap();
+    assert_eq!(w.states(&items), ["wanted"; 3]);
+}
+
+#[test]
+fn a_just_in_time_library_deletes_nothing_of_it() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.library("Now", "jit");
+    let (title, item) = w.movie("Made Up Film", library);
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    let file = w.import(item, "Now", library, "Made Up Film (2005)/film.mkv");
+    leave_alone(&w, title);
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk, "no delete delay begins");
+    // Nor does one that had begun before end with the file.
+    w.db.write().execute("UPDATE item SET state = 'watched', state_changed_at = 0", []).unwrap();
+    w.lifecycle.sweep().unwrap();
+    assert!(file.exists());
+    take_over(&w);
+    w.lifecycle.sweep().unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn no_room_is_made_with_it() {
+    let w = world(true);
+    let ana = w.user("ana", "user");
+    let library = w.library("Now", "jit");
+    let (title, item) = w.movie("Made Up Film", library);
+    w.lifecycle.request_title(ana, false, title).unwrap();
+    let file = w.import(item, "Now", library, "Made Up Film (2005)/film.mkv");
+    w.lifecycle.record_watched(ana, item, now(), None).unwrap();
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Watched);
+    leave_alone(&w, title);
+    // No disk has that much free.
+    w.settings.set("storage.min_free_gb", json!(100_000)).unwrap();
+    assert_eq!(w.lifecycle.make_room().unwrap().0, 0);
+    assert!(file.exists());
+    take_over(&w);
+    assert_eq!(w.lifecycle.make_room().unwrap().0, 1);
+    assert!(!file.exists());
+}
+
+#[test]
+fn it_cannot_be_deleted_by_hand() {
+    let w = world(true);
+    let admin = w.user("admin", "admin");
+    let library = w.library("Films", "keep");
+    let (title, item) = w.movie("Made Up Film", library);
+    w.lifecycle.transition(item, ItemState::Wanted, None).unwrap();
+    let file = w.import(item, "Films", library, "Made Up Film (2005)/film.mkv");
+    leave_alone(&w, title);
+    for refused in [
+        w.lifecycle.remove_file(item, admin, false, false).map(|_| ()),
+        w.lifecycle.remove_file(item, admin, true, true).map(|_| ()),
+        w.lifecycle.remove_title(title, admin).map(|_| ()),
+    ] {
+        assert!(refused.unwrap_err().to_string().contains("left alone until its takeover"));
+    }
+    assert!(file.exists());
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk);
+    take_over(&w);
+    w.lifecycle.remove_title(title, admin).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_file_the_old_app_replaced_leaves_what_lies_beside_it() {
+    for left_alone in [true, false] {
+        let w = world(true);
+        let library = w.library("Films", "keep");
+        let (title, item) = w.movie("Made Up Film", library);
+        w.lifecycle.transition(item, ItemState::Wanted, None).unwrap();
+        let file = w.import(item, "Films", library, "Made Up Film (2005)/film.mkv");
+        let beside = file.with_file_name("film.en.srt");
+        std::fs::write(&beside, "a line").unwrap();
+        if left_alone {
+            leave_alone(&w, title);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(w.lifecycle.forget_vanished_files().unwrap().gone, 1);
+        assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Deleted);
+        assert_eq!(beside.exists(), left_alone);
+    }
+}

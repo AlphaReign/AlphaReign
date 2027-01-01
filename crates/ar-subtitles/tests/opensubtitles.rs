@@ -133,6 +133,14 @@ async fn the_wanted_languages_are_fetched_once_and_the_best_match_is_taken() {
     settings.set("subtitles.opensubtitles_password", json!("right")).unwrap();
     assert!(subtitles.test().await.unwrap().contains("work"));
 
+    // What came by the import is the old app's: nothing is written beside it (docs/takeover.md).
+    db.write().execute("INSERT INTO hands_off_item (item_id, at) VALUES (?1, 1)", [item]).unwrap();
+    let beside = || std::fs::read_dir(&folder).unwrap().count();
+    assert!(subtitles.find_for_item(item).await.unwrap().written.is_empty());
+    assert_eq!(subtitles.block_subtitles(item).unwrap(), 0);
+    assert_eq!((beside(), fake.searches.load(Ordering::SeqCst)), (2, 0));
+    db.write().execute("DELETE FROM hands_off_item", []).unwrap();
+
     let found = subtitles.find_for_item(item).await.unwrap();
     // English is written, Dutch does not exist yet, German was there and is not asked for.
     assert_eq!((found.written, found.missing), (vec!["en".to_string()], vec!["nl".to_string()]));

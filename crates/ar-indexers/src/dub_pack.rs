@@ -44,7 +44,8 @@ impl Indexers {
         let episodes = json!(info.episodes).to_string();
         let conn = self.db.read()?;
         let (missing, library_id): (i64, Option<i64>) = conn.query_row(
-            "SELECT (SELECT count(*) FROM item WHERE id IN (SELECT value FROM json_each(?1)) AND state IN ('wanted', 'unavailable')),
+            "SELECT (SELECT count(*) FROM item WHERE id IN (SELECT value FROM json_each(?1)) AND state IN ('wanted', 'unavailable')
+                       AND id NOT IN (SELECT item_id FROM hands_off)),
                     (SELECT library_id FROM title WHERE id = ?2)",
             params![episodes, info.title_id],
             |r| Ok((r.get(0)?, r.get(1)?)),

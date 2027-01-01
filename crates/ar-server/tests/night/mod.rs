@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use super::*;
 
 /// The film of the file that is there, and a release that says it has both sounds.
-const DUAL: &str = "Made.Up.Film.2020.1080p.WEB-DL.Dual-Audio.H.265-TWO";
+pub(super) const DUAL: &str = "Made.Up.Film.2020.1080p.WEB-DL.Dual-Audio.H.265-TWO";
 
 impl World {
     /// The film is there in Japanese, and its title wants the dub.
-    async fn japanese(&self) -> PathBuf {
+    pub(super) async fn japanese(&self) -> PathBuf {
         let there = spoken(&film(self, "plain", "1920x1080", "x"), &["jpn"]);
         self.japanese_with(&there).await;
         there
@@ -43,7 +43,7 @@ impl World {
     }
 
     /// The night takes this release for its dub: the download.
-    async fn taken(&self, release: &str) -> i64 {
+    pub(super) async fn taken(&self, release: &str) -> i64 {
         self.has(&[release]);
         let night = self.night().await;
         assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("dub", "coming"), "{night:?}");
@@ -57,14 +57,14 @@ impl World {
         self.run("UPDATE item SET night_at = night_at - 7 * 86400");
     }
 
-    fn there(&self) -> Vec<u8> {
+    pub(super) fn there(&self) -> Vec<u8> {
         let films = self.films().0;
         assert_eq!(films.len(), 1, "{films:?}");
         std::fs::read(&films[0]).unwrap()
     }
 }
 
-fn same(a: &[u8], b: &Path) -> bool {
+pub(super) fn same(a: &[u8], b: &Path) -> bool {
     a == std::fs::read(b).unwrap()
 }
 

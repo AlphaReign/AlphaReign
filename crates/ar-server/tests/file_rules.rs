@@ -10,6 +10,9 @@ mod night;
 #[path = "night/limits.rs"]
 mod night_limits;
 
+#[path = "night/left_alone.rs"]
+mod left_alone;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;

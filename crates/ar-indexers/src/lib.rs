@@ -1536,12 +1536,14 @@ impl Indexers {
         let waiting: Vec<(i64, i64, bool)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
-                "SELECT id, title_id, 0 FROM item WHERE state IN ('wanted', 'unavailable') ORDER BY title_id LIMIT 2000",
+                "SELECT id, title_id, 0 FROM item WHERE state IN ('wanted', 'unavailable')
+                    AND id NOT IN (SELECT item_id FROM hands_off) ORDER BY title_id LIMIT 2000",
             )?;
             let mut waiting: Vec<(i64, i64, bool)> =
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             let mut stmt = conn.prepare(
-                "SELECT id, title_id, 1 FROM item WHERE id IN (SELECT value FROM json_each(?1)) AND state = 'on_disk'",
+                "SELECT id, title_id, 1 FROM item WHERE id IN (SELECT value FROM json_each(?1)) AND state = 'on_disk'
+                    AND id NOT IN (SELECT item_id FROM hands_off)",
             )?;
             waiting.extend(
                 stmt.query_map([json!(lacking).to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

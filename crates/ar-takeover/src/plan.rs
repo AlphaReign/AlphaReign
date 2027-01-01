@@ -661,8 +661,7 @@ impl<'a> Planner<'a> {
                         .collect::<Vec<_>>();
                     let codes: Vec<String> = episodes.iter().map(|e| code(*e)).filter(|c| !c.is_empty()).collect();
                     let as_title = [vec![label], codes].concat().join(" ");
-                    let why =
-                        (self.claims[&at].rank == 2).then(|| format!("By its name: {as_title}")).unwrap_or(as_title);
+                    let why = if self.claims[&at].rank == 2 { format!("By its name: {as_title}") } else { as_title };
                     taken.entry(title).or_insert_with(|| folder.clone());
                     let data = data(&folder, episodes);
                     self.line(Part::File, Plan::Take, file.path, Some(why), shown, data);

@@ -417,6 +417,9 @@ async fn find_subtitles(State(state): State<AppState>, _admin: Admin, Path(id): 
 /// The subtitles AlphaReign fetched for an item are wrong: delete them, never take those again, and look for others.
 async fn wrong_subtitles(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     state.lifecycle.item_state(id)?;
+    if let Some(why) = ar_db::hands_off::reason_for_item(&*state.db.read()?, id)? {
+        return Err(ApiError::bad_request(why));
+    }
     let removed = state.subtitles.block_subtitles(id).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if state.subtitles.is_configured() {
         state.jobs.enqueue(ar_subtitles::JOB_SUBTITLES, json!({"itemId": id}), 20).map_err(ApiError::from)?;
@@ -432,7 +435,7 @@ async fn missing(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json
         "SELECT i.id, i.kind, i.season_number, i.episode_number, i.name, i.state, i.state_detail, i.state_changed_at,
                 t.id, t.name, t.poster_path
            FROM item i JOIN title t ON t.id = i.title_id
-          WHERE i.state IN ('wanted', 'unavailable')
+          WHERE i.state IN ('wanted', 'unavailable') AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
           ORDER BY i.state_changed_at LIMIT 500",
     )?;
     let items: Vec<Value> = stmt
