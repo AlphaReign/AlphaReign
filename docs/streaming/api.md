@@ -816,7 +816,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `POST /takeover-go/{id}/pause`, `/stop` | After the title it is at: `{"go"}` |
 | `POST /takeover-go/{id}/resume` with `{"off": [1]}` | Go on. Answers as `POST /takeover-go` |
 | `POST /takeover-go/{id}/undo` with `{"titleId": 3}`, or `{}` for all | Give the old names back: `{"titles"}`, how many |
-| `GET /takeover-done` | `{"state", "since", "left", "stays", "apps", "players", "report", "told"}`. `state`: `none`, `almost`, `done`. `left`: `[{"kind", "many", "what", "todo", "some", "mayStay"}]`. `report`: `files` with `planned` and `done` for each `what` |
+| `GET /takeover-done` | `{"state", "since", "left", "stays", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none`, `almost`, `done`. `left`: `[{"kind", "many", "what", "todo", "some", "mayStay"}]`. `report`: `files` with `planned` and `done` for each `what` |
 | `POST /takeover-done/may-stay` | What could not come in may stay as it is. Answers as `GET /takeover-done` |
 
   `GET /titles/{id}` has `handsOff`: `title` when all of it came with the import and is left alone, `files` when only some of its files did, else null.

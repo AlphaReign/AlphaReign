@@ -1209,6 +1209,8 @@ export interface TakeoverDone {
   left: { kind: string; many: number; what: string; todo: string; some: string[]; mayStay: boolean }[]
   /** Files that stay left alone, as it was chosen. */
   stays: number
+  /** Why files are not converted now, in words: their originals are kept, and there is too little room. */
+  waitsForRoom: string | null
   apps: { sourceId: number; name: string; kind: string; needed: boolean; says: string[]; off: string | null }[]
   players: { name: string; kind: string; says: string }[]
   report: TakeoverReport | null

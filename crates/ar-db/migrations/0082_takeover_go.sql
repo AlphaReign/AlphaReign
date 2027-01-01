@@ -5,6 +5,22 @@ ALTER TABLE takeover_list ADD COLUMN apps TEXT;
 ALTER TABLE takeover_list ADD COLUMN rules TEXT;
 ALTER TABLE takeover_list_file ADD COLUMN item_id INTEGER;
 
+-- A converted file that takes the place of its original: what is meant, from before the disk is touched until the
+-- database has followed. Paths are inside the library. kept: where the original goes, NULL when it is not kept.
+CREATE TABLE file_switch (
+    id           INTEGER PRIMARY KEY,
+    library_id   INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+    path         TEXT NOT NULL,
+    becomes      TEXT NOT NULL,
+    working      TEXT NOT NULL,
+    kept         TEXT,
+    old_size     INTEGER NOT NULL,
+    old_modified INTEGER NOT NULL,
+    new_size     INTEGER NOT NULL,
+    new_modified INTEGER NOT NULL,
+    at           INTEGER NOT NULL
+) STRICT;
+
 -- Every title a list is about, also one without a file.
 CREATE TABLE takeover_list_title (
     list_id    INTEGER NOT NULL REFERENCES takeover_list(id) ON DELETE CASCADE,

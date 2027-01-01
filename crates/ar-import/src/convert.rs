@@ -1,15 +1,16 @@
 //! Converts a video in a library with ffmpeg, as its library asks: another video format, a
 //! smaller picture, another sound format, another file type.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use ar_catalog::Conversion;
 use ar_db::now;
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::{ImportError, ImportResult, Importer, JOB_LIBRARY_CHANGED};
+use crate::{ImportError, ImportResult, Importer};
 
 /// Job that converts the files of one item: `{"itemId": 1}`.
 pub const JOB_CONVERT: &str = "convert_item";
@@ -99,8 +100,21 @@ pub fn ffmpeg_arguments(convert: &Conversion, needed: Needed, with_subtitles: bo
     args
 }
 
-async fn run_ffmpeg(ffmpeg: &Path, source: &Path, arguments: &[String], target: &Path) -> Result<(), String> {
-    let output = tokio::process::Command::new(ffmpeg)
+/// What an encoder may write between two looks at the free room.
+const ROOM_BETWEEN_LOOKS: u64 = 256 * 1024 * 1024;
+
+/// Why ffmpeg was stopped: the disk has no more room than is to stay free.
+const NO_ROOM: &str = "the room that is to stay free is reached";
+
+/// `full`: whether the disk has too little room now. It is asked every second, and then ffmpeg is stopped.
+async fn run_ffmpeg(
+    ffmpeg: &Path,
+    source: &Path,
+    arguments: &[String],
+    target: &Path,
+    full: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), String> {
+    let work = tokio::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
         .arg(source)
         .args(arguments)
@@ -109,15 +123,25 @@ async fn run_ffmpeg(ffmpeg: &Path, source: &Path, arguments: &[String], target: 
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "ffmpeg is not installed on this computer".to_string()
-            } else {
-                format!("ffmpeg could not be started: {e}")
+        .output();
+    tokio::pin!(work);
+    let output = loop {
+        tokio::select! {
+            output = &mut work => break output,
+            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                if full() {
+                    return Err(NO_ROOM.into());
+                }
             }
-        })?;
+        }
+    };
+    let output = output.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "ffmpeg is not installed on this computer".to_string()
+        } else {
+            format!("ffmpeg could not be started: {e}")
+        }
+    })?;
     if output.status.success() {
         return Ok(());
     }
@@ -138,6 +162,45 @@ impl Importer {
               GROUP BY f.item_id ORDER BY min(f.id)",
         )?;
         Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The items whose conversion waits for room: their originals came with a takeover and are kept beside the new
+    /// files. Each with the free room on its disk.
+    fn wait_for_room(&self) -> ImportResult<HashMap<i64, u64>> {
+        let files: Vec<(i64, i64, String, i64, Option<String>)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT f.item_id, f.library_id, f.path, f.size_bytes, f.media_info
+                   FROM media_file f JOIN library l ON l.id = f.library_id JOIN media_file o ON o.library_id = f.library_id
+                        AND o.path = f.path AND o.deleted_at IS NULL
+                   JOIN item i ON i.id = o.item_id JOIN takeover_go_title t ON t.title_id = i.title_id
+                  WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
+                    AND t.state IN ('free', 'done') AND o.added_at <= t.changed_at
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h JOIN media_file x ON x.item_id = h.item_id
+                                     WHERE x.library_id = f.library_id AND x.path = f.path AND x.deleted_at IS NULL)",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let (mut libraries, mut waits) = (HashMap::new(), HashMap::new());
+        for (item, library, path, bytes, info) in files {
+            let (convert, free) = match libraries.entry(library) {
+                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    let library = self.catalog.library(library)?;
+                    let free = (self.room)(&self.catalog.library_path(&library));
+                    new.insert((library.convert, free))
+                }
+            };
+            let (Some(convert), Some(free)) = (convert, free) else { continue };
+            let as_it_should_be = info
+                .and_then(|info| serde_json::from_str::<Value>(&info).ok())
+                .is_some_and(|info| !needed(convert, &info, &extension_of(Path::new(&path))).anything());
+            if !as_it_should_be && *free < self.room_to_keep(bytes.max(0) as u64) {
+                waits.insert(item, *free);
+            }
+        }
+        Ok(waits)
     }
 
     /// The files that wait for a conversion, each with what has to change in it, as far as what was read of it
@@ -161,16 +224,20 @@ impl Importer {
         Ok(out)
     }
 
-    /// The items with a file that waits to be converted, oldest first, skipping items currently playing
-    /// and libraries whose disk is not mounted right now.
+    /// The items with a file that waits to be converted, oldest first, skipping items currently playing,
+    /// libraries whose disk is not mounted right now, and files whose original there is no room to keep.
     pub fn items_to_convert(&self, limit: i64) -> ImportResult<Vec<i64>> {
         let candidates = self.not_converted()?;
-        let mut mounted: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+        let no_room = self.wait_for_room()?;
+        let mut mounted: HashMap<i64, bool> = HashMap::new();
         let mut out = Vec::new();
         let want = limit.max(0) as usize;
         for (item_id, library_id) in candidates {
             if out.len() >= want {
                 break;
+            }
+            if no_room.contains_key(&item_id) {
+                continue;
             }
             let online = *mounted.entry(library_id).or_insert_with(|| {
                 self.catalog.library(library_id).ok().is_some_and(|lib| {
@@ -203,6 +270,23 @@ impl Importer {
             done.push(self.convert_file(file_id, &library, &root, &relative, &convert).await?);
         }
         Ok(if done.is_empty() { "the item has no file".into() } else { done.join("; ") })
+    }
+
+    /// Whether a file came with the import and was taken over, for one of the items it is of.
+    fn came_with_a_takeover(&self, library_id: i64, relative: &str) -> ImportResult<bool> {
+        let items: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT item_id FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL",
+            )?;
+            stmt.query_map(params![library_id, relative], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for item in items {
+            if ar_db::hands_off::came_with_it(&self.db, item)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The files of an item: id, library, path in it.
@@ -260,18 +344,33 @@ impl Importer {
 
         let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
         let folder = source.parent().unwrap_or(root).to_path_buf();
+        // What came with a takeover is never lost by this: the original is kept, as a replaced file is.
+        let keep = self.came_with_a_takeover(library.id, relative)?;
+        if keep
+            && let Some(free) = (self.room)(&folder)
+            && free < self.room_to_keep(std::fs::metadata(&source)?.len())
+        {
+            return Ok(format!("it waits for room: the original is kept, and {}", self.rooms(free)));
+        }
+        let full = || keep && (self.room)(&folder).is_some_and(|free| free < self.room_to_keep(0));
         let working: PathBuf = folder.join(format!("{stem}.converting.{}", convert.container));
         let _ = std::fs::remove_file(&working);
         let target: PathBuf = folder.join(format!("{stem}.{}", convert.container));
         let ffmpeg = (self.ffmpeg)();
         tracing::info!(file = %source.display(), ?needed, "converting");
         // Subtitles as pictures cannot go in an MP4 file: a second try leaves the subtitles out.
-        let mut result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, true), &working).await;
-        if result.is_err() && convert.container == "mp4" {
-            result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, false), &working).await;
+        let mut result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, true), &working, &full).await;
+        if result.as_ref().is_err_and(|why| why != NO_ROOM) && convert.container == "mp4" {
+            result = run_ffmpeg(&ffmpeg, &source, &ffmpeg_arguments(convert, needed, false), &working, &full).await;
         }
         if let Err(reason) = result {
             let _ = std::fs::remove_file(&working);
+            if reason == NO_ROOM {
+                return Ok(
+                    "it was stopped, as there was less room than is to stay free; it is tried again when there is more"
+                        .into(),
+                );
+            }
             let lower = reason.to_ascii_lowercase();
             let transient_io = lower.contains("no space left")
                 || lower.contains("disk quota")
@@ -322,78 +421,67 @@ impl Importer {
         }
         let new_size = std::fs::metadata(&working)?.len();
         let old_size = std::fs::metadata(&source)?.len();
-        // What came with a takeover is never lost by this: the original is kept, as a replaced file is.
-        let taken_over = shared_items
-            .iter()
-            .map(|id| ar_db::hands_off::came_with_it(&self.db, *id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let kept = match taken_over.contains(&true) {
-            true => Some(keep_original(root, relative)?),
-            false => None,
-        };
-        std::fs::rename(&working, &target)?;
-        if target != source && source.exists() {
-            std::fs::remove_file(&source)?;
-        }
         let new_relative = match relative.rsplit_once('/') {
             Some((parent, _)) => format!("{parent}/{stem}.{}", convert.container),
             None => format!("{stem}.{}", convert.container),
         };
-        let new_info = (self.read_facts)(target.clone()).await.map(|f| f.to_json());
-        if let Some(kept) = &kept {
-            self.note_original(library.id, root, relative, kept)?;
+        let info = (self.read_facts)(working.clone()).await.map(|f| f.to_json());
+        let (importer, root_now, path) = (self.clone(), root.to_path_buf(), relative.to_string());
+        let (library_id, file) = (library.id, working.clone());
+        let switched = tokio::task::spawn_blocking(move || {
+            importer.switch(crate::switch::New {
+                library: library_id,
+                root: &root_now,
+                path: &path,
+                becomes: &new_relative,
+                working: &file,
+                keep,
+                info,
+            })
+        })
+        .await
+        .map_err(|error| ImportError::Unusable(format!("it broke off: {error}")))?;
+        match switched {
+            Ok(None) => Ok(format!("converted, {} MB to {} MB", old_size / 1_048_576, new_size / 1_048_576)),
+            Ok(Some(why)) => {
+                if target != source && target.exists() {
+                    mark(None, relative, None)?;
+                }
+                Ok(why)
+            }
+            // The original is in its place again, and the same would happen the next time.
+            Err(ImportError::Io(error)) if source.is_file() && error.kind() != std::io::ErrorKind::StorageFull => {
+                tracing::warn!(file = %source.display(), %error, "a converted file could not be put in place; the original stays");
+                mark(None, relative, None)?;
+                Ok(format!("the converted file could not be put in its place, so it stays as it is ({error})"))
+            }
+            Err(error) => Err(error),
         }
-        mark(new_info.as_ref(), &new_relative, Some(new_size))?;
-        self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id}), 5).map_err(ImportError::Db)?;
-        Ok(format!("converted, {} MB to {} MB", old_size / 1_048_576, new_size / 1_048_576))
     }
-}
 
-/// Put the original of a file that is converted where replaced files are kept, with a copy of the subtitles beside it.
-/// Where the disk can do it, the original stays where it is too until the new one takes its place.
-fn keep_original(root: &Path, relative: &str) -> std::io::Result<PathBuf> {
-    let source = root.join(relative);
-    let aside =
-        crate::place_aside(root, relative, &root.join(crate::REPLACED_FOLDER).join(crate::manual::day_name(now())))?;
-    if std::fs::hard_link(&source, &aside).is_err() {
-        crate::move_file(&source, &aside)?;
+    /// The room there has to be for a file of this size beside its original, in bytes: what is to stay free stays so,
+    /// with a little more, as a disk fills up between two looks at it.
+    pub(crate) fn room_to_keep(&self, bytes: u64) -> u64 {
+        self.lifecycle.least_free().saturating_add(bytes).saturating_add(ROOM_BETWEEN_LOOKS)
     }
-    let (from, to) = (source.with_extension(""), aside.with_extension(""));
-    for subtitle in ar_catalog::subtitle_siblings(&source) {
-        let name = subtitle.to_string_lossy().into_owned();
-        if let Some(ending) = name.strip_prefix(&*from.to_string_lossy()) {
-            let _ = std::fs::copy(&subtitle, format!("{}{ending}", to.display()));
-        }
-    }
-    Ok(aside)
-}
 
-impl Importer {
-    /// The original of a converted file as a file that was replaced, for each item it is of, so that it can be put back.
-    /// It is not converted again then.
-    fn note_original(&self, library_id: i64, root: &Path, path: &str, aside: &Path) -> ImportResult<()> {
-        let Ok(kept) = aside.strip_prefix(root) else { return Ok(()) };
-        let mut conn = self.db.write();
-        let tx = conn.transaction()?;
-        let rows: Vec<i64> = tx
-            .prepare("SELECT id FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL")?
-            .query_map(params![library_id, path], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in rows {
-            // The new file is the newer row.
-            tx.execute(
-                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at)
-                 SELECT item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at
-                   FROM media_file WHERE id = ?1",
-                [id],
-            )?;
-            tx.execute(
-                "UPDATE media_file SET deleted_at = ?2, converted_at = ?2, kept_path = ?3 WHERE id = ?1",
-                params![id, now(), kept.to_string_lossy()],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+    fn rooms(&self, free: u64) -> String {
+        const GB: u64 = 1024 * 1024 * 1024;
+        format!("{} GB are free, of which {} GB are to stay free", free / GB, self.lifecycle.least_free() / GB)
+    }
+
+    /// Whether files wait for room before they are converted, in words. None when none does.
+    pub fn conversions_wait_for_room(&self) -> ImportResult<Option<String>> {
+        let waits = self.wait_for_room()?;
+        let Some(free) = waits.values().min() else { return Ok(None) };
+        let many = match waits.len() {
+            1 => "1 movie or episode is".to_string(),
+            many => format!("{many} movies and episodes are"),
+        };
+        Ok(Some(format!(
+            "Converting waits for room: {many} not converted yet. {}. The originals that came with the takeover are kept and never deleted to make room. Converting goes on by itself when there is room.",
+            self.rooms(*free)
+        )))
     }
 }
 
@@ -413,7 +501,7 @@ mod tests {
 
     #[test]
     fn only_what_differs_is_converted() {
-        let info = json!({"videoCodec": "hevc", "height": 1080, "audioCodec": "eac3"});
+        let info = serde_json::json!({"videoCodec": "hevc", "height": 1080, "audioCodec": "eac3"});
         // The same format and size, the same file type: nothing to do.
         assert!(!needed(&conversion("h265", 1080, "keep", "mkv"), &info, "mkv").anything());
         // Another video format.

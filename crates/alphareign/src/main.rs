@@ -62,12 +62,7 @@ impl JobHandler for Housekeeping {
         for library in self.catalog.libraries().map_err(|e| e.to_string())? {
             let root = self.catalog.library_path(&library);
             // Those of a takeover stay until it is done, and as long again.
-            let clears = match ar_db::hands_off::keeps_replaced(&self.db, library.id).map_err(|e| e.to_string())? {
-                ar_db::hands_off::Keeps::Days => true,
-                ar_db::hands_off::Keeps::UntilDone => false,
-                ar_db::hands_off::Keeps::DoneSince(at) => now >= at + ar_import::manual::KEEP_REPLACED_DAYS * 86_400,
-            };
-            if clears {
+            if ar_lifecycle::replaced::may_go(&self.db, library.id, now).map_err(|e| e.to_string())? {
                 replaced_removed += ar_import::manual::clear_replaced(&root, now).len();
             }
             if library.convert.is_some() {
@@ -1447,6 +1442,8 @@ struct ConvertFiles(ar_import::Importer);
 #[async_trait]
 impl JobHandler for ConvertFiles {
     async fn run(&self, payload: Value) -> Result<Value, String> {
+        // One that could not be settled before, as its disk was not there.
+        self.0.settle_switches().await.map_err(|e| e.to_string())?;
         let items = match payload["itemId"].as_i64() {
             Some(item) => vec![item],
             None => self.0.items_to_convert(20).map_err(|e| e.to_string())?,
@@ -2093,6 +2090,9 @@ async fn run(
     // A kill may have come between the disk and the database: before anything looks for files, both say the same again.
     if let Err(error) = go.go.recover() {
         tracing::error!(%error, "the files of a takeover that was broken off could not be looked at");
+    }
+    if let Err(error) = make_importer().settle_switches().await {
+        tracing::error!(%error, "the files of a conversion that was broken off could not be looked at");
     }
     jobs.register(ar_takeover::go::JOB_GO, go);
     jobs.schedule(ar_takeover::go::JOB_GO, 300)?;

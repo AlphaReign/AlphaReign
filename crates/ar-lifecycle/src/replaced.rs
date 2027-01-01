@@ -9,6 +9,17 @@ pub const REPLACED_FOLDER: &str = ".alphareign-replaced";
 /// How long a replaced file is kept in [`REPLACED_FOLDER`], in days.
 pub const KEEP_REPLACED_DAYS: i64 = 30;
 
+/// Whether the replaced files of a library may be deleted at all now. Those of a takeover stay until it is done, and
+/// as long again, also on a full disk.
+pub fn may_go(db: &ar_db::Db, library_id: i64, now: i64) -> ar_db::DbResult<bool> {
+    use ar_db::hands_off::Keeps;
+    Ok(match ar_db::hands_off::keeps_replaced(db, library_id)? {
+        Keeps::Days => true,
+        Keeps::UntilDone => false,
+        Keeps::DoneSince(at) => now >= at + KEEP_REPLACED_DAYS * 86_400,
+    })
+}
+
 /// Days since 1970-01-01 of a date (proleptic Gregorian calendar).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };

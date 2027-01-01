@@ -264,11 +264,16 @@ async fn undo(
 }
 
 async fn done(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Value>> {
-    let done = Done::new(services(&state));
-    let status = tokio::task::spawn_blocking(move || done.status())
-        .await
-        .map_err(|error| crate::error::ApiError::bad_request(format!("It could not be looked up: {error}")))??;
-    Ok(Json(json!(status)))
+    let services = services(&state);
+    let (status, room) = tokio::task::spawn_blocking(move || {
+        let room = services.importer.conversions_wait_for_room();
+        (Done::new(services).status(), room)
+    })
+    .await
+    .map_err(|error| crate::error::ApiError::bad_request(format!("It could not be looked up: {error}")))?;
+    let mut out = json!(status?);
+    out["waitsForRoom"] = json!(room.map_err(|error| crate::error::ApiError::internal(error.to_string()))?);
+    Ok(Json(out))
 }
 
 /// What could not come in may stay as it is. Then it may be done.

@@ -371,8 +371,8 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
   - `GET /takeover-go/{id}/titles?state=&after=&limit=`: `{"titles": [{"id", "titleId", "title", "state", "why", "canUndo"}], "next"}`. Show `held` first, with its `why`.
   - `POST /takeover-go/{id}/pause` and `POST /takeover-go/{id}/stop`: after the title it is at. `{"go"}`. `POST /takeover-go/{id}/resume` with `{"off"}`: answers as Go does, as the apps are asked again.
   - `POST /takeover-go/{id}/undo` with `{"titleId"}`, or `{}` for all of it (**asks first**): the old names and folders come back. `{"titles"}`: how many.
-- **Done**: `GET /takeover-done`: `{"state", "since", "left", "stays", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
-  - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so.
+- **Done**: `GET /takeover-done`: `{"state", "since", "left", "stays", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
+  - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so. `waitsForRoom`: a sentence, or null: why files are not converted now.
   - `apps`: `sourceId`, `name`, `kind`, `needed`, `says` (sentences), `off` (how to switch it off, or null). `players`: `name`, `kind`, `says`.
   - `report` (null before the first Go): `begun`, `pressed`, `finished`, `titles`, `states`, `files`: `[{"what", "planned", "done", "bytes"}]`. `told`: the reports as they were when it was said, `[{"id", "at", "report"}]`.
   - `POST /takeover-done/may-stay`, where a `mayStay` is true: what could not come in may stay as it is. Answers as the `GET`.

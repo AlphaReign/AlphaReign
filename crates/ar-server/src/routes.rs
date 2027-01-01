@@ -586,6 +586,12 @@ async fn system_health(State(state): State<AppState>, _admin: Admin) -> ApiResul
             "storage",
         );
     }
+    if let Some(text) = crate::file_import_routes::importer(&state)
+        .conversions_wait_for_room()
+        .map_err(|error| ApiError::internal(error.to_string()))?
+    {
+        add("warning", text, "Free some space or lower the reserve.", "storage");
+    }
     let servers: Vec<(String, String)> = {
         let conn = state.db.read()?;
         let mut stmt = conn.prepare(

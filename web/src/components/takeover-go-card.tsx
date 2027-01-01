@@ -7,7 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type AppInTheWay, type GoScope, type GoTitleState, type ListTitle, type TakeoverGo, type TakeoverList } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { TITLE_STATES, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, progress, stateName } from '@/lib/takeover-go'
+import { TITLE_STATES, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, progress, stateName } from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -116,7 +116,7 @@ function Players() {
 }
 
 /** Before it: for what, who is in the way, and the one button. */
-function Press({ list, waiting }: { list: TakeoverList; waiting: { id: number; name: string; titles: number }[] }) {
+function Press({ list, waiting, goes }: { list: TakeoverList; waiting: { id: number; name: string; titles: number }[]; goes: TakeoverGo[] }) {
   const [library, setLibrary] = useState<number | null>(null)
   const [off, setOff] = useState<number[]>([])
   const scope: GoScope = library === null ? {} : { libraryId: library }
@@ -128,6 +128,7 @@ function Press({ list, waiting }: { list: TakeoverList; waiting: { id: number; n
   const all = waiting.reduce((sum, one) => sum + one.titles, 0)
   const { titles, deleted, deletedBytes, held } = check.data?.ahead ?? { titles: 0, deleted: 0, deletedBytes: 0, held: 0 }
   const notListed = (library === null ? all : (waiting.find((one) => one.id === library)?.titles ?? 0)) - titles
+  const first = oneFirst(goes, titles)
   const apps = check.data?.apps ?? []
   const blocked = mustLetGo(apps, off).length > 0
   const choices = [{ id: null, name: 'Everything', titles: all }, ...waiting]
@@ -151,7 +152,7 @@ function Press({ list, waiting }: { list: TakeoverList; waiting: { id: number; n
             </label>
           ))}
         </div>
-        <p className="mt-2 text-xs text-muted-foreground">To try it with a single title first, open it in the list above and press Go there.</p>
+        {first && <p className="mt-2 text-sm">{first}</p>}
       </fieldset>
       <section aria-labelledby="go-apps">
         <div className="flex items-center justify-between gap-3">
@@ -423,7 +424,7 @@ export function TakeoverGoCard() {
         {page.data && !open && waiting.length > 0 && !ready && (
           <p className="text-sm text-muted-foreground">{making ? 'The list is being made.' : 'Make the list above first, and look at it.'}</p>
         )}
-        {!open && ready && !making && <Press key={ready.id} list={ready} waiting={waiting} />}
+        {!open && ready && !making && <Press key={ready.id} list={ready} waiting={waiting} goes={goes} />}
         {goes.length > 0 && (
           <section aria-labelledby="go-goes" className={open || !ready ? '' : 'border-t border-border/60 pt-4'}>
             <h3 id="go-goes" className="text-sm font-medium">

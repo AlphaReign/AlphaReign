@@ -54,7 +54,7 @@ export function TakeoverDoneCard() {
     onError: (error: Error) => toast.error(error.message),
   })
   if (!status.data || status.data.state === 'none') return null
-  const { state, since, left, stays, apps, players, report, told } = status.data
+  const { state, since, left, stays, waitsForRoom, apps, players, report, told } = status.data
   const done = state === 'done'
   return (
     <Card>
@@ -101,6 +101,7 @@ export function TakeoverDoneCard() {
             {stays === 1 ? 'it' : 'them'}.
           </p>
         )}
+        {waitsForRoom && <p className="text-sm text-muted-foreground">{waitsForRoom}</p>}
         {apps.length > 0 && (
           <section aria-labelledby="done-apps">
             <h3 id="done-apps" className="text-sm font-medium">

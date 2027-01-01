@@ -319,11 +319,15 @@ Killed at random as well, with `kill -9`, and everything compared afterwards: `a
 | Way a file could go | What prevents it | Test |
 |---|---|---|
 | The everyday rules delete it once hands off ends | The title is set to *kept* before, unless just-in-time was chosen in the list, which said the number | `nothing_goes_after_the_go_unless_it_was_chosen` |
-| Its library converts files, which today replaces the original | The original of a file of the takeover goes to `.alphareign-replaced`, and can be put back. So converting a library needs up to twice its room until *Done* and 30 days more. A conversion never writes over a name that exists, and leaves a file alone whose takeover was undone meanwhile | `a_converted_file_of_the_takeover_keeps_its_original` |
+| Its library converts files, which today replaces the original | The original of a file of the takeover goes to `.alphareign-replaced`, and can be put back. So converting a library needs up to twice its room until *Done* and 30 days more. The original and the new file change places by the steps below. A conversion never writes over a name that exists, and leaves a file alone whose takeover was undone meanwhile | `a_converted_file_of_the_takeover_keeps_its_original` |
 | A better file replaces it | As every night: it was checked, and the old one goes to `.alphareign-replaced` | `an_upgrade_passes_the_checks_of_the_night` |
-| The replaced ones are deleted after 30 days, before anybody looked | Those of a library of the takeover stay until *Done* and 30 days more. Only a full disk deletes the oldest earlier, as everywhere | `kept_files_of_the_takeover_outlive_it` |
+| The replaced ones are deleted after 30 days, before anybody looked | Those of a library of the takeover stay until *Done* and 30 days more. A full disk does not delete them earlier either, as it does elsewhere | `kept_files_of_the_takeover_outlive_it`, `converting_what_was_taken_over_stops_before_the_disk_is_full` |
+| Converting fills the disk, as every original is kept | It begins a file only when there is room for it beside its original and `storage.min_free_gb` stays free, looks again every second, and stops before. What waits is said on the page *Done* and under *Health*. It goes on by itself when there is room | `converting_what_was_taken_over_stops_before_the_disk_is_full` |
 | The look for files that are gone meets a file between two names | Both take the same lock for a step | `the_look_for_gone_files_waits_for_a_step` |
 | A torrent still seeds it | A rename does not touch the other name of a hard link. A copy to another disk leaves it, and takes room, which is asked for first | `hard_links_stay_linked` |
+
+**A converted file takes the place of its original**, also without a takeover. First it is written down what is meant (`file_switch`). Then the original gets a second name among the kept files; where the disk knows no second names it is moved there. Then the new file gets its name, the old one goes if its name is another, and the database follows in one transaction.
+If a step fails, the original is back in its place at once (`an_original_is_back_at_once_when_its_switch_fails`). If the server is killed, its next start looks where the files are: with the new file in place it goes to the end, else back (`a_start_settles_a_switch_that_was_killed`). A disk that is not there is waited for (`a_switch_waits_for_a_disk_that_is_not_there`). Names that differ only in their letters may be one file (`a_name_that_differs_only_in_its_letters_is_one_file`).
 
 ## The old apps
 
@@ -356,6 +360,17 @@ What was there before the import, other libraries, requests and files found by *
 - A network disk may not know a rename that refuses a name that exists. There AlphaReign looks first and renames then. In the moment between, another program could make a file of that name.
 - A folder in which only files of a system are left (`.DS_Store`, `@eaDir`) stays. The dates of folders change.
 - Files that came in count in the room that is set for the libraries, as all others.
+
+## What it is not trusted with yet
+
+It was tried with invented libraries on local disks, with kills at every step, and on a Mac with the real Sonarr, Radarr and Jellyfin. That does not prove these:
+
+- **A whole library in one Go.** Try one title first, look at it in the player, undo it if you like, then one library, then the rest. The page says so before the first Go. A real library has names and folders that nobody thought of.
+- **Network disks** (SMB, NFS). They may know no second names, no rename that refuses a name that exists, and dates only to two seconds. Each of these is handled, but was tried only by refusing it in a test. What such a disk does when its connection breaks in the middle of a step was not tried.
+- **Joined disks** (mergerfs, Unraid, pools). A rename may cross a disk, and free room is a sum of several disks. Such a title is held back or copied, and no such system was tried.
+- **Access lists and extra attributes.** They stay with a rename, and are lost where a file is copied to another disk or converted. Who relies on them should look at the first title before going on.
+- **Plex.** It was tried only with an invented one.
+
 
 ---
 

@@ -31,6 +31,12 @@ export function progress(go: Pick<TakeoverGo, 'titles'>): { through: number; all
   return { through, all, percent: all === 0 ? 0 : Math.floor((through / all) * 100) }
 }
 
+/** Before a Go for many titles, as long as none was taken over yet: that one title first is the good way. Else nothing. */
+export function oneFirst(goes: Pick<TakeoverGo, 'titles'>[], titles: number): string | null {
+  if (titles < 2 || goes.some((go) => of(go, 'free', 'done') > 0)) return null
+  return 'It is best to try a single title first: open one in the list above and press Go there.'
+}
+
 /** How a Go stands, in one sentence. */
 export function goText(go: TakeoverGo): string {
   const { through, all } = progress(go)

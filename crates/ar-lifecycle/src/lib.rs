@@ -2330,10 +2330,15 @@ impl Lifecycle {
         Ok(short.max(over))
     }
 
+    /// The room that is to stay free on every disk, in bytes.
+    pub fn least_free(&self) -> u64 {
+        self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024
+    }
+
     /// Whether a download of this size fits into a library with every replaced file still kept: beside what other
     /// downloads have yet to fetch, and with the minimum free space left. `unpacked`: it lies there twice for a while.
     pub fn fits_beside_kept_files(&self, library_id: i64, bytes: i64, unpacked: bool) -> LifecycleResult<bool> {
-        let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        let least = self.least_free();
         let to_come = self.bytes_to_come()?;
         let needed = replaced::needed(bytes, unpacked, to_come).saturating_add(least);
         let library = self.catalog.library_path(&self.catalog.library(library_id)?);
@@ -2355,7 +2360,7 @@ impl Lifecycle {
     /// How many bytes are free for a library beside the minimum free space and what is still to come: on its own disk or on that
     /// of the downloads, whichever has less. None when neither can be measured.
     pub fn free_beside_kept_files(&self, library_id: i64) -> LifecycleResult<Option<i64>> {
-        let least = self.settings.get_int("storage.min_free_gb").max(0) * 1024 * 1024 * 1024;
+        let least = i64::try_from(self.least_free()).unwrap_or(i64::MAX);
         let taken = least.saturating_add(self.bytes_to_come()?);
         let library = self.catalog.library_path(&self.catalog.library(library_id)?);
         let free = [self.catalog.libraries_root(), library].iter().filter_map(|f| fs4::available_space(f).ok()).min();
@@ -2363,9 +2368,9 @@ impl Lifecycle {
     }
 
     /// Delete replaced files before their 30 days are over, when a disk has less than the minimum free space or a
-    /// download waits for room that they take.
+    /// download waits for room that they take. Never those of a library whose takeover is not done for 30 days.
     fn make_room_in_replaced(&self) -> LifecycleResult<(usize, u64)> {
-        let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        let least = self.least_free();
         // A download needs room for itself and for what is unpacked from it. A season pack for a dub has to fit beside
         // what is kept: nothing goes for it.
         let waits: i64 = self.db.read()?.query_row(
@@ -2376,16 +2381,15 @@ impl Lifecycle {
             |r| r.get(0),
         )?;
         let downloads_on = replaced::disk_of(&self.catalog.libraries_root());
-        let rooms: Vec<replaced::Room> = self
-            .catalog
-            .libraries()?
-            .iter()
-            .map(|library| {
-                let library_root = self.catalog.library_path(library);
-                let more = if replaced::disk_of(&library_root) == downloads_on { waits.max(0) as u64 } else { 0 };
-                replaced::Room { library_root, least, wanted: least.saturating_add(more) }
-            })
-            .collect();
+        let mut rooms = Vec::new();
+        for library in self.catalog.libraries()? {
+            if !replaced::may_go(&self.db, library.id, now())? {
+                continue;
+            }
+            let library_root = self.catalog.library_path(&library);
+            let more = if replaced::disk_of(&library_root) == downloads_on { waits.max(0) as u64 } else { 0 };
+            rooms.push(replaced::Room { library_root, least, wanted: least.saturating_add(more) });
+        }
         Ok(replaced::make_room(&rooms, &|folder| fs4::available_space(folder).ok()))
     }
 
@@ -2958,6 +2962,11 @@ impl Lifecycle {
         self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library_id, "titleId": item.title_id}), 5)?;
         Ok((count, bytes))
     }
+}
+
+/// The free room on the disk of a folder. None when it cannot be told.
+pub fn free_room(folder: &Path) -> Option<u64> {
+    fs4::available_space(folder).ok()
 }
 
 /// Whether the file has another name on the disk, so that deleting this one frees nothing.

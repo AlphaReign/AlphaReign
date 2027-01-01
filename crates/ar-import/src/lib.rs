@@ -6,6 +6,7 @@ pub mod folders;
 pub mod kept;
 pub mod manual;
 pub mod rename;
+pub mod switch;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -154,6 +155,10 @@ pub struct Importer {
     check_video: facts::CheckVideo,
     /// What the file rules say to a video; none: everything goes in.
     judge: Option<Judge>,
+    /// The free room on the disk of a folder. None when it cannot be told.
+    room: switch::FreeRoom,
+    /// For tests: what happens at each step when a converted file takes the place of its original.
+    turns: Option<switch::Turns>,
 }
 
 /// Whether subtitle files of its own lie beside a video of a download.
@@ -219,6 +224,8 @@ impl Importer {
             read_facts: facts::ffprobe_reader(),
             check_video: facts::ffprobe_check(),
             judge: None,
+            room: std::sync::Arc::new(ar_lifecycle::free_room),
+            turns: None,
         }
     }
 
@@ -1769,6 +1776,17 @@ fn place_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Re
     }
     ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
     Ok(to)
+}
+
+/// Lay a copy of the subtitles beside a video beside another.
+fn copy_subtitles(file: &Path, to: &Path) {
+    let (from, to) = (file.with_extension(""), to.with_extension(""));
+    for subtitle in ar_catalog::subtitle_siblings(file) {
+        let name = subtitle.to_string_lossy().into_owned();
+        if let Some(ending) = name.strip_prefix(&*from.to_string_lossy()) {
+            let _ = std::fs::copy(&subtitle, format!("{}{ending}", to.display()));
+        }
+    }
 }
 
 /// Move a video and the subtitles named like it.

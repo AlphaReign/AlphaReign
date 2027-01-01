@@ -317,7 +317,11 @@ impl World {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 if entry.path().is_dir() {
                     walk(&entry.path(), out);
-                } else if entry.path().extension().is_some_and(|e| e == "mp4") {
+                } else if entry
+                    .path()
+                    .extension()
+                    .is_some_and(|e| ["mp4", "mkv"].iter().any(|known| e.eq_ignore_ascii_case(known)))
+                {
                     out.push(entry.path());
                 }
             }

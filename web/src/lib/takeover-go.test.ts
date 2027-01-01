@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AppInTheWay, TakeoverGo } from './api.ts'
-import { folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, openText, progress, stateName } from './takeover-go.ts'
+import { folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, openText, progress, stateName } from './takeover-go.ts'
 
 const go = (more: Partial<TakeoverGo>): TakeoverGo => ({
   id: 1,
@@ -65,4 +65,11 @@ test('the report says what is open, and what it waits for', () => {
   assert.equal(openText({ what: 'renamed', planned: 4, done: 4 }), '')
   assert.equal(openText({ what: 'fetched', planned: 4, done: 1 }), '3 still looked for')
   assert.equal(stateName('held'), 'Held back')
+})
+
+test('one title first is said only before a Go for many, and only until one was taken over', () => {
+  assert.match(oneFirst([], 40)!, /single title first/)
+  assert.equal(oneFirst([], 1), null)
+  assert.match(oneFirst([{ titles: { undone: 1, held: 2 } }], 40)!, /single title first/)
+  assert.equal(oneFirst([{ titles: { done: 1 } }], 40), null)
 })
