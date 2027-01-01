@@ -4,10 +4,12 @@
 //! checks each line again when its turn comes. Files are taken where they are; the other apps are only read. What
 //! comes in is left alone until its takeover, which `ar_db::hands_off` decides.
 
+mod apps;
 mod carry;
 mod disk;
 pub mod list;
 mod marks;
+mod moves;
 mod plan;
 pub mod rules;
 mod titles;

@@ -1,0 +1,114 @@
+-- Moving over, parts 3 and 4 (docs/takeover.md): the Go, which carries out a list, and when it is done.
+
+-- What the old apps said when the list was made, and the rules of AlphaReign then.
+ALTER TABLE takeover_list ADD COLUMN apps TEXT;
+ALTER TABLE takeover_list ADD COLUMN rules TEXT;
+ALTER TABLE takeover_list_file ADD COLUMN item_id INTEGER;
+
+-- Every title a list is about, also one without a file.
+CREATE TABLE takeover_list_title (
+    list_id    INTEGER NOT NULL REFERENCES takeover_list(id) ON DELETE CASCADE,
+    title_id   INTEGER NOT NULL,
+    library_id INTEGER,
+    title      TEXT NOT NULL,
+    -- The folders in its library that are its own, as JSON.
+    folders    TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (list_id, title_id)
+) STRICT, WITHOUT ROWID;
+
+-- What lay in the folders of a title, and where each thing is after the Go. becomes: NULL when it stays.
+CREATE TABLE takeover_list_entry (
+    id       INTEGER PRIMARY KEY,
+    list_id  INTEGER NOT NULL REFERENCES takeover_list(id) ON DELETE CASCADE,
+    title_id INTEGER NOT NULL,
+    path     TEXT NOT NULL,
+    becomes  TEXT,
+    size     INTEGER NOT NULL,
+    -- In nanoseconds.
+    modified INTEGER NOT NULL,
+    video    INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX IF NOT EXISTS takeover_list_entry_title ON takeover_list_entry(list_id, title_id, id);
+
+-- The single steps on the disk, in their order.
+CREATE TABLE takeover_list_step (
+    id       INTEGER PRIMARY KEY,
+    list_id  INTEGER NOT NULL REFERENCES takeover_list(id) ON DELETE CASCADE,
+    title_id INTEGER NOT NULL,
+    -- folder, file
+    kind     TEXT NOT NULL,
+    path     TEXT NOT NULL,
+    becomes  TEXT NOT NULL,
+    -- It goes to another disk.
+    copies   INTEGER NOT NULL DEFAULT 0,
+    size     INTEGER NOT NULL DEFAULT 0,
+    modified INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX takeover_list_step_title ON takeover_list_step(list_id, title_id, id);
+
+-- What an old app said last, and what it looked out for before somebody told it to stop.
+CREATE TABLE takeover_app (
+    source_id INTEGER PRIMARY KEY REFERENCES import_source(id) ON DELETE CASCADE,
+    at        INTEGER NOT NULL,
+    said      TEXT NOT NULL
+) STRICT;
+
+-- One Go: a list, for all of it, a library or a title.
+CREATE TABLE takeover_go (
+    id          INTEGER PRIMARY KEY,
+    list_id     INTEGER NOT NULL REFERENCES takeover_list(id),
+    user_id     INTEGER REFERENCES user(id) ON DELETE SET NULL,
+    -- What it is for, in words: a library, a title, or NULL for everything.
+    only_for    TEXT,
+    -- Old apps the person said are switched off, as JSON.
+    off         TEXT NOT NULL DEFAULT '[]',
+    -- going, paused, stopped, done
+    state       TEXT NOT NULL,
+    step        TEXT,
+    why         TEXT,
+    created_at  INTEGER NOT NULL,
+    finished_at INTEGER
+) STRICT;
+
+CREATE TABLE takeover_go_title (
+    id         INTEGER PRIMARY KEY,
+    go_id      INTEGER NOT NULL REFERENCES takeover_go(id) ON DELETE CASCADE,
+    title_id   INTEGER NOT NULL,
+    library_id INTEGER,
+    title      TEXT NOT NULL,
+    -- waits, moving, moved, free, done; held; backing (an error: taken back, then held); undoing, undone; left (the Go was stopped)
+    state      TEXT NOT NULL,
+    why        TEXT,
+    -- What Undo gives back, as JSON.
+    before     TEXT,
+    -- The request the Go made.
+    request_id INTEGER,
+    changed_at INTEGER NOT NULL,
+    UNIQUE (go_id, title_id)
+) STRICT;
+CREATE INDEX takeover_go_title_state ON takeover_go_title(state, id);
+CREATE INDEX takeover_go_title_title ON takeover_go_title(title_id, id);
+
+CREATE TABLE takeover_go_step (
+    id          INTEGER PRIMARY KEY,
+    go_title_id INTEGER NOT NULL REFERENCES takeover_go_title(id) ON DELETE CASCADE,
+    library_id  INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    becomes     TEXT NOT NULL,
+    copies      INTEGER NOT NULL DEFAULT 0,
+    size        INTEGER NOT NULL DEFAULT 0,
+    modified    INTEGER NOT NULL DEFAULT 0,
+    -- open: the database has the old path. copied: the new one, and the old file may still be there. done; undone.
+    state       TEXT NOT NULL DEFAULT 'open'
+) STRICT;
+CREATE INDEX takeover_go_step_title ON takeover_go_step(go_title_id, id);
+
+-- When it was said that the old apps are not needed any more, with the report. One row for each time.
+CREATE TABLE takeover_done (
+    id      INTEGER PRIMARY KEY,
+    at      INTEGER NOT NULL,
+    report  TEXT NOT NULL
+) STRICT;
+-- Files that could not be matched, and may stay as they are: the import whose list of them somebody has seen.
+ALTER TABLE takeover_run ADD COLUMN may_stay INTEGER NOT NULL DEFAULT 0;

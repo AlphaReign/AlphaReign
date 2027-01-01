@@ -378,6 +378,25 @@ impl Db {
         names
     }
 
+    /// One transaction that is on the disk itself when this returns. Others are, in WAL mode, only a little later: a
+    /// power cut may forget them. For what must be known before a file is touched.
+    #[track_caller]
+    pub fn write_through<T>(
+        &self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> DbResult<T> {
+        let mut conn = self.write();
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = (|| {
+            let tx = conn.transaction()?;
+            let value = work(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })();
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        result
+    }
+
     /// The last writes that held the writer for long, and page writes that waited long for it.
     pub fn slow_writes(&self) -> Vec<SlowWrite> {
         self.slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().cloned().collect()

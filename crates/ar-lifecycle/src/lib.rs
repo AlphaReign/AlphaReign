@@ -2031,16 +2031,17 @@ impl Lifecycle {
 
     /// Look again at every just-in-time item with a file that somebody asks for: whether everybody has watched it. A
     /// mark does so for its own item; this is for when the rules of many titles change at once.
-    pub fn settle_watched(&self) -> LifecycleResult<()> {
+    pub fn settle_watched(&self, title_id: Option<i64>) -> LifecycleResult<()> {
         let items: Vec<i64> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT i.id FROM item i JOIN title t ON t.id = i.title_id LEFT JOIN library l ON l.id = t.library_id
                   WHERE i.state IN ('on_disk', 'watched') AND coalesce(t.retention, l.retention, 'keep') = 'jit'
+                    AND (?1 IS NULL OR t.id = ?1)
                     AND EXISTS (SELECT 1 FROM request_item ri JOIN request r ON r.id = ri.request_id
                                  WHERE ri.item_id = i.id AND r.state = 'active')",
             )?;
-            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            stmt.query_map([title_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         for item_id in items {
             self.sync_jit_watch_state(item_id, None)?;

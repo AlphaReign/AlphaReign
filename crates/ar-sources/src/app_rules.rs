@@ -3,12 +3,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::apps::{AppClient, AppKind, list_of, text};
 use crate::{AppTitle, SourceError};
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppRules {
     pub profiles: Vec<AppProfile>,
     pub formats: Vec<AppFormat>,
@@ -19,7 +20,7 @@ pub struct AppRules {
     pub tags: BTreeMap<i64, String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppProfile {
     pub id: i64,
     pub name: String,
@@ -37,14 +38,14 @@ pub struct AppProfile {
     pub language: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppFormat {
     pub id: i64,
     pub name: String,
     pub conditions: Vec<AppCondition>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppCondition {
     /// Such as `ReleaseTitleSpecification`.
     pub kind: String,
@@ -53,14 +54,14 @@ pub struct AppCondition {
     pub fields: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppSize {
     pub quality: String,
     pub min: f64,
     pub max: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppNames {
     /// The app gives files its own names.
     pub renames: bool,

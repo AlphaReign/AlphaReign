@@ -13,7 +13,7 @@ use ar_sources::AppKind;
 use ar_stream::Streaming;
 use ar_takeover::TakeoverError;
 use ar_takeover::list::{
-    AppRead, Choices, List, ListFile, ListMaker, Lists, Rule, Scope, Services, Side, Summary, What, take_over,
+    AppRead, Choices, List, ListFile, ListMaker, Lists, Rule, Scope, Services, Side, Stage, Summary, What, take_over,
 };
 use serde_json::{Value, json};
 use world::*;
@@ -249,10 +249,11 @@ async fn the_list_and_the_run_decide_the_same() {
             name: source.name,
             rules,
             titles,
+            let_go: vec![],
         });
     }
     let scope = Scope::of(&w.db).unwrap();
-    take_over(&services, &scope, &apps, &chosen(&choices), w.sam).unwrap();
+    take_over(&services, &scope, &apps, &chosen(&choices), w.sam, Stage::All).unwrap();
 
     // Looked for better: what the search of the night plans.
     let better: BTreeSet<Option<i64>> = of(What::Better).values().map(|f| f.media_file_id).collect();
@@ -447,9 +448,9 @@ async fn taking_a_rule_over_changes_no_profile_in_use() {
     let services = w.services();
     let source = ar_sources::Connections::new(w.db.clone()).get(w.radarr).unwrap();
     let (rules, titles) = source.client().unwrap().rules().await.unwrap();
-    let app = AppRead { id: w.radarr, kind: AppKind::Radarr, name: "Radarr".into(), rules, titles };
+    let app = AppRead { id: w.radarr, kind: AppKind::Radarr, name: "Radarr".into(), rules, titles, let_go: vec![] };
     let scope = Scope::of(&w.db).unwrap();
-    take_over(&services, &scope, std::slice::from_ref(&app), &Choices::new(), w.sam).unwrap();
+    take_over(&services, &scope, std::slice::from_ref(&app), &Choices::new(), w.sam, Stage::All).unwrap();
     let after = w.catalog.quality_profiles().unwrap();
     let kept: Vec<Value> = after
         .iter()
@@ -469,7 +470,7 @@ async fn taking_a_rule_over_changes_no_profile_in_use() {
     assert_eq!(w.title("Invented Film").quality_profile_id, Some(new.id));
     assert_eq!(w.title("Invented Show").quality_profile_id, Some(library(&w, "Shows").quality_profile_id));
     // Once more makes no second one, and then it is the same rule.
-    let over = take_over(&services, &scope, &[app], &Choices::new(), w.sam).unwrap();
+    let over = take_over(&services, &scope, &[app], &Choices::new(), w.sam, Stage::All).unwrap();
     assert_eq!(w.catalog.quality_profiles().unwrap().len(), after.len());
     assert_eq!(over.rules.iter().find(|r| r.key == key).unwrap().verdict, "same");
 }
@@ -559,6 +560,8 @@ async fn only_what_the_old_app_waits_for_is_fetched() {
         apps.sonarr[0]["monitored"] = json!(false);
         apps.radarr[2] = radarr_movie(103, "Waiting Film", Some("Waiting Film (2020)/film.mkv"));
     }
+    // As if this was the first time they were asked.
+    w.db.write().execute_batch("DELETE FROM takeover_app").unwrap();
     let (list, summary) = w.list(&[]).await;
     assert!(w.files_of(&list, What::Fetched).is_empty());
     let radarr = rule(&summary, &format!("wanted:{}", w.radarr));
@@ -643,6 +646,39 @@ async fn the_list_warns_while_the_old_app_is_at_work() {
     }
     let (_, summary) = w.list(&[]).await;
     assert!(!warns(&summary, "Radarr") && warns(&summary, "Sonarr"), "{:?}", summary.warnings);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_monitored_is_remembered() {
+    let w = world().await;
+    w.import().await;
+    w.fake.apps.lock().unwrap().sonarr[0]["seasons"] =
+        json!([{"seasonNumber": 1, "monitored": true}, {"seasonNumber": 2, "monitored": false}]);
+    let asked = ["Waiting Film (2020)", "Invented Show (2015) S01E03 Part 3"];
+    let (list, _) = w.list(&[]).await;
+    assert_eq!(labels(&w.files_of(&list, What::Fetched)), asked);
+    {
+        // Somebody does what the page says: nothing is monitored any more, and one title is taken out altogether.
+        let mut apps = w.fake.apps.lock().unwrap();
+        for title in apps.radarr.iter_mut() {
+            title["monitored"] = json!(false);
+        }
+        apps.radarr.remove(2);
+        apps.sonarr[0]["monitored"] = json!(false);
+        apps.sonarr[0]["seasons"] = json!([{"seasonNumber": 1, "monitored": false}]);
+    }
+    for _ in 0..2 {
+        let (list, summary) = w.list(&[]).await;
+        assert_eq!(labels(&w.files_of(&list, What::Fetched)), asked);
+        assert!(!summary.warnings.iter().any(|text| text.contains("still looks after")), "{:?}", summary.warnings);
+        let radarr = rule(&summary, &format!("wanted:{}", w.radarr));
+        assert!(radarr.notes.iter().any(|n| n.contains("looks after 3 of them no more")), "{:?}", radarr.notes);
+    }
+    // Also when it is switched off, which the list says.
+    w.fake.apps.lock().unwrap().down.insert("radarr");
+    let (list, summary) = w.list(&[]).await;
+    assert_eq!(labels(&w.files_of(&list, What::Fetched)), asked);
+    assert!(summary.warnings.iter().any(|text| text.starts_with("Radarr does not answer")), "{:?}", summary.warnings);
 }
 
 #[tokio::test(flavor = "multi_thread")]

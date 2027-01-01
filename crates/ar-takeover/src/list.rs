@@ -3,7 +3,7 @@
 //! It is made on a copy of the database in which the takeover has already happened. There the functions of the real
 //! run are asked what they would do. Nothing they write reaches the real database, and no job they ask for runs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, Settings, now};
 use ar_import::Importer;
 use ar_import::convert::Needed;
+use ar_import::rename::{RenamePlan, RenameStep};
 use ar_indexers::night::Wish;
 use ar_indexers::{CustomFormat, Indexers};
 use ar_jobs::Jobs;
@@ -20,6 +21,8 @@ use ar_rules::FileRules;
 use ar_sources::{AppKind, AppProfile, AppRules, AppTitle, Connections, Ids};
 use ar_stream::Streaming;
 use serde::{Deserialize, Serialize};
+
+use crate::moves::{self, Moves, Whose};
 
 use crate::rules::{self, Taken};
 use crate::titles::{code, label};
@@ -230,17 +233,20 @@ impl Lists {
                 "INSERT INTO takeover_list (user_id, state, choices, created_at)
                  SELECT ?1, 'making', ?2, ?3
                   WHERE NOT EXISTS (SELECT 1 FROM takeover_list WHERE state = 'making')
-                    AND NOT EXISTS (SELECT 1 FROM takeover_run WHERE state = 'importing')",
+                    AND NOT EXISTS (SELECT 1 FROM takeover_run WHERE state = 'importing')
+                    AND NOT EXISTS (SELECT 1 FROM takeover_go WHERE state IN ('going', 'paused'))
+                    AND NOT EXISTS (SELECT 1 FROM takeover_go_title WHERE state IN ('backing', 'undoing'))",
                 params![user_id, serde_json::to_string(choices).unwrap_or_default(), now()],
             )?;
             if made == 0 {
                 return Err(TakeoverError::Invalid(
-                    "A list is being made already, or an import is going on. Wait until it is over.".into(),
+                    "A list is being made already, or an import or the takeover itself is going on. Wait until it is over.".into(),
                 ));
             }
             let id = conn.last_insert_rowid();
             conn.execute(
-                "DELETE FROM takeover_list WHERE id != ?1 AND id NOT IN
+                // One that was carried out stays: it says what was planned.
+                "DELETE FROM takeover_list WHERE id != ?1 AND id NOT IN (SELECT list_id FROM takeover_go) AND id NOT IN
                     (SELECT id FROM takeover_list WHERE state = 'ready' ORDER BY id DESC LIMIT ?2)",
                 [id, KEEP_LISTS - 1],
             )?;
@@ -327,6 +333,8 @@ pub struct Scope {
     pub items: HashSet<i64>,
     /// Titles of which AlphaReign looks after nothing yet. Only these get the rules of their app.
     pub titles: HashSet<i64>,
+    /// The one title it is about, when the Go is at a single one.
+    pub only: Option<i64>,
 }
 
 impl Scope {
@@ -337,7 +345,22 @@ impl Scope {
         };
         let items = ids("SELECT item_id FROM hands_off")?;
         let titles = ids("SELECT title_id FROM hands_off_title")?;
-        Ok(Self { everything: items.is_empty() && titles.is_empty(), items, titles })
+        Ok(Self { everything: items.is_empty() && titles.is_empty(), items, titles, only: None })
+    }
+
+    /// Of one title.
+    pub fn of_title(db: &Db, title_id: i64) -> TakeoverResult<Self> {
+        let conn = db.read()?;
+        let items = conn
+            .prepare("SELECT h.item_id FROM hands_off h JOIN item i ON i.id = h.item_id WHERE i.title_id = ?1")?
+            .query_map([title_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let whole: bool =
+            conn.query_row("SELECT EXISTS (SELECT 1 FROM hands_off_title WHERE title_id = ?1)", [title_id], |r| {
+                r.get(0)
+            })?;
+        let titles = if whole { HashSet::from([title_id]) } else { HashSet::new() };
+        Ok(Self { everything: false, items, titles, only: Some(title_id) })
     }
 
     fn has(&self, item_id: i64) -> bool {
@@ -346,13 +369,16 @@ impl Scope {
 }
 
 /// An old app as it was read.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppRead {
     pub id: i64,
     pub kind: AppKind,
     pub name: String,
     pub rules: AppRules,
     pub titles: Vec<AppTitle>,
+    /// Places in `titles` of those it looks after no more. `monitored` says there what it was when first asked.
+    #[serde(default)]
+    pub let_go: Vec<usize>,
 }
 
 /// AlphaReign's own services on one database: the real one, or a copy of it.
@@ -368,7 +394,7 @@ pub struct Services {
 
 impl Services {
     /// On a database whose jobs nobody runs.
-    fn without_workers(db: Db, data_dir: &Path, libraries: &Path) -> TakeoverResult<Self> {
+    pub fn without_workers(db: Db, data_dir: &Path, libraries: &Path) -> TakeoverResult<Self> {
         let settings = Settings::load(db.clone())?;
         let jobs = Jobs::new(db.clone(), 1);
         let catalog = Catalog::new(db.clone(), settings.clone(), data_dir).with_libraries_root(libraries.to_path_buf());
@@ -391,19 +417,27 @@ pub struct TakenOver {
     warnings: Vec<String>,
 }
 
-/// Take the files over as it was chosen: nothing of `scope` is left alone any more, titles get the rules of their
-/// app, and what an app waits for is asked for by `user`. Changes the database behind `services`, and no file.
+/// Which part of the takeover is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    All,
+    /// The titles get their rules, and then nothing of them is left alone any more.
+    Rules,
+    /// What the apps wait for is asked for.
+    Asks,
+}
+
+/// Take the files over as it was chosen: titles get the rules of their app, nothing of `scope` is left alone any more,
+/// and what an app waits for is asked for by `user`. Changes the database behind `services`, and no file. In this
+/// order, so that no everyday rule meets a title without its own. Doing it once more changes nothing.
 pub fn take_over(
     services: &Services,
     scope: &Scope,
     apps: &[AppRead],
     choices: &Choices,
     user: i64,
+    stage: Stage,
 ) -> TakeoverResult<TakenOver> {
-    services
-        .db
-        .write()
-        .execute_batch("DELETE FROM hands_off_title; DELETE FROM hands_off_item; DELETE FROM hands_off_library;")?;
     let mut out = TakenOver { rules: Vec::new(), requested: HashMap::new(), names: true, warnings: Vec::new() };
     let side = |key: &str, beforehand: Side| choices.get(key).copied().unwrap_or(beforehand);
     // A title that two apps keep is the first one's.
@@ -422,30 +456,41 @@ pub fn take_over(
         }
         by_app.push((app, titles));
     }
-    for (app, titles) in &by_app {
-        profiles(services, app, titles, &side, &mut out.rules)?;
+    if stage != Stage::Asks {
+        for (app, titles) in &by_app {
+            profiles(services, app, titles, &side, &mut out.rules)?;
+        }
+        for (app, titles) in &by_app {
+            others(services, app, titles, &mut out.rules)?;
+        }
+        if !scope.everything {
+            // Before anything is asked for, so that what the library does not keep is not taken for it.
+            let stay = just_in_time(services, scope, &side, &mut out.rules)?;
+            end_hands_off(services, scope, &stay)?;
+        }
+        if stage == Stage::Rules {
+            return Ok(out);
+        }
     }
     for (app, titles) in &by_app {
-        others(services, app, titles, &mut out.rules)?;
-    }
-    if !scope.everything {
-        // Before anything is asked for, so that what the library does not keep is not taken for it.
-        just_in_time(services, scope, &side, &mut out.rules)?;
-    }
-    for (app, titles) in &by_app {
-        let watched_over = titles.iter().filter(|(title, _)| title.monitored).count();
+        let let_go: HashSet<*const AppTitle> =
+            app.let_go.iter().filter_map(|at| app.titles.get(*at)).map(std::ptr::from_ref).collect();
+        let given_up = |title: &AppTitle| let_go.contains(&std::ptr::from_ref(title));
+        let watched_over = titles.iter().filter(|(title, _)| title.monitored && !given_up(title)).count();
         if watched_over > 0 {
             out.warnings.push(format!(
                 "{} still looks after {watched_over} of these titles, in the same folders. Nothing may be carried out while it does: both would change the same files.",
                 app.name
             ));
         }
-        wanted(services, app, titles, &side, user, &mut out)?;
+        let before = titles.iter().filter(|(title, _)| title.monitored && given_up(title)).count();
+        wanted(services, app, titles, before, &side, user, &mut out)?;
     }
     // What is watched first: a show that was watched to its end closes its request, and then nobody would ask whether
     // its files go.
-    services.lifecycle.settle_watched()?;
-    services.lifecycle.top_up_all(None)?;
+    let one = scope.only;
+    services.lifecycle.settle_watched(one)?;
+    services.lifecycle.top_up_all(one)?;
     let renames: Vec<String> = apps
         .iter()
         .map(|app| {
@@ -699,17 +744,23 @@ fn others(
 
 /// Libraries that are just-in-time: what came with the import is kept, unless it was chosen otherwise. A title that
 /// AlphaReign looked after before keeps its rules, so there the files that came stay left alone.
-fn just_in_time(services: &Services, scope: &Scope, side: Pick<'_>, rules: &mut Vec<Rule>) -> TakeoverResult<()> {
-    if !services.settings.get_bool("jit.enabled") {
-        return Ok(());
-    }
+/// Returns the items that stay left alone.
+fn just_in_time(
+    services: &Services,
+    scope: &Scope,
+    side: Pick<'_>,
+    rules: &mut Vec<Rule>,
+) -> TakeoverResult<HashSet<i64>> {
+    let mut stay = HashSet::new();
+    let on = services.settings.get_bool("jit.enabled");
+    let one = scope.only;
     let all: Vec<OfLibrary> = {
         let conn = services.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT t.library_id, t.id, i.id FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
-              WHERE coalesce(t.retention, l.retention) = 'jit' ORDER BY i.id",
+              WHERE coalesce(t.retention, l.retention) = 'jit' AND (?1 IS NULL OR t.id = ?1) ORDER BY i.id",
         )?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        stmt.query_map([one], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for library in services.catalog.libraries()? {
         let of_library = || all.iter().filter(|(l, _, item)| *l == library.id && scope.items.contains(item));
@@ -721,17 +772,18 @@ fn just_in_time(services: &Services, scope: &Scope, side: Pick<'_>, rules: &mut 
             continue;
         }
         let key = format!("{JIT}{}", library.id);
-        let chosen = side(&key, Side::Theirs);
+        // While just-in-time is switched off there is nothing to choose, and somebody may switch it on one day.
+        let chosen = if on { side(&key, Side::Theirs) } else { Side::Theirs };
         if chosen == Side::Theirs {
             for title in &whole {
                 services.catalog.set_title_retention(*title, Some("keep"))?;
             }
-            for (.., item) in &single {
-                services.db.write().execute(
-                    "INSERT OR IGNORE INTO hands_off_item (item_id, at) VALUES (?1, ?2)",
-                    params![item, now()],
-                )?;
+            if on {
+                stay.extend(single.iter().map(|(.., item)| *item));
             }
+        }
+        if !on {
+            continue;
         }
         rules.push(Rule {
             key,
@@ -753,6 +805,21 @@ fn just_in_time(services: &Services, scope: &Scope, side: Pick<'_>, rules: &mut 
             deletes: None,
         });
     }
+    Ok(stay)
+}
+
+/// From here on AlphaReign looks after the scope, but for `stay`. The mark of a library stays for good: a file there
+/// that AlphaReign does not know is never written over.
+fn end_hands_off(services: &Services, scope: &Scope, stay: &HashSet<i64>) -> TakeoverResult<()> {
+    let mut conn = services.db.write();
+    let tx = conn.transaction()?;
+    for title in &scope.titles {
+        tx.execute("DELETE FROM hands_off_title WHERE title_id = ?1", [title])?;
+    }
+    for item in scope.items.difference(stay) {
+        tx.execute("DELETE FROM hands_off_item WHERE item_id = ?1", [item])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -767,6 +834,7 @@ fn wanted(
     services: &Services,
     app: &AppRead,
     titles: &[(&AppTitle, i64)],
+    before: usize,
     side: Pick<'_>,
     user: i64,
     out: &mut TakenOver,
@@ -790,6 +858,12 @@ fn wanted(
         }
     }
     let mut notes = Vec::new();
+    if before > 0 {
+        notes.push(format!(
+            "{} looks after {before} of them no more. It did when AlphaReign first asked, and that holds.",
+            app.name
+        ));
+    }
     if elsewhere > 0 {
         notes.push(format!(
             "{} not asked for: {} has files of it and none are in a folder AlphaReign sees.",
@@ -820,6 +894,7 @@ fn wanted(
 
 /// A file of the scope, with every item it holds.
 struct Held {
+    library_id: i64,
     media_files: Vec<i64>,
     items: Vec<i64>,
     title_id: i64,
@@ -882,6 +957,7 @@ fn held(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Held>> {
         let movie = r.get::<_, String>(11)? == "movie";
         let title = label(&r.get::<_, String>(3)?, r.get(4)?);
         files.push(Held {
+            library_id,
             media_files: vec![id],
             items: vec![item],
             title_id: r.get(2)?,
@@ -940,21 +1016,44 @@ pub fn lines(
     }
 
     step("Looking for what would be renamed")?;
-    let mut titles: Vec<i64> = files.iter().map(|file| file.title_id).collect();
-    titles.dedup();
+    let mut facts = Facts::default();
+    let mut by_title: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut titles: Vec<i64> = Vec::new();
+    for (at, file) in files.iter().enumerate() {
+        let of_title = by_title.entry(file.title_id).or_default();
+        if of_title.is_empty() {
+            titles.push(file.title_id);
+        }
+        of_title.push(at);
+    }
     let mut plans = HashMap::new();
-    if over.names {
-        for title in titles {
-            let plan = services.importer.rename_plan(title)?;
-            if !plan.steps.is_empty() {
-                plans.insert(title, plan);
-            }
+    let mut whose = (!scope.everything).then(|| Whose::read(&services.db)).transpose()?;
+    for title in titles {
+        let mine: Vec<&Held> = by_title[&title].iter().map(|at| &files[*at]).collect();
+        let plan = if over.names { Some(services.importer.rename_plan(title)?) } else { None };
+        if let Some(whose) = &mut whose {
+            let goes = by_title[&title].iter().filter(|at| !of_file[**at].is_empty()).map(|at| files[*at].path.clone());
+            let of = moves_of(services, whose, title, &mine, plan.as_ref(), &goes.collect())?;
+            facts.titles.push(TitleMoves {
+                title_id: title,
+                library_id: mine[0].library_id,
+                title: mine[0].title.clone(),
+                moves: of,
+            });
+        }
+        if let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) {
+            plans.insert(title, plan);
         }
     }
+    let moved: HashMap<i64, &Moves> = facts.titles.iter().map(|of| (of.title_id, &of.moves)).collect();
     let mut held_back = HashMap::new();
     for (at, file) in files.iter().enumerate() {
         let Some(plan) = plans.get(&file.title_id).filter(|_| of_file[at].is_empty()) else { continue };
-        let (after, problem) = plan.path_after(&file.path);
+        let (mut after, mut problem) = plan.path_after(&file.path);
+        if let Some(moves) = moved.get(&file.title_id) {
+            after = moves.after(&file.path).to_string();
+            problem = moves.held.as_deref().or(problem);
+        }
         if let Some(problem) = problem {
             held_back.insert(at, format!("It keeps its name. {problem}"));
         }
@@ -972,7 +1071,6 @@ pub fn lines(
     }
 
     step("Looking for what would be converted")?;
-    let mut facts = Facts::default();
     for (media_file, needed) in services.importer.would_convert()? {
         let Some(at) = by_media.get(&media_file).copied() else { continue };
         if of_file[at].iter().any(|l| matches!(l.what, What::Deleted | What::Converted)) {
@@ -1063,9 +1161,20 @@ pub fn lines(
     Ok((all, facts))
 }
 
+/// A title with files, and what happens on the disk.
+#[derive(Debug)]
+struct TitleMoves {
+    title_id: i64,
+    library_id: i64,
+    title: String,
+    moves: Moves,
+}
+
 /// Numbers that the lines do not say.
 #[derive(Debug, Default)]
 pub struct Facts {
+    /// None when the list is only for looking.
+    titles: Vec<TitleMoves>,
     files: Sum,
     at_night: bool,
     unread: usize,
@@ -1324,11 +1433,24 @@ impl ListMaker {
             let Some(kind @ (AppKind::Sonarr | AppKind::Radarr)) = AppKind::parse(&source.kind) else { continue };
             self.step(id, &format!("Reading the rules of {}", source.name))?;
             match source.client()?.rules().await {
-                Ok((rules, titles)) => apps.push(AppRead { id: source.id, kind, name: source.name, rules, titles }),
-                Err(error) => warnings.push(format!(
+                Ok((rules, titles)) => {
+                    let read = AppRead { id: source.id, kind, name: source.name, rules, titles, let_go: Vec::new() };
+                    apps.push(crate::apps::remember(&self.db, read)?);
+                }
+                Err(error) => match crate::apps::remembered(&self.db, source.id)? {
+                    Some((at, read)) => {
+                        warnings.push(format!(
+                            "{} does not answer ({error}). This list goes by what it said on {}.",
+                            source.name,
+                            day(&self.db, at)?
+                        ));
+                        apps.push(read);
+                    }
+                    None => warnings.push(format!(
                     "{} did not say its rules ({error}). They are not in this list: its titles have AlphaReign's rules here, and nothing is asked for that it waits for.",
                     source.name
-                )),
+                    )),
+                },
             }
         }
         let (maker, choices) = (self.clone(), choices.clone());
@@ -1350,10 +1472,12 @@ impl ListMaker {
         self.step(id, "Copying the database")?;
         let copy = Copy::of(&self.db, &self.data_dir)?;
         let step = |what: &str| self.step(id, what);
+        let rules;
         let jit = !scope.everything && self.may_delete()?;
         let second = jit.then(|| copy.again(&self.data_dir)).transpose()?;
-        let (lines, mut summary) = {
+        let (lines, mut summary, titles) = {
             let services = copy.services(&self.data_dir, &self.libraries)?;
+            rules = crate::apps::standing(&services.db, &services.settings)?;
             what_if(&services, scope, apps, choices, user, warnings, &step)?
         };
         drop(copy);
@@ -1369,8 +1493,8 @@ impl ListMaker {
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO takeover_list_file
-                            (list_id, library, title_id, title, media_file_id, label, what, rule, why, path, becomes, bytes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            (list_id, library, title_id, title, media_file_id, label, what, rule, why, path, becomes, bytes, item_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
                 for l in some {
                     stmt.execute(params![
@@ -1385,19 +1509,124 @@ impl ListMaker {
                         l.why,
                         l.path,
                         l.becomes,
-                        l.bytes
+                        l.bytes,
+                        l.item_id
                     ])?;
                 }
             }
             tx.commit()?;
         }
+        if !scope.everything {
+            self.write_moves(id, scope, &titles)?;
+        }
         self.db.write().execute(
-            "UPDATE takeover_list SET state = 'ready', step = NULL, finished_at = ?2, summary = ?3
+            "UPDATE takeover_list SET state = 'ready', step = NULL, finished_at = ?2, summary = ?3, apps = ?4, rules = ?5
               WHERE id = ?1 AND state = 'making'",
-            params![id, now(), serde_json::to_string(&summary).unwrap_or_default()],
+            params![
+                id,
+                now(),
+                serde_json::to_string(&summary).unwrap_or_default(),
+                serde_json::to_string(apps).unwrap_or_default(),
+                serde_json::to_string(&rules).unwrap_or_default()
+            ],
         )?;
         Ok(())
     }
+
+    /// What lies in the folders of each title, and the steps the Go takes.
+    fn write_moves(&self, id: i64, scope: &Scope, titles: &[TitleMoves]) -> TakeoverResult<()> {
+        for some in titles.chunks(50) {
+            let mut conn = self.db.write();
+            let tx = conn.transaction()?;
+            {
+                let mut title = tx.prepare(
+                    "INSERT INTO takeover_list_title (list_id, title_id, library_id, title, folders) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut entry = tx.prepare(
+                    "INSERT INTO takeover_list_entry (list_id, title_id, path, becomes, size, modified, video)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                let mut step = tx.prepare(
+                    "INSERT INTO takeover_list_step (list_id, title_id, kind, path, becomes, copies, size, modified)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                for TitleMoves { title_id, library_id, title: name, moves } in some {
+                    let folders = serde_json::to_string(&moves.folders).unwrap_or_default();
+                    title.execute(params![id, title_id, library_id, name, folders])?;
+                    for e in &moves.entries {
+                        entry.execute(params![id, title_id, e.path, e.becomes, e.size, e.modified, e.video])?;
+                    }
+                    for s in &moves.steps {
+                        let kind = if s.folder { "folder" } else { "file" };
+                        step.execute(params![id, title_id, kind, s.path, s.becomes, s.copies, s.size, s.modified])?;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        // Those without a file: only their rules change, and what is missing is asked for.
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        for title in &scope.titles {
+            tx.execute(
+                "INSERT OR IGNORE INTO takeover_list_title (list_id, title_id, library_id, title)
+                 SELECT ?1, id, library_id, name || CASE WHEN year IS NULL THEN '' ELSE ' (' || year || ')' END FROM title WHERE id = ?2",
+                [id, *title],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// A day in words that everybody reads the same.
+fn day(db: &Db, at: i64) -> TakeoverResult<String> {
+    Ok(db.read()?.query_row("SELECT date(?1, 'unixepoch', 'localtime')", [at], |r| r.get(0))?)
+}
+
+/// What happens on the disk with the files of a title.
+fn moves_of(
+    services: &Services,
+    whose: &mut Whose,
+    title: i64,
+    files: &[&Held],
+    plan: Option<&RenamePlan>,
+    goes: &HashSet<String>,
+) -> TakeoverResult<Moves> {
+    let library = services.catalog.library(files[0].library_id)?;
+    let root = services.catalog.library_path(&library);
+    let videos: BTreeSet<String> = files.iter().map(|file| file.path.clone()).collect();
+    let (mut elsewhere, mut others) = (false, false);
+    {
+        let conn = services.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.library_id, f.path FROM media_file f JOIN item i ON i.id = f.item_id
+              WHERE i.title_id = ?1 AND f.deleted_at IS NULL",
+        )?;
+        let mut rows = stmt.query([title])?;
+        while let Some(r) = rows.next()? {
+            elsewhere |= r.get::<_, i64>(0)? != library.id;
+            others |= !videos.contains(&r.get::<_, String>(1)?);
+        }
+    }
+    // Files that AlphaReign looked after before stay where they are, so the folder cannot move as a whole.
+    let single = plan.filter(|_| others).map(|plan| RenamePlan {
+        steps: videos
+            .iter()
+            .filter_map(|path| {
+                let (to, problem) = plan.path_after(path);
+                (to != *path && problem.is_none()).then(|| RenameStep {
+                    kind: "file",
+                    from: path.clone(),
+                    to,
+                    problem: None,
+                })
+            })
+            .collect(),
+        ..plan.clone()
+    });
+    let plan = single.as_ref().or(plan).filter(|_| !elsewhere);
+    Ok(moves::steps(whose, &root, library.id, title, &videos, plan, goes))
 }
 
 /// Take over on a copy, and say what follows.
@@ -1409,9 +1638,9 @@ fn what_if(
     user: i64,
     mut warnings: Vec<String>,
     step: Step<'_>,
-) -> TakeoverResult<(Vec<Line>, Summary)> {
+) -> TakeoverResult<(Vec<Line>, Summary, Vec<TitleMoves>)> {
     step("Comparing the rules")?;
-    let mut over = take_over(services, scope, apps, choices, user)?;
+    let mut over = take_over(services, scope, apps, choices, user, Stage::All)?;
     let (lines, facts) = lines(services, scope, &over, step)?;
     warnings.append(&mut over.warnings);
     if facts.unread > 0 {
@@ -1419,6 +1648,12 @@ fn what_if(
             "{} not been read yet. Whether a dub is missing, or something has to be converted, shows only then. AlphaReign reads them bit by bit; a list made later knows more.",
             if facts.unread == 1 { "1 file has".to_string() } else { format!("{} files have", facts.unread) }
         ));
+    }
+    if services.lifecycle.space_needed()? > 0 {
+        warnings.push(
+            "The libraries are over the room that is set for them, or the disk is too full. Files of just-in-time titles that AlphaReign looks after already may go earlier because of that. The settings say how much room there is."
+                .into(),
+        );
     }
     let mut counts: BTreeMap<String, Sum> = BTreeMap::new();
     for line in &lines {
@@ -1444,6 +1679,7 @@ fn what_if(
             warnings,
             rules,
         },
+        facts.titles,
     ))
 }
 
@@ -1458,7 +1694,7 @@ fn would_delete(
 ) -> TakeoverResult<()> {
     let keys = rules.iter().filter(|rule| rule.key.starts_with(JIT)).map(|rule| (rule.key.clone(), Side::Ours));
     let choices: Choices = choices.clone().into_iter().chain(keys).collect();
-    take_over(services, scope, apps, &choices, user)?;
+    take_over(services, scope, apps, &choices, user, Stage::All)?;
     let gone: HashSet<i64> = deleted(services)?.into_iter().map(|(item, ..)| item).collect();
     let mut by_library: HashMap<String, (usize, i64)> = HashMap::new();
     for file in held(services, scope)?.into_iter().filter(|f| f.items.iter().any(|item| gone.contains(item))) {
