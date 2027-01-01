@@ -8,6 +8,10 @@ use ar_indexers::night::{NOT_REACHED, PACK_ANOTHER_NIGHT, Wish, says_both};
 
 use super::*;
 
+mod places;
+
+pub use places::FailedRelease;
+
 /// Goes on with the search of the night, and begins it when it is time. On a schedule.
 pub const JOB_NIGHT: &str = "night_search";
 
@@ -110,6 +114,12 @@ pub struct Night {
     pub found: i64,
     /// How many were not reached when it was over.
     pub not_reached: i64,
+    /// How many of its downloads failed.
+    pub failed: i64,
+    /// How many better files it could bring, and what that followed from: `files` (the setting), `room` or `time`. None when
+    /// it did not come to one.
+    pub most: Option<i64>,
+    pub most_why: Option<String>,
 }
 
 /// One thing a night looked for.
@@ -131,6 +141,8 @@ pub struct NightItem {
     /// The release that was taken.
     pub release: Option<String>,
     pub good_enough: bool,
+    /// What was taken for it before in this night and failed; `release` is what came instead.
+    pub failed: Vec<FailedRelease>,
 }
 
 const WATCHED_NOW: &str = "Somebody is watching it.";
@@ -145,11 +157,17 @@ struct Row {
     state: &'static str,
     detail: Option<String>,
     download: Option<i64>,
+    /// It was left out only because others had the places of the night.
+    no_place: bool,
 }
 
 impl Row {
     fn why(state: &'static str, detail: impl Into<String>) -> Self {
         Row { state, detail: Some(detail.into()), ..Row::default() }
+    }
+
+    fn no_place(detail: impl Into<String>) -> Self {
+        Row { no_place: true, ..Row::why("skipped", detail) }
     }
 }
 
@@ -288,7 +306,7 @@ impl FileRules {
     /// One run of the job: begin the night when it is time, and go on with it for some minutes.
     pub async fn night_work(&self) -> RuleResult<Looked> {
         let clock = chrono::Local::now();
-        if self.night_now()?.is_none() && !self.begin_if_due(&clock.naive_local())? {
+        if self.night_now()?.is_none() && !self.reopen()? && !self.begin_if_due(&clock.naive_local())? {
             return Ok(Looked { over: true, ..Default::default() });
         }
         self.go_on(Instant::now() + WORK_FOR).await
@@ -404,6 +422,7 @@ impl FileRules {
         let Some((run, since)) = self.night_now()? else { return Ok(Looked { over: true, ..done }) };
         let indexers = self.indexers.at_night(since);
         loop {
+            self.give_back(run)?;
             let next: Option<(i64, String)> = self
                 .db
                 .read()?
@@ -420,6 +439,8 @@ impl FileRules {
                 Some(_) if now() >= since + NIGHT_SECS => Some("time"),
                 Some((item, why)) => match indexers.why_nobody_can_be_asked()? {
                     Some("limits") if why == Wish::Dub.as_str() && indexers.needs_no_call(*item)? => None,
+                    // The next release is mostly known already.
+                    Some(_) if self.failed_tonight(run, *item)? => None,
                     why => why,
                 },
             };
@@ -432,7 +453,7 @@ impl FileRules {
                 return Ok(Looked { over: true, ..done });
             }
             let Some((item, why)) = next else { continue };
-            let row = match self.look_for(&indexers, run, item, &why).await {
+            let row = match self.look_for(&indexers, (run, since), item, &why).await {
                 Ok(row) => row,
                 Err(error) => {
                     tracing::warn!(item, %error, "a search of the night failed");
@@ -441,25 +462,29 @@ impl FileRules {
             };
             done.looked += 1;
             done.found += usize::from(row.state == "found");
+            let again = self.failed_tonight(run, item)?;
             let conn = self.db.write();
             conn.execute(
-                "UPDATE night_item SET state = ?1, detail = ?2, download_id = ?3, at = ?4
+                "UPDATE night_item SET state = ?1, detail = ?2, download_id = ?3, at = ?4, no_place = ?7
                   WHERE run_id = ?5 AND item_id = ?6",
-                params![row.state, row.detail, row.download, now(), run, item],
+                params![row.state, row.detail, row.download, now(), run, item, row.no_place],
             )?;
             // What was not reached, or was left out of what is not looked for every night, keeps its place in the line.
             // Of what is looked for every night nothing is counted.
             let counts = !matches!(Wish::of(&why), None | Some(Wish::Dub));
-            if row.state != "not_reached" && !(counts && row.state == "skipped") {
+            let for_pack = row.detail.as_deref() == Some(PACK_ANOTHER_NIGHT);
+            let left_out = row.state == "skipped" && (counts || row.no_place && !for_pack);
+            if row.state != "not_reached" && !left_out {
                 // What waits for its season pack goes first the next night.
-                let at = (row.detail.as_deref() != Some(PACK_ANOTHER_NIGHT)).then(now);
+                let at = (!for_pack).then(now);
                 conn.execute(
                     "UPDATE item SET night_at = ?1, better_misses = CASE
                             WHEN ?3 = 'nothing' AND ?4 THEN iif(EXISTS (SELECT 1 FROM media_file f WHERE f.item_id = item.id
                                      AND f.deleted_at IS NULL AND f.added_at > item.night_at), 0, better_misses) + 1
                             WHEN ?3 = 'found' THEN 0 ELSE better_misses END
                       WHERE id = ?2",
-                    params![at, item, row.state, counts],
+                    // That what was found did not arrive does not say that there is nothing better.
+                    params![at, item, row.state, counts && !again],
                 )?;
             }
             drop(conn);
@@ -477,12 +502,13 @@ impl FileRules {
     /// The season pack for the dub that was taken tonight and is for this episode too.
     fn dub_pack_of_night(&self, run: i64, item: i64) -> RuleResult<Option<i64>> {
         let sql = "SELECT p.download_id FROM pack_item p JOIN night_item n ON n.download_id = p.download_id
-                    WHERE n.run_id = ?1 AND p.item_id = ?2 ORDER BY p.download_id DESC LIMIT 1";
+                     JOIN download d ON d.id = p.download_id AND d.state NOT IN ('failed', 'cancelled')
+                    WHERE n.run_id = ?1 AND p.item_id = ?2 AND p.refused IS NULL ORDER BY p.download_id DESC LIMIT 1";
         Ok(self.db.read()?.query_row(sql, [run, item], |r| r.get(0)).optional()?)
     }
 
     /// Look for one thing: what its row says then.
-    async fn look_for(&self, indexers: &Indexers, run: i64, item: i64, why: &str) -> RuleResult<Row> {
+    async fn look_for(&self, indexers: &Indexers, (run, since): (i64, i64), item: i64, why: &str) -> RuleResult<Row> {
         let outcome = match Wish::of(why) {
             None => indexers.search_missing(item).await?,
             Some(wish) => {
@@ -490,24 +516,19 @@ impl FileRules {
                 if let Some(pack) = self.dub_pack_of_night(run, item)? {
                     return Ok(Row { state: "found", download: Some(pack), ..Row::default() });
                 }
-                let most = self.streaming.settings().get_int("nightly.most_files");
-                let came: i64 = self.db.read()?.query_row(
-                    // A season pack counts with every file it is to replace.
-                    "SELECT count(*) FROM (
-                       SELECT item_id FROM night_item WHERE run_id = ?1 AND state = 'found' AND why != 'missing'
-                       UNION SELECT p.item_id FROM night_item n JOIN pack_item p ON p.download_id = n.download_id WHERE n.run_id = ?1)",
-                    [run],
-                    |r| r.get(0),
-                )?;
-                if came >= most {
-                    return Ok(Row::why("skipped", enough_for_one_night(most)));
+                let places = self.places(run, since, item)?;
+                if places.are_taken() {
+                    return Ok(Row::no_place(places.why_taken()));
                 }
                 if self.lifecycle.is_item_active(item) {
                     return Ok(Row::why("skipped", WATCHED_NOW));
                 }
-                // The first of a night may be a season of any length.
-                let room = (came > 0).then(|| (most - came) as usize);
-                indexers.search_better(item, wish, self.has_wanted_dub(item)?, room).await?
+                let (has_dub, room) = (self.has_wanted_dub(item)?, places.for_a_pack());
+                if self.failed_tonight(run, item)? {
+                    indexers.next_better(item, wish, has_dub, room).await?
+                } else {
+                    indexers.search_better(item, wish, has_dub, room).await?
+                }
             }
         };
         Ok(match outcome {
@@ -515,7 +536,7 @@ impl FileRules {
                 Row { state: "found", download: Some(download_id), ..Row::default() }
             }
             Ok(_) => Row::why("skipped", "It was found or given up meanwhile, or comes with another download."),
-            Err(why) if why == PACK_ANOTHER_NIGHT => Row::why("skipped", why),
+            Err(why) if why == PACK_ANOTHER_NIGHT => Row::no_place(why),
             Err(why) if why == NOT_REACHED => Row { state: "not_reached", ..Row::default() },
             Err(why) => Row::why("nothing", why),
         })
@@ -711,7 +732,8 @@ impl FileRules {
             "SELECT r.id, r.started_at, r.finished_at, r.ended, count(i.item_id),
                     count(i.item_id) FILTER (WHERE i.state IN ('found', 'nothing')),
                     count(i.item_id) FILTER (WHERE i.state = 'found'),
-                    count(i.item_id) FILTER (WHERE i.state = 'not_reached' OR i.state = 'planned' AND r.finished_at IS NOT NULL)
+                    count(i.item_id) FILTER (WHERE i.state = 'not_reached' OR i.state = 'planned' AND r.finished_at IS NOT NULL),
+                    (SELECT count(DISTINCT f.download_id) FROM night_failed f WHERE f.run_id = r.id), r.most, r.most_why
                FROM night_run r LEFT JOIN night_item i ON i.run_id = r.id GROUP BY r.id ORDER BY r.id DESC",
         )?;
         Ok(stmt
@@ -725,6 +747,9 @@ impl FileRules {
                     looked: r.get(5)?,
                     found: r.get(6)?,
                     not_reached: r.get(7)?,
+                    failed: r.get(8)?,
+                    most: r.get(9)?,
+                    most_why: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -732,7 +757,17 @@ impl FileRules {
 
     /// What a night looked for: what was found first, then the rest in the order it was looked for, and last what was not reached.
     pub fn night_items(&self, run: i64) -> RuleResult<Vec<NightItem>> {
-        self.rows("n.run_id = ?1 ORDER BY n.state != 'found', n.state = 'not_reached', n.place LIMIT 1000", [run])
+        let mut items = self.rows(
+            "n.run_id = ?1 ORDER BY n.state != 'found',
+                    NOT EXISTS (SELECT 1 FROM night_failed f WHERE f.run_id = n.run_id AND f.item_id = n.item_id),
+                    n.state = 'not_reached', n.place LIMIT 1000",
+            [run],
+        )?;
+        let mut failed = self.failures(run)?;
+        for item in &mut items {
+            item.failed = failed.remove(&item.item_id).unwrap_or_default();
+        }
+        Ok(items)
     }
 
     fn rows(&self, which: &str, of: impl rusqlite::Params) -> RuleResult<Vec<NightItem>> {
@@ -765,6 +800,7 @@ impl FileRules {
                     detail: r.get(9)?,
                     release: r.get(10)?,
                     good_enough: r.get(11)?,
+                    failed: Vec::new(),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

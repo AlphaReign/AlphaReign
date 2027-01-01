@@ -2300,17 +2300,32 @@ impl Lifecycle {
     /// downloads have yet to fetch, and with the minimum free space left. `unpacked`: it lies there twice for a while.
     pub fn fits_beside_kept_files(&self, library_id: i64, bytes: i64, unpacked: bool) -> LifecycleResult<bool> {
         let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
-        let to_come: i64 = self.db.read()?.query_row(
-            "SELECT coalesce(sum(max(total_bytes - done_bytes, 0)), 0) FROM download
-              WHERE state NOT IN ('imported', 'failed', 'cancelled')",
-            [],
-            |r| r.get(0),
-        )?;
+        let to_come = self.bytes_to_come()?;
         let needed = replaced::needed(bytes, unpacked, to_come).saturating_add(least);
         let library = self.catalog.library_path(&self.catalog.library(library_id)?);
         // A disk that cannot be measured is not seen as full.
         let has_room = |folder: &Path| fs4::available_space(folder).map_or(true, |free| free >= needed);
         Ok(has_room(&self.catalog.libraries_root()) && has_room(&library))
+    }
+
+    /// What the downloads on their way still have to fetch.
+    fn bytes_to_come(&self) -> LifecycleResult<i64> {
+        Ok(self.db.read()?.query_row(
+            "SELECT coalesce(sum(max(total_bytes - done_bytes, 0)), 0) FROM download
+              WHERE state NOT IN ('imported', 'failed', 'cancelled')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many bytes are free for a library beside the minimum free space and what is still to come: on its own disk or on that
+    /// of the downloads, whichever has less. None when neither can be measured.
+    pub fn free_beside_kept_files(&self, library_id: i64) -> LifecycleResult<Option<i64>> {
+        let least = self.settings.get_int("storage.min_free_gb").max(0) * 1024 * 1024 * 1024;
+        let taken = least.saturating_add(self.bytes_to_come()?);
+        let library = self.catalog.library_path(&self.catalog.library(library_id)?);
+        let free = [self.catalog.libraries_root(), library].iter().filter_map(|f| fs4::available_space(f).ok()).min();
+        Ok(free.map(|free| i64::try_from(free).unwrap_or(i64::MAX).saturating_sub(taken)))
     }
 
     /// Delete replaced files before their 30 days are over, when a disk has less than the minimum free space or a

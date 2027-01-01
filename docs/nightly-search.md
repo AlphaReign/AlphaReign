@@ -15,8 +15,8 @@ does not meet a wish of its library or title. This page was written before it wa
 
 - **The time** is a setting (`nightly.hour`, 2 o'clock; the quiet hours are 1 to 5). A server that was off then catches up within
   six hours. Six hours after the start the run ends; what was not reached is first in line the next night.
-- **Limits:** one search at a time, each indexer with its usual pause, and only so many calls to each indexer, see below. At most 20
-  better files are fetched in one night (`nightly.most_files`), so that a new wish does not fetch a whole library at once.
+- **Limits:** one search at a time, each indexer with its usual pause, and only so many calls to each indexer, see below. The number of
+  better files in one night follows from the disk and the hours, and is at most `nightly.most_files`, see *How many better files a night brings*.
 - **Newest releases** are read every 15 minutes as before, and now also bring a dub for a file on disk. That costs no search.
 - **Films that are not out** have their details refreshed once a day (was every two days).
 
@@ -60,6 +60,32 @@ Tests: `without_a_daily_limit_a_night_has_one_of_its_own`, `missing_and_dub_go_f
 `an_answer_that_is_not_whole_leaves_each_episode_its_search`, `an_indexer_that_says_enough_is_left_alone_for_the_night`,
 `the_report_says_how_many_were_not_reached`.
 
+## How many better files a night brings
+
+What is missing does not count here. For the others the smallest of these holds, looked at again before each file:
+
+| | So many | Why |
+|---|---|---|
+| The setting `nightly.most_files` | **60** files, or up to three whole seasons when only season packs came | A new wish does not fetch a whole library at once |
+| The free room | As many as fit in **a tenth** of what is free on the disk beside *Minimum free space* and everything still to come | The old files are kept for 30 days beside the new ones |
+| The hours | As many as the line brings in what is left of the six hours, at the pace of the last 20 downloads that came. At least one | Nothing piles up for the day |
+| The calls | No number of its own: when each indexer has reached its limit, the night ends | See above |
+
+- A file counts as large as those of tonight's plan are on average, or as those that came tonight when they are larger.
+- A season pack counts with all its files. The first of a night may be of any length, or a long season would never get one. One that would go over the
+  limit waits, and goes first the next night.
+- What has no place keeps its place in the line.
+- **A download that fails gives its places back**, and so does one episode of a pack whose file was refused. The night then looks first for the same
+  episodes again: it takes the next best release it knows, which costs no call, and searches only for what had no search of its own in this night.
+  Then comes what was left out because there was no place. A night that had looked for everything goes on for this, until its six hours are over.
+  What a person stopped gives its place back too, and is not looked for again in this night.
+- What is missing goes on by itself after a failure, at night as by day.
+
+Tests: `a_download_that_fails_gives_its_places_back_and_the_next_best_comes_first`, `a_night_brings_no_more_than_a_tenth_of_the_free_room`,
+`a_slow_line_brings_what_it_can_in_the_hours_that_are_left`, `the_report_says_what_failed_for_something_missing_and_what_came_instead`,
+`a_night_whose_hours_are_over_does_not_go_on_and_a_stopped_download_is_not_replaced`, and in `night/places.rs` of ar-rules
+`a_night_takes_three_whole_seasons_or_as_many_files_as_the_setting_says`.
+
 ## A season pack for the dub
 
 Where several episodes of a season lack the dub, one pack that has it is better than many single episodes. As with missing episodes, quality
@@ -92,8 +118,7 @@ While one of the episodes is watched, the whole pack waits.
 - At most **three** such packs in 30 days, and one search for packs a day, which is shared with the search for missing episodes.
 - The same pack is never taken twice for a season, by its name, whichever indexer has it and however it ended.
 - It counts as a try for each of its episodes: three in 30 days, and after three that were not right the search for that episode ends.
-- It counts with all its files for `nightly.most_files`. One that would go over the limit waits, and goes first the next night. Only a pack that is the
-  first of its night may be larger than the limit, or a long season would never get one.
+- It counts with all its files among the better files of a night, see above.
 
 Tests: `a_pack_for_the_dub_is_taken_before_single_episodes_from_three_on`, `below_the_threshold_the_dub_comes_by_single_episodes`,
 `missing_episodes_and_those_without_a_dub_are_counted_together`, `of_a_pack_only_the_episodes_that_gain_get_a_file`,
@@ -182,12 +207,13 @@ For 30 days a replaced file takes its room **beside** the new one. So the room i
 
 | Replaced | Kept at the same time, at most | Episodes of 1.5 GB | Films of 10 GB |
 |---|---|---|---|
-| 20 files each night, the limit | 20 × 31 = 620 files | 930 GB | 6.2 TB |
+| 60 files each night, the limit of the setting | 60 × 31 = 1,860 files | 2.8 TB | 18.6 TB |
 | 5 files each night | 155 files | 233 GB | 1.6 TB |
 | 100 episodes once, such as the dub of a long show | 100 files | 150 GB | |
 
 A dub adds a sound track, so the new file is mostly somewhat larger too. While a torrent still seeds the old file, it is on the disk once, not
-twice, and costs nothing more until the seeding ends. A lower `nightly.most_files` lowers the most it can come to.
+twice, and costs nothing more until the seeding ends. The room is never filled by this: a night takes at most a tenth of what is free, so each
+night brings less as the disk fills. A lower `nightly.most_files` lowers the most it can come to.
 
 **When the disk is full** these files go before their time: as soon as a disk has less free than *Minimum free space*
 (`storage.min_free_gb`), looked at every five minutes, the oldest go first, of all libraries on that disk and only as many as it takes. Only when
@@ -203,7 +229,8 @@ Tests: `on_a_full_disk_replaced_files_go_before_anything_else`, `replaced_files_
 2. A release is taken once for an item (`release.grabbed_at`), whatever became of it.
 3. One that was refused at the import is blocked for the item **by name**, at every indexer. After three, the search for a better file
    of this item ends until a person clears the blocklist.
-4. At most **three** downloads in 30 days to better one file, also when they failed. Two failures within an hour hold it for six hours.
+4. At most **three** downloads in 30 days to better one file, also when they failed, and so when the night took the next best one. Two failures
+   within an hour hold it for six hours: the night goes on with the other episodes.
 5. "Good enough" ends it at once.
 
 Test: `the_same_item_is_not_fetched_again_and_again`.
@@ -212,7 +239,8 @@ Test: `the_same_item_is_not_fetched_again_and_again`.
 
 Activity, Night search: each run with what was looked for and why, what was found and what became of it, and what is still missing with the
 reason. When a night ended because of its limit, it says so, and how many things were not reached. Of those only
-what is missing or lacks the dub has a row: the others can be many hundred. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
+what is missing or lacks the dub has a row: the others can be many hundred. Each download that failed is listed with its reason at the episodes it was
+for, beside what came instead, and the sentence above says when the disk or the hours had room for fewer files than the setting. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
 
 ## Not done
 

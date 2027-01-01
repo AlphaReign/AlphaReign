@@ -80,7 +80,7 @@ impl World {
     }
 
     /// So many films on disk in a lower quality than the profile wants, with ids from 500 on.
-    fn films_below(&self, many: i64) {
+    pub(super) fn films_below(&self, many: i64) {
         self.run(&format!(
             "WITH RECURSIVE n(i) AS (SELECT 500 UNION ALL SELECT i + 1 FROM n WHERE i < 499 + {many})
              INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)

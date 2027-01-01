@@ -333,13 +333,20 @@ pub struct FileRules {
     lifecycle: Lifecycle,
     indexers: Indexers,
     streaming: Streaming,
+    /// Instead of measuring the disk: how many bytes are free for better files.
+    free: Option<fn() -> Option<i64>>,
 }
 
 impl FileRules {
     pub fn new(db: Db, jobs: Jobs, lifecycle: Lifecycle, indexers: Indexers, streaming: Streaming) -> Self {
-        let rules = Self { db, jobs, lifecycle, indexers, streaming };
+        let rules = Self { db, jobs, lifecycle, indexers, streaming, free: None };
         rules.tell_what_lacks_a_dub();
         rules
+    }
+
+    /// The same rules, for which so many bytes are free: for tests, which cannot fill a disk.
+    pub fn with_free_room(self, free: fn() -> Option<i64>) -> Self {
+        Self { free: Some(free), ..self }
     }
 
     // ----- the rules ---------------------------------------------------------------------------

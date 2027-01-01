@@ -38,9 +38,13 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
   }
 }
 
+/** What failed for it before, one line each: what came instead is in the text of its outcome. */
+export const failedLines = (item: Pick<NightItem, 'failed'>) =>
+  item.failed.map(({ release, why }) => `Failed: ${release}${why ? `: ${why}` : ''}`)
+
 /** The rows to show. Files that only wait for a better quality can be many hundred: the sentence above counts them until they are looked for. */
 export const shownItems = (items: NightItem[]) =>
-  items.filter((item) => item.why === 'missing' || item.why === 'dub' || (item.state !== 'planned' && item.state !== 'not_reached'))
+  items.filter((item) => item.failed.length > 0 || item.why === 'missing' || item.why === 'dub' || (item.state !== 'planned' && item.state !== 'not_reached'))
 
 /** The old files that can be put back, by title, in the order they came; the episodes of each in their own order. */
 export function byTitle(files: KeptFile[]): { titleId: number; titleName: string; files: KeptFile[] }[] {
@@ -62,10 +66,18 @@ export function putBackText({ putBack, failed, undone }: { putBack: number; fail
   return failed.length > 0 ? `${done} ${failed.length} could not be put back: ${failed[0].why}` : `${done} Nothing better is looked for.`
 }
 
+/** Why a night had places for fewer better files than the setting says. Nothing when it had them all. */
+function placesText({ most, mostWhy }: Pick<Night, 'most' | 'mostWhy'>): string {
+  if (most === null || (mostWhy !== 'room' && mostWhy !== 'time')) return ''
+  const files = most === 1 ? '1 better file' : `${most} better files`
+  return mostWhy === 'room' ? ` The free room on the disk was enough for ${files}.` : ` Its hours were enough for ${files}.`
+}
+
 /** How a night went, in one sentence. */
 export function nightSummary(night: Night): string {
   if (night.planned === 0) return 'Nothing was missing, and no file waited for something better.'
-  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.`
+  const failed = night.failed === 0 ? '' : night.failed === 1 ? ' 1 download failed.' : ` ${night.failed} downloads failed.`
+  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.${failed}${placesText(night)}`
   const left = night.notReached
   const notReached = left === 1 ? '1 was not reached and is next in line.' : `${left} were not reached and are next in line.`
   switch (night.ended) {

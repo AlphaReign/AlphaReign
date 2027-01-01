@@ -613,6 +613,11 @@ export interface Night {
   found: number
   /** How many were not reached when it was over. */
   notReached: number
+  /** How many of its downloads failed. */
+  failed: number
+  /** How many better files it could bring, and what that followed from; null when it did not come to one. */
+  most: number | null
+  mostWhy: 'files' | 'room' | 'time' | null
 }
 
 /** One thing a night looked for, and what became of it. */
@@ -629,6 +634,8 @@ export interface NightItem {
   detail: string | null
   release: string | null
   goodEnough: boolean
+  /** What was taken for it before in this night and failed; `release` is what came instead. */
+  failed: { release: string; why: string }[]
 }
 
 export interface NightReport {

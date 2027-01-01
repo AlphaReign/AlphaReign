@@ -9,7 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type NightItem } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { byTitle, nightItemLabel, nightSummary, outcome, putBackText, shownItems, whyLabel } from '@/lib/night-search'
+import { byTitle, failedLines, nightItemLabel, nightSummary, outcome, putBackText, shownItems, whyLabel } from '@/lib/night-search'
 
 const STATE_STYLE: Record<NightItem['state'], string> = {
   here: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
@@ -107,6 +107,11 @@ export function NightSearchCard() {
                       </Link>{' '}
                       <span className="text-muted-foreground">{nightItemLabel(item)}</span>
                       {text && <p className="text-xs break-words text-muted-foreground">{text}</p>}
+                      {failedLines(item).map((line) => (
+                        <p key={line} className="text-xs break-words text-destructive">
+                          {line}
+                        </p>
+                      ))}
                     </div>
                     <span className="shrink-0 text-xs text-muted-foreground">{whyLabel(item.why)}</span>
                     <Badge variant="secondary" className={STATE_STYLE[item.state]}>

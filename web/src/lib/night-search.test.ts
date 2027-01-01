@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import type { KeptFile, Night, NightItem } from './api.ts'
-import { byTitle, nightItemLabel, nightSummary, outcome, putBackText, shownItems } from './night-search.ts'
+import { byTitle, failedLines, nightItemLabel, nightSummary, outcome, putBackText, shownItems } from './night-search.ts'
 
 const item = (more: Partial<NightItem>): NightItem => ({
   itemId: 1,
@@ -17,9 +17,10 @@ const item = (more: Partial<NightItem>): NightItem => ({
   detail: null,
   release: null,
   goodEnough: false,
+  failed: [],
   ...more,
 })
-const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, notReached: 0, ...more })
+const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, notReached: 0, failed: 0, most: 60, mostWhy: 'files', ...more })
 
 test('says what was not reached only once the night is over', () => {
   assert.equal(outcome(item({}), false).label, 'Waiting')
@@ -38,6 +39,20 @@ test('tells a missing episode from a file that stays as it is', () => {
 
 test('gives the release and the reason when one was not taken', () => {
   assert.equal(outcome(item({ state: 'refused', release: 'A-ONE', detail: 'It is shorter.' }), true).text, 'A-ONE: It is shorter.')
+})
+
+test('says what failed before, and what came instead', () => {
+  const row = item({ state: 'coming', why: 'quality', release: 'B-TWO', failed: [{ release: 'A-ONE', why: 'It is broken.' }, { release: 'C-ONE', why: '' }] })
+  assert.deepEqual(failedLines(row), ['Failed: A-ONE: It is broken.', 'Failed: C-ONE'])
+  assert.deepEqual(outcome(row, true), { label: 'Coming', text: 'B-TWO' })
+  assert.equal(shownItems([{ ...row, state: 'planned' }]).length, 1)
+  assert.equal(nightSummary(night({ failed: 1 })), '2 of 3 looked for, 1 found. 1 download failed.')
+})
+
+test('says when the disk or the hours had room for fewer files', () => {
+  assert.ok(nightSummary(night({ most: 1, mostWhy: 'room' })).endsWith('The free room on the disk was enough for 1 better file.'))
+  assert.ok(nightSummary(night({ most: 12, mostWhy: 'time' })).endsWith('Its hours were enough for 12 better files.'))
+  assert.equal(nightSummary(night({ most: null, mostWhy: null })), '2 of 3 looked for, 1 found.')
 })
 
 test('names an episode and says how the night ended', () => {

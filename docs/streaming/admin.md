@@ -189,9 +189,13 @@ the file was watched and is about to go, or the title came with an import and is
 
 `GET /night-search`, or `?run=<id>` for an earlier night: `enabled`, `hour`, `run` (the night shown, null before the first), `nights`, `items`, `kept`.
 
-- A night: `id`, `startedAt`, `finishedAt`, `ended` (null while it goes on; `done`, `time`, `limits`, `indexers`), `planned`, `looked`, `found`, `notReached`.
+- A night: `id`, `startedAt`, `finishedAt`, `ended` (null while it goes on; `done`, `time`, `limits`, `indexers`), `planned`, `looked`, `found`, `notReached`,
+  `failed` (how many of its downloads failed), `most` (how many better files it could bring; null when it did not come to one) and `mostWhy` (what that
+  followed from: `files` the setting, `room` the free room on the disk, `time` the hours left). The last three are new and may be missing at an older server.
+  A night that is over can go on, `finishedAt` is null again then: one of its downloads failed.
 - An item: `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `why` (`missing`, `dub`, `words`, `quality`, `group`), `state` (`planned`,
-  `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail`, `release`, `goodEnough`.
+  `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail`, `release`, `goodEnough`, `failed` (new: `[{"release", "why"}]`, what was taken for it before in this night and
+  failed; `release` is what came instead).
 - A kept file, the old one of something that was replaced: `mediaFileId`, `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `release` (the old
   one), `present` (the one there now), `sizeBytes`, `replacedAt`, `until` (deleted after this), `goodEnough`, `newer` (the old one was put back and this is the new one).
 

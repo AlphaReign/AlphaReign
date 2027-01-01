@@ -209,12 +209,7 @@ impl Indexers {
         }
         let Asked { found, asked, left_out, served } = self.find_and_store(item_id, None, None, &[]).await?;
         if let Some(better) = self.find_better(item_id, wish, has_dub)? {
-            if let (Some(season), Some(room)) = (&better.season, room)
-                && season.lacking.len() > room
-            {
-                return Ok(Err(PACK_ANOTHER_NIGHT.into()));
-            }
-            return Ok(Ok(self.start_better(item_id, &better)?));
+            return self.take_with_room(item_id, &better, room);
         }
         Ok(Err(if asked + served + by_season == 0 && left_out > 0 {
             NOT_REACHED.into()
@@ -231,6 +226,43 @@ impl Indexers {
             }
             .into()
         }))
+    }
+
+    fn take_with_room(
+        &self,
+        item_id: i64,
+        better: &Better,
+        room: Option<usize>,
+    ) -> IndexerResult<Result<SearchOutcome, String>> {
+        if let (Some(season), Some(room)) = (&better.season, room)
+            && season.lacking.len() > room
+        {
+            return Ok(Err(PACK_ANOTHER_NIGHT.into()));
+        }
+        Ok(Ok(self.start_better(item_id, better)?))
+    }
+
+    /// After a download of the night failed: take the next best release that is known, which asks nobody. Only when there is
+    /// none, and the item had no search of its own in this night, is it searched for.
+    pub async fn next_better(
+        &self,
+        item_id: i64,
+        wish: Wish,
+        has_dub: bool,
+        room: Option<usize>,
+    ) -> IndexerResult<Result<SearchOutcome, String>> {
+        if let Some(why) = self.may_better(item_id)? {
+            return Ok(Err(why.into()));
+        }
+        if let Some(better) = self.find_better(item_id, wish, has_dub)? {
+            return self.take_with_room(item_id, &better, room);
+        }
+        let sql = "SELECT coalesce(upgrade_checked_at, 0) FROM item WHERE id = ?1";
+        let searched: i64 = self.db.read()?.query_row(sql, [item_id], |r| r.get(0))?;
+        if self.night_since.is_some_and(|since| searched >= since) {
+            return Ok(Err("No other release that may be taken is known.".into()));
+        }
+        self.search_better(item_id, wish, has_dub, room).await
     }
 
     /// Take the best stored release that has what the file lacks and was not tried before.

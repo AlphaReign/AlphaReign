@@ -711,7 +711,7 @@ async fn a_kept_file_of_two_episodes_comes_back_for_both() {
 
 // ----- season packs for the dub -------------------------------------------------------------------
 
-const PACK: &str = "Made.Up.Show.S01.1080p.WEB-DL.Dual-Audio.H.265-PACK";
+pub(super) const PACK: &str = "Made.Up.Show.S01.1080p.WEB-DL.Dual-Audio.H.265-PACK";
 
 pub(super) fn single(episode: i64) -> String {
     format!("Made.Up.Show.S01E0{episode}.1080p.WEB-DL.Dual-Audio.H.265-TWO")
@@ -753,7 +753,7 @@ impl World {
     }
 
     /// The names of the downloads that are on their way.
-    fn open(&self) -> Vec<String> {
+    pub(super) fn open(&self) -> Vec<String> {
         let conn = self.db().read().unwrap();
         let mut stmt = conn
             .prepare("SELECT name FROM download WHERE state NOT IN ('imported', 'failed', 'cancelled') ORDER BY id")
@@ -761,7 +761,7 @@ impl World {
         stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     }
 
-    fn last_download(&self) -> i64 {
+    pub(super) fn last_download(&self) -> i64 {
         self.number("SELECT max(id) FROM download")
     }
 

@@ -10,6 +10,9 @@ mod night;
 #[path = "night/limits.rs"]
 mod night_limits;
 
+#[path = "night/places.rs"]
+mod night_places;
+
 #[path = "night/left_alone.rs"]
 mod left_alone;
 
@@ -102,7 +105,9 @@ impl World {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let jobs = Jobs::new(db.clone(), 1);
-        let state = AppState::new(db.clone(), settings, jobs.clone(), data.clone(), None, data.join("media"));
+        let mut state = AppState::new(db.clone(), settings, jobs.clone(), data.clone(), None, data.join("media"));
+        // How full this machine is does not change what a night brings.
+        state.file_rules = state.file_rules.clone().with_free_room(|| None);
         state.indexers.create("newznab", "Invented", &url, "key").unwrap();
         db.write()
             .execute(
