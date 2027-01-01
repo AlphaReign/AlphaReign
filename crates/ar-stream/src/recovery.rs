@@ -140,7 +140,11 @@ pub(crate) fn next_way(tried: &Tried, failed: &str, sources: &[Source]) -> Optio
         if let Some(s) = smaller {
             return next(s.file, if s.direct { Way::Direct } else { Way::Remux }, None);
         }
+        // A repackaged original first keeps its own size, also one between the usual ones, such as 800 or 576.
+        let full = height.filter(|h| way < Way::Transcode && *h < 1080 && ![720, 480].contains(h));
         let mut sizes: Vec<u32> = vec![1080, 720, 480];
+        sizes.extend(full);
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
         sizes.retain(|h| height.is_none_or(|was| *h < was || (*h == was && way < Way::Transcode)));
         // Of what broke, the converting: then the processor makes it, in the same size.
         let broke = |w: Way| given.iter().any(|g| g.file == own && g.way == w && !g.stalled);
@@ -183,11 +187,13 @@ fn ending(kind: &str, stalled: bool, ways: u32) -> String {
 }
 
 /// What the person is told: what did not play, and what is played now.
-fn told(before: &Tried, failed: &str, now: (i64, Way)) -> String {
+fn told(before: &Tried, failed: &str, now: (i64, Way), height: Option<u32>) -> String {
     let (file, way) = now;
     if failed == "stalled" {
         return if way < Way::Transcode {
             "It kept stopping, so a smaller file is played.".into()
+        } else if before.way < Way::Transcode && height.is_some() && height == before.height {
+            "It kept stopping, so the server converts it.".into()
         } else {
             "It kept stopping, so the picture is smaller now.".into()
         };
@@ -272,7 +278,8 @@ impl Streaming {
         let detail: String = previous.detail.as_deref().unwrap_or("no details").chars().take(300).collect();
         let first = tried.clone();
         let begun_with = tried.failed.first().map_or(tried.file, |g| g.file);
-        let mut line = format!("{failed}: {} did not play ({detail})", self.way_words(&tried));
+        let picture = self.picture_words(&tried).map(|p| format!(", {p},")).unwrap_or_default();
+        let mut line = format!("{failed}: {}{picture} did not play ({detail})", self.way_words(&tried));
         let log = |line: &str| {
             self.log_failure(user_id, item, &device, &app, Some(&previous.session_id), line);
         };
@@ -301,7 +308,7 @@ impl Streaming {
                         let message = if failed == "network" {
                             "The connection was gone for a moment.".into()
                         } else {
-                            told(&first, &previous.failed, (now.file, now.way))
+                            told(&first, &previous.failed, (now.file, now.way), now.height)
                         };
                         started.retry = Some(Retry { attempt: now.attempt, message });
                     }
@@ -320,6 +327,29 @@ impl Streaming {
                 }
             }
         }
+    }
+
+    /// What was sent of a repackaged original, for the log: "hevc Main 10 1920x1080, level 186 sent as 150".
+    fn picture_words(&self, tried: &Tried) -> Option<String> {
+        if tried.file < 0 || tried.way != Way::Remux {
+            return None;
+        }
+        let facts = facts::load(self.db(), tried.file).ok()??.facts?;
+        let v = facts.video()?;
+        let mut out = v.codec.clone();
+        if let Some(profile) = &v.profile {
+            out.push_str(&format!(" {profile}"));
+        }
+        if let (Some(w), Some(h)) = (v.width, v.height) {
+            out.push_str(&format!(" {w}x{h}"));
+        }
+        if let Some(named) = v.level {
+            out.push_str(&format!(", level {named}"));
+        }
+        if let Some(sent) = crate::level::lower(v) {
+            out.push_str(&format!(" sent as {sent}"));
+        }
+        Some(out)
     }
 
     /// "file 12 converted, 720p" or "version 7 as it is".
@@ -540,7 +570,7 @@ mod tests {
         let one = [Source { file: 10, remux: true, ..Default::default() }];
         let seen: Vec<_> = all(tried(10, Remux, None), |_| "decode", &one).iter().map(|s| (s.0, s.1)).collect();
         assert_eq!(seen, [(10, Remux), (10, Transcode), (10, Surest)]);
-        let words = told(&tried(10, Remux, None), "decode", (10, Direct));
+        let words = told(&tried(10, Remux, None), "decode", (10, Direct), None);
         assert_eq!(words, "The repackaged file did not play, so it is played as it is.");
     }
 
@@ -556,6 +586,18 @@ mod tests {
         // As large as the smallest size: with fewer bits, once.
         let seen = all(tried(10, Direct, Some(480)), |_| "stalled", &[source(10, 0)]);
         assert_eq!(seen, [(10, Direct, Some(480)), (10, Transcode, Some(480))]);
+        // A repackaged original of any size up to 1080p is converted in its own size first.
+        for own in [1080, 800, 720, 576, 480, 360] {
+            let repackaged = [Source { file: 10, remux: true, ..Default::default() }];
+            let seen = all(tried(10, Remux, Some(own)), |_| "stalled", &repackaged);
+            assert_eq!(seen[1], (10, Transcode, Some(own)));
+            assert!(seen[2..].iter().all(|s| s.2 < Some(own)), "{seen:?}");
+            // When it does not play at all, no size is asked for.
+            for how in ["open", "decode"] {
+                let seen = all(tried(10, Remux, Some(own)), |_| how, &repackaged);
+                assert_eq!(seen[1], (10, Transcode, None));
+            }
+        }
     }
 
     #[test]
@@ -587,7 +629,7 @@ mod tests {
     fn the_person_gets_one_plain_sentence() {
         assert_eq!(ending("film", false, 4), "This film does not play on this device. The server tried 4 ways.");
         assert!(ending("episode", true, 1).ends_with("The server tried 1 way."));
-        let said = |before, failed, now| told(&before, failed, now);
+        let said = |before, failed, now| told(&before, failed, now, None);
         let direct = || tried(10, Direct, None);
         assert_eq!(
             said(direct(), "decode", (10, Transcode)),
@@ -602,5 +644,7 @@ mod tests {
             "The finished version did not play, so the original is played."
         );
         assert_eq!(said(direct(), "stalled", (10, Transcode)), "It kept stopping, so the picture is smaller now.");
+        let words = told(&tried(10, Remux, Some(1080)), "stalled", (10, Transcode), Some(1080));
+        assert_eq!(words, "It kept stopping, so the server converts it.");
     }
 }

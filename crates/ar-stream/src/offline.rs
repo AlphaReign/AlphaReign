@@ -601,7 +601,8 @@ impl Streaming {
             alt
         });
 
-        let prepared_key = format!("{media_file_id}-{}-{}-o{:x}", stamp.0, stamp.1, fingerprint(&maps));
+        let lowered = crate::level::in_key(&maps);
+        let prepared_key = format!("{media_file_id}-{}-{}-o{:x}{lowered}", stamp.0, stamp.1, fingerprint(&maps));
         let ready_path = self.offline_file_path(&prepared_key);
         let size_bytes = std::fs::metadata(&ready_path).ok().map(|m| m.len() as i64);
         let method = if decision.method == Method::Remux { "remux" } else { "transcode" };

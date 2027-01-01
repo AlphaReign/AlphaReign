@@ -560,7 +560,7 @@ pub fn codecs_name(stream: &Stream) -> Option<String> {
 /// The video stream as the client gets it: the source when copied, else what the encoder makes.
 pub fn video_out(source: &Stream, plan: &StreamPlan) -> Stream {
     if plan.action == "copy" {
-        return source.clone();
+        return Stream { level: crate::level::lower(source).or(source.level), ..source.clone() };
     }
     let height = plan.height.unwrap_or(source.height.unwrap_or(1080));
     let width = match (source.width, source.height) {

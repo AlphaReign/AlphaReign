@@ -455,6 +455,90 @@ async fn every_piece_has_one_track_from_a_film_with_chapters_and_timecode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that names a far higher level than its picture needs: the playlist and the headers of what is sent
+/// say the lower one, and the pictures are the same, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_level_named_too_high_is_lowered_in_the_stream_and_the_picture_stays() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        return;
+    }
+    let dir = dir("level");
+    for (codec, encoder, set, wanted, name) in [
+        ("hevc", "libx265", "hevc_metadata=level=6.2", 150, "L150"),
+        ("h264", "libx264", "h264_metadata=level=5.2", 51, "avc1.424033"),
+    ] {
+        let film = dir.join(format!("{codec}.mkv"));
+        let quiet = if codec == "hevc" { ["-x265-params", "log-level=error"] } else { ["-profile:v", "high"] };
+        let made = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=1920x1080:rate=24:duration=8", "-c:v", encoder, "-preset", "ultrafast", "-g", "48"])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(quiet)
+            .args(["-bsf:v", set])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let before = std::fs::read(&film).unwrap();
+        let probed = facts::probe(Path::new("ffprobe"), &film).await.unwrap();
+        let source = probed.video().cloned().unwrap();
+        assert!(source.level > Some(wanted), "{codec}: {:?}", source.level);
+        let index = keyframes::read_index(&film).unwrap();
+        let grid = Arc::new(Grid::from_keyframes(&index.times, probed.duration, 3.0));
+        let key = format!("{codec}-copied");
+        let r = Arc::new(Rendition::new(
+            key.clone(),
+            dir.join(key),
+            Spec {
+                input: film.clone(),
+                ffmpeg: PathBuf::from("ffmpeg"),
+                grid: grid.clone(),
+                map: Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(source.clone()) },
+                fallback: None,
+                ahead: 100,
+                ahead_idle: 100,
+                max_runs: 1,
+                load: ar_stream::session::Load::new(4),
+                cost: 100,
+            },
+        ));
+        r.attach();
+        r.segment(0).await.unwrap();
+        let mut sent = std::fs::read(r.init_path()).unwrap();
+        for n in 0..grid.len() {
+            r.segment(n).await.unwrap();
+            sent.extend(std::fs::read(r.segment_path(n)).unwrap());
+        }
+        let out = dir.join(format!("{codec}.mp4"));
+        std::fs::write(&out, sent).unwrap();
+        let after = facts::probe(Path::new("ffprobe"), &out).await.unwrap();
+        assert_eq!(after.video().unwrap().level, Some(wanted), "{codec}: the headers");
+        let (tv, any) = (ar_stream::plan::devices::apple_tv_4k(), ar_stream::plan::Choice::default());
+        let plan = ar_stream::plan::decide(&probed, &tv, &any).video.unwrap();
+        assert_eq!(plan.action, "copy", "{codec}");
+        let named = ar_stream::plan::codecs_name(&ar_stream::plan::video_out(&source, &plan)).unwrap();
+        assert!(named.contains(name), "{codec}: the playlist says {named}");
+        // The same pictures come out of both, and the film on the disk is as it was.
+        let pictures = |file: &Path| {
+            let out = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(file)
+                .args(["-map", "0:v", "-f", "framehash", "-"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let hash = |l: &str| l.rsplit(',').next().unwrap_or_default().trim().to_string();
+            text.lines().filter(|l| !l.starts_with('#')).map(hash).collect::<Vec<_>>()
+        };
+        let (original, copied) = (pictures(&film), pictures(&out));
+        assert_eq!(original.len(), 192, "{codec}");
+        assert!(original == copied, "{codec}: other pictures ({} and {})", original.len(), copied.len());
+        assert!(std::fs::read(&film).unwrap() == before);
+        r.detach();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A film the server converts at half the speed it plays: the stream ends with a sentence when the
 /// viewer has caught up, and the next one is smaller.
 #[cfg(unix)]

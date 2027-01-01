@@ -162,10 +162,17 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 
 `recovery.rs`. A session remembers what was tried in its play. A start with `previous` ends the failed session and takes the next way: for the
 same file as it is, repackaged (also the other way round, when a second player of the device can take the file itself), converted, converted on the processor; between them the item's finished versions and its other files; after
-`stalled` each smaller size once. A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
+`stalled` each smaller size once, where an original that was not converted yet keeps its own size first (up to 1080p). A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
 of playing, the way that played is kept for this device and this file (`way_that_played`), with the size and date of the file, the app's
 version and the server's; when one of them is another, it is forgotten. The log has one line for each failure, `play failed`, with
-what was taken instead.
+what was taken instead; of a repackaged original also its picture, and the level it was sent with.
+
+## The level of a copied picture
+
+`level.rs`. Some files name a far higher level than their picture needs, such as 6.2 for 1080p at 1.5 Mb/s. Apple's rules for HLS take HEVC up
+to 5.1 and H.264 up to 5.2. When a picture is copied and its level is higher than size, frame rate and bits need, the playlist and the
+stream's own headers say the lower one (`hevc_metadata`, `h264_metadata`). It is never raised, the picture stays as it is, and so does the file.
+How many pictures a stream keeps is not among the stored facts, so there is room for 16, the most there can be: 1080p HEVC gets 5.0 or more.
 
 ## Openings and credits (built, 0.2.0-pre.14)
 

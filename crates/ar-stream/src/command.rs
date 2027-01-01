@@ -409,13 +409,23 @@ pub fn args(job: &Job) -> Vec<String> {
         match map {
             Map::Video { index, op: VideoOp::Copy, source } => {
                 a.extend(["-map".into(), format!("0:{index}"), "-c:v".into(), "copy".into()]);
+                // As the playlist names it: a level far above what the picture needs is set lower.
+                let level = crate::level::lower(source);
+                if let Some(level) = level.filter(|_| source.codec == "h264") {
+                    a.extend(["-bsf:v".into(), format!("h264_metadata=level={level}")]);
+                }
                 // The playlist says hvc1 (what Apple players need); ffmpeg writes hev1 unless told.
                 if source.codec == "hevc" {
+                    let mut filters = Vec::new();
                     if mp4_out {
                         // Some Matroska releases store VPS/SPS/PPS in-band with an empty 23-byte
                         // hvcC record; routing through Annex-B makes ffmpeg's MP4 muxer populate
                         // hvcC in init.mp4 (required by Apple's hvc1 and dvh1 decoders).
-                        a.extend(["-bsf:v".into(), "hevc_mp4toannexb".into()]);
+                        filters.push("hevc_mp4toannexb".to_string());
+                    }
+                    filters.extend(level.map(|l| format!("hevc_metadata=level={l}")));
+                    if !filters.is_empty() {
+                        a.extend(["-bsf:v".into(), filters.join(",")]);
                     }
                     // With Dolby Vision, ffmpeg writes its record only when told that unofficial
                     // things are fine. Profile 5 has no other name than dvh1.
@@ -1166,6 +1176,24 @@ mod tests {
             copy_args.contains("-map 0:0 -c:v copy -bsf:v hevc_mp4toannexb -tag:v dvh1 -strict unofficial"),
             "{copy_args}"
         );
+        // A level named too high is set lower in the headers too; one that fits is left alone.
+        let copied = |codec: &str, level: i64| {
+            let source = Stream {
+                codec: codec.into(),
+                level: Some(level),
+                frame_rate: Some(24.0),
+                hdr: None,
+                dovi_profile: None,
+                ..dovi5.clone()
+            };
+            let maps = vec![Map::Video { index: 0, op: VideoOp::Copy, source: Box::new(source) }];
+            joined(&Job { maps, ..copy_job.clone() })
+        };
+        let hevc = "-c:v copy -bsf:v hevc_mp4toannexb,hevc_metadata=level=150 -tag:v hvc1";
+        assert!(copied("hevc", 186).contains(hevc), "{}", copied("hevc", 186));
+        assert!(copied("hevc", 120).contains("-bsf:v hevc_mp4toannexb -tag:v hvc1"));
+        assert!(copied("h264", 52).contains("-c:v copy -bsf:v h264_metadata=level=51"));
+        assert!(!copied("h264", 41).contains("-bsf"));
 
         let encode_job = Job {
             input: PathBuf::from("ep04.mkv"),

@@ -17,6 +17,7 @@ pub mod facts;
 pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
+pub mod level;
 pub(crate) mod look;
 pub mod offline;
 pub mod offline_queue;
@@ -1029,7 +1030,8 @@ impl Streaming {
                     }
                     _ => None,
                 };
-                let key = format!("{base}-v{:x}", fingerprint(&map));
+                let lowered = level::in_key(std::slice::from_ref(&map));
+                let key = format!("{base}-v{:x}{lowered}", fingerprint(&map));
                 Some(self.rendition(key, spec(map, fallback)))
             }
         };
