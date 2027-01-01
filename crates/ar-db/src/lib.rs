@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod closed;
+pub mod ended;
 pub mod hands_off;
 mod hidden;
 mod migrate;

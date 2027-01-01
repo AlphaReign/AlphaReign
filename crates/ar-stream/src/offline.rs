@@ -340,8 +340,11 @@ pub(crate) async fn run_fed(
     let told = std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGTERM);
     #[cfg(not(unix))]
     let told = false;
-    if told || status.code() == Some(255) {
+    if told || status.code() == Some(255) || stop.load(Ordering::Relaxed) {
         return Err(Error::Stopped);
+    }
+    if let Some(how) = ar_db::ended::not_by_itself(&status) {
+        return Err(Error::ended("ffmpeg", &how));
     }
     let why = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("offline conversion failed");
     Err(Error::Ffmpeg(why.trim().to_string()))

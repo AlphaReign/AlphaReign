@@ -166,6 +166,10 @@ pub struct Importer {
     turns: Option<switch::Turns>,
 }
 
+fn cannot_tell(ended: &ar_db::ended::Ended) -> ImportError {
+    ImportError::CannotTell(format!("ffprobe: {}", ended.why()))
+}
+
 /// Whether subtitle files of its own lie beside a video of a download.
 pub fn has_subtitles_beside(video: &Path) -> bool {
     !ar_catalog::downloaded_subtitles(video, false).is_empty()
@@ -538,6 +542,8 @@ impl Importer {
                     tracing::warn!(download = download_id, file = %name, %why, "the video could not be checked; it is imported unchecked");
                     checked.push((source, item_ids));
                 }
+                // A whole new file is not refused for it, and a broken one does not go in unseen.
+                facts::VideoCheck::Ended(ended) => return Err(cannot_tell(&ended)),
                 facts::VideoCheck::Unreadable(why) if item_ids.contains(&item_id) => {
                     return Err(ImportError::Unusable(format!("{VIDEO_UNREADABLE} ({name}): {why}.")));
                 }
@@ -1154,8 +1160,10 @@ impl Importer {
     }
 
     async fn readable_and_wanted(&self, new: Candidate) -> Verdict {
-        if let facts::VideoCheck::Unreadable(why) = (self.check_video)(new.source.clone()).await {
-            return Verdict::Refuse(format!("{VIDEO_UNREADABLE}: {why}."));
+        match (self.check_video)(new.source.clone()).await {
+            facts::VideoCheck::Unreadable(why) => return Verdict::Refuse(format!("{VIDEO_UNREADABLE}: {why}.")),
+            facts::VideoCheck::Ended(ended) => return Verdict::CannotTell(format!("ffprobe: {}", ended.why())),
+            _ => {}
         }
         match &self.judge {
             Some(judge) => judge(new).await,

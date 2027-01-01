@@ -334,8 +334,10 @@ impl Importer {
             return Err("Somebody is watching the file that is there. Import this one later.".into());
         }
         let file_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if let facts::VideoCheck::Unreadable(why) = (self.check_video)(source.clone()).await {
-            return Err(format!("It cannot be read as a video: {why}."));
+        match (self.check_video)(source.clone()).await {
+            facts::VideoCheck::Unreadable(why) => return Err(format!("It cannot be read as a video: {why}.")),
+            facts::VideoCheck::Ended(_) => return Err("It could not be checked just now. Import it again.".into()),
+            _ => {}
         }
         let quality = (self.read_facts)(source.clone())
             .await

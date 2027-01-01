@@ -88,6 +88,12 @@ pub enum Error {
     Ffmpeg(String),
     #[error("{0}")]
     Io(String),
+    /// A program was ended from outside, and not told to stop: by a person, or a system without memory.
+    #[error("{0}")]
+    Killed(String),
+    /// A program crashed. That may come from the file, or not.
+    #[error("{0}")]
+    Crashed(String),
     /// What a person asked for cannot be.
     #[error("{0}")]
     Invalid(String),
@@ -126,9 +132,15 @@ pub enum Error {
 }
 
 impl Error {
-    /// A program that does not start, or ran out of time as on a busy machine, says nothing about the file it was to look at.
+    /// A program that does not start, ran out of time as on a busy machine, or did not end by itself, says nothing about the
+    /// file it was to look at.
     pub fn is_not_about_the_file(&self) -> bool {
-        matches!(self, Error::Tool(_) | Error::Timeout)
+        matches!(self, Error::Tool(_) | Error::Timeout | Error::Killed(_) | Error::Crashed(_))
+    }
+
+    pub(crate) fn ended(program: &str, how: &ar_db::ended::Ended) -> Error {
+        let why = format!("{program}: {}", how.why());
+        if how.is_crash() { Error::Crashed(why) } else { Error::Killed(why) }
     }
 }
 

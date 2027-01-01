@@ -64,6 +64,8 @@ pub enum VideoCheck {
     Unreadable(String),
     /// The reader itself could not run (no ffprobe), so nothing is known about the file.
     CannotCheck(String),
+    /// The reader was ended before it said anything. Nothing is known about the file, and it is to be looked at again.
+    Ended(ar_db::ended::Ended),
 }
 
 /// Checks one video file before it goes into a library.
@@ -87,6 +89,9 @@ pub async fn check_with(ffprobe: &Path, file: &Path) -> VideoCheck {
         Ok(Err(error)) => return VideoCheck::CannotCheck(format!("ffprobe could not be started: {error}")),
         Err(_) => return VideoCheck::CannotCheck("ffprobe took too long".into()),
     };
+    if let Some(ended) = ar_db::ended::not_by_itself(&output.status) {
+        return VideoCheck::Ended(ended);
+    }
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
         let why = why.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("ffprobe could not read it");

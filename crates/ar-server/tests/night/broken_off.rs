@@ -12,7 +12,7 @@ impl World {
         let folder = self.state.usenet.folder_of(download).unwrap().unwrap();
         match importer.import_download(download, &folder).await {
             Err(ImportError::NotProven(files)) => {
-                self.state.file_rules.prove(download, &files, None).await.unwrap();
+                self.state.file_rules.prove(download, &files).await.unwrap();
                 importer.import_download(download, &folder).await.map(|_| ())
             }
             other => other.map(|_| ()),
@@ -123,6 +123,66 @@ async fn a_file_that_could_not_be_checked_is_not_refused() {
     w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!("")).unwrap();
     w.import_with(&w.importer, download).await.unwrap();
     assert!(same(&w.there(), &dub));
+}
+
+/// The real tools, but the one that gets these words does this instead. To be set as the folder of ffmpeg.
+pub(super) fn tools_that(w: &World, tool: &str, with: &str, does: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = w.data.join("tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["ffmpeg", "ffprobe"] {
+        let other = if name == tool { format!("case \"$*\" in *{with}*) {does};; esac\n") } else { String::new() };
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{other}exec {name} \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_did_not_end_by_itself_refuses_no_file() {
+    if !have_tools() {
+        return;
+    }
+    let (w, there, dub, download) = to_replace().await;
+    let tools =
+        |path: &str| w.state.streaming.settings().set("streaming.ffmpeg_path", serde_json::json!(path)).unwrap();
+    // The first look at a new file, the second by the rules, and the reading to its end.
+    for (tool, with) in [("ffprobe", "json"), ("ffprobe", "show_chapters"), ("ffmpeg", "progress")] {
+        for signal in ["KILL", "TERM", "HUP", "SEGV"] {
+            let when = format!("{tool} {with} {signal}");
+            tools(&tools_that(&w, tool, with, &format!("kill -{signal} $$")));
+            let folder = w.state.usenet.folder_of(download).unwrap().unwrap();
+            match w.importer.import_download(download, &folder).await {
+                Err(ImportError::CannotTell(_)) if tool == "ffprobe" => {}
+                Err(ImportError::NotProven(files)) if tool == "ffmpeg" => {
+                    assert!(w.state.file_rules.prove(download, &files).await.is_err(), "{when}");
+                }
+                other => panic!("{when}: {other:?}"),
+            }
+            assert!(same(&w.there(), &there), "{when}");
+            assert!(same(&std::fs::read(folder.join("film.mp4")).unwrap(), &dub), "{when}");
+            assert!(w.state.indexers.blocklist(10).unwrap().is_empty(), "{when}");
+            assert_eq!(w.text("SELECT state FROM download ORDER BY id DESC LIMIT 1"), "importing", "{when}");
+        }
+    }
+    tools("");
+    w.import_with(&w.importer, download).await.unwrap();
+    assert!(same(&w.there(), &dub));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_could_never_be_read_to_its_end_is_kept_off_for_a_while_only() {
+    if !have_tools() {
+        return;
+    }
+    let (w, there, dub, download) = to_replace().await;
+    assert!(w.state.file_rules.prove_given_up(download, "ffmpeg: it crashed with signal 11").unwrap());
+    assert!(same(&w.there(), &there));
+    let folder = w.state.usenet.folder_of(download).unwrap().unwrap();
+    assert!(same(&std::fs::read(folder.join("film.mp4")).unwrap(), &dub));
+    assert_eq!(w.number("SELECT count(*) FROM blocklist WHERE until IS NOT NULL"), 1);
+    assert_eq!(w.number("SELECT count(*) FROM blocklist WHERE until IS NULL"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

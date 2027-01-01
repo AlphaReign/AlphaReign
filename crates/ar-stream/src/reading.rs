@@ -277,7 +277,9 @@ impl Streaming {
                 let complaints = first.is_some() as usize + lines.count();
                 Ok(Heard { complaints, first: first.unwrap_or_default(), read: read() })
             }
-            Err(e @ (Error::Tool(_) | Error::Stopped | Error::Io(_))) => Err(e),
+            Err(e @ (Error::Tool(_) | Error::Stopped | Error::Killed(_) | Error::Io(_))) => Err(e),
+            // A crash of the chip's driver: the processor reads the piece then.
+            Err(e @ Error::Crashed(_)) if hardware == Hardware::None => Err(e),
             Err(Error::Ffmpeg(why)) => Ok(broken(why)),
             Err(e) => Ok(broken(e.to_string())),
         }

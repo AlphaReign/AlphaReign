@@ -287,6 +287,9 @@ async fn probe_within(ffprobe: &Path, file: &Path, limit: Duration) -> Result<Me
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|e| Error::Tool(format!("ffprobe could not be started ({}): {e}", ffprobe.display())))?;
+    if let Some(how) = ar_db::ended::not_by_itself(&output.status) {
+        return Err(Error::ended("ffprobe", &how));
+    }
     if !output.status.success() {
         let why = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Unreadable(why.lines().last().unwrap_or("ffprobe failed").to_string()));
@@ -427,7 +430,12 @@ pub async fn read_and_store(
         file_stamp(path).map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
     let mut stored =
         Stored { facts: None, keyframes: Vec::new(), keyframes_from: None, error: None, size_bytes, modified_at };
-    match probe(ffprobe, path).await {
+    let mut read = probe(ffprobe, path).await;
+    // The second crash counts as the file's: else it would be read again and again.
+    if matches!(read, Err(Error::Crashed(_))) {
+        read = probe(ffprobe, path).await;
+    }
+    match read {
         Ok(facts) => {
             let has_video = facts.video().is_some();
             stored.facts = Some(facts);
@@ -445,7 +453,7 @@ pub async fn read_and_store(
                 }
             }
         }
-        Err(e) if e.is_not_about_the_file() => return Err(e),
+        Err(e) if e.is_not_about_the_file() && !matches!(e, Error::Crashed(_)) => return Err(e),
         Err(other) => stored.error = Some(other.to_string()),
     }
     save(db, media_file_id, &stored)?;

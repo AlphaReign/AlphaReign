@@ -196,7 +196,7 @@ impl World {
                     return Ok(imported.path);
                 }
                 Err(ImportError::NotProven(files)) => {
-                    self.state.file_rules.prove(download, &files, None).await.unwrap();
+                    self.state.file_rules.prove(download, &files).await.unwrap();
                 }
                 Err(ImportError::Unwanted(items)) => {
                     let why = items[0].why.clone();
@@ -1183,7 +1183,7 @@ async fn a_stop_while_a_new_file_is_read_refuses_nothing() {
     let waiting = "SELECT count(*) FROM job WHERE kind = 'prove_replacement' AND state = 'queued'";
     let before = w.number(waiting);
     w.state.streaming.stop_background();
-    assert_eq!(w.state.file_rules.prove(download, &[(file, vec![1])], None).await.unwrap(), 0);
+    assert_eq!(w.state.file_rules.prove(download, &[(file, vec![1])]).await.unwrap(), 0);
     assert_eq!(w.number(waiting), before + 1, "it is read after the start");
     assert_eq!(w.number("SELECT count(*) FROM file_case WHERE proven_path IS NOT NULL"), 0);
     assert_eq!(w.case().unwrap().state, "downloading");

@@ -972,16 +972,16 @@ impl FileRules {
         Ok(())
     }
 
-    /// Read them to their end and note what came of it; the import goes on then. `given_up`: reading was
-    /// tried and did not work, with the reason. What was read already is not read again.
-    pub async fn prove(
-        &self,
-        download_id: i64,
-        files: &[(PathBuf, Vec<i64>)],
-        given_up: Option<&str>,
-    ) -> RuleResult<usize> {
+    /// Every try to read its files to their end broke off, which tells nothing about them. The download ends as one that
+    /// could not be imported: its release is kept off for a while only, and the files stay.
+    pub fn prove_given_up(&self, download_id: i64, error: &str) -> RuleResult<bool> {
+        Ok(self.indexers.import_failed_for_good(download_id, error)?)
+    }
+
+    /// Read them to their end and note what came of it; the import goes on then. What was read already is not read again.
+    pub async fn prove(&self, download_id: i64, files: &[(PathBuf, Vec<i64>)]) -> RuleResult<usize> {
         if self.wish_of(download_id)?.is_some() {
-            return self.prove_wish(download_id, files, given_up).await;
+            return self.prove_wish(download_id, files).await;
         }
         let mut wrong = 0;
         for (path, items) in files {
@@ -997,16 +997,13 @@ impl FileRules {
             if !waits {
                 continue;
             }
-            let error = match given_up {
-                Some(why) => Some(why.to_string()),
-                None => match self.read_on(path, &items).await {
-                    // The server stops. That is no try: the job begins anew after the start.
-                    Err(RuleError::Stream(ar_stream::Error::Stopped)) => {
-                        self.prove_first(download_id, files)?;
-                        return Ok(wrong);
-                    }
-                    read => read?,
-                },
+            let error = match self.read_on(path, &items).await {
+                // The server stops. That is no try: the job begins anew after the start.
+                Err(RuleError::Stream(ar_stream::Error::Stopped)) => {
+                    self.prove_first(download_id, files)?;
+                    return Ok(wrong);
+                }
+                read => read?,
             };
             wrong += usize::from(error.is_some());
             self.db.write().execute(

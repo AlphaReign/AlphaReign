@@ -19,7 +19,7 @@ impl World {
         let folder = self.state.usenet.folder_of(download).unwrap().unwrap();
         match self.importer.import_download(download, &folder).await {
             Err(ImportError::NotProven(files)) => {
-                self.state.file_rules.prove(download, &files, None).await.unwrap();
+                self.state.file_rules.prove(download, &files).await.unwrap();
                 self.importer.import_download(download, &folder).await.map(|_| ())
             }
             other => other.map(|_| ()),

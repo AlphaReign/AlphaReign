@@ -1211,13 +1211,13 @@ struct ProveReplacement(ar_rules::FileRules);
 impl JobHandler for ProveReplacement {
     async fn run(&self, payload: Value) -> Result<Value, String> {
         let (id, files) = files_to_prove(&payload).ok_or("the job has no download")?;
-        let wrong = self.0.prove(id, &files, None).await.map_err(|e| e.to_string())?;
+        let wrong = self.0.prove(id, &files).await.map_err(|e| e.to_string())?;
         Ok(json!({"wrong": wrong}))
     }
 
     async fn failed_for_good(&self, payload: Value, error: &str) {
-        let Some((id, files)) = files_to_prove(&payload) else { return };
-        if let Err(problem) = self.0.prove(id, &files, Some(error)).await {
+        let Some((id, _)) = files_to_prove(&payload) else { return };
+        if let Err(problem) = self.0.prove_given_up(id, error) {
             tracing::error!(download = id, %problem, "a download that could not be checked stays where it is");
         }
     }

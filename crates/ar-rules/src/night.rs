@@ -740,12 +740,7 @@ impl FileRules {
     }
 
     /// Read the files of a download of the night to their end, and let its import go on.
-    pub(super) async fn prove_wish(
-        &self,
-        download_id: i64,
-        files: &[(PathBuf, Vec<i64>)],
-        given_up: Option<&str>,
-    ) -> RuleResult<usize> {
+    pub(super) async fn prove_wish(&self, download_id: i64, files: &[(PathBuf, Vec<i64>)]) -> RuleResult<usize> {
         let waits = || -> RuleResult<bool> {
             let sql = "SELECT EXISTS(SELECT 1 FROM download WHERE id = ?1 AND state = 'importing')";
             Ok(self.db.read()?.query_row(sql, [download_id], |r| r.get(0))?)
@@ -755,10 +750,7 @@ impl FileRules {
             if !waits()? || self.proof_of_wish(download_id, path)?.is_some() {
                 continue;
             }
-            let error = match given_up {
-                Some(why) => Some(why.to_string()),
-                None => self.streaming.read_to_end(path, None, &|_| {}).await?,
-            };
+            let error = self.streaming.read_to_end(path, None, &|_| {}).await?;
             wrong += usize::from(error.is_some());
             let mut proofs = self.proofs(download_id)?;
             proofs.insert(path.to_string_lossy().into_owned(), error.unwrap_or_default());

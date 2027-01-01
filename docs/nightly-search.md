@@ -258,8 +258,11 @@ place where a file is replaced, and all of this must hold there, looked at again
 | 10 | The person did not say "good enough" meanwhile, the file there still misses what was looked for, and for `words` the setting is still on | `good_enough_ends_the_search_and_stops_a_download` |
 | 11 | The old file holds no other episode that still needs it. Else it stays for that one. This holds for every import | `a_file_with_two_episodes_stays_for_the_other_and_one_night_has_a_limit` |
 
-A check that could not be made says nothing about the release: when ffprobe or ffmpeg does not start, or runs out of time on a busy machine,
-the old file stays, the release is not refused, and the import is tried again. Test: `a_file_that_could_not_be_checked_is_not_refused`.
+A check that could not be made says nothing about the release: when ffprobe or ffmpeg does not start, runs out of time on a busy machine,
+is ended by a signal or crashes, the old file stays, the release is not refused, and the import is tried again. After the last try its release
+is kept off for 12 hours, and only the third time for good; the files of the download stay. What breaks off while the server stops is no try.
+Tests: `a_file_that_could_not_be_checked_is_not_refused`, `a_program_that_did_not_end_by_itself_refuses_no_file`,
+`a_file_that_could_never_be_read_to_its_end_is_kept_off_for_a_while_only`, `what_fails_while_the_server_stops_was_no_try`.
 
 Then the new file is put in its place and recorded, **and only then** the old one goes: to `.alphareign-replaced` in its library, for 30 days,
 in every library and for every reason. So does a file that a season pack replaces by a better quality. Only what a person replaces

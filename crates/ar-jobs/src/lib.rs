@@ -103,7 +103,13 @@ pub struct Jobs {
     wake: Arc<Notify>,
     events: broadcast::Sender<JobEvent>,
     workers: Arc<Semaphore>,
+    /// Turns true when the server stops.
+    shutdown: Arc<RwLock<Option<watch::Receiver<bool>>>>,
 }
+
+/// A stop of the whole server reaches the programs of a job and the server in the same moment. So long a job that failed
+/// waits to hear of it.
+const HEARS_OF_A_STOP: Duration = Duration::from_millis(500);
 
 impl Jobs {
     /// `max_workers` is the limit across all job kinds.
@@ -116,6 +122,7 @@ impl Jobs {
             wake: Arc::new(Notify::new()),
             events,
             workers: Arc::new(Semaphore::new(max_workers.max(1))),
+            shutdown: Arc::default(),
         }
     }
 
@@ -268,6 +275,7 @@ impl Jobs {
 
     /// Run the queue until `shutdown` turns true, then wait for running jobs to end.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        *self.shutdown.write().unwrap_or_else(|p| p.into_inner()) = Some(shutdown.clone());
         // Jobs that were running when the process last stopped go back in the queue without
         // counting the interrupted run against max_attempts.
         match self.db.write().execute(
@@ -427,6 +435,14 @@ impl Jobs {
             None => Err("no handler is registered for this job kind".to_string()),
         };
 
+        let stops = || {
+            let shutdown = self.shutdown.read().unwrap_or_else(|p| p.into_inner());
+            shutdown.as_ref().is_some_and(|stop| *stop.borrow())
+        };
+        if outcome.is_err() && !stops() {
+            tokio::time::sleep(HEARS_OF_A_STOP).await;
+        }
+
         if let Some(count) = self.running.write().unwrap_or_else(|p| p.into_inner()).get_mut(&job.kind) {
             *count = count.saturating_sub(1);
         }
@@ -438,6 +454,14 @@ impl Jobs {
                 self.db.write().execute(
                     "UPDATE job SET state = 'done', finished_at = ?1, result = ?2, error = NULL WHERE id = ?3",
                     params![now(), result.to_string(), job.id],
+                )
+            }
+            // What failed while the server stops was no try, and nothing is given up for it: it runs again after the start.
+            Err(error) if stops() => {
+                tracing::info!(job = job.id, kind = %job.kind, %error, "the server stops; the job begins anew after the start");
+                self.db.write().execute(
+                    "UPDATE job SET state = 'queued', started_at = NULL, attempts = max(0, attempts - 1) WHERE id = ?1",
+                    [job.id],
                 )
             }
             Err(error) if attempt < job.max_attempts => {
@@ -625,6 +649,38 @@ mod tests {
         stop.send(true).unwrap();
         runner.await.unwrap();
         assert_eq!(*noted.lock().unwrap(), vec![(json!({"downloadId": 621}), "the name is too long".to_string())]);
+    }
+
+    /// Fails in the moment in which the server is told to stop.
+    struct FailsWithTheServer(watch::Sender<bool>, Arc<std::sync::Mutex<Vec<(Value, String)>>>);
+    #[async_trait]
+    impl JobHandler for FailsWithTheServer {
+        async fn run(&self, _payload: Value) -> Result<Value, String> {
+            let stop = self.0.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stop.send_replace(true);
+            });
+            Err("ffprobe: it was ended by signal 15".into())
+        }
+        async fn failed_for_good(&self, payload: Value, error: &str) {
+            self.1.lock().unwrap().push((payload, error.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_fails_while_the_server_stops_was_no_try() {
+        let db = Db::open_temp().unwrap();
+        let jobs = Jobs::new(db.clone(), 1);
+        let (stop, shutdown) = watch::channel(false);
+        let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        jobs.register("fail", FailsWithTheServer(stop, noted.clone()));
+        let id = jobs.enqueue("fail", json!({}), 0).unwrap();
+        db.write().execute("UPDATE job SET attempts = 2 WHERE id = ?1", [id]).unwrap();
+        jobs.run(shutdown).await;
+        let row = jobs.list(5).unwrap().into_iter().find(|job| job.id == id).unwrap();
+        assert_eq!((row.state.as_str(), row.attempts), ("queued", 2));
+        assert!(noted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
