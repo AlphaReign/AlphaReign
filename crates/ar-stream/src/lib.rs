@@ -19,6 +19,7 @@ pub mod fmp4;
 pub mod keyframes;
 pub mod labels;
 pub mod level;
+pub mod line;
 pub(crate) mod look;
 pub mod offline;
 pub mod offline_queue;
@@ -282,7 +283,8 @@ pub struct StartRequest {
 #[serde(rename_all = "camelCase", default)]
 pub struct Previous {
     pub session_id: String,
-    /// open, decode, stalled or network. Only the last is not the fault of the way it was played.
+    /// open, decode, stalled, network, or larger: no failure, the server offered a larger picture. Only the
+    /// first three are the fault of the way it was played.
     pub failed: String,
     /// The player's own words, for the log.
     pub detail: Option<String>,
@@ -911,7 +913,11 @@ impl Streaming {
             let cost = |d: &Decision| if self.is_made(media_file_id, d) { 0.0 } else { self.cost(&facts, d, metadata) };
             let fits = |d: &Decision| used + cost(d) <= budget + 0.01;
             if !fits(&decision) {
-                let auto = choice.max_height.is_none();
+                // Also a size the server took after a stall is no choice of the viewer.
+                let by_server =
+                    after.as_ref().is_some_and(|n| n.max_height.is_some() && n.max_height == choice.max_height)
+                        && quality_height(request.quality.as_deref()).is_none();
+                let auto = choice.max_height.is_none() || by_server;
                 // One size down at a time, the first that fits: a 4K film on a small server becomes
                 // 1080p when that fits, not 720p at once.
                 let made = decision.video.as_ref().and_then(|v| v.height).or(facts.video().and_then(|v| v.height));
@@ -944,11 +950,23 @@ impl Streaming {
             // The server chose the smaller picture, not the viewer.
             decision.reasons.retain(|r| *r != "quality_chosen");
         }
-        if after.as_ref().is_some_and(|n| n.changed) {
-            if !keyframes.is_empty() {
-                decision.reasons.retain(|r| *r != "keyframes_not_read");
+        if after.as_ref().is_some_and(|n| n.changed) && !keyframes.is_empty() {
+            decision.reasons.retain(|r| *r != "keyframes_not_read");
+        }
+        match after.as_ref().and_then(|n| n.why) {
+            None => {}
+            Some(recovery::Why::Failed) => decision.reasons.push("previous_failed"),
+            Some(recovery::Why::Larger) => decision.reasons.push("larger_again"),
+            Some(recovery::Why::Stalled(limit)) => {
+                decision.reasons.push("stalled");
+                match limit {
+                    line::Limit::Line { .. } => decision.reasons.push("line_slow"),
+                    line::Limit::Converting if !decision.reasons.contains(&"server_slow") => {
+                        decision.reasons.push("server_slow");
+                    }
+                    _ => {}
+                }
             }
-            decision.reasons.push("previous_failed");
         }
         if after.as_ref().is_some_and(|n| n.remembered) {
             decision.reasons.push("failed_before");
@@ -1167,6 +1185,7 @@ impl Streaming {
                 kind: device.kind,
                 attempt: after.as_ref().map_or(1, |n| n.attempt),
                 remembered: after.as_ref().is_some_and(|n| n.remembered),
+                ups: after.as_ref().map(|n| n.ups).unwrap_or_default(),
                 failed: after.map(|n| n.failed).unwrap_or_default(),
                 at: Instant::now(),
             },
@@ -1203,6 +1222,13 @@ impl Streaming {
             failure_logged: Default::default(),
             settled: Default::default(),
             marks: marks.clone(),
+            meter: Default::default(),
+            bits: match decision.video.as_ref().and_then(|v| v.bitrate) {
+                Some(picture) => picture + 192_000,
+                None => {
+                    facts.bit_rate.unwrap_or_else(|| (stamp.0.max(0) as f64 * 8.0 / facts.duration.max(1.0)) as u64)
+                }
+            },
         });
         self.log_start(&session);
         {

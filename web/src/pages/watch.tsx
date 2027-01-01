@@ -174,6 +174,8 @@ function WatchPlayer({
   const stalls = useRef({ count: 0, ms: 0, since: 0 })
   /** The session that plays now. Null while one is ended and the next is on its way: nothing is reported then. */
   const live = useRef<string | null>(null)
+  /** Goes on with the larger picture the server offers, from the same place. */
+  const larger = useRef<(() => void) | null>(null)
 
   const invalidatePlaybackQueries = useCallback(() => {
     for (const queryKey of [['watch-home'], ['home'], ['title-play'], ['play-position'], ['watched'], ['title']]) {
@@ -352,6 +354,7 @@ function WatchPlayer({
           window.clearInterval(looks)
           goOn(failed, { sessionId: started.sessionId, failed, detail })
         }
+        larger.current = () => fail('larger', 'offered by the server')
         const didNotPlay = () => (goingOn.begun ? 'decode' : 'open')
         looks = window.setInterval(() => {
           const failed = goingOn.look({
@@ -480,9 +483,12 @@ function WatchPlayer({
           paused,
           stalls: stalls.current.count,
           stallMs: Math.round(stalls.current.ms),
+          // What hls.js measured while loading; before the first piece it has nothing to say.
+          lineBits: hls.current && Number.isFinite(hls.current.bandwidthEstimate) ? Math.round(hls.current.bandwidthEstimate) : undefined,
         })
         .then((res) => {
           if (res.watched) invalidatePlaybackQueries()
+          if (res.larger && live.current === session.sessionId) larger.current?.()
         })
         .catch((e) => {
           // The session ended during a long pause: go on in a new one from the same place.

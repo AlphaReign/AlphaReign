@@ -933,11 +933,118 @@ async fn what_a_device_could_not_play_is_remembered_until_something_changes() {
     assert_eq!((methods(&original), rows(&server)), ((Method::Direct, false), 1));
     minute(&server, &original);
     assert_eq!(rows(&server), 0);
-    // A slow line says nothing about the device.
-    let slow = start(&server, "2", Some(failed(&original, "stalled")), None).await.unwrap();
+    // Chosen by hand it stays the original.
+    let kept = start(&server, "2", Some(failed(&original, "stalled")), Some("original")).await.unwrap();
+    assert_eq!((kept.decision.method, &kept.decision.reasons[..]), (Method::Direct, &["stalled"][..]));
+    // A stall says nothing about the device.
+    let slow = start(&server, "2", Some(failed(&kept, "stalled")), None).await.unwrap();
     assert_eq!((slow.decision.method, slow.decision.video.as_ref().unwrap().height), (Method::Transcode, Some(480)));
     minute(&server, &slow);
     assert_eq!(rows(&server), 0);
+}
+
+/// A film of 1080 lines that this device takes as it is, and one sitting with it.
+async fn stalls(server: &Server, s: Option<(&Started, &str)>) -> Started {
+    let mut profile = Profile { containers: vec!["mkv".into(), "mp4".into()], ..new_device() };
+    let ac3 = ar_stream::plan::AudioSupport { codec: "ac3".into(), ..profile.audio[0].clone() };
+    profile.audio.push(ac3);
+    let previous = s.map(|(s, how)| Previous { session_id: s.session_id.clone(), failed: how.into(), detail: None });
+    let request = StartRequest { item_id: 1, profile, previous, start: Some(1.0), ..Default::default() };
+    server.streaming.start(1, request, 0).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_picture_comes_only_for_a_reason_and_becomes_larger_again() {
+    if !have_tools() {
+        return;
+    }
+    let server = Server::new();
+    let picture = "testsrc2=size=1920x1080:rate=24:duration=6";
+    let sound = "sine=frequency=500:duration=6";
+    let args = ["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound, "-c:v", "libx264", "-b:v", "30M"];
+    let more = ["-minrate", "30M", "-maxrate", "30M", "-bufsize", "10M", "-x264-params", "nal-hrd=cbr:force-cfr=1"];
+    let last = ["-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "24", "-c:a", "ac3"];
+    ffmpeg(&[&args[..], &more, &last].concat(), &server.root.join("1.mkv"));
+    server.add(1, "1.mkv", 1);
+    let now = |s: &Started| (s.decision.method, s.decision.video.as_ref().and_then(|v| v.height));
+    let reasons = |s: &Started| s.decision.reasons.clone();
+    let session = |s: &Started| server.streaming.by_id(&s.session_id).unwrap();
+    let minutes = |s: &Started, n: u64| {
+        session(s).record.lock().unwrap().add_played(Duration::from_secs(n * 60));
+    };
+    let larger = |s: &Started| server.streaming.larger_picture(&session(s)).unwrap();
+    // A line that carries `mbit` while the player waits for it.
+    let line = |s: &Started, mbit: u64| {
+        let (meter, begun) = (session(s).meter.clone(), std::time::Instant::now());
+        for second in 0..20 {
+            meter.begins(ar_stream::line::Wait::Line, begun + Duration::from_secs(second));
+            meter.ends(ar_stream::line::Wait::Line, begun + Duration::from_secs(second + 1));
+            meter.sent(mbit * 1_000_000 / 8, begun + Duration::from_secs(second + 1));
+        }
+    };
+    let room = |s: &Started, mbit: u64| session(s).meter.said(mbit * 1_000_000, std::time::Instant::now());
+
+    // Nothing says that the line was slow: the same once more, then all of its lines, then smaller.
+    let first = stalls(&server, None).await;
+    assert_eq!(first.decision.method, Method::Direct);
+    let again = stalls(&server, Some((&first, "stalled"))).await;
+    assert_eq!((again.decision.method, reasons(&again)), (Method::Direct, vec!["stalled"]));
+    assert_eq!(again.retry.as_ref().unwrap().message, "It kept stopping, so it starts again from here.");
+    let full = stalls(&server, Some((&again, "stalled"))).await;
+    assert_eq!(now(&full), (Method::Transcode, Some(1080)));
+    assert!(reasons(&full).contains(&"stalled") && !reasons(&full).contains(&"previous_failed"));
+    server.streaming.end(&full.session_id);
+
+    // The line was: smaller at once, and it says so.
+    let first = stalls(&server, None).await;
+    line(&first, 7);
+    let small = stalls(&server, Some((&first, "stalled"))).await;
+    assert_eq!(now(&small), (Method::Transcode, Some(720)));
+    assert!(reasons(&small).ends_with(&["stalled", "line_slow"]), "{:?}", reasons(&small));
+    assert_eq!(
+        small.retry.as_ref().unwrap().message,
+        "The connection is too slow for this picture, so it is smaller now."
+    );
+
+    // Larger again after five good minutes, when the line has shown room, and not before.
+    room(&small, 100);
+    minutes(&small, 4);
+    assert_eq!(larger(&small), None);
+    minutes(&small, 1);
+    assert_eq!(larger(&small), Some(1080));
+    session(&small).record.lock().unwrap().note_stalls(1);
+    assert_eq!(larger(&small), None, "it stood still a moment ago");
+    minutes(&small, 5);
+    room(&small, 10);
+    assert_eq!(larger(&small), None, "the line has no room");
+    room(&small, 13);
+    assert_eq!(larger(&small), Some(1080), "converted, not the file as it is");
+    room(&small, 100);
+    let up = stalls(&server, Some((&small, "larger"))).await;
+    assert_eq!((up.decision.method, reasons(&up)), (Method::Direct, vec!["larger_again"]));
+    assert_eq!(up.retry.as_ref().unwrap().message, "The picture is larger again.");
+    assert!(server.streaming.by_id(&small.session_id).is_none());
+
+    // It falls back soon: the next try takes a quarter of an hour, and after that one it stays.
+    minutes(&up, 2);
+    line(&up, 7);
+    let mut small = stalls(&server, Some((&up, "stalled"))).await;
+    assert_eq!(now(&small), (Method::Transcode, Some(720)));
+    minutes(&small, 14);
+    room(&small, 100);
+    assert_eq!(larger(&small), None);
+    minutes(&small, 1);
+    assert_eq!(larger(&small), Some(1080));
+    let up = stalls(&server, Some((&small, "larger"))).await;
+    line(&up, 7);
+    small = stalls(&server, Some((&up, "stalled"))).await;
+    minutes(&small, 600);
+    room(&small, 100);
+    assert_eq!(larger(&small), None);
+
+    // Asked for all the same, or by an app that is late: what plays goes on, as it was.
+    let same = stalls(&server, Some((&small, "larger"))).await;
+    assert_eq!(now(&same), (Method::Transcode, Some(720)));
 }
 
 /// Half a minute that is not easy to cut: keyframes that later pictures reach across, at uneven places, and a

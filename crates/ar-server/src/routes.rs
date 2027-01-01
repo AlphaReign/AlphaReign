@@ -167,7 +167,7 @@ async fn me(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>>
         "profile": profile,
         "streaming": state.settings.get_bool("streaming.enabled"),
         "capabilities": ["request_items", "avatars", "profiles", "offline_downloads", "play_retry", "skip_marks",
-            "previews", "library_views", "discover", "track_choices"],
+            "previews", "library_views", "discover", "track_choices", "play_larger"],
     })))
 }
 

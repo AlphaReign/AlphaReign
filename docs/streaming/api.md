@@ -104,12 +104,12 @@ made from the original and keeps beside it (file-rules.md). **Built.**
 "previous": { "sessionId": "8f2c...", "failed": "decode", "detail": "the player's own words" }
 ```
 
-- `failed`: `open` (it never began), `decode`, `stalled` (it stops again and again) or `network`.
+- `failed`: `open` (it never began), `decode`, `stalled` (it stops again and again) or `network`; and `larger`, which is no failure
+  (see "A larger picture again").
 - The server ends that session and picks what to do: after `open` or `decode` the next way for the
   same file (as it is, repackaged, converted, converted to H.264 on the processor), then the item's
-  other files, versions among them; after `stalled` a version with a lower bitrate when there is one, else
-  a smaller picture; after `network` the same way again. The answer has
-  the reason `previous_failed` when the way changed.
+  other files, versions among them; after `stalled` see "When it stalls"; after `network` the same way again. The answer has
+  the reason `previous_failed` when it did not play and the way changed, and `stalled` after a stall.
 - Always name the last session, not the first: the server remembers what failed before it (for some
   hours; after a restart of the server it begins again).
 - 409 `no_way_left`: everything was tried. Show the error. After `network` the server never says so:
@@ -129,10 +129,11 @@ knows every way, and the client has no ladder of its own. Without it, a client k
 - **A device with two players** may send the profile of the other one with `previous`, after one failed: when that takes the file as it is and it was
   only given repackaged, the file as it is comes next (0.2.0-pre.16). So a client need not start anew without `previous`.
 - The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
-  converted on the processor, and after `stalled` each smaller size once. Then it answers 409 `no_way_left`.
+  converted on the processor. After `stalled` the same way may come a second time, and each smaller size follows. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
   person, such as "This film does not play on this device. The server tried 4 ways.", or after
-  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." It offers "Try again", which is a new start without
+  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." or "This film keeps stopping in the
+  quality that was chosen. Choose a smaller one, or Auto." It offers "Try again", which is a new start without
   `previous`. After `network` the client tries after 1, 3 and 10 seconds; when it did not play for 30 s in between, it shows its own
   sentence. As a guard, no client starts more than 12 times for one play without 60 s of playing in between.
 - `retry` in the answer: `{"attempt": 2, "message": "The file did not play as it is, so the server converts it."}`, or null for a first
@@ -143,9 +144,39 @@ knows every way, and the client has no ladder of its own. Without it, a client k
   same play then played for a minute. The next start begins with the way that played, and has the reason `failed_before`. It is forgotten when
   the file, `appVersion` or the server's version changes. A person who chooses `"quality": "original"` or a `versionId` gets what they
   chose, and it is forgotten when that plays for a minute; so send those two only when the person chose them.
-- After `stalled` and `network` nothing is remembered: that was the line or the moment.
+- After `stalled` and `network` nothing is remembered: that was the line or the moment. The next start without `previous` begins at the top.
 - The admin's log has one line for each failure, `play failed`: who, what, which device and `appVersion`, what failed in which way with the
   `detail`, and what was taken instead. So a client that sends `previous` need not send the report `"state": "failed"` as well.
+
+**When it stalls: built (0.2.0-pre.19).** The server measures each session while it sends, and looks at what the limit was before it makes the
+picture smaller. Nothing changes in what a client sends.
+
+- **The line** carried less than 1.2 times what the picture and sound need: the best picture that fits what it carried. That can be the full
+  size with fewer bits. Reasons `stalled` and `line_slow`.
+- **The server's own conversion** was too slow: a smaller one. Reasons `stalled` and `server_slow`.
+- **Neither**, also when the disk, repackaging or the sound was slow, or nothing was measured: first the same way again from the same place, then the file
+  converted in its full size, and smaller only when that stalls as well. Each of these twice. Reason `stalled`.
+- So an answer after `stalled` may have the same `method` as before. That is right: play it.
+- **Chosen by hand** (`quality` other than `auto`, or a `versionId`): the same again, at most three times in all, then `no_way_left`. It is not
+  made smaller, unless the server cannot convert that size in time. So send those two only when the person chose them.
+- After five minutes of playing, earlier stalls do not count any more for these steps.
+
+**A larger picture again: built (0.2.0-pre.19), new for clients.** With `play_larger` in `capabilities`. A client that does nothing here stays with the
+smaller picture until its next start without `previous`.
+
+- The answer to a progress report may have `"larger": {"height": 2160}`: the picture was made smaller after a stall, and a larger one fits now.
+  `height` is 0 when it is not known.
+- To take it: a start as after a failure, with `previous` and `"failed": "larger"`, the same choices, and `start` where the viewer is. Keep the last
+  picture meanwhile. It may be done at once, or at a better moment such as a pause; the offer comes with every report while it holds. Not taking it is
+  fine. The answer has the reason `larger_again` and a `retry`. When the larger one cannot start, the answer is the same way as before.
+- **When it is offered:** five minutes of playing without a stall, and the line has shown 1.5 times the bits of the larger picture. Against a
+  picture that jumps back and forth: when the larger one stalls within 15 minutes, the next offer takes 15 good minutes; when that one stalls
+  too, there is no other in this play. One that held for 15 minutes counts as good, and everything begins anew. No offer in the last three minutes, nor above
+  the `quality` or the limit of the person.
+- `lineBits` in a progress report, optional: the bits a second the player gets **while it loads**, as it measured them (hls.js
+  `bandwidthEstimate`, AVPlayer's `observedBitrate`). Send it if the player has it: a small picture needs so little that the server often
+  cannot see what else the line could do, and without that it offers nothing. It counts for 60 seconds.
+- `stalls` in a report is the count in this session so far; a higher number than before starts the five minutes again.
 
 Answer:
 
@@ -187,7 +218,8 @@ Answer:
   `video_bit_depth_not_supported`, `hdr_not_supported`, `video_resolution_not_supported`,
   `audio_codec_not_supported`, `audio_channels_not_supported`, `audio_track_chosen` (the chosen sound is not the
   one the file starts with, and the client names no `mkv`), `bitrate_over_limit`, `quality_chosen`,
-  `subtitle_burn_in`, `keyframes_not_read`, `previous_failed`, `failed_before`. New codes may be added; a client shows an unknown code as
+  `subtitle_burn_in`, `keyframes_not_read`, `previous_failed`, `failed_before`, `stalled` (it kept stopping), `line_slow` (with `stalled`: the line
+  was the limit), `larger_again`. New codes may be added; a client shows an unknown code as
   it is.
 - `video` when converted also has `height`, `bitrate` and `toneMap`; `audio` has `atmos` (whether the
   client gets Atmos); `subtitle` says `client` (draw `urls.subtitle`), `convert` (WebVTT, in the
@@ -486,7 +518,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices` |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices`, from 0.2.0-pre.19 on `play_larger` (the offer of a larger picture after a stall) |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover` | anyone, not a child's profile | Lists and search beyond the library, with filters: see Search and Discover. An app that knows `discover` uses this and no longer `GET /search`, which stays as it is |

@@ -928,3 +928,56 @@ async fn the_same_season_asked_for_many_times_at_once_is_one_download() {
         assert_eq!(home.number("SELECT count(*) FROM offline_download"), 20);
     }
 }
+
+/// The film of `Home` as it goes out over a real connection, to a player that reads it slowly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_that_is_too_slow_is_measured_while_the_film_goes_out() {
+    let home = Home::new(1).await;
+    let item = home.episodes[0];
+    // 50 Mbit/s: 75 MB in 12 s.
+    let path = home.root.join("Horizon/E1.mkv");
+    std::fs::write(&path, vec![7u8; 75_000_000]).unwrap();
+    let stamp = ar_stream::facts::file_stamp(&path).unwrap();
+    home.server
+        .db
+        .write()
+        .execute(
+            "UPDATE media_facts SET size_bytes = ?1, modified_at = ?2,
+                    facts = json_set(facts, '$.bit_rate', 50000000)",
+            ar_db::rusqlite::params![stamp.0, stamp.1],
+        )
+        .unwrap();
+    let mut profile = phone();
+    profile["containers"] = json!(["mp4", "mkv"]);
+    let start = |previous: Value| json!({"itemId": item, "start": 1.0, "profile": profile, "previous": previous});
+    for (mbit, slow) in [(24, true), (400, false)] {
+        let (status, first) = home.ask("POST", "/play/sessions", start(Value::Null)).await;
+        assert_eq!((status, &first["method"]), (200, &json!("direct")), "{first}");
+        let url = format!("{}{}", home.server.base, first["urls"]["file"].as_str().unwrap());
+        let mut body = home.server.http.get(url).send().await.unwrap().bytes_stream();
+        let (begun, mut read) = (std::time::Instant::now(), 0);
+        while let Some(part) = futures_util::StreamExt::next(&mut body).await {
+            read += part.unwrap().len();
+            let due = std::time::Duration::from_secs_f64(read as f64 * 8.0 / (mbit as f64 * 1e6));
+            if begun.elapsed() > std::time::Duration::from_secs(9) {
+                break;
+            }
+            tokio::time::sleep(due.saturating_sub(begun.elapsed())).await;
+        }
+        let id = first["sessionId"].as_str().unwrap();
+        let limit = home.server.streaming.by_id(id).unwrap().limit(Some(1.0));
+        let line = matches!(limit, ar_stream::line::Limit::Line { carried, .. } if (20_000_000..34_000_000).contains(&carried));
+        assert_eq!(line, slow, "{mbit}: {limit:?}");
+        // The report of a player of today, with one of the next: both are understood.
+        let report = json!({"position": 2.0, "state": "playing", "stalls": 3, "stallMs": 900, "lineBits": 1e8});
+        let (status, answer) = home.ask("POST", &format!("/play/sessions/{id}/progress"), report).await;
+        assert_eq!((status, answer), (200, json!({"watched": false})));
+        let (status, next) =
+            home.ask("POST", "/play/sessions", start(json!({"sessionId": id, "failed": "stalled"}))).await;
+        assert_eq!(status, 200, "{next}");
+        let reasons = next["reasons"].to_string();
+        assert_eq!(reasons.contains("line_slow"), slow, "{reasons}");
+        assert!(reasons.contains("stalled") && !reasons.contains("previous_failed"), "{reasons}");
+        assert_eq!(next["method"] == "direct", !slow);
+    }
+}

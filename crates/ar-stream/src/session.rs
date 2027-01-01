@@ -862,9 +862,20 @@ pub struct Session {
     /// It played for a minute, and what that says about the device was noted.
     pub settled: std::sync::atomic::AtomicBool,
     pub marks: Vec<crate::skips::Mark>,
+    /// What the line and the server do for it.
+    pub meter: Arc<crate::line::Meter>,
+    /// Bits a second of what is sent, as the file or the conversion says it; 0 when that is not known.
+    pub bits: u64,
 }
 
 impl Session {
+    /// What held it up, when it stalled at `at` or where it was last.
+    pub fn limit(&self, at: Option<f64>) -> crate::line::Limit {
+        let at = at.unwrap_or_else(|| *self.position.lock().unwrap_or_else(|p| p.into_inner()));
+        let gave_up = self.video.as_ref().is_some_and(|v| v.gave_up());
+        self.meter.limit(at, self.bits, gave_up, Instant::now())
+    }
+
     /// The hardware its picture is made with; None when nothing is converted.
     pub fn hardware(&self) -> Option<String> {
         match self.video.as_ref()?.spec().map {

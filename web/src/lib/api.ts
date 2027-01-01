@@ -1125,7 +1125,7 @@ export interface PlayStart {
 
 export interface PlayFailure {
   sessionId: string
-  failed: 'open' | 'decode' | 'network' | 'stalled'
+  failed: 'open' | 'decode' | 'network' | 'stalled' | 'larger'
   detail?: string
 }
 
@@ -1457,8 +1457,8 @@ export const api = {
   /** Keep what was picked in the menu for the whole show. */
   chooseTracks: (titleId: number, choice: { subtitle?: TrackWanted | 'off' | null; audio?: TrackWanted | null }) =>
     request<{ remember: boolean }>('PUT', `/play/titles/${titleId}/choice`, choice),
-  playProgress: (sessionId: string, body: { position: number; state: string; paused?: boolean; stalls?: number; stallMs?: number }) =>
-    request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
+  playProgress: (sessionId: string, body: { position: number; state: string; paused?: boolean; stalls?: number; stallMs?: number; lineBits?: number }) =>
+    request<{ watched: boolean; larger?: { height: number } }>('POST', `/play/sessions/${sessionId}/progress`, body),
   /** `position` is stored with the end, so a report on its way cannot come too late. */
   playEnd: (sessionId: string, position?: number) =>
     request<void>('DELETE', `/play/sessions/${sessionId}${position === undefined ? '' : `?position=${position}`}`),

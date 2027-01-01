@@ -37,11 +37,45 @@ pub struct Record {
     paused: bool,
     /// How long it has played.
     played: Duration,
+    /// How often the player said it stood still, and how long it had played when it said so last.
+    stalls: u32,
+    stalled_at: Duration,
+}
+
+impl Record {
+    pub fn played(&self) -> Duration {
+        self.played
+    }
+
+    /// How long it has played since it last stood still.
+    pub fn well(&self) -> Duration {
+        self.played.saturating_sub(self.stalled_at)
+    }
+
+    /// The player's count of its stalls in this session.
+    pub fn note_stalls(&mut self, stalls: u32) {
+        if stalls > self.stalls {
+            (self.stalls, self.stalled_at) = (stalls, self.played);
+        }
+    }
+
+    /// For tests: as if it had played so long.
+    #[doc(hidden)]
+    pub fn add_played(&mut self, more: Duration) {
+        self.played += more;
+    }
 }
 
 impl Default for Record {
     fn default() -> Self {
-        Self { row: None, last: Instant::now(), paused: false, played: Duration::ZERO }
+        Self {
+            row: None,
+            last: Instant::now(),
+            paused: false,
+            played: Duration::ZERO,
+            stalls: 0,
+            stalled_at: Duration::ZERO,
+        }
     }
 }
 
@@ -60,6 +94,8 @@ pub enum Stop {
     Silent,
     /// It did not play, and the server tries another way.
     Failed,
+    /// It goes on with a larger picture.
+    Larger,
     Shutdown,
 }
 
@@ -69,6 +105,7 @@ impl Stop {
             Stop::Ended => "ended",
             Stop::Silent => "nothing heard from the player",
             Stop::Failed => "failed",
+            Stop::Larger => "goes on with a larger picture",
             Stop::Shutdown => "server stops",
         }
     }

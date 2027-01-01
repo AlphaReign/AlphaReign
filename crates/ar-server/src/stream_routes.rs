@@ -6,13 +6,20 @@
 //! stream breaks byte ranges) and outside the slow-request log (a segment request may wait for
 //! ffmpeg on purpose).
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
 use ar_db::rusqlite::OptionalExtension;
+use ar_stream::line::{Meter, Wait, Waiting};
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -213,6 +220,9 @@ struct Progress {
     stalls: Option<u32>,
     #[serde(default)]
     stall_ms: Option<u64>,
+    /// Bits a second the player gets when it loads, as it measured it.
+    #[serde(default)]
+    line_bits: Option<f64>,
     /// With the state `failed`: what the player says about it.
     #[serde(default)]
     failure: Option<Failure>,
@@ -252,11 +262,26 @@ async fn progress(
     }
     let paused = body.paused.unwrap_or_else(|| body.state.as_deref() == Some("paused"));
     let ended = body.state.as_deref() == Some("ended");
+    if let Some(bits) = body.line_bits.filter(|b| b.is_finite() && *b > 0.0) {
+        session.meter.said(bits as u64, std::time::Instant::now());
+    }
     let watched = note_progress(&state, &session, body.position, paused, ended)?;
+    if let Some(stalls) = body.stalls {
+        session.record.lock().unwrap_or_else(|p| p.into_inner()).note_stalls(stalls);
+    }
     if body.stalls.unwrap_or(0) > 0 {
         tracing::debug!(session = %id, stalls = body.stalls, stall_ms = body.stall_ms, state = ?body.state, "playback stalled");
     }
-    Ok(Json(json!({"watched": watched})))
+    let mut answer = json!({"watched": watched});
+    // Not for the last minutes: nobody wants the picture to change for the credits.
+    if !ended && body.position + 180.0 < session.duration {
+        match state.streaming.larger_picture(&session) {
+            Ok(Some(height)) => answer["larger"] = json!({"height": height}),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "whether a larger picture fits could not be looked up"),
+        }
+    }
+    Ok(Json(answer))
 }
 
 async fn position(State(state): State<AppState>, user: User, Path(item_id): Path<i64>) -> ApiResult<Json<Value>> {
@@ -421,6 +446,74 @@ fn playlist(text: String) -> Response {
         .into_response()
 }
 
+/// A body that is measured while it goes out. It is asked for more when the connection took what it had.
+struct Measured<S> {
+    inner: S,
+    meter: Arc<Meter>,
+    /// The picture or the sound, and the seconds of the film in it.
+    piece: Option<(bool, (f64, f64))>,
+    /// Given out and not taken yet.
+    out: Option<(u64, Waiting)>,
+    reading: Option<Waiting>,
+    bytes: u64,
+}
+
+impl<S> Measured<S> {
+    fn new(inner: S, meter: Arc<Meter>, piece: Option<(bool, (f64, f64))>) -> Self {
+        Measured { inner, meter, piece, out: None, reading: None, bytes: 0 }
+    }
+}
+
+impl<S, B, E> Stream for Measured<S>
+where
+    S: Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    type Item = Result<B, E>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some((bytes, waiting)) = this.out.take() {
+            drop(waiting);
+            this.meter.sent(bytes, Instant::now());
+            this.bytes += bytes;
+        }
+        let Poll::Ready(next) = Pin::new(&mut this.inner).poll_next(cx) else {
+            this.reading.get_or_insert_with(|| Waiting::new(&this.meter, Wait::Making));
+            return Poll::Pending;
+        };
+        this.reading = None;
+        match &next {
+            Some(Ok(b)) => this.out = Some((b.as_ref().len() as u64, Waiting::new(&this.meter, Wait::Line))),
+            Some(Err(_)) => this.piece = None,
+            None => {
+                if let Some((picture, seconds)) = this.piece.take() {
+                    this.meter.piece(picture, seconds, this.bytes);
+                }
+            }
+        }
+        Poll::Ready(next)
+    }
+}
+
+/// A piece of a session, measured on its way.
+async fn send_piece(
+    s: &ar_stream::session::Session,
+    path: std::path::PathBuf,
+    kind: &'static str,
+    asked: &HeaderMap,
+    piece: Option<(bool, (f64, f64))>,
+) -> Response {
+    send_file(path, kind, asked)
+        .await
+        .map(|body| Body::from_stream(Measured::new(body.into_data_stream(), s.meter.clone(), piece)))
+}
+
+/// What a viewer waits for while a piece of this is made.
+fn made_by(video: bool, s: &ar_stream::session::Session) -> Wait {
+    if video && s.hardware().is_some() { Wait::Converting } else { Wait::Making }
+}
+
 /// A made file, whole or the part the player asks for with `Range`.
 async fn send_file(path: std::path::PathBuf, kind: &'static str, asked: &HeaderMap) -> Response {
     let mut req = Request::new(Body::empty());
@@ -470,7 +563,8 @@ async fn file(State(state): State<AppState>, Path(token): Path<String>, request:
     match tower_http::services::ServeFile::new(&s.path).oneshot(request).await {
         Ok(response) => {
             let mut response = response.map(|body| {
-                let start = (Body::new(body).into_data_stream(), std::time::Instant::now(), false);
+                let data = Measured::new(Body::new(body).into_data_stream(), s.meter.clone(), None);
+                let start = (data, std::time::Instant::now(), false);
                 let state = state.clone();
                 let token = token.clone();
                 Body::from_stream(futures_util::stream::unfold(start, move |(mut data, mut looked, ended)| {
@@ -532,8 +626,11 @@ async fn init_of(state: &AppState, token: &str, video: bool, track: u32, asked: 
         Err(r) => return r.into_response(),
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match r.init_for(&s.id, s.first_segment()).await {
-        Ok(path) => send_file(path, if video { "video/mp4" } else { "audio/mp4" }, asked).await,
+    let waiting = Waiting::new(&s.meter, made_by(video, &s));
+    let made = r.init_for(&s.id, s.first_segment()).await;
+    drop(waiting);
+    match made {
+        Ok(path) => send_piece(&s, path, if video { "video/mp4" } else { "audio/mp4" }, asked, None).await,
         Err(e) => piece_failed(state, &s, e),
     }
 }
@@ -547,8 +644,15 @@ async fn segment_of(state: &AppState, token: &str, video: bool, track: u32, name
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(r) = s.rendition_for(video, track) else { return StatusCode::NOT_FOUND.into_response() };
-    match r.segment_for(&s.id, n).await {
-        Ok(path) => send_file(path, if video { "video/iso.segment" } else { "audio/iso.segment" }, asked).await,
+    let waiting = Waiting::new(&s.meter, made_by(video, &s));
+    let made = r.segment_for(&s.id, n).await;
+    drop(waiting);
+    match made {
+        Ok(path) => {
+            let start = s.grid.starts[n];
+            let piece = Some((video, (start, start + s.grid.duration_of(n))));
+            send_piece(&s, path, if video { "video/iso.segment" } else { "audio/iso.segment" }, asked, piece).await
+        }
         Err(e) => piece_failed(state, &s, e),
     }
 }

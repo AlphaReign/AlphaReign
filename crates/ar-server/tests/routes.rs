@@ -1011,7 +1011,8 @@ async fn one_episode_is_asked_for_and_the_admin_sees_which() {
             "previews",
             "library_views",
             "discover",
-            "track_choices"
+            "track_choices",
+            "play_larger"
         ])
     );
     server.put(&admin, "/settings/requests.need_approval", json!({"value": true})).await;

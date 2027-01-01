@@ -162,10 +162,26 @@ AlphaReign's GPL-3. The Docker change is phase 3.
 
 `recovery.rs`. A session remembers what was tried in its play. A start with `previous` ends the failed session and takes the next way: for the
 same file as it is, repackaged (also the other way round, when a second player of the device can take the file itself), converted, converted on the processor; between them the item's finished versions and its other files; after
-`stalled` each smaller size once, where an original that was not converted yet keeps its own size first (up to 1080p). A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
+`stalled` what the next section says. A way that cannot even begin counts as tried. When none is left the answer is one sentence. After a minute
 of playing, the way that played is kept for this device and this file (`way_that_played`), with the size and date of the file, the app's
 version and the server's; when one of them is another, it is forgotten. The log has one line for each failure, `play failed`, with
 what was taken instead; of a repackaged original also its picture, and the level it was sent with.
+
+## When a play stalls (built, 0.2.0-pre.19)
+
+`line.rs` measures, `recovery.rs` decides. The rules are in [api.md](api.md), "When it stalls" and "A larger picture again".
+
+- **The line:** a body is asked for its next part when the connection took the last one. That time, against the bytes, is what the line carries.
+  Picture and sound at once count as one. Judged over the last 45 seconds, and only with at least 5 seconds of waiting in them.
+- **The server:** how long a request waited for a piece, apart for a converted picture and for everything else (repackaging, sound, disk).
+- **The player:** when 6 seconds or more beyond the viewer's place had gone out (less 4 MB, which may still lie in buffers), neither was the limit.
+  For a file played as it is, pieces say nothing: a player that takes a lot at once and then nothing holds back by itself.
+- **Room for more:** what the player says (`lineBits`), else bursts of 12 MB. The time the server needed counts against the line here, so
+  the number is never too high.
+- **What it cannot see:** a proxy in front that takes everything at once and passes it on slowly. Then the line looks fast, and the picture becomes
+  smaller only after the same way and the full size stalled as well. After a new start of the server nothing is measured, and the same holds.
+- The log line `play failed` names the limit: `stalled: file 12 repackaged kept stopping (...); the limit was the line, which carried 24.0 of
+  50.0 Mbit/s; taken instead: ...`. A step up is the line `play goes on larger`.
 
 ## The level of a copied picture
 

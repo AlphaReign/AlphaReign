@@ -2,7 +2,8 @@
 // the next way. This is the player's half of docs/streaming/api.md, "Going on by itself when playing fails":
 // what counts as failed, how long to wait, and when to stop.
 
-export type Failed = 'open' | 'decode' | 'network' | 'stalled'
+/** `larger` is no failure: the server offered a larger picture, and it is taken the same way. */
+export type Failed = 'open' | 'decode' | 'network' | 'stalled' | 'larger'
 
 /** Seconds without a picture, or in one long stand, after which a way counts as failed. */
 const LONG = 45
