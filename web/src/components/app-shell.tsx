@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ActivityIcon,
-  CirclePlusIcon,
   CompassIcon,
   DownloadIcon,
   EllipsisVerticalIcon,
@@ -200,25 +199,7 @@ export function AppShell({ user, instanceName }: { user: User; instanceName: str
           </SidebarMenu>
         </SidebarHeader>
         <SidebarContent>
-          {!user.child && (
-            <SidebarGroup>
-              <SidebarGroupContent>
-                <SidebarMenu>
-                  <SidebarMenuItem>
-                    <SidebarMenuButton
-                      tooltip="Request a title"
-                      className="bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:bg-primary/90 active:text-primary-foreground"
-                      render={<Link to="/discover" />}
-                    >
-                      <CirclePlusIcon />
-                      <span>Request a title</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                </SidebarMenu>
-              </SidebarGroupContent>
-            </SidebarGroup>
-          )}
-          <NavGroup items={user.child ? CHILD : streaming ? [...MAIN, WATCHED] : MAIN} className={user.child ? undefined : '-mt-2'} />
+          <NavGroup items={user.child ? CHILD : streaming ? [...MAIN, WATCHED] : MAIN} />
           {admin && <NavGroup label="Manage" items={MANAGE} badges={{ '/activity': activeDownloads }} />}
           {admin && <NavGroup items={FOOT} className="mt-auto" />}
         </SidebarContent>

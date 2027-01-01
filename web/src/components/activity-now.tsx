@@ -293,7 +293,15 @@ export function NowDownloading({ downloads, loading }: { downloads: Download[]; 
       </CardHeader>
       <CardContent>
         {loading && <Skeleton className="h-24 w-full" />}
-        {!loading && active.length === 0 && <p className="text-sm text-muted-foreground">Nothing is downloading. Request a title and it shows here.</p>}
+        {!loading && active.length === 0 && (
+          <p className="text-sm text-muted-foreground">
+            Nothing is downloading.{' '}
+            <Link to="/discover" className="text-primary underline-offset-4 hover:underline">
+              Request a title
+            </Link>{' '}
+            and it shows here.
+          </p>
+        )}
         {active.length > 0 && (
           <ul className="grid gap-3">
             {active.map((download) => (
