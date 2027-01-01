@@ -1638,6 +1638,11 @@ fn walk(folder: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether a file is a video, by its name.
+pub fn is_video_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, end)| VIDEO_EXTENSIONS.contains(&end.to_lowercase().as_str()))
+}
+
 /// Every video file in a download folder that is large enough and not a sample, in name order.
 pub fn video_files(folder: &Path, min_bytes: u64) -> Vec<PathBuf> {
     let mut files = Vec::new();

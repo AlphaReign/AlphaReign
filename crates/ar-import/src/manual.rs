@@ -22,8 +22,6 @@ use crate::{
 
 /// Video files smaller than this are left out of the list: thumbnails and broken pieces.
 const MIN_LISTED_BYTES: u64 = 1024 * 1024;
-const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg"];
-
 /// What a look through a title's folders found.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,7 +399,7 @@ impl Importer {
 }
 
 fn is_video(path: &Path) -> bool {
-    path.extension().is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+    path.file_name().is_some_and(|name| crate::is_video_name(&name.to_string_lossy()))
 }
 
 /// `path` inside `root`, with forward slashes.

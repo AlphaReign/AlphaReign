@@ -1,0 +1,22 @@
+[package]
+name = "ar-takeover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ar-catalog = { path = "../ar-catalog" }
+ar-db = { path = "../ar-db" }
+ar-import = { path = "../ar-import" }
+ar-lifecycle = { path = "../ar-lifecycle" }
+ar-mediaservers = { path = "../ar-mediaservers" }
+ar-sources = { path = "../ar-sources" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+
+[dev-dependencies]
+ar-jobs = { path = "../ar-jobs" }
+axum = "0.8.9"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net"] }

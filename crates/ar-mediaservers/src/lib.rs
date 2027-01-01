@@ -14,6 +14,7 @@ use ar_lifecycle::{Lifecycle, LifecycleError};
 use serde::Serialize;
 
 pub use client::{Client, Kind, ServerInfo, ServerLibrary, ServerUser};
+pub use items::ServerItem;
 
 /// Job that reads played marks from every media server.
 pub const JOB_WATCH_SYNC: &str = "watch_sync";

@@ -368,6 +368,7 @@ dependencies = [
  "ar-jobs",
  "ar-lifecycle",
  "axum",
+ "chrono",
  "reqwest",
  "serde",
  "serde_json",
@@ -403,6 +404,25 @@ dependencies = [
  "ar-parser",
  "axum",
  "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ar-takeover"
+version = "0.2.0-pre.18"
+dependencies = [
+ "ar-catalog",
+ "ar-db",
+ "ar-import",
+ "ar-jobs",
+ "ar-lifecycle",
+ "ar-mediaservers",
+ "ar-sources",
+ "axum",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
