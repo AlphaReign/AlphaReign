@@ -11,6 +11,7 @@ import { DownloadsCard } from '@/components/downloads-card'
 import { BlocklistCard } from '@/components/blocklist-card'
 import { EmptyState, PageHeader } from '@/components/page'
 import { MissingCard } from '@/components/missing-card'
+import { NightSearchCard } from '@/components/night-search-card'
 import { NowPlaying } from '@/components/now-playing'
 import { PendingRequests } from '@/components/pending-requests'
 import { ProblemsCard } from '@/components/report-problem'
@@ -42,6 +43,7 @@ const TABS = [
   { value: 'now', label: 'Now' },
   { value: 'downloads', label: 'Downloads' },
   { value: 'missing', label: 'Missing' },
+  { value: 'night', label: 'Night search' },
   { value: 'blocklist', label: 'Blocklist' },
   { value: 'history', label: 'History' },
   { value: 'jobs', label: 'Jobs' },
@@ -136,6 +138,7 @@ export function ActivityPage() {
         </>
       )}
       {tab === 'missing' && <MissingCard />}
+      {tab === 'night' && <NightSearchCard />}
       {tab === 'blocklist' && <BlocklistCard />}
       {tab === 'downloads' && (
         <>

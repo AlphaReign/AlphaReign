@@ -573,6 +573,34 @@ export interface HealthProblem {
   link?: string
 }
 
+/** One search of the night. */
+export interface Night {
+  id: number
+  startedAt: number
+  finishedAt: number | null
+  /** How it ended; null while it goes on. */
+  ended: 'done' | 'time' | 'limits' | 'indexers' | null
+  planned: number
+  looked: number
+  found: number
+}
+
+/** One thing a night looked for, and what became of it. */
+export interface NightItem {
+  itemId: number
+  titleId: number
+  titleName: string
+  kind: string
+  season: number | null
+  episode: number | null
+  name: string | null
+  why: 'missing' | 'dub' | 'words' | 'quality' | 'group'
+  state: 'planned' | 'nothing' | 'skipped' | 'coming' | 'here' | 'refused'
+  detail: string | null
+  release: string | null
+  goodEnough: boolean
+}
+
 /** A movie, an episode or an album AlphaReign is looking for and does not have. */
 export interface MissingItem {
   itemId: number
@@ -1390,6 +1418,14 @@ export const api = {
   /** What the server says about itself; here only its version is used. */
   serverVersion: () => request<{ version: string }>('GET', '/system/status').then((status) => status.version),
   missing: () => request<{ items: MissingItem[] }>('GET', '/missing'),
+  nightSearch: (run?: number) =>
+    request<{ enabled: boolean; hour: number; run: number | null; items: NightItem[]; nights: Night[] }>(
+      'GET',
+      run === undefined ? '/night-search' : `/night-search?run=${run}`,
+    ),
+  beginNightSearch: () => request<{ started: boolean }>('POST', '/night-search'),
+  setGoodEnough: (itemId: number, enough: boolean) =>
+    request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),
   calendarFeed: () => request<{ path: string }>('GET', '/calendar/feed'),
   calendar: () => request<{ from: string; to: string; today: string; entries: CalendarEntry[] }>('GET', '/calendar'),
   home: (library?: number | null) => request<HomeSummary>('GET', `/home${library ? `?library=${library}` : ''}`),

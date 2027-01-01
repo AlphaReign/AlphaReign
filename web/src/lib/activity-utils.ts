@@ -23,6 +23,8 @@ const JOB_LABEL: Record<string, string> = {
   check_files: 'Checking that the files are still on disk',
   poll_feeds: 'Reading the newest releases of the indexers',
   refresh_series: 'Updating a series from TMDB',
+  night_search: 'Looking for what is missing and what could be better',
+  prove_replacement: 'Reading a new file to its end before it replaces another',
   upgrade_search: 'Looking for better releases of kept files',
   housekeeping: 'Tidying old records',
   convert_item: 'Converting a library video file',

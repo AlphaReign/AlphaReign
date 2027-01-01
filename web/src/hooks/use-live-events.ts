@@ -25,6 +25,7 @@ const QUERIES_BY_EVENT: Record<string, string[][]> = {
   notices: [['notices']],
   problems: [['problems']],
   versions: [['versions'], ['conversion-profiles'], ['file-rules']],
+  night_search: [['night-search'], ['missing']],
   file_rules: [['file-rules'], ['blocklist']],
   resync: [
     ['jobs'],
