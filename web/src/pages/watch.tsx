@@ -32,6 +32,7 @@ import { playbackProfile } from '@/lib/playback-profile'
 import { serverBase, serverUrl } from '@/lib/server'
 import { type Mark, SKIP_CHOICES, SKIP_KINDS, type SkipChoice, type SkipChoices, type SkipKind, Skipper, skippedWords } from '@/lib/skipping'
 import { drawSubtitles } from '@/lib/subtitle-renderers'
+import { wantedOf } from '@/lib/track-choice'
 
 const QUALITIES = [
   { value: 'auto', label: 'Best (original when it plays)' },
@@ -48,6 +49,12 @@ function trackName(t: PlayTrack): string {
   if (t.channels) parts.push(t.channels > 2 ? `${t.channels - 1}.1` : t.channels === 1 ? 'mono' : 'stereo')
   if (t.atmos) parts.push('Atmos')
   return parts.join(' · ')
+}
+
+/** What sort of subtitles it is, unless its title says so. */
+function kindWords(t: PlayTrack): string {
+  if (/sign|forced|sdh|hearing/i.test(t.title ?? '')) return ''
+  return t.kind === 'forced' ? ' · signs only' : t.kind === 'hearing_impaired' ? ' · for the hard of hearing' : ''
 }
 
 function describe(s: PlaySession): string {
@@ -135,6 +142,8 @@ function WatchPlayer({
   const hls = useRef<Hls | null>(null)
   const bar = useRef<PlayerBarHandle | null>(null)
   const autoForcedChecked = useRef(false)
+  /** A stream of this item began: from then on the tracks that play are named, and none means none. */
+  const begun = useRef(false)
   const [session, setSession] = useState<PlaySession | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -297,6 +306,7 @@ function WatchPlayer({
           quality: choice.quality,
           audioTrack: choice.audio,
           subtitleTrack: choice.subtitle ?? undefined,
+          remembered: !begun.current && choice.audio === undefined && choice.subtitle === undefined,
           profile,
           previous: choice.previous,
         })
@@ -305,13 +315,14 @@ function WatchPlayer({
           return
         }
         current = started
+        begun.current = true
         live.current = started.sessionId
         stalls.current = { count: 0, ms: 0, since: 0 }
         setNearEnd(false)
         setError(null)
         setBusy(false)
         setSession(started)
-        setSaid(started.retry?.message ?? null)
+        setSaid(started.retry?.message ?? started.choice?.message ?? null)
         const nextAudio = choice.audio ?? started.audio?.index ?? started.tracks.audio[0]?.index ?? null
         const nextSub = choice.subtitle === null ? null : (started.subtitle?.index ?? choice.subtitle ?? null)
         setActiveAudioIndex(nextAudio)
@@ -320,7 +331,8 @@ function WatchPlayer({
         liveSubtitleRef.current = choice.subtitle === null ? null : (nextSub ?? undefined)
 
         // Auto-select a forced subtitle matching the active audio language once if the viewer hasn't chosen one.
-        if (!autoForcedChecked.current && choice.subtitle === undefined && !started.subtitle) {
+        // What was chosen for the show counts, also when that is none.
+        if (!autoForcedChecked.current && choice.subtitle === undefined && !started.subtitle && !started.choice?.subtitle) {
           autoForcedChecked.current = true
           const audioLang = started.tracks.audio.find((a) => a.index === (choice.audio ?? started.audio?.index))?.language ?? started.tracks.audio[0]?.language
           // Only one the player can show: a track that must be drawn into the picture would turn a
@@ -743,7 +755,13 @@ function WatchPlayer({
     }))
   }
 
+  /** What is picked in the menu holds for the whole show. */
+  const keepForShow = (picked: Parameters<typeof api.chooseTracks>[1]) => {
+    if (session?.titleId) void api.chooseTracks(session.titleId, picked).catch(() => setSaid('This choice could not be kept for the next episode.'))
+  }
+
   const pickAudio = (track: PlayTrack) => {
+    keepForShow({ audio: wantedOf(track) })
     liveAudioRef.current = track.index
     setActiveAudioIndex(track.index)
     const player = hls.current
@@ -760,6 +778,7 @@ function WatchPlayer({
 
   const pickSubtitle = (track: PlayTrack | null) => {
     const player = hls.current
+    keepForShow({ subtitle: track ? wantedOf(track) : 'off' })
     if (!track) {
       liveSubtitleRef.current = null
       setActiveSubIndex(null)
@@ -865,7 +884,7 @@ function WatchPlayer({
                 {session.tracks.subtitles.map((t) => (
                   <DropdownMenuItem key={t.index} onClick={() => pickSubtitle(t)}>
                     {trackName(t)}
-                    {t.forced ? ' · forced' : ''}
+                    {kindWords(t)}
                     {activeSubIndex === t.index ? ' ✓' : ''}
                   </DropdownMenuItem>
                 ))}

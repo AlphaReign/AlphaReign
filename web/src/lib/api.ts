@@ -180,8 +180,28 @@ export interface Preferences {
   skip?: SkipChoices
   /** Sort and filters of each library, by its id or `all`. Null, only when saving: forget them. */
   libraryViews?: Record<string, WatchView | null>
+  /** Subtitles and sound: remembered for each show, and the ones for shows never chosen for. */
+  tracks?: TrackSettings
   /** Their own order of the libraries (ids); absent: the server's order. */
   libraryOrder?: number[]
+}
+
+export type SubtitleKind = 'full' | 'forced' | 'hearing_impaired'
+export type AudioKind = 'main' | 'commentary' | 'described'
+
+/** What somebody wants of a track; `title` only decides between two that are alike. */
+export interface TrackWanted {
+  language: string | null
+  kind?: SubtitleKind | AudioKind
+  title?: string | null
+}
+
+export interface TrackSettings {
+  /** Left out: on. */
+  remember?: boolean
+  /** Null, only when saving: forget it. */
+  subtitle?: TrackWanted | 'off' | null
+  audio?: TrackWanted | null
 }
 
 export interface SetupStatus {
@@ -972,6 +992,8 @@ export interface PlayStart {
   mediaFileId?: number
   audioTrack?: number
   subtitleTrack?: number
+  /** The first start of an item: tracks that are not named are those chosen for the show. */
+  remembered?: boolean
   start?: number
   quality?: string
   profile: PlayProfile
@@ -1000,6 +1022,7 @@ export interface StreamPlan {
 
 export interface PlayTrack {
   index: number
+  kind: SubtitleKind | AudioKind
   language: string | null
   title: string | null
   codec: string
@@ -1012,6 +1035,7 @@ export interface PlayTrack {
 export interface PlaySession {
   contract: number
   sessionId: string
+  titleId: number
   method: 'direct' | 'remux' | 'transcode'
   reasons: string[]
   video: StreamPlan | null
@@ -1027,6 +1051,8 @@ export interface PlaySession {
   previews?: Previews | null
   /** What the person wants for each kind of mark. */
   skip: SkipChoices
+  /** How the tracks came about; each null when nothing was chosen for the show and there is no default. */
+  choice?: { subtitle: { match: string } | null; audio: { match: string } | null; message: string | null } | null
   /** Set when this start takes the place of one that failed. */
   retry: { attempt: number; message: string } | null
   /** The next episode, for Up next. */
@@ -1306,6 +1332,9 @@ export const api = {
   playLinks: (titleId: number) => request<{ links: { server: string; kind: MediaServerKind; url: string }[] }>('GET', `/titles/${titleId}/play`),
   /** Start watching an item in AlphaReign (contract draft 1, docs/streaming/api.md). */
   playStart: (body: PlayStart) => request<PlaySession>('POST', '/play/sessions', body),
+  /** Keep what was picked in the menu for the whole show. */
+  chooseTracks: (titleId: number, choice: { subtitle?: TrackWanted | 'off' | null; audio?: TrackWanted | null }) =>
+    request<{ remember: boolean }>('PUT', `/play/titles/${titleId}/choice`, choice),
   playProgress: (sessionId: string, body: { position: number; state: string; paused?: boolean; stalls?: number; stallMs?: number }) =>
     request<{ watched: boolean }>('POST', `/play/sessions/${sessionId}/progress`, body),
   /** `position` is stored with the end, so a report on its way cannot come too late. */

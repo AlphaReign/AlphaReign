@@ -10,6 +10,7 @@ import { NotifyCard } from '@/components/notify-card'
 import { PasswordCard } from '@/components/password-card'
 import { PageHeader } from '@/components/page'
 import { SkipCard } from '@/components/skip-card'
+import { TracksCard } from '@/components/tracks-card'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import type { User } from '@/lib/api'
 
@@ -35,6 +36,7 @@ export function AccountPage({ user }: { user: User }) {
         <LinksCard />
         <NotifyCard />
         <HomeChoiceCard user={user} />
+        <TracksCard />
         <SkipCard />
         <LibraryViewCard />
         <AppearanceCard />

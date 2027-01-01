@@ -11,6 +11,12 @@ export function mergePreferences(current: Preferences | undefined, change: Prefe
   if (change.skip) {
     next.skip = { ...current?.skip, ...change.skip }
   }
+  if (change.tracks) {
+    const tracks = { ...current?.tracks, ...change.tracks }
+    if (tracks.subtitle === null) delete tracks.subtitle
+    if (tracks.audio === null) delete tracks.audio
+    next.tracks = tracks
+  }
   if (change.libraryViews) {
     const views = { ...current?.libraryViews }
     for (const [key, value] of Object.entries(change.libraryViews)) {
