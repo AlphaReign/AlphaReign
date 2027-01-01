@@ -730,7 +730,8 @@ impl Streaming {
                    FROM media_file f JOIN item i ON i.id = f.item_id
                    JOIN title_profile e ON e.title_id = i.title_id
                    JOIN conversion_profile p ON p.id = e.profile_id
-                  WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode') AND f.added_at >= e.since",
+                  WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode') AND f.added_at >= e.since
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)",
                 [now],
             )
             .map_err(DbError::from)?;
@@ -808,6 +809,7 @@ impl Streaming {
                  SELECT f.id, f.item_id, f.library_id, p.id, p.name, 'waiting', 1, ?3, ?3
                    FROM media_file f JOIN item i ON i.id = f.item_id JOIN conversion_profile p ON p.id = ?2
                   WHERE f.id = ?1 AND f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
                  ON CONFLICT (media_file_id, profile_id) DO UPDATE SET for_rule = 1, existing = 0,
                         state = iif(state IN ('left', 'failed') AND for_rule = 0, 'waiting', state),
                         again = iif(state = 'ready' AND for_rule = 0 AND copied = 1 AND again = 0, 1, again)",
@@ -839,7 +841,8 @@ impl Streaming {
                 "INSERT OR IGNORE INTO media_version
                         (media_file_id, item_id, library_id, profile_id, name, state, for_rule, created_at, updated_at)
                  SELECT f.id, f.item_id, f.library_id, p.id, p.name, 'waiting', 2, ?3, ?3
-                   FROM media_file f JOIN conversion_profile p ON p.id = ?2 WHERE f.id = ?1 AND f.deleted_at IS NULL",
+                   FROM media_file f JOIN conversion_profile p ON p.id = ?2 WHERE f.id = ?1 AND f.deleted_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = f.item_id)",
                 params![media_file_id, profile, facts::now()],
             )
             .map_err(DbError::from)?;

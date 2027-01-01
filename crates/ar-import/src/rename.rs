@@ -90,6 +90,10 @@ impl Importer {
     pub fn rename_plan(&self, title_id: i64) -> ImportResult<RenamePlan> {
         let title = self.catalog.title(title_id)?;
         let mut plan = RenamePlan { title_id, title_name: title.name.clone(), steps: Vec::new() };
+        // What is left alone until its takeover keeps its names.
+        if ar_db::hands_off::title(&self.db, title_id)?.is_some() {
+            return Ok(plan);
+        }
         let Some(library_id) = title.library_id else { return Ok(plan) };
         let library = self.catalog.library(library_id)?;
         let root = self.catalog.library_path(&library);

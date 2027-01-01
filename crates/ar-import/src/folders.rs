@@ -72,6 +72,9 @@ impl Importer {
         if folders.complete {
             return Ok((0, folders));
         }
+        if let Some(why) = ar_db::hands_off::title(&self.db, title_id)? {
+            return Err(ImportError::Refused(why));
+        }
         let title = self.catalog.title(title_id)?;
         let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
         let root = self.catalog.library_path(&library);

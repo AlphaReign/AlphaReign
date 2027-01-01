@@ -335,7 +335,8 @@ impl Subtitles {
             .query_row(
                 "SELECT i.title_id, i.kind, i.season_number, i.episode_number, f.library_id, f.path, f.release_name, f.media_info
                  FROM item i JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
-                 WHERE i.id = ?1 ORDER BY f.id DESC LIMIT 1",
+                 WHERE i.id = ?1 AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
+                 ORDER BY f.id DESC LIMIT 1",
                 [item_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
@@ -478,6 +479,9 @@ impl Subtitles {
     /// The subtitles of an item are wrong: delete the files AlphaReign fetched for it, remember which
     /// they were so that they are not taken again, and say how many went.
     pub fn block_subtitles(&self, item_id: i64) -> SubtitleResult<usize> {
+        if ar_db::hands_off::item(&self.db, item_id)? {
+            return Ok(0);
+        }
         let taken: Vec<(String, i64)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare("SELECT language, file_id FROM subtitle_taken WHERE item_id = ?1")?;

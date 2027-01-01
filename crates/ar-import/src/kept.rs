@@ -163,6 +163,11 @@ impl Importer {
         let items: Vec<i64> = old.iter().map(|(_, item)| *item).collect();
         let items_json = json!(items).to_string();
         self.nobody_watches(&items)?;
+        for item in &items {
+            if let Some(why) = ar_db::hands_off::reason_for_item(&*self.db.read()?, *item)? {
+                return Err(ImportError::Refused(why));
+            }
+        }
 
         // The files there now, each with whether another item needs it too: then it stays.
         let present: Vec<(i64, String, bool)> = {

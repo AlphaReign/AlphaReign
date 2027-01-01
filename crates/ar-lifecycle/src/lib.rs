@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, Settings, now};
+use ar_db::{Db, DbError, Settings, hands_off, now};
 use ar_jobs::Jobs;
 use serde::Serialize;
 use serde_json::json;
@@ -325,6 +325,12 @@ impl Lifecycle {
             if from == to {
                 conn.execute("UPDATE item SET state_detail = ?1 WHERE id = ?2", params![detail, item_id])?;
                 return Ok(());
+            }
+            // The only way to make an item wanted: what is left alone until its takeover never is.
+            if matches!(to, ItemState::Wanted | ItemState::Downloading)
+                && let Some(why) = hands_off::reason_for_item(&conn, item_id)?
+            {
+                return Err(LifecycleError::Invalid(why));
             }
             if !from.can_become(to) {
                 return Err(LifecycleError::BadTransition { from: from.as_str(), to: to.as_str() });
@@ -688,6 +694,7 @@ impl Lifecycle {
         if title.library_id.is_none() {
             return Err(LifecycleError::Invalid(format!("{} is not in a library.", title.name)));
         }
+        self.may_be_asked_for(title_id)?;
         let existing: Option<i64> = self
             .db
             .read()?
@@ -770,6 +777,14 @@ impl Lifecycle {
         self.request(request_id)
     }
 
+    /// An error when the title is left alone until its takeover: nothing is fetched for it.
+    fn may_be_asked_for(&self, title_id: i64) -> LifecycleResult<()> {
+        match hands_off::whole_title(&self.db, title_id)? {
+            Some(why) => Err(LifecycleError::Invalid(why)),
+            None => Ok(()),
+        }
+    }
+
     /// Whether this person's requests wait for an admin.
     fn needs_approval(&self, is_admin: bool) -> bool {
         !is_admin && self.settings.get_bool("requests.need_approval")
@@ -819,6 +834,7 @@ impl Lifecycle {
         if title.library_id.is_none() {
             return Err(LifecycleError::Invalid(format!("{} is not in a library.", title.name)));
         }
+        self.may_be_asked_for(title_id)?;
         let episodes: Vec<&ar_catalog::Item> = title.items.iter().filter(|i| item_ids.contains(&i.id)).collect();
         if episodes.is_empty() {
             return Err(LifecycleError::Invalid("Choose at least one episode of this series.".into()));
@@ -918,17 +934,25 @@ impl Lifecycle {
         Ok(finished.then_some(scope.created_at))
     }
 
-    /// The items of the request's title that its user has watched, as far as it counts for the request.
+    /// The items of the request's title that its user has watched, as far as it counts for the request. A mark
+    /// that came as history counts only for a request made after it came.
     fn watched_for(&self, request: &Request) -> LifecycleResult<std::collections::HashSet<i64>> {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT w.item_id FROM watch_state w JOIN item i ON i.id = w.item_id
                LEFT JOIN request_item ri ON ri.item_id = i.id AND ri.request_id = ?4
-              WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= coalesce(ri.picked_at, ?3)",
+              WHERE w.user_id = ?1 AND i.title_id = ?2 AND w.played_at >= coalesce(ri.picked_at, ?3)
+                AND (w.history_at IS NULL OR w.history_at <= ?5)",
         )?;
         Ok(stmt
             .query_map(
-                params![request.user_id, request.title_id, request.watched_from.unwrap_or(i64::MIN), request.id],
+                params![
+                    request.user_id,
+                    request.title_id,
+                    request.watched_from.unwrap_or(i64::MIN),
+                    request.id,
+                    request.created_at
+                ],
                 |r| r.get(0),
             )?
             .collect::<rusqlite::Result<_>>()?)
@@ -950,6 +974,7 @@ impl Lifecycle {
         if request.state != "pending" {
             return Err(LifecycleError::Invalid("That request is not waiting any more.".into()));
         }
+        self.may_be_asked_for(request.title_id)?;
         let running = self.open_requests(request.user_id, request.title_id)?.into_iter().find(|r| r.state == "active");
         let request_id = match running {
             Some(running) => {
@@ -1404,7 +1429,7 @@ impl Lifecycle {
             let state = self.item_state(item_id)?;
             if matches!(state, ItemState::OnDisk | ItemState::Watched) {
                 self.sync_jit_watch_state(item_id, None)?;
-            } else if may_become_wanted(state, again) {
+            } else if may_become_wanted(state, again) && !hands_off::item(&self.db, item_id)? {
                 self.transition(item_id, ItemState::Wanted, None)?;
                 self.jobs.enqueue(JOB_SEARCH_ITEM, json!({"itemId": item_id}), priority)?;
                 newly_wanted += 1;
@@ -1531,7 +1556,7 @@ impl Lifecycle {
         }
         let requesters = self.active_requesters_of(item_id)?;
         if requesters.is_empty() {
-            let sql = "SELECT EXISTS(SELECT 1 FROM watch_state WHERE item_id = ?1)";
+            let sql = "SELECT EXISTS(SELECT 1 FROM watch_state WHERE item_id = ?1 AND history_at IS NULL)";
             return Ok(self.db.read()?.query_row(sql, [item_id], |r| r.get(0))?);
         }
         for request in &requesters {
@@ -1547,6 +1572,10 @@ impl Lifecycle {
     fn sync_jit_watch_state(&self, item_id: i64, played_at_hint: Option<i64>) -> LifecycleResult<()> {
         let item = self.item(item_id)?;
         if !item.jit || !matches!(item.state, ItemState::OnDisk | ItemState::Watched) {
+            return Ok(());
+        }
+        // Left alone until its takeover: no delay begins.
+        if hands_off::item(&self.db, item_id)? {
             return Ok(());
         }
         let requesters = self.active_requesters_of(item_id)?;
@@ -1708,6 +1737,9 @@ impl Lifecycle {
             .query_row("SELECT name, library_id FROM title WHERE id = ?1", [title_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
             .ok_or(LifecycleError::NotFound("The title"))?;
+        if let Some(why) = hands_off::title(&self.db, title_id)? {
+            return Err(LifecycleError::Invalid(why));
+        }
         let files: Vec<(i64, String, i64)> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
@@ -1775,6 +1807,8 @@ impl Lifecycle {
             conn.execute(
                 "INSERT INTO watch_state (user_id, item_id, played_at, media_server_id) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(user_id, item_id) DO UPDATE SET
+                   -- A newer viewing makes a mark like every other of one that came as history.
+                   history_at = iif(excluded.played_at > watch_state.played_at, NULL, watch_state.history_at),
                    played_at = max(watch_state.played_at, excluded.played_at)",
                 params![user_id, item_id, played_at, media_server_id],
             )?;
@@ -1806,6 +1840,17 @@ impl Lifecycle {
             self.top_up(request_id)?;
         }
         Ok(())
+    }
+
+    /// Somebody saw the item before it came to AlphaReign. The mark says so and starts nothing: no delete delay, no
+    /// next episode, no notice. One that is there stays. Returns whether the mark is new.
+    pub fn record_history(&self, user_id: i64, item_id: i64, played_at: i64) -> LifecycleResult<bool> {
+        Ok(self.db.write().execute(
+            "INSERT INTO watch_state (user_id, item_id, played_at, history_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET played_at = excluded.played_at, history_at = excluded.history_at
+              WHERE watch_state.history_at IS NOT NULL AND excluded.played_at > watch_state.played_at",
+            params![user_id, item_id, played_at, now()],
+        )? > 0)
     }
 
     /// The episodes or albums of a title that a person has watched, by item id.
@@ -1847,8 +1892,8 @@ impl Lifecycle {
             // an open request is for.
             let first_time = self.db.write().execute(
                 "INSERT INTO watch_state (user_id, item_id, played_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(user_id, item_id) DO UPDATE SET played_at = excluded.played_at
-                  WHERE EXISTS (SELECT 1 FROM request r JOIN item i ON i.title_id = r.title_id
+                 ON CONFLICT(user_id, item_id) DO UPDATE SET played_at = excluded.played_at, history_at = NULL
+                  WHERE watch_state.history_at IS NOT NULL OR EXISTS (SELECT 1 FROM request r JOIN item i ON i.title_id = r.title_id
                                  WHERE i.id = excluded.item_id AND r.user_id = excluded.user_id
                                    AND r.state = 'active' AND r.watched_from > watch_state.played_at)",
                 params![user_id, item.id, now()],
@@ -1945,6 +1990,9 @@ impl Lifecycle {
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
         };
         for (item_id, watched_at) in watched {
+            if hands_off::item(&self.db, item_id)? {
+                continue;
+            }
             let item = self.item(item_id)?;
             if !item.jit {
                 // The switch or the library policy changed: the file is kept after all.
@@ -2048,6 +2096,12 @@ impl Lifecycle {
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if hands_off::library(&self.db, library_id)? {
+            // The old app put it there: it is left alone like what the import brought.
+            self.db
+                .write()
+                .execute("INSERT OR IGNORE INTO hands_off_item (item_id, at) VALUES (?1, ?2)", [item_id, now()])?;
+        }
         self.db.write().execute(
             "INSERT INTO media_file (item_id, library_id, path, size_bytes, release_name, added_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2108,7 +2162,15 @@ impl Lifecycle {
                 if !matches!(item.state, ItemState::OnDisk | ItemState::Watched) {
                     continue;
                 }
-                self.unlink_files(item_id, &item)?;
+                if hands_off::item(&self.db, item_id)? {
+                    // The old app renamed or replaced it. What lies beside it, and its folder, are that app's.
+                    self.db.write().execute(
+                        "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
+                        params![now(), item_id],
+                    )?;
+                } else {
+                    self.unlink_files(item_id, &item)?;
+                }
                 self.transition(item_id, ItemState::Deleted, Some("The file was deleted outside AlphaReign"))?;
                 self.record(
                     "deleted",
@@ -2262,7 +2324,7 @@ impl Lifecycle {
                 continue;
             }
             let item = self.item(item_id)?;
-            if !item.jit {
+            if !item.jit || hands_off::item(&self.db, item_id)? {
                 continue;
             }
             // Deleting it would give no room: a torrent that seeds holds the same file.
@@ -2292,6 +2354,9 @@ impl Lifecycle {
         let item = self.item(item_id)?;
         if !matches!(item.state, ItemState::OnDisk | ItemState::Watched) {
             return Err(LifecycleError::Invalid("There is no file to delete.".into()));
+        }
+        if hands_off::item(&self.db, item_id)? {
+            return Err(LifecycleError::Invalid(hands_off::reason(&item.title_name)));
         }
         // Before anything is changed: the release must not end up blocked while its file stays.
         if self.is_item_active(item_id) {
@@ -2388,6 +2453,9 @@ impl Lifecycle {
         let to = self.catalog.library(to_library_id)?;
         if from_id == Some(to.id) {
             return Err(LifecycleError::Invalid(format!("{name} is already in {}.", to.name)));
+        }
+        if let Some(why) = hands_off::title(&self.db, title_id)? {
+            return Err(LifecycleError::Invalid(why));
         }
         if !Catalog::library_fits(&kind, &to.kind) {
             return Err(LifecycleError::Invalid(format!(
@@ -2588,7 +2656,12 @@ impl Lifecycle {
     /// Make one item wanted, for a search somebody starts by hand. False when it has a file or a
     /// download, which stay as they are.
     pub fn want_item(&self, item_id: i64) -> LifecycleResult<bool> {
-        match self.item(item_id)?.state {
+        let item = self.item(item_id)?;
+        if hands_off::item(&self.db, item_id)? {
+            self.may_be_asked_for(item.title_id)?;
+            return Ok(false);
+        }
+        match item.state {
             ItemState::NotOnDisk | ItemState::Deleted | ItemState::Unavailable => {
                 self.transition(item_id, ItemState::Wanted, None)?;
                 Ok(true)
@@ -2620,6 +2693,9 @@ impl Lifecycle {
         let Some(library_id) = item.library_id else {
             return Err(LifecycleError::Invalid(format!("{} is not in a library.", item.title_name)));
         };
+        if hands_off::item(&self.db, item_id)? {
+            return Err(LifecycleError::Invalid(hands_off::reason(&item.title_name)));
+        }
         let library = self.catalog.library(library_id)?;
         let root = self.catalog.library_path(&library);
         let files: Vec<(i64, String, i64)> = {

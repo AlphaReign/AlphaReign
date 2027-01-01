@@ -131,6 +131,8 @@ impl Importer {
             let mut stmt = conn.prepare(
                 "SELECT f.item_id, f.library_id FROM media_file f JOIN library l ON l.id = f.library_id
                   WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h JOIN media_file o ON o.item_id = h.item_id
+                                     WHERE o.library_id = f.library_id AND o.path = f.path AND o.deleted_at IS NULL)
                   GROUP BY f.item_id ORDER BY min(f.id)",
             )?;
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
@@ -160,6 +162,9 @@ impl Importer {
     pub async fn convert_item(&self, item_id: i64) -> ImportResult<String> {
         if self.lifecycle.is_item_active(item_id) {
             return Ok("someone is watching this item right now; it will be converted later".into());
+        }
+        if let Some(why) = ar_db::hands_off::reason_for_item(&*self.db.read()?, item_id)? {
+            return Ok(why);
         }
         // (file id, library id, path)
         let files: Vec<(i64, i64, String)> = {

@@ -129,6 +129,9 @@ impl Indexers {
         if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
             return Ok(Some("It is not on disk, or was watched."));
         }
+        if hands_off::item(&self.db, item_id)? {
+            return Ok(Some("It came with the import and is left alone until its takeover."));
+        }
         let (enough, refused, tried): (bool, i64, i64) = self.db.read()?.query_row(
             "SELECT i.good_enough,
                     (SELECT count(*) FROM blocklist b WHERE b.item_id = i.id AND b.rule_key IS NOT NULL),
@@ -308,6 +311,7 @@ impl Indexers {
                   WHERE i.state = 'on_disk' AND i.kind IN ('movie', 'episode') AND p.upgrades_allowed = 1
                     AND f.release_name IS NOT NULL AND f.quality IS NOT NULL
                     AND (coalesce(t.retention, l.retention, 'keep') != 'jit' OR NOT ?1)
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
                   ORDER BY i.id",
             )?;
             stmt.query_map([jit_on], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?

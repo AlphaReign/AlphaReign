@@ -1,5 +1,6 @@
 //! SQLite storage for AlphaReign: connection handling, migrations and typed settings.
 
+pub mod hands_off;
 mod hidden;
 mod migrate;
 pub mod settings;

@@ -319,6 +319,7 @@ impl JobHandler for IdentifyAnime {
                     "SELECT f.id, f.library_id, f.path, f.ed2k, i.title_id, i.id FROM media_file f
                        JOIN library l ON l.id = f.library_id JOIN item i ON i.id = f.item_id
                       WHERE l.kind = 'anime' AND f.deleted_at IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
                         AND coalesce(json_extract(l.type_settings, '$.anidb'), 1) = 1
                         AND (f.anidb_checked_at IS NULL
                              OR (f.anidb_fid IS NULL AND f.anidb_checked_at < ?1 AND f.added_at > ?2))
@@ -455,7 +456,8 @@ impl IdentifyAnime {
                     "SELECT f.id, f.anidb_fid, min(w.played_at), f.deleted_at IS NULL FROM media_file f
                        JOIN watch_state w ON w.item_id = f.item_id
                        JOIN user u ON u.id = w.user_id AND u.role = 'admin'
-                      WHERE f.anidb_fid IS NOT NULL AND f.anidb_viewed_at IS NULL
+                      WHERE f.anidb_fid IS NOT NULL AND f.anidb_viewed_at IS NULL AND w.history_at IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = f.item_id)
                       GROUP BY f.id ORDER BY f.id LIMIT 10",
                 )
                 .map_err(|e| e.to_string())?;
@@ -489,6 +491,7 @@ impl IdentifyAnime {
                 .prepare(
                     "SELECT id, anidb_fid FROM media_file
                       WHERE deleted_at IS NOT NULL AND anidb_fid IS NOT NULL AND anidb_gone_at IS NULL
+                        AND item_id NOT IN (SELECT item_id FROM hands_off)
                       ORDER BY id LIMIT 10",
                 )
                 .map_err(|e| e.to_string())?;

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 struct Fake {
     /// TMDB ids the user has played.
     played: Arc<Mutex<Vec<&'static str>>>,
+    unplayed: Arc<Mutex<Vec<&'static str>>>,
     /// When Plex says the movies were watched.
     viewed_at: Arc<std::sync::atomic::AtomicI64>,
     scans: Arc<AtomicUsize>,
@@ -85,6 +86,13 @@ async fn plex(fake: Fake) -> String {
                 "title": "x", "viewCount": 1, "lastViewedAt": fake.viewed_at.load(Ordering::SeqCst),
                 "Guid": [{"id": "imdb://tt0000000"}, {"id": format!("tmdb://{id}")}]})
                     })
+                    .collect::<Vec<_>>();
+                // Asked for everything, it also tells what is there and not played.
+                let unplayed = fake.unplayed.lock().unwrap().clone();
+                let more = unplayed.iter().filter(|_| !q.contains_key("unwatched"));
+                let metadata: Vec<Value> = metadata
+                    .into_iter()
+                    .chain(more.map(|id| json!({"title": "x", "Guid": [{"id": format!("tmdb://{id}")}]})))
                     .collect();
                 Ok::<_, StatusCode>(Json(json!({"MediaContainer": {"Metadata": metadata}})))
             }),
@@ -237,12 +245,68 @@ async fn plex_played_marks_reach_the_lifecycle_and_scans_are_sent() {
 
     // Marking it unplayed in Plex takes the item back out of the delete queue.
     fake.played.lock().unwrap().clear();
+    fake.unplayed.lock().unwrap().push("100");
     assert_eq!(w.servers.sync_watched().await.unwrap().no_longer_watched, 1);
     assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::OnDisk);
 
     assert_eq!(w.servers.library_changed(w.library).await.unwrap(), 1);
     assert_eq!(fake.scans.load(Ordering::SeqCst), 1);
     assert_eq!(w.servers.library_changed(999).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_mark_stays_when_the_server_no_longer_has_the_item() {
+    let fake = Fake::default();
+    let url = plex(fake.clone()).await;
+    let w = world();
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, w.library, Some("3")).unwrap();
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+    fake.played.lock().unwrap().push("100");
+    fake.viewed_at.store(now(), Ordering::SeqCst);
+    assert_eq!(w.servers.sync_watched().await.unwrap().newly_watched, 1);
+
+    // The film is gone from the server: that says nothing about who saw it.
+    fake.played.lock().unwrap().clear();
+    let report = w.servers.sync_watched().await.unwrap();
+    assert_eq!((report.no_longer_watched, report.errors.len()), (0, 0));
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::Watched);
+}
+
+#[tokio::test]
+async fn the_look_every_minute_reads_old_marks_as_history() {
+    let fake = Fake::default();
+    let url = plex(fake.clone()).await;
+    let w = world();
+    let server = w.servers.create("plex", "Den", &url, "good-token").unwrap();
+    w.servers.link_library(server.id, w.library, Some("3")).unwrap();
+    w.servers.link_account(server.id, w.ana, Some(("owner", "Server owner"))).unwrap();
+    fake.played.lock().unwrap().push("100");
+    fake.viewed_at.store(now() - 1000, Ordering::SeqCst);
+    let db = w.servers_db();
+    db.write().execute("INSERT INTO hands_off_item (item_id, at) VALUES (?1, ?2)", [w.items.0, now() - 10]).unwrap();
+    let history = || -> Option<bool> {
+        let sql = "SELECT max(history_at IS NOT NULL) FROM watch_state WHERE item_id = ?1";
+        db.read().unwrap().query_row(sql, [w.items.0], |r| r.get(0)).unwrap()
+    };
+
+    // It waits while an import runs.
+    db.write()
+        .execute("INSERT INTO takeover_run (state, sources, created_at) VALUES ('importing', '{}', 1)", [])
+        .unwrap();
+    w.servers.sync_watched().await.unwrap();
+    assert_eq!(history(), None);
+
+    // Linked later than the import: what was seen before it is history.
+    db.write().execute("UPDATE takeover_run SET state = 'done'", []).unwrap();
+    w.servers.sync_watched().await.unwrap();
+    assert_eq!(history(), Some(true));
+
+    // Seen since: a mark like every other, and still no delete delay while it is left alone.
+    fake.viewed_at.store(now(), Ordering::SeqCst);
+    w.servers.sync_watched().await.unwrap();
+    assert_eq!(history(), Some(false));
+    assert_eq!(w.lifecycle.item_state(w.items.0).unwrap(), ItemState::OnDisk);
 }
 
 #[tokio::test]

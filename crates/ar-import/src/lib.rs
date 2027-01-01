@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, now};
+use ar_db::{Db, DbError, hands_off, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, JOB_LIBRARY_CHANGED, Lifecycle, LifecycleError};
 use serde::Serialize;
@@ -1169,7 +1169,8 @@ impl Importer {
                         -- None where a person said that the file is good enough: it is not replaced then.
                         iif(i.good_enough, NULL, (SELECT f.quality FROM media_file f WHERE f.item_id = i.id
                                                      AND f.deleted_at IS NULL ORDER BY f.id DESC LIMIT 1))
-                   FROM item i WHERE i.title_id = ?1 AND i.kind = 'episode'",
+                   FROM item i WHERE i.title_id = ?1 AND i.kind = 'episode'
+                    AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)",
             )?;
             stmt.query_map([title_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
@@ -1247,6 +1248,12 @@ impl Importer {
     /// Move one video file into the library and record it for each item it holds.
     /// Returns its path relative to the library, its size and its file name.
     async fn place_file(&self, place: &Place, source: &Path, item_ids: &[i64]) -> ImportResult<(String, u64, String)> {
+        // The only way a video gets into a library: none comes to what is left alone until its takeover.
+        for item_id in item_ids {
+            if let Some(why) = hands_off::reason_for_item(&*self.db.read()?, *item_id)? {
+                return Err(ImportError::Refused(why));
+            }
+        }
         let size_bytes = std::fs::metadata(source)?.len();
         let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mkv".into());
         let mut episodes: Vec<(i64, i64, Option<String>)> = Vec::new();
@@ -1277,6 +1284,19 @@ impl Importer {
         )?;
         if of_another && source != target.as_path() {
             return Err(ImportError::Refused(format!("{relative} is the file of another episode too; it stays.")));
+        }
+        // A file of the old app that the import could not match is not written over.
+        if source != target.as_path() && target.exists() && hands_off::library(&self.db, place.library_id)? {
+            let known: bool = self.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL)",
+                params![place.library_id, relative],
+                |r| r.get(0),
+            )?;
+            if !known {
+                return Err(ImportError::Refused(format!(
+                    "{relative} is there already, and AlphaReign does not know that file; it stays."
+                )));
+            }
         }
         std::fs::create_dir_all(place.library_root.join(&base))?;
 
@@ -2005,7 +2025,7 @@ impl Importer {
                     tx.execute(
                         "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![item.id, library.id, relative, *size as i64, if lossless { "FLAC" } else { "MP3" }, album_folder, now()],
+                        params![item.id, library.id, relative, *size as i64, if lossless { "FLAC" } else { "MP3" }, album_folder, file_date(&root.join(relative))],
                     )?;
                 }
                 tx.commit()?;
@@ -2256,6 +2276,13 @@ impl Importer {
         if !state.can_become(ItemState::OnDisk) {
             return Err(ScanMiss::Skip(format!("the title is {} in AlphaReign", state.as_str().replace('_', " "))));
         }
+        if hands_off::library(&self.db, library_id).map_err(|e| stop(e.into()))? {
+            // The old app put it there: it is left alone like what the import brought.
+            self.db
+                .write()
+                .execute("INSERT OR IGNORE INTO hands_off_item (item_id, at) VALUES (?1, ?2)", [item_id, now()])
+                .map_err(|e| stop(e.into()))?;
+        }
         let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
         let parsed = ar_parser::parse_movie(release);
         let quality = parsed.as_ref().map(|p| p.quality.to_string()).filter(|q| q != "Unknown");
@@ -2264,7 +2291,16 @@ impl Importer {
             .execute(
                 "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![item_id, library_id, relative, size as i64, quality, release, parsed.and_then(|p| p.release_group), now()],
+                params![
+                    item_id,
+                    library_id,
+                    relative,
+                    size as i64,
+                    quality,
+                    release,
+                    parsed.and_then(|p| p.release_group),
+                    file_date(file)
+                ],
             )
             .map_err(|e| stop(e.into()))?;
         self.lifecycle.transition(item_id, ItemState::OnDisk, None).map_err(|e| stop(e.into()))?;
@@ -2432,6 +2468,19 @@ fn seasons_by_name(
         }
         (seasons, _) => seasons,
     }
+}
+
+/// The day a file that was there before AlphaReign was added: its own date. One that cannot be true is the day of today.
+pub fn file_date(file: &Path) -> i64 {
+    const YEAR_1990: i64 = 631_152_000;
+    let today = now();
+    std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|at| at.as_secs() as i64)
+        .filter(|at| (YEAR_1990..=today).contains(at))
+        .unwrap_or(today)
 }
 
 /// Why a file was not taken: a reason to list it, or an error that ends the scan.

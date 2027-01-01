@@ -240,7 +240,8 @@ const MEDIA: &str = "SELECT f.id, f.item_id, f.library_id, i.title_id, f.path, f
            (SELECT x.facts FROM media_facts x WHERE x.media_file_id = f.id AND x.size_bytes = f.size_bytes),
            t.rules_off = 1
       FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
-     WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')";
+     WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
+       AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)";
 
 fn media(r: &rusqlite::Row<'_>) -> rusqlite::Result<Media> {
     Ok(Media {

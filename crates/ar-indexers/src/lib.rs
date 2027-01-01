@@ -12,7 +12,7 @@ mod season_search;
 
 use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, now};
+use ar_db::{Db, DbError, hands_off, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError};
 use night::Wish;
@@ -1392,6 +1392,10 @@ impl Indexers {
     async fn search_once(&self, item_id: i64, attempt: usize, by_hand: bool) -> IndexerResult<Searched> {
         let over = |outcome| Ok(Searched::Over(outcome));
         let by_night = self.night_since.is_some();
+        // Left alone until its takeover (docs/takeover.md).
+        if hands_off::item(&self.db, item_id)? {
+            return over(SearchOutcome::NotWanted);
+        }
         match self.lifecycle.item_state(item_id)? {
             ItemState::Wanted | ItemState::Unavailable => {}
             _ => return over(SearchOutcome::NotWanted),
@@ -2557,7 +2561,8 @@ impl Indexers {
                         CASE WHEN ?3 THEN alt_episode ELSE episode_number END,
                         absolute_number
                    FROM item
-                  WHERE title_id = ?1 AND id != ?2 AND kind = 'episode' AND state IN ('wanted', 'unavailable')",
+                  WHERE title_id = ?1 AND id != ?2 AND kind = 'episode' AND state IN ('wanted', 'unavailable')
+                    AND id NOT IN (SELECT item_id FROM hands_off)",
             )?;
             stmt.query_map(params![info.title_id, item_id, info.release_numbering], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -2932,6 +2937,9 @@ impl Indexers {
             })
             .optional()?
             .ok_or(IndexerError::NotFound("The release"))?;
+        if let Some(why) = hands_off::reason_for_item(&*self.db.read()?, item_id)? {
+            return Err(IndexerError::Invalid(why));
+        }
         // The person chose this release: that goes before every reason AlphaReign had not to take it,
         // also an earlier failure. It comes off the blocklist and is tried again.
         self.db.write().execute("DELETE FROM blocklist WHERE guid = ?1 AND rule_key IS NULL", [&guid])?;
@@ -3025,6 +3033,7 @@ impl Indexers {
                  JOIN quality_profile p ON p.id = coalesce(t.quality_profile_id, l.quality_profile_id)
                  JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
                  WHERE i.state = 'on_disk' AND p.upgrades_allowed = 1
+                   AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
                    AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
                                    AND d.state NOT IN ('imported', 'failed', 'cancelled'))
                  ORDER BY coalesce(i.upgrade_checked_at, 0), i.id",
@@ -3064,6 +3073,7 @@ impl Indexers {
                  FROM item i JOIN title t ON t.id = i.title_id JOIN library l ON l.id = t.library_id
                  JOIN media_file f ON f.item_id = i.id AND f.deleted_at IS NULL
                  WHERE i.state = 'on_disk' AND i.kind = 'episode' AND l.same_group = 1
+                   AND NOT EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
                    AND NOT EXISTS (SELECT 1 FROM download d WHERE d.item_id = i.id
                                    AND d.state NOT IN ('imported', 'failed', 'cancelled'))
                  ORDER BY coalesce(i.upgrade_checked_at, 0), i.id",
@@ -3224,6 +3234,7 @@ impl Indexers {
     /// Whether another release may be taken now for an item whose file a rule does not want.
     pub fn may_take_another(&self, item_id: i64) -> IndexerResult<bool> {
         Ok(self.lifecycle.item_state(item_id)? == ItemState::OnDisk
+            && !hands_off::item(&self.db, item_id)?
             && !self.has_open_download(item_id)?
             && self.grabs_paused_until(item_id)?.is_none())
     }

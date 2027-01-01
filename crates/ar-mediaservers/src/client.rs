@@ -38,6 +38,9 @@ pub struct ServerLibrary {
     pub name: String,
     /// `movie`, `series`, `music` or `other`.
     pub kind: String,
+    /// The folders it shows, as the server sees them.
+    #[serde(skip)]
+    pub folders: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -260,7 +263,11 @@ impl Client {
         Ok(response)
     }
 
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, MediaServerError> {
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, MediaServerError> {
         let response = self.send(self.request(reqwest::Method::GET, path).query(query)).await?;
         response.json().await.map_err(|e| MediaServerError::BadAnswer(e.without_url().to_string()))
     }
@@ -286,6 +293,12 @@ impl Client {
                                     _ => "other",
                                 }
                                 .into(),
+                                folders: d["Location"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|l| l["path"].as_str().map(str::to_string))
+                                    .collect(),
                             })
                             .collect()
                     })
@@ -315,6 +328,12 @@ impl Client {
                                     _ => "other",
                                 }
                                 .into(),
+                                folders: f["Locations"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|l| l.as_str().map(str::to_string))
+                                    .collect(),
                             })
                             .collect()
                     })
@@ -515,7 +534,7 @@ impl Client {
     }
 }
 
-fn encode_segment(raw: &str) -> String {
+pub(crate) fn encode_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -528,7 +547,7 @@ fn encode_segment(raw: &str) -> String {
 }
 
 /// A JSON string or number as text. Plex sends some keys as either.
-fn text(value: &Value) -> String {
+pub(crate) fn text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),

@@ -1,6 +1,7 @@
 //! Plex and Jellyfin: which libraries they show, who watched what, and telling them to rescan.
 
 pub mod client;
+pub mod items;
 pub mod plex_tv;
 
 use std::collections::{HashMap, HashSet};
@@ -8,7 +9,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
-use ar_db::{Db, DbError, now};
+use ar_db::{Db, DbError, hands_off, now};
 use ar_lifecycle::{Lifecycle, LifecycleError};
 use serde::Serialize;
 
@@ -86,7 +87,7 @@ pub struct MediaServer {
 }
 
 impl MediaServer {
-    fn client(&self) -> MediaServerResult<Client> {
+    pub fn client(&self) -> MediaServerResult<Client> {
         let kind =
             Kind::parse(&self.kind).ok_or(MediaServerError::Invalid("The kind must be plex or jellyfin.".into()))?;
         Ok(Client::new(kind, &self.url, &self.token))
@@ -569,6 +570,15 @@ impl MediaServers {
     /// Read played marks from every server and pass changes to the lifecycle rules.
     pub async fn sync_watched(&self) -> MediaServerResult<SyncReport> {
         let mut report = SyncReport::default();
+        // An import writes old marks as history. Read here meanwhile, they would count as new.
+        let importing: bool = self.db.read()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM takeover_run WHERE state = 'importing')",
+            [],
+            |r| r.get(0),
+        )?;
+        if importing {
+            return Ok(report);
+        }
         for server in self.list()?.into_iter().filter(|s| s.enabled) {
             if server.links.is_empty() || server.accounts.is_empty() {
                 continue;
@@ -664,6 +674,13 @@ impl MediaServers {
                 };
                 for (&item, &played_at) in &played_items {
                     match known.get(&item) {
+                        // Left alone since the import, and seen before it.
+                        None if hands_off::since(&self.db, item)?
+                            .is_some_and(|since| played_at < since || !timed.contains(&item)) =>
+                        {
+                            self.lifecycle.record_history(account.user_id, item, played_at)?;
+                            report.newly_watched += 1;
+                        }
                         None => {
                             self.lifecycle.record_watched(account.user_id, item, played_at, Some(server.id))?;
                             report.newly_watched += 1;
@@ -676,8 +693,31 @@ impl MediaServers {
                         Some(_) => {}
                     }
                 }
-                for item in known_here.difference(&played_items.keys().copied().collect()) {
-                    self.lifecycle.record_unwatched(account.user_id, *item)?;
+                let not_said: Vec<i64> =
+                    known_here.iter().copied().filter(|item| !played_items.contains_key(item)).collect();
+                if not_said.is_empty() {
+                    continue;
+                }
+                // Not among what was played: marked as not played, or gone from the server, which says nothing
+                // about the person. Only the first takes the mark back.
+                let there = match asked.items(&link.server_key, series_library, Some(&account.server_user_id)).await {
+                    Ok(there) => there,
+                    Err(error) => {
+                        report.errors.push(format!("{}: {error}", server.name));
+                        continue;
+                    }
+                };
+                let not_played: HashSet<i64> = there
+                    .into_iter()
+                    .filter(|entry| !entry.played)
+                    .filter_map(|entry| {
+                        [("tmdb", entry.tmdb), ("tvdb", entry.tvdb), ("imdb", entry.imdb)]
+                            .into_iter()
+                            .find_map(|(source, id)| items.get(&(source.to_string(), id?, entry.episode)).copied())
+                    })
+                    .collect();
+                for item in not_said.into_iter().filter(|item| not_played.contains(item)) {
+                    self.lifecycle.record_unwatched(account.user_id, item)?;
                     report.no_longer_watched += 1;
                 }
             }
