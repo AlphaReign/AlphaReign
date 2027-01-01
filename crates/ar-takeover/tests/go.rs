@@ -204,6 +204,8 @@ async fn held(w: &World, name: &str, change: impl FnOnce(&Stand)) -> (Stand, Str
     let (state, why) = s.said(go.id, name);
     assert_eq!(state, "held", "{why}");
     assert_eq!((go.state.as_str(), go.titles["done"]), ("done", 4), "{:?}", s.titles(go.id));
+    let ahead = s.go().ahead(s.list, Only::Everything).unwrap();
+    assert_eq!((ahead.titles, ahead.held), (1, 1));
     // Nothing of the title was touched, and it is left alone as before.
     let after = s.disk();
     for (path, about) in before.iter().filter(|(path, _)| path.contains(name) || path.contains(&name.replace(' ', ".")))
@@ -609,7 +611,13 @@ async fn nothing_goes_after_the_go_unless_it_was_chosen() {
     let list = list_of(&w, &[(&key, Side::Ours)]).await;
     let rule = list.summary.unwrap().rules.into_iter().find(|rule| rule.key == key).unwrap();
     let ours = Stand::of(&w);
+    // The number beside the button is that of the titles it is for, and none is left when they are through.
+    let ahead = |only| ours.go().ahead(ours.list, only).unwrap();
+    assert_eq!(ahead(Only::Everything).deleted as usize, rule.deletes.unwrap().0);
+    assert_eq!((ahead(Only::Everything).titles, ahead(Only::Library(library)).titles), (5, 1));
+    assert_eq!(ahead(Only::Library(w.count("SELECT id FROM library WHERE folder = 'Films'"))).deleted, 0);
     assert_eq!(ours.through(Only::Everything).await.titles["done"], 5);
+    assert_eq!(ahead(Only::Everything), Default::default());
     let before = ours.disk();
     ours.services.lifecycle.sweep().unwrap();
     let after = ours.disk();
@@ -619,6 +627,50 @@ async fn nothing_goes_after_the_go_unless_it_was_chosen() {
     assert_eq!(rule.deletes.unwrap().0, videos(&before) - videos(&after));
     assert!(rule.deletes.unwrap().0 > 0);
     assert!(before.keys().filter(|path| path.starts_with("Films")).all(|path| after.contains_key(path)));
+}
+
+/// Each file of the list is where its lines say, also one that is deleted only later.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_deleted_later_is_where_the_list_says() {
+    for all_seen in [true, false] {
+        let w = household().await;
+        w.settings.set("jit.delete_delay_hours", json!(72)).unwrap();
+        let show = w.find("Invented Show").unwrap();
+        w.db.write()
+            .execute_batch(&format!(
+                "UPDATE library SET retention = 'jit' WHERE folder = 'Shows';
+                 DELETE FROM hands_off_title WHERE title_id = {show};
+                 INSERT INTO request (user_id, title_id, state, created_at) VALUES ({sam}, {show}, 'active', {ADDED});
+                 INSERT INTO request_item (request_id, item_id)
+                     SELECT (SELECT max(id) FROM request), i.id FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};
+                 INSERT INTO hands_off_item (item_id, at)
+                     SELECT i.id, {ADDED} FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};
+                 INSERT OR REPLACE INTO watch_state (user_id, item_id, played_at)
+                     SELECT {sam}, i.id, {SEEN} FROM item i JOIN media_file f ON f.item_id = i.id
+                      WHERE i.title_id = {show} AND ({all_seen} OR i.episode_number = 1);",
+                sam = w.sam,
+            ))
+            .unwrap();
+        let key = format!("jit:{}", w.count("SELECT id FROM library WHERE folder = 'Shows'"));
+        let list = list_of(&w, &[(&key, Side::Ours)]).await;
+        let lines = Lists::new(w.db.clone()).files(list.id, show, None).unwrap();
+        let later: Vec<_> = lines.iter().filter(|line| line.what == "deleted").collect();
+        assert!(!later.is_empty(), "{lines:?}");
+        // All of it goes: the folder keeps its name. Some of it goes: that goes along until then, and the list says so.
+        assert!(later.iter().all(|line| line.becomes.is_none() == all_seen), "{all_seen} {later:?}");
+        assert_eq!(
+            later.len()
+                == lines.iter().filter_map(|line| line.path.as_ref()).collect::<std::collections::BTreeSet<_>>().len(),
+            all_seen
+        );
+        let_go(&w);
+        let s = Stand::of(&w);
+        assert_eq!(s.through(Only::Title(show)).await.titles["done"], 1);
+        for line in &lines {
+            let Some(path) = line.becomes.as_ref().or(line.path.as_ref()) else { continue };
+            assert!(s.root.join("Shows").join(path).exists(), "{all_seen} {path} {lines:?}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -934,6 +986,28 @@ async fn a_title_can_be_undone_while_the_others_move() {
         let same = before.iter().filter(|(path, about)| after.get(*path) == Some(about)).count();
         assert!(same >= 1, "its files have their old names");
         s.nothing_is_lost();
+    }
+}
+
+/// A request and what it asks for are written down one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_was_cut_short_is_made_whole() {
+    let w = ready().await;
+    let whole = Stand::of(&w);
+    whole.through(Only::Everything).await;
+    let asked = whole.count("SELECT count(*) FROM request");
+    assert!(asked > 1);
+    for nth in 1..=5 {
+        let s = Stand::of(&w);
+        s.press(Only::Everything).await;
+        assert!(broken_at(&s, Point::Asked, nth).await);
+        s.db()
+            .write()
+            .execute("DELETE FROM request_item WHERE request_id = (SELECT max(id) FROM request)", [])
+            .unwrap();
+        let s = start_again(s).await;
+        s.go().work().await.unwrap();
+        assert_eq!(s.rules(), whole.rules(), "{nth}");
     }
 }
 

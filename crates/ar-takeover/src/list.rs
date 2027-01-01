@@ -1082,6 +1082,15 @@ pub fn lines(
         }
     }
     let moved: HashMap<i64, &Moves> = facts.titles.iter().map(|of| (of.title_id, &of.moves)).collect();
+    // A file that is deleted later goes along when its folder gets another name for the others in it.
+    for (at, file) in files.iter().enumerate() {
+        let Some(line) = of_file[at].first_mut() else { continue };
+        let after = moved.get(&file.title_id).map_or(file.path.as_str(), |moves| moves.after(&file.path));
+        if after != file.path {
+            line.becomes = Some(after.to_string());
+            line.why += " Until then it goes along with its folder.";
+        }
+    }
     let mut held_back = HashMap::new();
     for (at, file) in files.iter().enumerate() {
         let Some(plan) = plans.get(&file.title_id).filter(|_| of_file[at].is_empty()) else { continue };

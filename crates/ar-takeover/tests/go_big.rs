@@ -372,7 +372,12 @@ async fn killed_at_any_moment(size: Size) {
             assert_eq!(is.titles.get("done"), Some(&titles), "{is:?}");
             same(&s.disk(), &shall, "after the Go");
             s.nothing_is_lost();
-            assert!(s.rules() == rules, "other rules than without a kill");
+            let is = s.rules();
+            let (more, less): (Vec<_>, Vec<_>) = (
+                is.iter().filter(|rule| !rules.contains(rule)).take(20).collect(),
+                rules.iter().filter(|rule| !is.contains(rule)).take(20).collect(),
+            );
+            assert!(is == rules, "after {going} kills other rules than without: {more:#?} instead of {less:#?}");
 
             s.goes().undo(go, None).unwrap();
             s.remove = false;

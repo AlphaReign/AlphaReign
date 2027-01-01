@@ -1755,7 +1755,7 @@ export const api = {
   takeoverListBeside: (id: number, title: number) => request<{ beside: ListBeside[] }>('GET', `/takeover-list/${id}/titles/${title}/beside`),
   takeoverGo: () => request<TakeoverGoPage>('GET', '/takeover-go'),
   checkTakeoverGo: (listId: number, scope: GoScope) =>
-    request<{ apps: AppInTheWay[] }>(
+    request<{ apps: AppInTheWay[]; ahead: { titles: number; deleted: number; deletedBytes: number; held: number } }>(
       'GET',
       `/takeover-go/check?listId=${listId}${scope.libraryId ? `&libraryId=${scope.libraryId}` : ''}${scope.titleId ? `&titleId=${scope.titleId}` : ''}`,
     ),

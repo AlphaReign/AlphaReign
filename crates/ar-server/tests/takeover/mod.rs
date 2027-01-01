@@ -207,7 +207,10 @@ async fn the_go_is_pressed_paused_stopped_and_undone_from_the_page() {
         .unwrap();
     let page = server.get(&admin, "/takeover-go").await;
     assert_eq!(page["waiting"], json!([{"id": 71, "name": "Films", "titles": 2}]));
-    assert_eq!(server.get(&admin, "/takeover-go/check?listId=5").await, json!({"apps": []}));
+    assert_eq!(
+        server.get(&admin, "/takeover-go/check?listId=5").await,
+        json!({"apps": [], "ahead": {"titles": 2, "deleted": 0, "deletedBytes": 0, "held": 0}})
+    );
     assert_eq!(server.get(&admin, "/takeover-go/players").await, json!({"players": []}));
     let beside = server.get(&admin, "/takeover-list/5/titles/81/beside").await;
     assert_eq!(beside["beside"], json!([{"path": "Made Up Film/folder.jpg", "becomes": null, "bytes": 7}]));

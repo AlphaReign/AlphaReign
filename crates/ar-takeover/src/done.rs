@@ -492,7 +492,8 @@ impl Done {
                 let many = read.titles.iter().filter(|title| waits(title)).count();
                 if many > 0 {
                     needed = true;
-                    says.push(format!("It still looks after {}, which wait for the takeover.", titles(many)));
+                    let wait = if many == 1 { "waits" } else { "wait" };
+                    says.push(format!("{} that came from it still {wait} for the takeover.", titles(many)));
                 }
             } else if !alone.is_empty() && !needed {
                 needed = true;
@@ -502,7 +503,7 @@ impl Done {
                 let of_all = left.iter().any(|left| left.kind == "files");
                 says.push(match of_all {
                     true => "AlphaReign looks after every title it brought in from here. What could not come in is named above.".into(),
-                    false => "Not needed any more: AlphaReign looks after everything that came from it.".to_string(),
+                    false => "AlphaReign looks after everything that came from it.".to_string(),
                 });
                 says.push(
                     "AlphaReign did not look at what else you set up in it, such as its own import lists and messages."

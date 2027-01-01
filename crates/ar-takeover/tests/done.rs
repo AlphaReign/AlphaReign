@@ -149,7 +149,7 @@ async fn each_old_app_gets_its_own_answer() {
     let is = status(&s);
     let app = |kind: &str| is.apps.iter().find(|app| app.kind == kind).unwrap();
     // Every film is taken over, and the show is not.
-    assert!(!app("radarr").needed && app("radarr").says[0].contains("Not needed any more"), "{:?}", app("radarr"));
+    assert!(!app("radarr").needed && app("radarr").says[0].contains("looks after everything"), "{:?}", app("radarr"));
     assert!(app("radarr").off.as_ref().unwrap().contains("deletes nothing"));
     assert!(app("sonarr").needed && app("sonarr").says[0].contains("1 title"), "{:?}", app("sonarr"));
     assert!(app("sonarr").off.is_none());

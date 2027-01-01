@@ -114,10 +114,14 @@ struct Check {
     title_id: Option<i64>,
 }
 
-/// The old apps that still look after these titles, asked now.
+/// What a Go for these titles would take and delete, and the old apps that still look after them, asked now.
 async fn check(State(state): State<AppState>, _admin: Admin, Query(query): Query<Check>) -> ApiResult<Json<Value>> {
     let only = only(query.library_id, query.title_id);
-    Ok(Json(json!({"apps": Go::new(services(&state)).in_the_way_of(query.list_id, only, &[]).await?})))
+    let go = Go::new(services(&state));
+    Ok(Json(json!({
+        "ahead": go.ahead(query.list_id, only)?,
+        "apps": go.in_the_way_of(query.list_id, only, &[]).await?,
+    })))
 }
 
 /// Which folder a library of Plex or Jellyfin must have, so that it finds the files again.

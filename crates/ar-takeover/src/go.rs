@@ -384,6 +384,18 @@ pub(crate) fn ids_of(title: &AppTitle) -> Ids {
     Ids { series: title.series, tmdb: title.tmdb, tvdb: title.tvdb, imdb: title.imdb.clone() }
 }
 
+/// What is ahead when Go is pressed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ahead {
+    pub titles: i64,
+    /// Files that are deleted by it, as it was chosen in the list.
+    pub deleted: i64,
+    pub deleted_bytes: i64,
+    /// Titles that were held back with this same list.
+    pub held: i64,
+}
+
 #[derive(Clone)]
 pub struct Go {
     services: Arc<Services>,
@@ -548,6 +560,34 @@ impl Go {
     pub async fn in_the_way_of(&self, list_id: i64, only: Only, off: &[i64]) -> TakeoverResult<Vec<InTheWay>> {
         let titles = self.titles_for(list_id, only)?.iter().map(|title| title.0).collect();
         self.in_the_way(&titles, &self.made(list_id)?, off).await
+    }
+
+    /// What a Go would do now that the person must have seen: its titles, and what it deletes.
+    pub fn ahead(&self, list_id: i64, only: Only) -> TakeoverResult<Ahead> {
+        let mut ahead = Ahead::default();
+        let titles = self.titles_for(list_id, only)?;
+        let conn = self.db().read()?;
+        for (title, ..) in titles {
+            let (files, bytes): (i64, i64) = conn.query_row(
+                "SELECT count(*), coalesce(sum(bytes), 0) FROM takeover_list_file
+                  WHERE list_id = ?1 AND title_id = ?2 AND what = 'deleted'",
+                [list_id, title],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let last: Option<String> = conn
+                .query_row(
+                    "SELECT t.state FROM takeover_go_title t JOIN takeover_go g ON g.id = t.go_id
+                      WHERE g.list_id = ?1 AND t.title_id = ?2 ORDER BY t.id DESC LIMIT 1",
+                    [list_id, title],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ahead.titles += 1;
+            ahead.deleted += files;
+            ahead.deleted_bytes += bytes;
+            ahead.held += i64::from(last.as_deref() == Some("held"));
+        }
+        Ok(ahead)
     }
 
     async fn in_the_way(&self, titles: &HashSet<i64>, made: &Made, off: &[i64]) -> TakeoverResult<Vec<InTheWay>> {
@@ -1534,6 +1574,11 @@ impl Go {
         } else {
             self.services.lifecycle.settle_watched(Some(title.title_id))?;
             self.services.lifecycle.top_up_all(Some(title.title_id))?;
+            // Killed after the request was written down and before what it asks for was. The look above passes over a
+            // film that is there.
+            if let Some(request) = asked()?.filter(|_| before.whole.is_some()) {
+                self.services.lifecycle.top_up(request)?;
+            }
         }
         self.at(Point::Asked)?;
         let request = asked()?.filter(|_| before.whole.is_some());

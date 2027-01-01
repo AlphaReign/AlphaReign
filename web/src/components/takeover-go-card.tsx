@@ -126,8 +126,8 @@ function Press({ list, waiting }: { list: TakeoverList; waiting: { id: number; n
     if (pressed.outcome === 'refused') await check.refetch()
   })
   const all = waiting.reduce((sum, one) => sum + one.titles, 0)
-  const titles = library === null ? all : (waiting.find((one) => one.id === library)?.titles ?? 0)
-  const deleted = list.summary?.counts.deleted
+  const { titles, deleted, deletedBytes, held } = check.data?.ahead ?? { titles: 0, deleted: 0, deletedBytes: 0, held: 0 }
+  const notListed = (library === null ? all : (waiting.find((one) => one.id === library)?.titles ?? 0)) - titles
   const apps = check.data?.apps ?? []
   const blocked = mustLetGo(apps, off).length > 0
   const choices = [{ id: null, name: 'Everything', titles: all }, ...waiting]
@@ -177,10 +177,22 @@ function Press({ list, waiting }: { list: TakeoverList; waiting: { id: number; n
       </section>
       <Players />
       <div className="grid gap-2 border-t border-border/60 pt-4">
-        {deleted && deleted.files > 0 && (
+        {check.data && notListed > 0 && (
+          <p className="text-sm break-words">
+            {notListed.toLocaleString()} {notListed === 1 ? 'title is' : 'titles are'} not in this list: undone since, or new. Make the list again to see{' '}
+            {notListed === 1 ? 'it' : 'them'}.
+          </p>
+        )}
+        {held > 0 && (
+          <p className="text-sm break-words">
+            {held === titles ? (held === 1 ? 'This title was' : 'These titles were') : `${held.toLocaleString()} of them ${held === 1 ? 'was' : 'were'}`} held
+            back with this list. Make the list again: it shows what is there now.
+          </p>
+        )}
+        {deleted > 0 && (
           <p className="text-sm font-medium break-words text-destructive">
-            {deleted.files.toLocaleString()} {deleted.files === 1 ? 'file is' : 'files are'} deleted by it ({formatBytes(deleted.bytes)}), because you chose
-            just-in-time in the list.
+            {deleted.toLocaleString()} {deleted === 1 ? 'file is' : 'files are'} deleted by it ({formatBytes(deletedBytes)}), because you chose just-in-time in
+            the list.
           </p>
         )}
         <div className="flex flex-wrap items-center gap-3">

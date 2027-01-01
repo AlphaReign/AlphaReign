@@ -276,6 +276,10 @@ pub fn steps(
             return moves;
         }
     }
+    // Nothing of it stays, so it gets no new folder either.
+    if videos.iter().all(|path| goes.contains(path)) {
+        return moves;
+    }
     let Some(plan) = plan.filter(|plan| !plan.steps.is_empty()) else { return moves };
     if let Some(why) = two_titles(whose, root, library, title, plan, videos) {
         moves.held = Some(why);
