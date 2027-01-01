@@ -359,14 +359,15 @@ function WatchPlayer({
         const didNotPlay = () => (goingOn.begun ? 'decode' : 'open')
         /** What of this stream came: all of the finished pieces, and so much of the one on its way. */
         let finished = 0
-        let piece: { stats: { loaded: number } } | null = null
+        // Picture and sound come at the same time, each in pieces of its own: the newest of each kind.
+        const pieces = new Map<string, { stats: { loaded: number } }>()
         looks = window.setInterval(() => {
           const at = element.currentTime
           const failed = goingOn.look({
             position: at,
             still: element.paused || element.ended || (goingOn.begun && element.seeking),
             picture: element.readyState >= 2,
-            arrived: finished + (piece?.stats.loaded ?? 0),
+            arrived: [...pieces.values()].reduce((sum, piece) => sum + piece.stats.loaded, finished),
             buffered: Array.from({ length: element.buffered.length }, (_, n) => n).some(
               (n) => element.buffered.start(n) <= at + 0.5 && element.buffered.end(n) > at + 0.5,
             ),
@@ -381,8 +382,8 @@ function WatchPlayer({
           player.loadSource(serverUrl(started.urls.hls))
           player.attachMedia(element)
           player.on(Hls.Events.FRAG_LOADING, (_e, { frag }) => {
-            finished += piece?.stats.loaded ?? 0
-            piece = frag
+            finished += pieces.get(frag.type)?.stats.loaded ?? 0
+            pieces.set(frag.type, frag)
           })
           let repaired = false
           player.on(Hls.Events.ERROR, (_e, data) => {
