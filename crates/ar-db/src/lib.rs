@@ -877,6 +877,84 @@ mod tests {
     }
 
     #[test]
+    fn what_was_refused_for_files_that_were_not_seen_is_let_go_and_what_a_person_blocked_stays() {
+        const NO_FILE: &str = "The release holds no file for season 1 episode 1.";
+        const PACK: &str = "The season pack holds no file for it.";
+        let db = Db::open_temp().unwrap();
+        let conn = db.write();
+        conn.execute_batch(
+            "INSERT INTO title (id, kind, name, sort_name, added_at) VALUES (1, 'series', 'Made Up Show', 'made up show', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at, packs_refused_at)
+               VALUES (1, 1, 'episode', 'on_disk', 1, 5), (2, 1, 'episode', 'on_disk', 1, NULL);",
+        )
+        .unwrap();
+        let release = |item: i64, guid: &str, rejected: Option<&str>| {
+            conn.execute(
+                "INSERT INTO release (item_id, protocol, title, guid, download_url, found_at, rejected_reason, grabbed_at)
+                 VALUES (?1, 'usenet', ?2, ?2, 'x', 1, ?3, 1)",
+                rusqlite::params![item, guid, rejected],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let block = |item: i64, guid: &str, reason: &str, rule: Option<&str>| {
+            conn.execute(
+                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, protocol, rule_key) VALUES (?1, ?2, ?2, ?3, 1, 'usenet', ?4)",
+                rusqlite::params![item, guid, reason, rule],
+            )
+            .unwrap();
+        };
+        let download = |item: i64, release: i64, error: &str| {
+            conn.execute(
+                "INSERT INTO download (item_id, release_id, protocol, name, state, error, created_at, wish) VALUES (?1, ?2, 'usenet', 'x', 'failed', ?3, 1, 'dub')",
+                rusqlite::params![item, release, error],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        // Refused only because its files were not seen: once, by a rule, by its mark, and as a pack for two episodes.
+        release(1, "blocked", Some(&format!("It failed to download: {NO_FILE}")));
+        block(1, "blocked", NO_FILE, None);
+        release(1, "ruled", Some(&format!("A rule does not want it: {PACK}")));
+        block(1, "ruled", PACK, Some("ruled"));
+        release(1, "marked", Some("A season pack did not hold this episode before; it is searched for on its own"));
+        let pack = release(1, "pack", None);
+        release(2, "pack", None);
+        let failed = download(1, pack, NO_FILE);
+        conn.execute("INSERT INTO pack_item (download_id, item_id) VALUES (?1, 1), (?1, 2)", [failed]).unwrap();
+        // These stay: a person took it off, another reason, and a pack that came.
+        release(1, "by-hand", Some(&format!("It failed to download: {NO_FILE}")));
+        block(1, "by-hand", "Removed by hand", None);
+        release(1, "broken", Some("It failed to download: The archive is broken."));
+        block(1, "broken", "The archive is broken.", None);
+        let other = release(2, "other", None);
+        download(2, other, "The archive is broken.");
+
+        let clean = include_str!("../migrations/0081_night_places.sql");
+        conn.execute_batch(&clean[clean.find("CREATE TEMP TABLE").unwrap()..]).unwrap();
+        let text = |sql: &str| -> String { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(text("SELECT group_concat(guid) FROM (SELECT guid FROM blocklist ORDER BY id)"), "by-hand,broken");
+        assert_eq!(
+            text(
+                "SELECT group_concat(guid) FROM (SELECT guid FROM release WHERE rejected_reason IS NULL AND grabbed_at IS NULL ORDER BY id)"
+            ),
+            "blocked,ruled,marked,pack,pack"
+        );
+        assert_eq!(
+            text(
+                "SELECT group_concat(guid) FROM (SELECT guid FROM release WHERE rejected_reason IS NOT NULL ORDER BY id)"
+            ),
+            "by-hand,broken"
+        );
+        // It is no try any more, and packs are looked for again.
+        assert_eq!(
+            text("SELECT count(*) || ' ' || (SELECT count(*) FROM pack_item) FROM download WHERE wish IS NOT NULL"),
+            "1 0"
+        );
+        assert_eq!(text("SELECT count(packs_refused_at) || '' FROM item"), "0");
+    }
+
+    #[test]
     fn a_write_never_copies_the_log_in_itself_and_a_checkpoint_does() {
         let db = Db::open_temp().unwrap();
         let auto: i64 = db.write().query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
