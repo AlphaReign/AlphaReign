@@ -41,6 +41,8 @@ pub struct Apps {
     pub plex: HashMap<(String, String, String), Vec<Value>>,
     /// User and type to the items Jellyfin answers with.
     pub jellyfin: HashMap<(String, String), Vec<Value>>,
+    /// The rules of an app, by `radarr` or `sonarr` and the last part of their address. What is not in it is empty.
+    pub rules: HashMap<(&'static str, &'static str), Value>,
     /// Apps that do not answer now: `radarr`, `sonarr`, `plex`.
     pub down: HashSet<&'static str>,
 }
@@ -168,9 +170,27 @@ async fn tmdb() -> String {
 
 // ----- the apps -----------------------------------------------------------------------------
 
+/// The addresses at which an app says its rules.
+fn rules(app: &'static str) -> Router<Fake> {
+    let mut router = Router::new();
+    for what in ["qualityprofile", "customformat", "qualitydefinition", "config/naming", "rootfolder", "tag"] {
+        router = router.route(
+            &format!("/api/v3/{what}"),
+            get(move |State(fake): State<Fake>| async move {
+                let apps = fake.apps.lock().unwrap();
+                if apps.down.contains(app) {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                let none = if what == "config/naming" { json!({}) } else { json!([]) };
+                Ok(Json(apps.rules.get(&(app, what)).cloned().unwrap_or(none)))
+            }),
+        );
+    }
+    router
+}
+
 async fn radarr(fake: Fake) -> String {
-    let app = Router::new()
-        .route("/api/v3/qualityprofile", get(|| async { Json(json!([])) }))
+    let app = rules("radarr")
         .route(
             "/api/v3/movie",
             get(|State(fake): State<Fake>| async move {
@@ -189,8 +209,7 @@ async fn radarr(fake: Fake) -> String {
 
 async fn sonarr(fake: Fake) -> String {
     let of = |q: &HashMap<String, String>| q.get("seriesId").and_then(|id| id.parse::<i64>().ok()).unwrap_or(0);
-    let app = Router::new()
-        .route("/api/v3/qualityprofile", get(|| async { Json(json!([])) }))
+    let app = rules("sonarr")
         .route(
             "/api/v3/series",
             get(|State(fake): State<Fake>| async move { Json(json!(fake.apps.lock().unwrap().sonarr)) }),

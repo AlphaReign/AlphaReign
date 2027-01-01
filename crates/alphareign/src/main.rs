@@ -615,6 +615,21 @@ impl JobHandler for TakeOver {
     }
 }
 
+/// Makes the list of what AlphaReign will do with what was imported. Changes no file.
+struct TakeOverList(ar_takeover::list::ListMaker);
+
+#[async_trait]
+impl JobHandler for TakeOverList {
+    async fn run(&self, payload: Value) -> Result<Value, String> {
+        let id = payload["listId"].as_i64().ok_or("the job has no listId")?;
+        match self.0.work(id).await {
+            Ok(list) => Ok(json!({"state": list.state})),
+            Err(ar_takeover::TakeoverError::NotFound(_)) => Ok(json!({"state": "gone"})),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
 /// Brings in the titles of a Sonarr, Radarr or Shoko: as requested, as watched or only added. Only reads from the app.
 struct ImportFromApp(ar_sources::Sources);
 
@@ -2062,6 +2077,14 @@ async fn run(
         },
     );
     jobs.register(ar_sources::JOB_IMPORT_APP, ImportFromApp(sources));
+    jobs.register(
+        ar_takeover::list::JOB_LIST,
+        TakeOverList(ar_takeover::list::ListMaker::new(
+            state.db.clone(),
+            &config.data_dir,
+            &state.catalog.libraries_root(),
+        )),
+    );
     jobs.register(
         ar_takeover::JOB_TAKEOVER,
         TakeOver(ar_takeover::Takeover::new(

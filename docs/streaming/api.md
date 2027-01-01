@@ -790,6 +790,11 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 | `GET /takeover/{id}/lines?part=&plan=&failed=&after=&limit=` | `{"lines": [{"id", "part", "plan", "label", "why", "shown", "result", "note", "size", "addedAt"}], "next"}`; `next` goes into `after`, null at the end. `part`: `library`, `title`, `file`, `mark`. `plan`: `take`, `here`, `skip`. `result`: `done`, `skipped`, or null. `shown`: the library, or the person |
 | `POST /takeover/{id}/import` | Carry out the newest preview, or go on with it after it was stopped |
 | `POST /takeover/{id}/stop` | Stop after the line it is at |
+| `GET /takeover-list` | `{"list", "newest", "waits", "outdated"}`: the list of what AlphaReign will do with the files, and the newest one when it is being made or did not get ready. `waits`: something is left alone until its takeover. `outdated`: more was imported since. A list is `{"id", "state", "choices", "createdAt", "finishedAt", "step", "error", "summary"}`; `state`: `making`, `ready`, `failed`. `summary`: `onlyLooking`, `titles`, `files`, `counts`, `fetchedBytes`, `betterBytes`, `search`, `warnings`, `rules` |
+| `POST /takeover-list` with `{"choices": {"names": "ours"}}` | Make a new list: `{"newest"}`. The keys are those of `rules`, the values `ours` or `theirs`; what is left out is as it is beforehand. 400 while one is being made. Nothing else is started |
+| `POST /takeover-list/{id}/stop` | Stop making it |
+| `GET /takeover-list/{id}/titles?what=&after=&limit=` | `{"titles": [{"titleId", "title", "library", "counts", "place"}], "next"}`. `what`: `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted` |
+| `GET /takeover-list/{id}/titles/{titleId}?what=` | `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path", "becomes", "bytes"}]}` |
 
   `GET /titles/{id}` has `handsOff`: `title` when all of it came with the import and is left alone, `files` when only some of its files did, else null.
   What would change such a title or file is answered with 400 and the reason.

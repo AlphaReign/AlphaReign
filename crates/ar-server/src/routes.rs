@@ -47,6 +47,7 @@ pub fn api(_state: AppState) -> Router<AppState> {
         .merge(crate::download_routes::routes())
         .merge(crate::media_server_routes::routes())
         .merge(crate::import_routes::routes())
+        .merge(crate::takeover_list_routes::routes())
         .merge(crate::takeover_routes::routes())
         .merge(crate::file_import_routes::routes())
         .merge(crate::anidb_routes::routes())

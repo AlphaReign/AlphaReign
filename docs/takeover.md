@@ -189,7 +189,7 @@ the files, by library and title, each with the rule that causes it. A file can h
 
 | Rule | Theirs | Ours | Chosen beforehand |
 |---|---|---|---|
-| Quality profile, with its cut-off, upgrades and the scores of its custom formats | Becomes a new profile, for the titles that use it there | The profile of the library | Theirs, if all of it can be taken over. Else ours, and it says what is missing |
+| Quality profile, with its cut-off, upgrades and the scores of its custom formats | Becomes a new profile, for the titles that use it there | The profile of the library | Theirs, and it says what could not be taken over. Ours, when nothing would pass any more without that |
 | What the app looks out for: monitored titles and seasons | Becomes requests of the person who makes the list; what is missing is fetched | Nobody asks for anything | Theirs |
 | Names of files and folders | They stay | AlphaReign's | Ours |
 | A library that is just-in-time | Its files are kept | They are deleted once everybody who asked has watched them | Theirs: nothing is deleted |
@@ -205,16 +205,18 @@ that are equally good there have an order here; the cut-off is then the lesser o
 | Nothing starts from it, and it writes nothing but itself. The old apps are only read, no indexer is asked, and the copy is gone afterwards | `the_list_writes_nothing` |
 | Nothing that deletes is chosen beforehand. For a just-in-time library it says first how many files would go | `deleting_is_never_chosen_beforehand` |
 | A file that waits only for the delay, or for its season, before it is deleted counts as deleted | `what_waits_to_be_deleted_counts_as_deleted` |
-| Marks from before the import delete nothing by themselves. They count only where somebody chooses just-in-time and asks for the title, and the list says so | `history_deletes_nothing_in_the_list` |
+| Marks from before the import delete nothing, also where just-in-time is chosen | `history_deletes_nothing_in_the_list` |
 | A rule taken over makes a new profile. One that is there, and is used by other libraries, is not changed | `taking_a_rule_over_changes_no_profile_in_use` |
 | What means something else here is not taken over, and is named | `what_cannot_be_taken_over_is_named` |
-| A title that AlphaReign looked after before keeps its own rules, also when a file of it came with the import | `a_title_of_alphareign_keeps_its_rules` |
+| A title that AlphaReign looked after before keeps its own rules, also when a file of it came with the import. Is it just-in-time, that file stays left alone until just-in-time is chosen | `a_title_of_alphareign_keeps_its_rules` |
 | What the app does not look out for is not asked for, and what it has in a folder AlphaReign does not see neither | `only_what_the_old_app_waits_for_is_fetched` |
 | Two names that would become one are held back, and the line says so | `a_name_that_is_taken_is_held_back` |
 | Files nobody has read yet are counted, as they could still be converted or lack a dub | `files_not_read_yet_are_named` |
 | A large number of files to look for is shown as the nights it takes at the limits of the search at night | `many_better_files_are_shown_as_nights` |
 | It warns while an old app still looks after the same files | `the_list_warns_while_the_old_app_is_at_work` |
 | An app that does not answer is named, and nothing is decided in its name | `an_app_that_does_not_answer_is_named` |
+| One list is made at a time, and it can be stopped. The one before stays to look at until the new one is ready | `one_list_is_made_at_a_time_and_can_be_stopped` |
+| A copy that a stop of the server left is deleted at the next start, and the list is made then | `a_copy_that_a_stop_left_goes_at_the_next_start` |
 | Once the takeover is over the same page shows every title with the rules of today, without choices | `later_the_list_is_only_for_looking` |
 
 **Where a proposal of #256 cannot hold:** it wants the exact upgrades in the list. Which better file there is only an indexer can say, and asking for a whole library would use up

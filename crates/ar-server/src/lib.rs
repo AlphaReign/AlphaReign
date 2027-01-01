@@ -27,6 +27,7 @@ mod request_routes;
 mod routes;
 pub mod rule_routes;
 pub mod stream_routes;
+mod takeover_list_routes;
 mod takeover_routes;
 mod user_routes;
 pub mod version_routes;

@@ -6,8 +6,10 @@
 
 mod carry;
 mod disk;
+pub mod list;
 mod marks;
 mod plan;
+pub mod rules;
 mod titles;
 
 use ar_catalog::{Catalog, CatalogError};
@@ -45,6 +47,10 @@ pub enum TakeoverError {
     Source(#[from] SourceError),
     #[error(transparent)]
     Server(#[from] MediaServerError),
+    #[error(transparent)]
+    Indexer(#[from] ar_indexers::IndexerError),
+    #[error(transparent)]
+    Rule(#[from] ar_rules::RuleError),
     #[error("{0}")]
     Invalid(String),
     #[error("{0} was not found")]

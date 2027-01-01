@@ -18,6 +18,11 @@ async fn only_an_admin_sees_and_starts_the_import() {
         ("GET", "/takeover/1/lines"),
         ("POST", "/takeover/1/import"),
         ("POST", "/takeover/1/stop"),
+        ("GET", "/takeover-list"),
+        ("POST", "/takeover-list"),
+        ("POST", "/takeover-list/1/stop"),
+        ("GET", "/takeover-list/1/titles"),
+        ("GET", "/takeover-list/1/titles/1"),
     ] {
         assert_eq!(server.call(&person, method, path, json!({"apps": [1]})).await.0, 403, "{method} {path}");
     }
@@ -92,6 +97,56 @@ async fn a_preview_is_started_read_carried_out_and_stopped_from_the_page() {
     // It goes on from there.
     let (_, again) = server.call(&admin, "POST", &format!("/takeover/{id}/import"), json!({})).await;
     assert_eq!((&again["run"]["state"], jobs()), (&json!("importing"), 3));
+}
+
+#[tokio::test]
+async fn the_list_is_begun_looked_through_and_stopped_from_the_page() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let page = server.get(&admin, "/takeover-list").await;
+    assert_eq!(page, json!({"list": null, "newest": null, "waits": false, "outdated": false}));
+    let (status, made) = server.call(&admin, "POST", "/takeover-list", json!({"choices": {"names": "theirs"}})).await;
+    assert_eq!((status, &made["newest"]["state"]), (200, &json!("making")), "{made}");
+    assert_eq!(made["newest"]["choices"], json!({"names": "theirs"}));
+    let id = made["newest"]["id"].as_i64().unwrap();
+    assert_eq!(server.call(&admin, "POST", "/takeover-list", json!({})).await.0, 400, "one at a time");
+    let wrong = json!({"choices": {"names": "nobody's"}});
+    assert!(matches!(server.call(&admin, "POST", "/takeover-list", wrong).await.0, 400 | 422));
+    {
+        let conn = server.db.write();
+        let jobs: i64 =
+            conn.query_row("SELECT count(*) FROM job WHERE kind = 'takeover_list'", [], |r| r.get(0)).unwrap();
+        assert_eq!(jobs, 1);
+        conn.execute("UPDATE takeover_list SET state = 'ready', finished_at = 5, summary = '{}' WHERE id = ?1", [id])
+            .unwrap();
+        for (title, what, bytes) in [(1, "renamed", 10), (1, "better", 10), (1, "stays", 20), (2, "stays", 30)] {
+            conn.execute(
+                "INSERT INTO takeover_list_file (list_id, library, title_id, title, label, what, rule, why, path, bytes)
+                 VALUES (?1, 'Films', ?2, 'Title ' || ?2, 'One', ?3, 'names', 'Because.', 'a.mkv', ?4)",
+                params![id, title, what, bytes],
+            )
+            .unwrap();
+        }
+    }
+    let all = server.get(&admin, &format!("/takeover-list/{id}/titles?limit=1")).await;
+    assert_eq!(
+        (&all["titles"][0]["title"], &all["titles"][0]["counts"]["stays"]),
+        (&json!("Title 1"), &json!({"files": 1, "bytes": 20}))
+    );
+    let rest = server.get(&admin, &format!("/takeover-list/{id}/titles?after={}", all["next"])).await;
+    assert_eq!((&rest["titles"][0]["title"], &rest["next"]), (&json!("Title 2"), &Value::Null));
+    let better = server.get(&admin, &format!("/takeover-list/{id}/titles?what=better")).await;
+    assert_eq!(better["titles"].as_array().unwrap().len(), 1);
+    let files = server.get(&admin, &format!("/takeover-list/{id}/titles/1?what=better")).await;
+    assert_eq!((files["files"].as_array().unwrap().len(), &files["files"][0]["why"]), (1, &json!("Because.")));
+    assert_eq!(server.call(&admin, "GET", &format!("/takeover-list/{id}/titles?what=eaten"), json!({})).await.0, 400);
+
+    // A new one is stopped; the one before is still there to look at.
+    let (_, made) = server.call(&admin, "POST", "/takeover-list", json!({})).await;
+    let second = made["newest"]["id"].as_i64().unwrap();
+    server.call(&admin, "POST", &format!("/takeover-list/{second}/stop"), json!({})).await;
+    let page = server.get(&admin, "/takeover-list").await;
+    assert_eq!((&page["list"]["id"], &page["newest"]["state"]), (&json!(id), &json!("failed")));
 }
 
 #[tokio::test]

@@ -197,6 +197,8 @@ impl From<ar_takeover::TakeoverError> for ApiError {
             E::Lifecycle(inner) => inner.into(),
             E::Source(inner) => inner.into(),
             E::Server(inner) => inner.into(),
+            E::Indexer(inner) => inner.into(),
+            E::Rule(inner) => inner.into(),
             E::NotFound(what) => Self::not_found(format!("{what} was not found.")),
             other @ (E::Invalid(_) | E::Stopped(_) | E::ByHand | E::Import(_)) => Self::bad_request(other.to_string()),
         }
