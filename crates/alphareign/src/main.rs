@@ -1257,9 +1257,9 @@ impl JobHandler for UpgradeSearch {
         }
         // A few items each run keeps the load on indexers low; the least recently checked go first.
         let (mut checked, mut grabbed) = (0, 0);
-        let mut items = self.0.upgrade_candidates(10).map_err(|e| e.to_string())?;
+        let mut items = self.0.upgrade_candidates(ar_indexers::UPGRADES_A_RUN).map_err(|e| e.to_string())?;
         // Episodes from another release group than their season started with look for that group's release.
-        for item_id in self.0.group_upgrade_candidates(5).map_err(|e| e.to_string())? {
+        for item_id in self.0.group_upgrade_candidates(ar_indexers::GROUPS_A_RUN).map_err(|e| e.to_string())? {
             if !items.contains(&item_id) {
                 items.push(item_id);
             }
@@ -2035,7 +2035,7 @@ async fn run(
     jobs.register("upgrade_search", UpgradeSearch(state.indexers.clone(), state.settings.clone()));
     jobs.register(ar_rules::night::JOB_NIGHT, NightSearch(state.clone()));
     jobs.schedule(ar_rules::night::JOB_NIGHT, 300)?;
-    jobs.schedule("upgrade_search", 6 * 3600)?;
+    jobs.schedule("upgrade_search", ar_indexers::UPGRADES_EVERY_SECS)?;
     jobs.register(
         "refresh_series",
         RefreshSeries {

@@ -81,6 +81,12 @@ fn definition_error(error: ar_cardigann::CardigannError) -> IndexerError {
 
 pub use formats::{Condition, CustomFormat};
 
+/// By day, when no search at night does it, a few files at a time are looked for in better quality, and a few of
+/// another release group than their season.
+pub const UPGRADES_A_RUN: i64 = 10;
+pub const GROUPS_A_RUN: usize = 5;
+pub const UPGRADES_EVERY_SECS: i64 = 6 * 3600;
+
 /// The limits an admin sets on one indexer.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]

@@ -333,6 +333,17 @@ impl Db {
         &self.path
     }
 
+    /// Copy the whole database as it is now into a new file, with the rights of this one.
+    pub fn copy_to(&self, target: &Path) -> DbResult<()> {
+        // In WAL mode VACUUM INTO only needs a consistent read snapshot: running it on its own
+        // connection avoids holding the single global WriteGate across multi-second disk syncs.
+        let reader = Connection::open(self.path.as_ref())?;
+        reader.busy_timeout(Duration::from_secs(10))?;
+        reader.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+        std::fs::set_permissions(target, std::fs::metadata(self.path.as_ref())?.permissions())?;
+        Ok(())
+    }
+
     /// Write a copy of the whole database to `folder`, named by the day, and keep the newest
     /// `keep` copies. Nothing is written when a copy younger than `min_age_secs` is there.
     /// Returns the new file, or `None` when none was due.
@@ -369,11 +380,7 @@ impl Db {
             target = folder.join(format!("alphareign-{stamp}-{suffix}.db"));
             suffix += 1;
         }
-        // In WAL mode VACUUM INTO only needs a consistent read snapshot: running it on its own
-        // connection avoids holding the single global WriteGate across multi-second disk syncs.
-        let reader = Connection::open(self.path.as_ref())?;
-        reader.busy_timeout(Duration::from_secs(10))?;
-        reader.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+        self.copy_to(&target)?;
         copies.push(target.clone());
         while copies.len() > keep {
             let _ = std::fs::remove_file(copies.remove(0));

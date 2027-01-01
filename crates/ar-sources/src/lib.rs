@@ -9,6 +9,7 @@
 //! again changes nothing that is already in.
 
 pub mod anidb_series;
+pub mod app_rules;
 pub mod apps;
 pub mod theintrodb;
 
@@ -19,6 +20,7 @@ use ar_import::Importer;
 use ar_lifecycle::{Lifecycle, LifecycleError, RequestScope};
 use serde::Serialize;
 
+pub use app_rules::{AppCondition, AppFormat, AppNames, AppProfile, AppRules, AppSize};
 pub use apps::{AppClient, AppFile, AppKind, AppTitle};
 
 /// Job that imports from one Sonarr, Radarr or Shoko. Payload: `sourceId`, `userId`.
@@ -271,16 +273,73 @@ impl Ids {
     }
 }
 
+/// The title of the catalogue that a set of ids is. Nobody is asked.
+pub fn title_here(catalog: &Catalog, ids: &Ids) -> CatalogResult<Option<i64>> {
+    for (source, value) in ids.known() {
+        if let Some(id) = catalog.title_id_for(source, &value)?
+            && (catalog.title(id)?.kind == "series") == ids.series
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a title that another app looks out for is not asked for; none when it may be. The app has it and AlphaReign
+/// does not see it: most likely the folders differ, and asking for it would download a whole library again.
+pub fn why_not_requested(db: &Db, title_id: i64, from: &AppTitle, app: &str) -> SourceResult<Option<String>> {
+    if let Some(why) = hands_off::whole_title(db, title_id)? {
+        return Ok(Some(format!("it was not requested: {why}")));
+    }
+    let has_any_file: bool = db.read()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
+                        WHERE i.title_id = ?1 AND f.deleted_at IS NULL)",
+        [title_id],
+        |r| r.get(0),
+    )?;
+    Ok((from.has_file && !has_any_file).then(|| {
+        format!(
+            "it was not requested: {app} has files of it, and none are in AlphaReign's library folder. Request it by hand if it should be downloaded"
+        )
+    }))
+}
+
+/// Ask for a title as the other app looks out for it: for a series, the seasons it looks out
+/// for. Returns whether a request was made now.
+pub fn request_from(
+    db: &Db,
+    lifecycle: &Lifecycle,
+    title_id: i64,
+    from: &AppTitle,
+    by_user: i64,
+) -> SourceResult<bool> {
+    let open: bool = db.read()?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request WHERE user_id = ?1 AND title_id = ?2 AND state IN ('active', 'pending'))",
+        params![by_user, title_id],
+        |r| r.get(0),
+    )?;
+    if open {
+        return Ok(false);
+    }
+    let scope = from.series.then(|| {
+        if from.seasons.is_empty() {
+            RequestScope { only_new: true, ..Default::default() }
+        } else if from.seasons.len() >= from.season_count {
+            // Every season, and the ones still to come.
+            RequestScope::default()
+        } else {
+            RequestScope { seasons: Some(from.seasons.clone()), ..Default::default() }
+        }
+    });
+    lifecycle.request_title_scoped(by_user, true, title_id, scope.as_ref())?;
+    Ok(true)
+}
+
 /// Which title a set of ids is, in the catalogue or else at TMDB. Nothing is added, and never by name.
 /// `None` when nobody knows them.
 pub async fn find_title(catalog: &Catalog, ids: &Ids) -> CatalogResult<Option<Found>> {
-    for (source, value) in ids.known() {
-        if let Some(id) = catalog.title_id_for(source, &value)? {
-            let kind = catalog.title(id)?.kind;
-            if (kind == "series") == ids.series {
-                return Ok(Some(Found::Here(id)));
-            }
-        }
+    if let Some(id) = title_here(catalog, ids)? {
+        return Ok(Some(Found::Here(id)));
     }
     if let Some(tmdb) = ids.tmdb {
         return Ok(Some(Found::AtTmdb(tmdb)));
@@ -491,24 +550,11 @@ impl Sources {
                                 ));
                             }
                             for (title_id, from) in wanted {
-                                // The other app has it and AlphaReign does not see it: most likely the
-                                // folders differ. Asking for it would download a whole library again.
-                                if let Some(why) = hands_off::whole_title(&self.db, *title_id)? {
-                                    report.skip(from.name.clone(), format!("it was not requested: {why}"));
+                                if let Some(why) = why_not_requested(&self.db, *title_id, from, kind.label())? {
+                                    report.skip(from.name.clone(), why);
                                     continue;
                                 }
-                                if from.has_file && !self.has_any_file(*title_id)? {
-                                    report.skip(
-                                        from.name.clone(),
-                                        format!(
-                                            "it was not requested: {} has files of it, and none are in AlphaReign's \
-                                             library folder. Request it by hand if it should be downloaded",
-                                            kind.label()
-                                        ),
-                                    );
-                                    continue;
-                                }
-                                if self.request_from(*title_id, from, by_user)? {
+                                if request_from(&self.db, &self.lifecycle, *title_id, from, by_user)? {
                                     report.requested += 1;
                                 }
                             }
@@ -526,16 +572,6 @@ impl Sources {
         }
         self.finish(&report, by_user)?;
         Ok(report)
-    }
-
-    /// Whether AlphaReign has any file of the title.
-    fn has_any_file(&self, title_id: i64) -> SourceResult<bool> {
-        Ok(self.db.read()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
-                            WHERE i.title_id = ?1 AND f.deleted_at IS NULL)",
-            [title_id],
-            |r| r.get(0),
-        )?)
     }
 
     /// Put one title of another app in the catalogue. Returns its id, or `None` when it was not taken.
@@ -610,31 +646,6 @@ impl Sources {
             }
         }
         Ok(())
-    }
-
-    /// Ask for a title as the other app looks out for it: for a series, the seasons it looks out
-    /// for. Returns whether a request was made now.
-    fn request_from(&self, title_id: i64, from: &AppTitle, by_user: i64) -> SourceResult<bool> {
-        let open: bool = self.db.read()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM request WHERE user_id = ?1 AND title_id = ?2 AND state IN ('active', 'pending'))",
-            params![by_user, title_id],
-            |r| r.get(0),
-        )?;
-        if open {
-            return Ok(false);
-        }
-        let scope = from.series.then(|| {
-            if from.seasons.is_empty() {
-                RequestScope { only_new: true, ..Default::default() }
-            } else if from.seasons.len() >= from.season_count {
-                // Every season, and the ones still to come.
-                RequestScope::default()
-            } else {
-                RequestScope { seasons: Some(from.seasons.clone()), ..Default::default() }
-            }
-        });
-        self.lifecycle.request_title_scoped(by_user, true, title_id, scope.as_ref())?;
-        Ok(true)
     }
 
     /// Mark everything of a title that has come out as seen by `user_id`, as a person can on the

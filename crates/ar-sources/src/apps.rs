@@ -68,6 +68,9 @@ pub struct AppTitle {
     pub root_folder: Option<String>,
     /// The name of the app's quality profile, only to show.
     pub profile: Option<String>,
+    pub profile_id: Option<i64>,
+    /// Ids of the app's tags.
+    pub tags: Vec<i64>,
     /// Whether the source app reports at least one file on disk for this title.
     pub has_file: bool,
 }
@@ -100,7 +103,11 @@ impl AppClient {
         Self { kind, base: url.trim().trim_end_matches('/').to_string(), key: key.trim().to_string(), http }
     }
 
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, SourceError> {
+    pub fn kind(&self) -> AppKind {
+        self.kind
+    }
+
+    pub(crate) async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, SourceError> {
         let header = match self.kind {
             AppKind::Sonarr | AppKind::Radarr => "X-Api-Key",
             AppKind::Shoko => "apikey",
@@ -282,6 +289,8 @@ fn sonarr_title(s: &Value, profiles: &HashMap<i64, String>) -> AppTitle {
             .collect(),
         season_count: seasons.iter().filter(|season| positive(&season["seasonNumber"]).is_some()).count(),
         root_folder: s["rootFolderPath"].as_str().map(str::to_string),
+        profile_id: s["qualityProfileId"].as_i64(),
+        tags: s["tags"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect(),
         profile: s["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
         has_file: s["statistics"]["episodeFileCount"].as_i64().unwrap_or(0) > 0,
         ..Default::default()
@@ -297,6 +306,8 @@ fn radarr_title(m: &Value, profiles: &HashMap<i64, String>) -> AppTitle {
         imdb: m["imdbId"].as_str().filter(|v| !v.is_empty()).map(str::to_string),
         monitored: m["monitored"].as_bool().unwrap_or(false),
         root_folder: m["rootFolderPath"].as_str().map(str::to_string),
+        profile_id: m["qualityProfileId"].as_i64(),
+        tags: m["tags"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect(),
         profile: m["qualityProfileId"].as_i64().and_then(|p| profiles.get(&p).cloned()),
         has_file: m["hasFile"].as_bool().unwrap_or(false),
         ..Default::default()
@@ -313,12 +324,12 @@ fn app_file(path: &str, file: &Value, episodes: Vec<(i64, i64)>) -> AppFile {
 }
 
 /// An answer that must be a list. One that is not would look like an app that keeps nothing.
-fn list_of(answer: &Value) -> Result<&Vec<Value>, SourceError> {
+pub(crate) fn list_of(answer: &Value) -> Result<&Vec<Value>, SourceError> {
     answer.as_array().ok_or_else(|| SourceError::BadAnswer("it is not a list".into()))
 }
 
 /// A JSON string or number as text.
-fn text(value: &Value) -> String {
+pub(crate) fn text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
