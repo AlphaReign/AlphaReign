@@ -169,7 +169,7 @@ export function NightSearchCard() {
                         <li key={file.itemId} className="flex items-center gap-3 pt-2">
                           <div className="min-w-0 flex-1 text-xs text-muted-foreground">
                             <p>
-                              {nightItemLabel(file)} · {formatBytes(file.sizeBytes)} · until {new Date(file.until * 1000).toLocaleDateString()}
+                              {nightItemLabel(file)} · {formatBytes(file.sizeBytes)} · until {file.until === null ? 'the takeover is done, and 30 days more' : new Date(file.until * 1000).toLocaleDateString()}
                             </p>
                             <p className="break-words">
                               {file.release}, {file.newer ? 'taken out again for' : 'replaced by'} {file.present}

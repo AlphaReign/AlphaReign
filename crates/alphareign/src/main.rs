@@ -61,7 +61,15 @@ impl JobHandler for Housekeeping {
         let now = ar_db::now();
         for library in self.catalog.libraries().map_err(|e| e.to_string())? {
             let root = self.catalog.library_path(&library);
-            replaced_removed += ar_import::manual::clear_replaced(&root, now).len();
+            // Those of a takeover stay until it is done, and as long again.
+            let clears = match ar_db::hands_off::keeps_replaced(&self.db, library.id).map_err(|e| e.to_string())? {
+                ar_db::hands_off::Keeps::Days => true,
+                ar_db::hands_off::Keeps::UntilDone => false,
+                ar_db::hands_off::Keeps::DoneSince(at) => now >= at + ar_import::manual::KEEP_REPLACED_DAYS * 86_400,
+            };
+            if clears {
+                replaced_removed += ar_import::manual::clear_replaced(&root, now).len();
+            }
             if library.convert.is_some() {
                 stale_conversions += clear_stale_conversions(&root);
             }

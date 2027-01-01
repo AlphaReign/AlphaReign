@@ -197,3 +197,106 @@ async fn no_kept_file_takes_its_place() {
     w.importer.put_back_kept(kept).unwrap();
     assert!(same(&w.there(), &there));
 }
+
+impl World {
+    /// As after a Go that carried out the title (docs/takeover.md, part 3).
+    fn went(&self, title: i64) {
+        self.take_over();
+        self.run(&format!(
+            "INSERT INTO takeover_list (id, user_id, state, choices, created_at) VALUES (1, 1, 'ready', '{{}}', 1);
+             INSERT INTO takeover_go (id, list_id, user_id, state, created_at) VALUES (1, 1, 1, 'done', unixepoch());
+             INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at)
+                 VALUES (1, {title}, 1, 'Made Up Film (2020)', 'done', unixepoch());"
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_passes_the_checks_of_the_night() {
+    if !have_tools() {
+        return;
+    }
+    // One without the dub, whatever its name says, and one that is broken: the file stays.
+    for cut in [false, true] {
+        let w = World::new().await;
+        let there = w.japanese().await;
+        w.leave_alone(1);
+        w.went(1);
+        let plain = film(&w, "plain", "1920x1080", "x");
+        let wrong = if cut { broken(&spoken(&plain, &["jpn", "eng"])) } else { spoken(&plain, &["jpn", "ger"]) };
+        let download = w.taken(DUAL).await;
+        w.arrived(download, &wrong);
+        w.import(download).await.unwrap_err();
+        assert!(same(&w.there(), &there));
+    }
+    let w = World::new().await;
+    w.japanese().await;
+    w.leave_alone(1);
+    w.went(1);
+    let plain = film(&w, "plain", "1920x1080", "x");
+    let download = w.taken(DUAL).await;
+    let dub = spoken(&plain, &["jpn", "eng"]);
+    w.arrived(download, &dub);
+    w.import(download).await.unwrap();
+    assert!(same(&w.there(), &dub));
+    let kept = w.importer.kept_files(Some(1)).unwrap();
+    assert_eq!((kept.len(), kept[0].until), (1, None), "it stays until the takeover is done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_converted_file_of_the_takeover_keeps_its_original() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese().await;
+    w.leave_alone(1);
+    w.went(1);
+    w.run(r#"UPDATE library SET convert = '{"video":"h264","maxHeight":480,"audio":"keep","container":"mp4","quality":"small"}'"#);
+    w.run("UPDATE media_file SET converted_at = NULL");
+    let beside = w.films().0.remove(0).with_extension("en.srt");
+    std::fs::write(&beside, "words").unwrap();
+    let said = w.importer.convert_item(1).await.unwrap();
+    assert!(said.starts_with("converted"), "{said}");
+    assert!(!same(&w.there(), &there));
+    let kept = w.films().1;
+    assert!(kept.iter().any(|file| same(&std::fs::read(file).unwrap(), &there)), "{kept:?}");
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), "words");
+    // It can be put back, and is not converted again.
+    let old = w.importer.kept_files(Some(1)).unwrap();
+    assert!(old.len() == 1 && !old[0].newer, "{old:?}");
+    w.importer.put_back_kept(old[0].media_file_id).unwrap();
+    assert!(same(&w.there(), &there));
+    assert_eq!(std::fs::read_to_string(&beside).unwrap(), "words");
+    assert!(w.importer.items_to_convert(9).unwrap().is_empty());
+
+    // Where another file has the name that the converted one would get, nothing is done.
+    w.run(r#"UPDATE library SET convert = '{"video":"h264","maxHeight":480,"audio":"keep","container":"mkv","quality":"small"}'"#);
+    w.run("UPDATE media_file SET converted_at = NULL");
+    let taken = beside.with_extension("").with_extension("mkv");
+    std::fs::write(&taken, "somebody's own").unwrap();
+    let said = w.importer.convert_item(1).await.unwrap();
+    assert!(said.contains("left as it is"), "{said}");
+    assert_eq!(std::fs::read(&taken).unwrap(), b"somebody's own");
+    assert!(w.importer.kept_files(Some(1)).unwrap().iter().all(|kept| kept.newer));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_files_of_the_takeover_outlive_it() {
+    use ar_db::hands_off::{Keeps, keeps_replaced};
+    let w = World::new().await;
+    assert_eq!(keeps_replaced(&w.state.db, 1).unwrap(), Keeps::Days);
+    w.went(1);
+    assert_eq!(keeps_replaced(&w.state.db, 1).unwrap(), Keeps::UntilDone);
+    assert_eq!(keeps_replaced(&w.state.db, 2).unwrap(), Keeps::Days, "another library");
+    let now = ar_db::now();
+    w.run(&format!("INSERT INTO takeover_done (at, report) VALUES ({now}, '{{}}'), ({}, '{{}}')", now + 500));
+    assert_eq!(keeps_replaced(&w.state.db, 1).unwrap(), Keeps::DoneSince(now));
+    // Something more came over later.
+    w.run(&format!(
+        "INSERT INTO takeover_go (id, list_id, user_id, state, created_at) VALUES (2, 1, 1, 'going', {});
+         INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at) VALUES (2, 2, 1, 'x', 'waits', 1)",
+        now + 1000
+    ));
+    assert_eq!(keeps_replaced(&w.state.db, 1).unwrap(), Keeps::UntilDone);
+}

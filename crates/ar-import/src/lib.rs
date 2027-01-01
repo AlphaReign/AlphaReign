@@ -1751,7 +1751,13 @@ fn readable_by_all(path: &Path) {
 /// Move the library file at `relative`, and the subtitles beside it, into `aside` under the same
 /// path, instead of deleting it. A name already taken there gets the time added. Returns where it is.
 fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<PathBuf> {
-    let file = library_root.join(relative);
+    let to = place_aside(library_root, relative, aside)?;
+    move_with_subtitles(&library_root.join(relative), &to)?;
+    Ok(to)
+}
+
+/// A free place for a file in the folder for kept ones, which is made.
+fn place_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Result<PathBuf> {
     let mut to = aside.join(relative);
     if to.exists() {
         let stem = to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1762,7 +1768,6 @@ fn set_aside(library_root: &Path, relative: &str, aside: &Path) -> std::io::Resu
         std::fs::create_dir_all(parent)?;
     }
     ar_db::hide_folder(&library_root.join(REPLACED_FOLDER));
-    move_with_subtitles(&file, &to)?;
     Ok(to)
 }
 

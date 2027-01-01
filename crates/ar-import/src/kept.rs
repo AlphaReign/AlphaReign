@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use ar_db::hands_off::{self, Keeps};
 use ar_db::now;
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_lifecycle::JOB_LIBRARY_CHANGED;
@@ -33,8 +34,9 @@ pub struct KeptFile {
     pub present: String,
     pub size_bytes: i64,
     pub replaced_at: i64,
-    /// It is deleted after this, or before when the disk is full.
-    pub until: i64,
+    /// It is deleted after this, or before when the disk is full. None: the takeover of its library is not done yet,
+    /// and until then all of them stay.
+    pub until: Option<i64>,
     pub good_enough: bool,
     /// It is the newer one of the two: the old one was put back, and this takes that back.
     pub newer: bool,
@@ -73,7 +75,8 @@ impl Importer {
                         n.release_name, n.path, f.size_bytes, f.deleted_at, i.good_enough, f.library_id, f.kept_path, f.id > n.id
                    FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
                    JOIN media_file n ON n.item_id = i.id AND n.deleted_at IS NULL
-                  WHERE f.kept_path IS NOT NULL AND f.deleted_at > ?1 AND (?2 IS NULL OR t.id = ?2)
+                  WHERE f.kept_path IS NOT NULL AND (?2 IS NULL OR t.id = ?2)
+                    AND (f.deleted_at > ?1 OR EXISTS (SELECT 1 FROM takeover_go_title g WHERE g.library_id = f.library_id))
                     -- It would come back in the library the title has left.
                     AND f.library_id = n.library_id
                   ORDER BY f.deleted_at DESC, t.sort_name, t.id, i.season_number, i.episode_number, f.id DESC",
@@ -93,7 +96,7 @@ impl Importer {
                     present: named(r.get(10)?, &r.get::<_, String>(11)?),
                     size_bytes: r.get(12)?,
                     replaced_at,
-                    until: (replaced_at.div_euclid(DAY) + 1 + KEEP_REPLACED_DAYS) * DAY,
+                    until: Some((replaced_at.div_euclid(DAY) + 1 + KEEP_REPLACED_DAYS) * DAY),
                     good_enough: r.get(14)?,
                     newer: r.get(17)?,
                 };
@@ -103,10 +106,15 @@ impl Importer {
         };
         let mut seen = HashSet::new();
         let mut kept = Vec::new();
-        for (file, library_id, path) in rows {
+        for (mut file, library_id, path) in rows {
             // It may have been deleted for its room.
             if !seen.contains(&file.item_id) && inside(&path) && self.root_of(library_id)?.join(&path).is_file() {
                 seen.insert(file.item_id);
+                file.until = match hands_off::keeps_replaced(&self.db, library_id)? {
+                    Keeps::Days => file.until,
+                    Keeps::UntilDone => None,
+                    Keeps::DoneSince(at) => file.until.max(Some(at + KEEP_REPLACED_DAYS * DAY)),
+                };
                 kept.push(file);
             }
         }

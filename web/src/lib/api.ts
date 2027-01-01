@@ -663,8 +663,8 @@ export interface KeptFile {
   present: string
   sizeBytes: number
   replacedAt: number
-  /** It is deleted after this. */
-  until: number
+  /** It is deleted after this. Null: it stays until the takeover of its library is done, and 30 days more. */
+  until: number | null
   goodEnough: boolean
   /** The old file was put back, and this is the newer one: to put it back takes that back. */
   newer: boolean

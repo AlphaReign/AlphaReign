@@ -1701,7 +1701,7 @@ fn what_if(
     let search = search(services, better, facts.at_night)?;
     let titles: HashSet<i64> = lines.iter().map(|l| l.title_id).collect();
     let mut rules = over.rules;
-    rules.extend(only_ours(services)?);
+    rules.extend(only_ours(services, scope)?);
     Ok((
         lines,
         Summary {
@@ -1764,7 +1764,7 @@ fn search(services: &Services, files: usize, at_night: bool) -> TakeoverResult<S
 }
 
 /// What only AlphaReign has, and what it does with these files.
-fn only_ours(services: &Services) -> TakeoverResult<Vec<Rule>> {
+fn only_ours(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Rule>> {
     let mut out = Vec::new();
     let mut push = |key: &str, about: &str, name: &str, ours: String, notes: Vec<String>| {
         out.push(Rule {
@@ -1819,7 +1819,12 @@ fn only_ours(services: &Services) -> TakeoverResult<Vec<Rule>> {
                 what.push(format!("sound in {}", convert.audio.to_uppercase()));
             }
             what.push(format!("as {}", convert.container));
-            push("convert", "Conversion", &library.name, what.join(", "), vec!["The original is not kept.".into()]);
+            push("convert", "Conversion", &library.name, what.join(", "), vec![if scope.everything {
+                "The original is not kept, but for files that came with a takeover."
+            } else {
+                "The original of each of these files is kept until the takeover is done, and 30 days more. Until then both take room."
+            }
+            .into()]);
         }
     }
     let on = services.rules.rules()?.iter().filter(|rule| rule.enabled).count();

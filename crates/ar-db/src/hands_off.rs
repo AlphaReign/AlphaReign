@@ -73,3 +73,41 @@ pub fn library(db: &Db, library_id: i64) -> DbResult<bool> {
         |r| r.get(0),
     )?)
 }
+
+/// How long the files that were replaced in a library are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeps {
+    /// As everywhere: a number of days from the day each was replaced.
+    Days,
+    /// The library was taken over, and that is not done yet.
+    UntilDone,
+    /// It is done since then.
+    DoneSince(i64),
+}
+
+/// What holds for a library (docs/takeover.md): nobody may have looked at its files yet.
+pub fn keeps_replaced(db: &Db, library_id: i64) -> DbResult<Keeps> {
+    let (begun, done): (Option<i64>, Option<i64>) = db.read()?.query_row(
+        "WITH newest AS (SELECT max(g.created_at) AS at FROM takeover_go g JOIN takeover_go_title t ON t.go_id = g.id
+                          WHERE t.library_id = ?1)
+         SELECT newest.at, (SELECT min(d.at) FROM takeover_done d WHERE d.at >= newest.at) FROM newest",
+        [library_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(match (begun, done) {
+        (None, _) => Keeps::Days,
+        (Some(_), None) => Keeps::UntilDone,
+        (Some(_), Some(at)) => Keeps::DoneSince(at),
+    })
+}
+
+/// Whether the file of an item came with the import and was taken over, so that its original is kept when it changes.
+pub fn came_with_it(db: &Db, item_id: i64) -> DbResult<bool> {
+    Ok(db.read()?.query_row(
+        "SELECT EXISTS (SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
+                          JOIN takeover_go_title t ON t.title_id = i.title_id
+                         WHERE i.id = ?1 AND f.deleted_at IS NULL AND t.state IN ('free', 'done') AND f.added_at <= t.changed_at)",
+        [item_id],
+        |r| r.get(0),
+    )?)
+}

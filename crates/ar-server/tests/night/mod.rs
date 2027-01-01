@@ -570,7 +570,7 @@ async fn an_old_file_is_put_back_and_the_search_for_it_ends() {
 
     let kept = w.kept(1);
     assert_eq!((kept.len(), kept[0].release.as_str(), kept[0].present.as_str()), (1, FIRST, DUAL));
-    assert!(kept[0].until >= now() + 30 * 86_400 && kept[0].until <= now() + 31 * 86_400);
+    assert!(kept[0].until >= Some(now() + 30 * 86_400) && kept[0].until <= Some(now() + 31 * 86_400));
     let back = w.put_back(&kept[0], true).unwrap();
     assert_eq!(back, [1]);
     assert!(same(&w.there(), &there) && old.is_file() && old.with_extension("en.srt").is_file());

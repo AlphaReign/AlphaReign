@@ -308,10 +308,24 @@ impl Importer {
             let _ = std::fs::remove_file(&working);
             return Ok("someone started watching while it was converted; left for later".into());
         }
+        if target != source && target.exists() && !crate::rename::same_entry(&source, &target) {
+            let _ = std::fs::remove_file(&working);
+            mark(None, relative, None)?;
+            return Ok("another file has the name it would get, so it was left as it is".into());
+        }
         let new_size = std::fs::metadata(&working)?.len();
         let old_size = std::fs::metadata(&source)?.len();
+        // What came with a takeover is never lost by this: the original is kept, as a replaced file is.
+        let taken_over = shared_items
+            .iter()
+            .map(|id| ar_db::hands_off::came_with_it(&self.db, *id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kept = match taken_over.contains(&true) {
+            true => Some(keep_original(root, relative)?),
+            false => None,
+        };
         std::fs::rename(&working, &target)?;
-        if target != source {
+        if target != source && source.exists() {
             std::fs::remove_file(&source)?;
         }
         let new_relative = match relative.rsplit_once('/') {
@@ -319,9 +333,60 @@ impl Importer {
             None => format!("{stem}.{}", convert.container),
         };
         let new_info = (self.read_facts)(target.clone()).await.map(|f| f.to_json());
+        if let Some(kept) = &kept {
+            self.note_original(library.id, root, relative, kept)?;
+        }
         mark(new_info.as_ref(), &new_relative, Some(new_size))?;
         self.jobs.enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id}), 5).map_err(ImportError::Db)?;
         Ok(format!("converted, {} MB to {} MB", old_size / 1_048_576, new_size / 1_048_576))
+    }
+}
+
+/// Put the original of a file that is converted where replaced files are kept, with a copy of the subtitles beside it.
+/// Where the disk can do it, the original stays where it is too until the new one takes its place.
+fn keep_original(root: &Path, relative: &str) -> std::io::Result<PathBuf> {
+    let source = root.join(relative);
+    let aside =
+        crate::place_aside(root, relative, &root.join(crate::REPLACED_FOLDER).join(crate::manual::day_name(now())))?;
+    if std::fs::hard_link(&source, &aside).is_err() {
+        crate::move_file(&source, &aside)?;
+    }
+    let (from, to) = (source.with_extension(""), aside.with_extension(""));
+    for subtitle in ar_catalog::subtitle_siblings(&source) {
+        let name = subtitle.to_string_lossy().into_owned();
+        if let Some(ending) = name.strip_prefix(&*from.to_string_lossy()) {
+            let _ = std::fs::copy(&subtitle, format!("{}{ending}", to.display()));
+        }
+    }
+    Ok(aside)
+}
+
+impl Importer {
+    /// The original of a converted file as a file that was replaced, for each item it is of, so that it can be put back.
+    /// It is not converted again then.
+    fn note_original(&self, library_id: i64, root: &Path, path: &str, aside: &Path) -> ImportResult<()> {
+        let Ok(kept) = aside.strip_prefix(root) else { return Ok(()) };
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        let rows: Vec<i64> = tx
+            .prepare("SELECT id FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL")?
+            .query_map(params![library_id, path], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in rows {
+            // The new file is the newer row.
+            tx.execute(
+                "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at)
+                 SELECT item_id, library_id, path, size_bytes, quality, release_name, release_group, added_at
+                   FROM media_file WHERE id = ?1",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE media_file SET deleted_at = ?2, converted_at = ?2, kept_path = ?3 WHERE id = ?1",
+                params![id, now(), kept.to_string_lossy()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
