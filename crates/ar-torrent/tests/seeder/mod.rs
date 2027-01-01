@@ -13,8 +13,21 @@ use librqbit::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A port nobody listens on. One made from the number of the process was taken now and then, when the tests ran several times at once.
+/// The downloader needs the same one for TCP and for UDP. It is none of those the system gives to others by itself.
 pub fn free_port() -> i64 {
-    i64::from(std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port())
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let any = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let port = 20_000 + (any % 12_000) as u16;
+        // Another run of the tests must not take it before it is used: each holds a second port as its mark, to its end.
+        let Ok(mark) = std::net::TcpListener::bind(("127.0.0.1", port + 12_000)) else { continue };
+        let tcp = std::net::TcpListener::bind(("0.0.0.0", port));
+        let udp = std::net::UdpSocket::bind(("0.0.0.0", port));
+        if tcp.is_ok() && udp.is_ok() {
+            std::mem::forget(mark);
+            return i64::from(port);
+        }
+    }
 }
 
 pub struct Seeder {

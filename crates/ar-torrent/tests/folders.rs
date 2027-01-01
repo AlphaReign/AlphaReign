@@ -3,6 +3,10 @@
 //!
 //! Its own process, because it changes HOME as a container user without a home folder has it.
 
+// Only its port is used here.
+#[allow(dead_code)]
+mod seeder;
+
 use std::path::{Path, PathBuf};
 
 use ar_db::rusqlite::params;
@@ -66,8 +70,7 @@ async fn the_downloader_keeps_its_notes_in_the_data_folder_and_waits_when_it_can
     let data_dir = db.path().parent().unwrap().to_path_buf();
     let settings = Settings::load(db.clone()).unwrap();
     // A port of its own, and no DHT traffic beyond this machine is needed for the test.
-    let port = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
-    settings.set("torrents.listen_port", json!(port)).unwrap();
+    settings.set("torrents.listen_port", json!(seeder::free_port())).unwrap();
 
     // The media folder cannot be written: the downloader cannot start.
     let media = data_dir.join("media-read-only");
