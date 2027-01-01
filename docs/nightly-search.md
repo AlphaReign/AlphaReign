@@ -21,6 +21,53 @@ does not meet a wish of its library or title. This page was written before it wa
 - **Newest releases** are read every 15 minutes as before, and now also bring a dub for a file on disk. That costs no search.
 - **Films that are not out** have their details refreshed once a day (was every two days).
 
+## A season pack for the dub
+
+Where several episodes of a season lack the dub, one pack that has it is better than many single episodes. As with missing episodes, quality
+decides first, and at the same quality the pack goes before the single episodes.
+
+**When a pack is taken**
+
+- The season has wholly aired, and its episodes that lack the dub **count like missing ones**: together at least three, or half of the season.
+  Below that, single episodes as before. An episode counts only while something better may be looked for: not when its file is good enough, was
+  watched by everybody, or had its three tries.
+- The name of the pack says that it has **both sounds**, and it is of this one season.
+- **It fits on the disk** with every old file still kept: its size (twice for Usenet, which unpacks it), what other downloads still have to
+  fetch, and *Minimum free space*. Kept files are never deleted early to let such a pack in. Without room, single episodes are taken.
+- A search for a missing episode takes such a pack too, so that the missing ones and the dub come together.
+
+**What the import does**: each file of the pack is judged by itself, with every check of the table below.
+
+| Episode | What happens |
+|---|---|
+| Lacks the dub | It gets the new file when that passes, and its old one is kept for 30 days |
+| Missing | It is imported, also when nobody asked for it, as with every pack |
+| Has a file that is right | It stays. Only a better quality that also has both sounds replaces it |
+| Its new file is broken, shorter, without the dub ... | It stays, and the pack is blocked for this episode by name. The other episodes are not held up by it |
+
+A pack **without a dub** replaces nothing. It is blocked by name for every episode it was taken for, and the missing ones it holds are kept.
+While one of the episodes is watched, the whole pack waits.
+
+**Limits for a season**
+
+- At most **three** such packs in 30 days, and one search for packs a day, which is shared with the search for missing episodes.
+- The same pack is never taken twice for a season, by its name, whichever indexer has it and however it ended.
+- It counts as a try for each of its episodes: three in 30 days, and after three that were not right the search for that episode ends.
+- It counts with all its files for `nightly.most_files`. One that would go over the limit waits, and goes first the next night. Only a pack that is the
+  first of its night may be larger than the limit, or a long season would never get one.
+
+Tests: `a_pack_for_the_dub_is_taken_before_single_episodes_from_three_on`, `below_the_threshold_the_dub_comes_by_single_episodes`,
+`missing_episodes_and_those_without_a_dub_are_counted_together`, `of_a_pack_only_the_episodes_that_gain_get_a_file`,
+`a_pack_without_a_dub_replaces_nothing_and_is_blocked_by_name`, `a_season_gets_three_packs_in_30_days_and_none_twice`,
+`a_pack_that_does_not_fit_beside_the_kept_files_is_not_taken`, `no_kept_file_goes_early_for_a_pack`, `a_pack_counts_with_all_its_files_for_the_night`,
+`an_episode_somebody_watches_holds_the_whole_pack`, `a_pack_that_fails_lets_the_missing_episodes_go_on`.
+
+## A release that is only "dubbed"
+
+It may have lost the original sound. So it is taken only for an episode or a film that is **missing**, and only where the library does not
+*require* both sounds. For a file on disk it is not even fetched. When a pack or its name hides it, the import refuses it: no download
+AlphaReign chose itself takes the place of a file whose original sound it does not have. Test: `a_dubbed_release_is_only_for_what_is_missing`.
+
 ## It works by itself
 
 Nobody has to say yes to anything, also not in the first night after an update. What keeps the files safe is below: every check at the
@@ -105,7 +152,7 @@ twice, and costs nothing more until the seeding ends. A lower `nightly.most_file
 **When the disk is full** these files go before their time: as soon as a disk has less free than *Minimum free space*
 (`storage.min_free_gb`), looked at every five minutes, the oldest go first, of all libraries on that disk and only as many as it takes. Only when
 none is left are watched files of just-in-time libraries deleted early, as before. They go too when a download waits for room and would fit
-without them, so that what is kept holds nothing up. *Most space the libraries may take* does not count them.
+without them, so that what is kept holds nothing up, except a season pack for the dub. *Most space the libraries may take* does not count them.
 
 Tests: `on_a_full_disk_replaced_files_go_before_anything_else`, `replaced_files_go_the_oldest_first_and_no_more_than_it_takes`,
 `replaced_files_go_for_a_download_only_when_that_lets_it_in`.
@@ -128,7 +175,6 @@ reason. Below it, the old files that can be put back. 30 nights are kept. A sear
 
 ## Not done
 
-- A season pack is not taken for the dub of files on disk, only single releases: a pack would fetch a whole season for the
-  episodes that lack it.
-- A release that says it is *dubbed* only, without the original sound, is not fetched for a file that has the original.
+- A season pack is taken only for the dub and for missing episodes, not for a better quality or the preferred list alone.
+- A pack by torrent is judged when it is whole, not by its first episode as those of the file rules are.
 - The date of a film's release for home is not used; it is searched for from its release date.

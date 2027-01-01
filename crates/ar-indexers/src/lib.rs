@@ -1,6 +1,7 @@
 //! Indexers and the search step: ask every indexer, judge each release, grab the best.
 
 pub mod decision;
+pub mod dub_pack;
 pub mod formats;
 pub mod newznab;
 pub mod night;
@@ -361,6 +362,10 @@ struct Scoring<'a> {
     /// Why no pack is taken for this item, when none is: a pack did not hold it before, or most
     /// of its season is on disk already.
     packs_refused: Option<&'static str>,
+    /// Where enough of the season lacks the dub that a pack is taken for it.
+    dub_season: Option<dub_pack::DubSeason>,
+    /// The library requires both sounds, so one that may have lost the original is not taken.
+    both_sounds: bool,
 }
 
 /// The languages a release may say it is in: those of the setting and the one the title was
@@ -398,6 +403,8 @@ pub struct Indexers {
     turns: IndexerTurns,
     /// Set for the searches of a night: when it began. They take at most half of an indexer's day.
     night_since: Option<i64>,
+    /// Which files lack a dub, once somebody who knows was named.
+    lacks_dub: std::sync::Arc<std::sync::OnceLock<dub_pack::LacksDub>>,
 }
 
 /// One lane per indexer, holding when its last search started.
@@ -525,6 +532,7 @@ impl Indexers {
             seen_in_feeds: Default::default(),
             turns: Default::default(),
             night_since: None,
+            lacks_dub: Default::default(),
         }
     }
 
@@ -1354,7 +1362,9 @@ impl Indexers {
         // same quality the pack. No pack, or a worse one: the single episode is taken at once.
         let claimed = match self.claim_season_search(item_id)? {
             SeasonTurn::Search(info) => {
-                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &[]).await {
+                // What is found is kept for the episodes that lack the dub too: a pack brings it for them.
+                let also = self.dub_season(item_id)?.map(|season| season.lacking).unwrap_or_default();
+                if let Err(error) = self.find_and_store(item_id, None, Some(info.season), &also).await {
                     self.season_search_done(&info)?;
                     return Err(error);
                 }
@@ -1624,6 +1634,11 @@ impl Indexers {
             season_group: if library.same_group { self.season_group(item_id)? } else { None },
             indexers: &library.indexers,
             packs_refused,
+            dub_season: match &wanted {
+                Target::Episode(_) => self.dub_season(item_id)?,
+                _ => None,
+            },
+            both_sounds: library.kind == "anime" && library.type_settings.dual_audio == "require",
             season: match (&wanted, self.season_info(item_id)?) {
                 (Target::Episode(e), Some(info))
                     if info.fully_aired && packs_refused.is_none_or(|why| why == PACK_BRINGS_LITTLE) =>
@@ -2203,6 +2218,10 @@ impl Indexers {
             // alike, the one with more of them is taken.
             verdict.score += seeder_bonus(release.seeders);
         }
+        if verdict.rejected.is_none() && scoring.both_sounds && night::only_dubbed(&release.title) {
+            verdict.rejected =
+                Some("It says that it is dubbed, and the library requires the original sound too".into());
+        }
         if verdict.rejected.is_none()
             && let Some(entry) = preferences::missing(&scoring.required, &release.title)
         {
@@ -2256,7 +2275,13 @@ impl Indexers {
                 scoring.min_score
             ));
         }
-        if verdict.rejected.is_none() && brings_little {
+        let for_dub = match &scoring.dub_season {
+            Some(season) if brings_little && whole_season && verdict.rejected.is_none() => {
+                self.is_dub_pack(season, &release.title, release.size_bytes, protocol)?
+            }
+            _ => false,
+        };
+        if verdict.rejected.is_none() && brings_little && !for_dub {
             verdict.rejected = Some(PACK_BRINGS_LITTLE.into());
         }
         let parsed = verdict.parsed.as_ref();
@@ -2383,7 +2408,8 @@ impl Indexers {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT d.id, d.name FROM download d JOIN item i ON i.id = d.item_id
-                  WHERE i.title_id = ?1 AND d.item_id != ?2 AND d.is_upgrade = 0
+                  WHERE i.title_id = ?1 AND d.item_id != ?2
+                    AND (d.is_upgrade = 0 OR EXISTS (SELECT 1 FROM pack_item p WHERE p.download_id = d.id))
                     AND d.state NOT IN ('imported', 'failed', 'cancelled') ORDER BY d.id",
             )?;
             stmt.query_map(params![title_id, item_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -2513,13 +2539,7 @@ impl Indexers {
     /// packs often lack such an episode (a late one-off, or one the releases number apart).
     /// After a pack did not hold the episode, none is taken for it again.
     pub fn packs_refused(&self, item_id: i64) -> IndexerResult<Option<&'static str>> {
-        let refused: Option<i64> = self
-            .db
-            .read()?
-            .query_row("SELECT packs_refused_at FROM item WHERE id = ?1", [item_id], |r| r.get(0))
-            .optional()?
-            .flatten();
-        if refused.is_some() {
+        if self.packs_did_not_hold(item_id)? {
             return Ok(Some("A season pack did not hold this episode before; it is searched for on its own"));
         }
         let Some(info) = self.season_info(item_id)? else { return Ok(None) };
@@ -2539,6 +2559,17 @@ impl Indexers {
         let episodes = info.episodes.len() as i64;
         let pays = on_disk == 0 || wanted >= 3 || wanted * 2 >= episodes;
         Ok((!pays).then_some(PACK_BRINGS_LITTLE))
+    }
+
+    /// Whether a season pack was taken for this item before and held no file for it.
+    fn packs_did_not_hold(&self, item_id: i64) -> IndexerResult<bool> {
+        let refused: Option<i64> = self
+            .db
+            .read()?
+            .query_row("SELECT packs_refused_at FROM item WHERE id = ?1", [item_id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        Ok(refused.is_some())
     }
 
     /// A season pack was taken for this item and held no file for it: from now on it is searched
@@ -2607,7 +2638,7 @@ impl Indexers {
     /// season does at a time, and a season is searched for so at most once a day.
     fn claim_season_search(&self, item_id: i64) -> IndexerResult<SeasonTurn> {
         let Some(info) = self.season_info(item_id)? else { return Ok(SeasonTurn::Skip) };
-        if !info.fully_aired || self.packs_refused(item_id)?.is_some() {
+        if !info.fully_aired || (self.packs_refused(item_id)?.is_some() && self.dub_season(item_id)?.is_none()) {
             return Ok(SeasonTurn::Skip);
         }
         let at = now();
@@ -2720,20 +2751,35 @@ impl Indexers {
     /// Grab the best stored release that is allowed and was not tried before.
     /// Returns `None` when there is none.
     pub fn grab_best(&self, item_id: i64) -> IndexerResult<Option<SearchOutcome>> {
-        let best: Option<(i64, String, i64)> = self
-            .db
-            .read()?
-            .query_row(
-                "SELECT id, title, size_bytes FROM release r
+        let dub_season = self.dub_season(item_id)?;
+        // A pack that would bring little but the dub was allowed for that alone. What was true then may not be now.
+        let only_for_dub = self.packs_refused(item_id)? == Some(PACK_BRINGS_LITTLE);
+        let allowed: Vec<(i64, String, i64, String, String)> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT id, title, size_bytes, protocol, preferred FROM release r
                  WHERE item_id = ?1 AND rejected_reason IS NULL AND grabbed_at IS NULL
                    AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid AND b.rule_key IS NULL
                                      AND (b.until IS NULL OR b.until > ?2))
-                 ORDER BY score DESC, published_at DESC, id LIMIT 1",
-                params![item_id, now()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((release_id, release_title, size)) = best else { return Ok(None) };
+                 ORDER BY score DESC, published_at DESC, id",
+            )?;
+            stmt.query_map(params![item_id, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut best = None;
+        for (id, title, size, protocol, preferred) in allowed {
+            let whole_season = preferred.contains(preferences::WHOLE_SEASON);
+            let for_dub = match &dub_season {
+                Some(season) if whole_season && is_pack(&title) => self.is_dub_pack(season, &title, size, &protocol)?,
+                _ => false,
+            };
+            if for_dub || !(only_for_dub && whole_season && self.lacks_dub.get().is_some() && night::says_both(&title))
+            {
+                best = Some((id, title, size, for_dub));
+                break;
+            }
+        }
+        let Some((release_id, release_title, size, for_dub)) = best else { return Ok(None) };
 
         // The search took time, and the item may have got a download or a file meanwhile.
         // A second download would then have no use and nothing to run it.
@@ -2775,6 +2821,18 @@ impl Indexers {
                 Some("It comes with a release that is already downloading for another episode."),
             )?;
             return Ok(Some(SearchOutcome::Grabbed { download_id, release_title }));
+        }
+        // It also brings the dub for episodes that are there: a download for those, which this one waits for.
+        if for_dub && let Some(season) = &dub_season {
+            let outcome = self.take_dub_pack(item_id, release_id, &release_title, season)?;
+            if let SearchOutcome::Grabbed { download_id, .. } = &outcome
+                && self.lifecycle.item_state(item_id)? != ItemState::Downloading
+            {
+                let sql = "UPDATE item SET pack_download_id = ?1 WHERE id = ?2";
+                self.db.write().execute(sql, params![download_id, item_id])?;
+                self.lifecycle.transition(item_id, ItemState::Downloading, None)?;
+            }
+            return Ok(Some(outcome));
         }
         let download_id = {
             let mut conn = self.db.write();
@@ -3046,7 +3104,8 @@ impl Indexers {
         // or is of the season's group at a quality that is not worse.
         let better = self.releases(item_id)?.into_iter().find(|r| {
             let Some(release_rank) = r.quality.as_deref().and_then(rank) else { return false };
-            if has_dub && !night::says_both(&r.title) {
+            // One that is only dubbed may have lost the original sound, which the file has.
+            if (has_dub && !night::says_both(&r.title)) || night::only_dubbed(&r.title) {
                 return false;
             }
             if liking(&r.title, r.release_group.as_deref()) < file_liking {
@@ -3074,12 +3133,15 @@ impl Indexers {
                 ),
             ),
         };
-        Ok(Some(night::Better { release, wish, message }))
+        Ok(Some(night::Better { release, wish, message, season: None }))
     }
 
     /// Start the download of a release that is to better the file there. The file stays until it is imported.
     fn start_better(&self, item_id: i64, better: &night::Better) -> IndexerResult<SearchOutcome> {
-        let night::Better { release, wish, message } = better;
+        let night::Better { release, wish, message, season } = better;
+        if let Some(season) = season {
+            return self.take_dub_pack(item_id, release.id, &release.title, season);
+        }
         let download_id = {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
@@ -3250,7 +3312,9 @@ impl Indexers {
 
     fn has_open_download(&self, item_id: i64) -> IndexerResult<bool> {
         Ok(self.db.read()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))",
+            "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))
+                 OR EXISTS(SELECT 1 FROM pack_item p JOIN download d ON d.id = p.download_id
+                            WHERE p.item_id = ?1 AND d.state NOT IN ('imported', 'failed', 'cancelled'))",
             [item_id],
             |r| r.get(0),
         )?)
@@ -3349,13 +3413,16 @@ impl Indexers {
         if videos.len() < 2 {
             return Ok(None);
         }
-        // A pack for a rule is stopped when it holds none of the episodes it was taken for.
+        // A pack for a rule or for a dub is stopped when it holds none of the episodes it was taken for.
         let wanted: Vec<i64> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare(
                 "SELECT item_id FROM download WHERE id = ?1 AND for_rule != 2
                  UNION SELECT c.item_id FROM file_case c JOIN download d ON d.id = c.download_id
-                        WHERE d.id = ?1 AND d.for_rule = 2 AND c.state = 'downloading'",
+                        WHERE d.id = ?1 AND d.for_rule = 2 AND c.state = 'downloading'
+                 UNION SELECT item_id FROM pack_item WHERE download_id = ?1
+                 UNION SELECT id FROM item WHERE pack_download_id = ?1
+                                             AND EXISTS (SELECT 1 FROM pack_item WHERE download_id = ?1)",
             )?;
             stmt.query_map([download_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };

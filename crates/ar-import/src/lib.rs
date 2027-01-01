@@ -331,6 +331,13 @@ impl Importer {
         let title = self.catalog.title(title_id)?;
         let library = self.catalog.library(title.library_id.ok_or(ImportError::NotFound("The title's library"))?)?;
 
+        let for_dub = dub_pack_items(&self.db, download_id)?;
+        if !for_dub.is_empty() {
+            let torrent = protocol == "torrent";
+            return self
+                .import_pack_for_dub(download_id, folder, &for_dub, &title, &library, &release_name, torrent)
+                .await;
+        }
         if for_rule == 2 {
             let torrent = protocol == "torrent";
             return self
@@ -440,6 +447,7 @@ impl Importer {
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
                     only: None,
+                    also: &[],
                 };
                 let mut plan = self.plan_pack(video_files(folder, MIN_EPISODE_BYTES), title_id, &pack)?;
                 // Taken as a pack but holding one video that names no other episode: it is the
@@ -477,6 +485,7 @@ impl Importer {
                     quality: place.quality.as_deref(),
                     qualities: &qualities,
                     only: None,
+                    also: &[],
                 };
                 let own = self
                     .plan_pack(video_files(folder, MIN_EPISODE_BYTES), title_id, &pack)?
@@ -879,6 +888,110 @@ impl Importer {
             return Err(if refused.is_empty() { ImportError::NotWanted } else { ImportError::Unwanted(refused) });
         }
 
+        let mut imported = self
+            .place_pack(download_id, title, library, release_name, (quality, release_group), &ready, torrent)
+            .await?;
+        imported.refused = refused;
+        // The episodes nobody took from it go with the folder; a torrent's when it has seeded.
+        if !torrent && offered.is_empty() {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        Ok(imported)
+    }
+
+    /// Import a season pack that was taken for its dub. Each file is judged by itself: an episode that lacks the dub gets its
+    /// file when that is right, a missing one gets it too, and every other one stays as it is. What is not right is
+    /// refused for that episode alone.
+    #[allow(clippy::too_many_arguments)]
+    async fn import_pack_for_dub(
+        &self,
+        download_id: i64,
+        folder: &Path,
+        meant: &[i64],
+        title: &ar_catalog::TitleDetail,
+        library: &ar_catalog::Library,
+        release_name: &str,
+        torrent: bool,
+    ) -> ImportResult<Imported> {
+        let parsed = ar_parser::parse_episode(release_name);
+        let (quality, release_group) = quality_and_group(parsed.as_ref().map(|p| &p.release), true, release_name);
+        self.fill_unknown_qualities(Some(title.id), 1000).await?;
+        let qualities = self.catalog.effective_quality_profile(title.id)?.qualities;
+        let names = names_of(title);
+        let seasons = ar_parser::pack_seasons(release_name).map(|(seasons, _)| seasons);
+        let pack = PackPlan {
+            own_item: 0,
+            download_id,
+            seasons: seasons_by_name(seasons, parsed.as_ref(), &names),
+            names,
+            anime: library.kind == "anime",
+            quality: quality.as_deref(),
+            qualities: &qualities,
+            only: None,
+            also: meant,
+        };
+        let mut plan = self.plan_pack(video_files(folder, MIN_EPISODE_BYTES), title.id, &pack)?;
+        // Of two files with the same episode the larger one.
+        plan.sort_by_key(|(video, _)| std::cmp::Reverse(std::fs::metadata(video).map(|m| m.len()).unwrap_or(0)));
+        let mut files: FilesForItems = Vec::new();
+        for (video, mut items) in plan {
+            items.retain(|item| !files.iter().any(|(_, taken)| taken.contains(item)));
+            if !items.is_empty() {
+                files.push((video, items));
+            }
+        }
+
+        let mut refused: Vec<Refusal> = meant
+            .iter()
+            .filter(|item| !files.iter().any(|(_, items)| items.contains(item)))
+            .map(|item| Refusal { item_id: *item, why: "The season pack holds no file for it.".into(), short: false })
+            .collect();
+        let (mut ready, mut not_proven) = (Vec::new(), Vec::new());
+        for (source, items) in files {
+            let candidate =
+                Candidate { download_id, item_ids: items.clone(), source: source.clone(), quality: quality.clone() };
+            match self.readable_and_wanted(candidate).await {
+                Verdict::Take { .. } => ready.push((source, items)),
+                Verdict::NotProven => not_proven.push((source, items)),
+                Verdict::NotWanted => {}
+                Verdict::Refuse(why) | Verdict::Shorter { why, .. } => {
+                    let file = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    tracing::info!(download = download_id, %file, %why, "a video of a season pack is left out");
+                    let meant = items.iter().filter(|item| meant.contains(item));
+                    refused.extend(meant.map(|item| Refusal { item_id: *item, why: why.clone(), short: false }));
+                }
+            }
+        }
+        if !not_proven.is_empty() {
+            return Err(ImportError::NotProven(not_proven));
+        }
+        if ready.is_empty() {
+            return Err(if refused.is_empty() { ImportError::NotWanted } else { ImportError::Unwanted(refused) });
+        }
+        ready.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut imported = self
+            .place_pack(download_id, title, library, release_name, (quality, release_group), &ready, torrent)
+            .await?;
+        imported.refused = refused;
+        if !torrent {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        Ok(imported)
+    }
+
+    /// Put these files of a season pack in the library, each for its items, and note the download as imported. What they
+    /// replace is kept for a while.
+    #[allow(clippy::too_many_arguments)]
+    async fn place_pack(
+        &self,
+        download_id: i64,
+        title: &ar_catalog::TitleDetail,
+        library: &ar_catalog::Library,
+        release_name: &str,
+        (quality, release_group): (Option<String>, Option<String>),
+        ready: &[(PathBuf, Vec<i64>)],
+        torrent: bool,
+    ) -> ImportResult<Imported> {
         let library_root = self.catalog.library_path(library);
         let place = Place {
             unjudged: true,
@@ -895,13 +1008,16 @@ impl Importer {
         };
         self.nobody_watches(ready.iter().flat_map(|(_, items)| items))?;
         let mut first: Option<Imported> = None;
-        for (source, items) in &ready {
+        for (source, items) in ready {
             let (path, size_bytes, file_name) = self.place_file(&place, source, items).await?;
             for item in items {
-                if !matches!(self.lifecycle.item_state(*item)?, ItemState::OnDisk | ItemState::Watched) {
+                self.db.write().execute("UPDATE item SET pack_download_id = NULL WHERE id = ?1", [item])?;
+                let had_file = matches!(self.lifecycle.item_state(*item)?, ItemState::OnDisk | ItemState::Watched);
+                if !had_file {
                     self.lifecycle.transition(*item, ItemState::OnDisk, None)?;
                 }
-                let message = format!("Upgraded to {file_name} from {release_name}");
+                let what = if had_file { "Upgraded to" } else { "Imported" };
+                let message = format!("{what} {file_name} from {release_name}");
                 self.lifecycle.record("imported", Some(title.id), Some(*item), None, &message)?;
             }
             first
@@ -918,8 +1034,7 @@ impl Importer {
                 .item_ids
                 .extend(items);
         }
-        let mut imported = first.ok_or(ImportError::NotWanted)?;
-        imported.refused = refused;
+        let imported = first.ok_or(ImportError::NotWanted)?;
         self.db.write().execute(
             "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
             params![now(), download_id],
@@ -927,10 +1042,6 @@ impl Importer {
         self.jobs
             .enqueue(JOB_LIBRARY_CHANGED, json!({"libraryId": library.id, "titleId": title.id}), 15)
             .map_err(ImportError::Db)?;
-        // The episodes nobody took from it go with the folder; a torrent's when it has seeded.
-        if !torrent && offered.is_empty() {
-            let _ = std::fs::remove_dir_all(folder);
-        }
         Ok(imported)
     }
 
@@ -979,6 +1090,7 @@ impl Importer {
             quality: None,
             qualities: &[],
             only: Some(meant),
+            also: &[],
         };
         let size = |video: &Path| videos.iter().find(|(path, _)| path == video).map_or(0, |(_, size)| *size);
         let mut plan = self.plan_pack(videos.iter().map(|(video, _)| video.clone()).collect(), title.id, &pack)?;
@@ -1121,6 +1233,7 @@ impl Importer {
                         || matches!(state.as_str(), "not_on_disk" | "wanted" | "unavailable")
                         || (state == "downloading" && *waits == Some(pack.download_id))
                         || (matches!(state.as_str(), "on_disk" | "watched") && better(quality.as_deref()))
+                        || (state == "on_disk" && pack.also.contains(id))
                 })
                 .map(|row| row.0)
                 .collect();
@@ -1325,6 +1438,13 @@ fn write_album_tags(path: &Path, artist: &str, album: &str, year: Option<i64>) -
     tag.save_to_path(path, WriteOptions::default()).map_err(|e| e.to_string())?;
     let _ = file.properties();
     Ok(())
+}
+
+/// The episodes on disk that a download is a season pack for, because they lack the dub. None for every other one.
+pub fn dub_pack_items(db: &Db, download_id: i64) -> Result<Vec<i64>, DbError> {
+    let conn = db.read()?;
+    let mut stmt = conn.prepare("SELECT item_id FROM pack_item WHERE download_id = ?1 ORDER BY item_id")?;
+    Ok(stmt.query_map([download_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
 /// What every file of one download has in common.
@@ -2272,6 +2392,8 @@ struct PackPlan<'a> {
     qualities: &'a [String],
     /// Only these episodes, whatever the others have: a pack the file rules took.
     only: Option<&'a [i64]>,
+    /// Episodes on disk that get its file whatever its quality: they lack the dub.
+    also: &'a [i64],
 }
 
 /// The quality and the group a release names. "Unknown" is no quality.

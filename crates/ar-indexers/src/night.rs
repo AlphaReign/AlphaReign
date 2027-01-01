@@ -1,6 +1,9 @@
 //! The searches of the night, and the release that betters a file on disk (docs/nightly-search.md).
 
+use std::collections::HashSet;
+
 use super::*;
+use crate::dub_pack::DubSeason;
 
 /// What a file on disk lacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,17 +37,28 @@ pub(super) struct Better {
     pub release: Release,
     pub wish: Wish,
     pub message: String,
+    /// It is a season pack, for the dub of these episodes.
+    pub season: Option<DubSeason>,
 }
 
 /// Downloads that may come to better one file, and within how long.
-const MOST_DOWNLOADS: i64 = 3;
-const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
+pub(super) const MOST_DOWNLOADS: i64 = 3;
+pub(super) const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
 
 /// Whether a release says by its name that it has the original sound and another. One that only says it is
 /// dubbed does not: the original may be gone.
 pub fn says_both(name: &str) -> bool {
     preferences::matches("Dual Audio | Multi Audio", name) || ar_parser::language::spoken(name, None).several
 }
+
+/// Whether a release says that it is dubbed, and not that it has the original sound too.
+pub fn only_dubbed(name: &str) -> bool {
+    preferences::matches("Dubbed | English Dub", name) && !says_both(name)
+}
+
+/// Why nothing was taken, when a season pack was there that would bring more files than the night has left.
+pub const PACK_ANOTHER_NIGHT: &str =
+    "A season pack has it. With all its files it is too much after what came tonight; it goes first the next night.";
 
 /// Whether a file came from a release that has something of the preferred list and every required word. The dub
 /// is not asked for here: a file's own sound tracks say that better than its name.
@@ -109,7 +123,8 @@ impl Indexers {
         let (enough, refused, tried): (bool, i64, i64) = self.db.read()?.query_row(
             "SELECT i.good_enough,
                     (SELECT count(*) FROM blocklist b WHERE b.item_id = i.id AND b.rule_key IS NOT NULL),
-                    (SELECT count(*) FROM download d WHERE d.item_id = i.id AND d.wish IS NOT NULL AND d.created_at > ?2)
+                    (SELECT count(*) FROM download d WHERE d.wish IS NOT NULL AND d.created_at > ?2
+                        AND (d.item_id = i.id OR EXISTS (SELECT 1 FROM pack_item p WHERE p.download_id = d.id AND p.item_id = i.id)))
                FROM item i WHERE i.id = ?1",
             params![item_id, now() - DOWNLOADS_WITHIN_SECS],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -133,20 +148,36 @@ impl Indexers {
     }
 
     /// Search for a release that has what the file of an item lacks, and take it. `has_dub`:
-    /// the file has the dub that is wanted, and must not lose it.
+    /// the file has the dub that is wanted, and must not lose it. `room`: how many files a season pack may
+    /// bring; none for any number.
     pub async fn search_better(
         &self,
         item_id: i64,
         wish: Wish,
         has_dub: bool,
+        room: Option<usize>,
     ) -> IndexerResult<Result<SearchOutcome, String>> {
         if let Some(why) = self.may_better(item_id)? {
             return Ok(Err(why.into()));
         }
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
+        // Where enough of its season lacks the dub, a pack is looked for first, once a day for the season.
+        if wish == Wish::Dub
+            && let Some(season) = self.dub_season(item_id)?
+            && let SeasonTurn::Search(info) = self.claim_season_search(item_id)?
+        {
+            let searched = self.find_and_store(item_id, None, Some(info.season), &season.without(item_id)).await;
+            self.season_search_done(&info)?;
+            searched?;
+        }
         let (found, asked) = self.find_and_store(item_id, None, None, &[]).await?;
-        if let Some(outcome) = self.take_better(item_id, wish, has_dub)? {
-            return Ok(Ok(outcome));
+        if let Some(better) = self.find_better(item_id, wish, has_dub)? {
+            if let (Some(season), Some(room)) = (&better.season, room)
+                && season.lacking.len() > room
+            {
+                return Ok(Err(PACK_ANOTHER_NIGHT.into()));
+            }
+            return Ok(Ok(self.start_better(item_id, &better)?));
         }
         Ok(Err(if asked == 0 {
             "No indexer could be asked.".into()
@@ -183,28 +214,40 @@ impl Indexers {
         let (preferred, required) = self.words_of(title_id)?;
         let liking = |name: &str| preferences::score(&preferred, None, name, None).0;
         let now_liked = liking(name.as_deref().unwrap_or(""));
+        let season = if wish == Wish::Dub { self.dub_season(item_id)? } else { None };
+        let mut packs = HashSet::new();
+        let releases = self.releases(item_id)?;
+        if let Some(season) = &season {
+            for release in releases.iter().filter(|r| r.pack) {
+                if self.is_dub_pack_release(season, release)? {
+                    packs.insert(release.id);
+                }
+            }
+        }
         let fits = |r: &Release| {
             let Some(rank) = place(r.quality.as_deref()) else { return false };
             r.rejected_reason.is_none()
                 && r.grabbed_at.is_none()
-                && !r.pack
+                && (!r.pack || packs.contains(&r.id))
                 && !r.other_episode
                 && match wish {
                     Wish::Dub => says_both(&r.title),
                     _ => {
                         place(current.as_deref()).is_some_and(|now| rank <= now)
                             && liking(&r.title) >= now_liked
+                            && !only_dubbed(&r.title)
                             && has_the_words(&preferred, &required, &r.title)
                             && (!has_dub || says_both(&r.title))
                     }
                 }
         };
-        let Some(release) = self.releases(item_id)?.into_iter().find(fits) else { return Ok(None) };
+        let Some(release) = releases.into_iter().find(fits) else { return Ok(None) };
         let message = match wish {
             Wish::Dub => format!("Grabbed {} for its dub", release.title),
             _ => format!("Grabbed {} because it has what is preferred", release.title),
         };
-        Ok(Some(Better { release, wish, message }))
+        let season = season.filter(|_| release.pack);
+        Ok(Some(Better { release, wish, message, season }))
     }
 
     /// What a title and its library prefer, and what they require.
@@ -278,6 +321,13 @@ mod tests {
             "Made.Up.Show.S01E02.1080p.WEB-DL.H.264-ONE",
         ] {
             assert!(!says_both(name), "{name}");
+        }
+        assert!(only_dubbed("Made.Up.Show.S01E02.DUBBED.1080p.WEB.H264-ONE"));
+        assert!(only_dubbed("[Group] Made Up Show - 02 (English Dub) [1080p]"));
+        for name in
+            ["Made.Up.Show.S01E02.Dual-Audio.Dubbed.1080p.WEB.H264-ONE", "Made.Up.Show.S01E02.1080p.WEB.H264-ONE"]
+        {
+            assert!(!only_dubbed(name), "{name}");
         }
     }
 

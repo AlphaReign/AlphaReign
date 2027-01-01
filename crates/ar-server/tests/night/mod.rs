@@ -438,7 +438,7 @@ async fn a_file_with_two_episodes_stays_for_the_other_and_one_night_has_a_limit(
            SELECT 12, library_id, path, size_bytes, quality, release_name, added_at FROM media_file WHERE item_id = 11;
          UPDATE title SET original_language = 'ja' WHERE id = 2;
          UPDATE library SET kind = 'anime', type_settings = '{\"dualAudio\": \"require\"}' WHERE id = 2;
-         UPDATE item SET state = 'not_on_disk' WHERE id = 1;",
+         DELETE FROM request; UPDATE item SET state = 'not_on_disk' WHERE id = 1;",
     );
     for file in [1, 3, 4] {
         w.state.streaming.read_facts(file, true).await.unwrap();
@@ -691,4 +691,391 @@ async fn a_kept_file_of_two_episodes_comes_back_for_both() {
             .count(),
         1
     );
+}
+
+// ----- season packs for the dub -------------------------------------------------------------------
+
+const PACK: &str = "Made.Up.Show.S01.1080p.WEB-DL.Dual-Audio.H.265-PACK";
+
+fn single(episode: i64) -> String {
+    format!("Made.Up.Show.S01E0{episode}.1080p.WEB-DL.Dual-Audio.H.265-TWO")
+}
+
+impl World {
+    /// The first episodes of the series of six are there in Japanese, and its title wants the dub.
+    async fn japanese_show(&self, files: usize) -> PathBuf {
+        let there = spoken(&film(self, "plain", "1920x1080", "x"), &["jpn"]);
+        self.series(&vec![there.as_path(); files]).await;
+        self.run(
+            "UPDATE title SET original_language = 'ja', preferences = '[\"Dual Audio\"]' WHERE id = 2;
+             -- The film is not looked for here.
+             DELETE FROM request; UPDATE item SET state = 'not_on_disk' WHERE id = 1;",
+        );
+        self.read_all().await;
+        there
+    }
+
+    async fn read_all(&self) {
+        let files: Vec<i64> = {
+            let conn = self.db().read().unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM media_file WHERE deleted_at IS NULL").unwrap();
+            stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        for file in files {
+            self.state.streaming.read_facts(file, true).await.unwrap();
+        }
+    }
+
+    fn both(&self) -> PathBuf {
+        spoken(&film(self, "plain", "1920x1080", "x"), &["jpn", "eng"])
+    }
+
+    /// The pack and a single release of every episode.
+    fn has_all(&self, pack: &str) {
+        let singles: Vec<String> = (1..=6).map(single).collect();
+        self.has(&singles.iter().map(String::as_str).chain([pack]).collect::<Vec<_>>());
+    }
+
+    /// The names of the downloads that are on their way.
+    fn open(&self) -> Vec<String> {
+        let conn = self.db().read().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM download WHERE state NOT IN ('imported', 'failed', 'cancelled') ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    fn last_download(&self) -> i64 {
+        self.number("SELECT max(id) FROM download")
+    }
+
+    /// The download is whole, with these files by their episodes.
+    fn pack_is_here(&self, files: &[(i64, &Path)]) -> i64 {
+        let download = self.last_download();
+        let named: Vec<(String, &Path)> = files.iter().map(|(n, file)| (format!("S01E0{n}"), *file)).collect();
+        self.pack_arrived(download, &named.iter().map(|(n, f)| (n.as_str(), *f)).collect::<Vec<_>>());
+        download
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_for_the_dub_is_taken_before_single_episodes_from_three_on() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese_show(3).await;
+    w.has_all(PACK);
+    let night = w.night().await;
+    let rows: Vec<_> = night.iter().map(|i| (i.0.as_str(), i.1.as_str())).collect();
+    assert_eq!(rows, [("dub", "coming"); 3], "{night:?}");
+    assert_eq!(w.open(), [PACK], "one download for all three");
+    assert!(same(&w.file_of(1), &there), "a search changes no file");
+    // The next night has nothing to look for while it is on its way.
+    assert_eq!(w.night().await, []);
+
+    let both = w.both();
+    let download = w.pack_is_here(&[(1, &both), (2, &both), (3, &both)]);
+    w.import(download).await.unwrap();
+    assert!((1..=3).all(|n| same(&w.file_of(n), &both)));
+    assert_eq!(w.files_in(2).1.len(), 3, "the old ones are kept");
+    w.read_all().await;
+    assert_eq!(w.state.file_rules.files_without_dub().unwrap(), Vec::<i64>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn below_the_threshold_the_dub_comes_by_single_episodes() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(3).await;
+    // Only two of the three may get another file.
+    w.state.file_rules.set_good_enough(13, true).unwrap();
+    w.has_all(PACK);
+    w.night().await;
+    assert_eq!(w.open(), [single(1), single(2)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_episodes_and_those_without_a_dub_are_counted_together() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(2).await;
+    w.state.lifecycle.transition(13, ItemState::Wanted, None).unwrap();
+    w.has_all(PACK);
+    // By day too: the search is for the missing one alone.
+    w.state.indexers.search_item(13, 1).await.unwrap();
+    assert_eq!(w.open(), [PACK]);
+    assert_eq!(w.text("SELECT state FROM item WHERE id = 13"), "downloading");
+    assert_eq!(w.text("SELECT group_concat(item_id) FROM pack_item"), "11,12");
+    assert_eq!(w.night().await, [], "all three wait for it");
+    // By the names of its files it is stopped only when it holds none of them.
+    let lacks = |episodes: [i64; 2]| {
+        let files = episodes.map(|n| format!("x/Made.Up.Show.S01E0{n}.mkv"));
+        w.state.indexers.pack_lacks_episode(w.last_download(), &files).unwrap().is_some()
+    };
+    assert!(!lacks([3, 5]) && !lacks([2, 5]) && lacks([5, 6]));
+
+    let both = w.both();
+    let download = w.pack_is_here(&[(1, &both), (2, &both), (3, &both), (4, &both)]);
+    w.import(download).await.unwrap();
+    assert!((1..=4).all(|n| same(&w.file_of(n), &both)), "the fourth comes along, as with every pack");
+    assert_eq!(w.number("SELECT count(*) FROM item WHERE title_id = 2 AND state = 'on_disk'"), 4);
+    assert_eq!(w.number("SELECT count(*) FROM item WHERE pack_download_id IS NOT NULL"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_fails_lets_the_missing_episodes_go_on() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(2).await;
+    w.state.lifecycle.transition(13, ItemState::Wanted, None).unwrap();
+    w.has_all(PACK);
+    w.state.indexers.search_item(13, 1).await.unwrap();
+    let pack = w.last_download();
+    w.state.indexers.download_failed(pack, "it is broken", ar_indexers::Blame::Release).unwrap();
+    assert_eq!(w.open(), [single(3)]);
+    assert_eq!(w.text("SELECT state FROM item WHERE id = 11"), "on_disk");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_pack_only_the_episodes_that_gain_get_a_file() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese_show(5).await;
+    let (plain, both) = (film(&w, "plain", "1920x1080", "x"), w.both());
+    // The fifth has the dub already.
+    let fifth = w.text("SELECT path FROM media_file WHERE item_id = 15");
+    let place = w.state.catalog.library_path(&w.state.catalog.library(2).unwrap()).join(fifth);
+    let other = spoken(&film(&w, "other", "1920x1080", "y"), &["jpn", "eng"]);
+    std::fs::copy(&other, &place).unwrap();
+    w.run(&format!(
+        "UPDATE media_file SET size_bytes = {} WHERE item_id = 15",
+        std::fs::metadata(&other).unwrap().len()
+    ));
+    w.read_all().await;
+    w.has_all(PACK);
+    w.night().await;
+    assert_eq!(w.open(), [PACK]);
+    assert_eq!(w.text("SELECT group_concat(item_id) FROM pack_item"), "11,12,13,14");
+
+    // The second is broken, the third has no dub, the fourth is not in it. The sixth was never there.
+    let (ruined, german) = (broken(&both), spoken(&plain, &["jpn", "ger"]));
+    let download = w.pack_is_here(&[(1, &both), (2, &ruined), (3, &german), (5, &both), (6, &both)]);
+    w.import(download).await.unwrap();
+    assert!(same(&w.file_of(1), &both) && same(&w.file_of(6), &both));
+    assert!([2, 3, 4].iter().all(|n| same(&w.file_of(*n), &there)));
+    assert!(same(&w.file_of(5), &other), "it gains nothing");
+    assert_eq!(w.files_in(2).1.len(), 1, "only one was replaced");
+    let blocked =
+        "SELECT group_concat(item_id) FROM (SELECT item_id FROM blocklist WHERE rule_key IS NOT NULL ORDER BY item_id)";
+    assert_eq!(w.text(blocked), "12,13,14");
+    // The report says it of each.
+    let run = w.state.file_rules.nights().unwrap()[0].id;
+    let items = w.state.file_rules.night_items(run).unwrap();
+    let of =
+        |id: i64| items.iter().find(|i| i.item_id == id).map(|i| (i.state.as_str(), i.detail.as_deref().unwrap_or("")));
+    assert_eq!(of(11), Some(("here", "")));
+    assert!(
+        of(12).unwrap().1.starts_with("The new file is not right") && of(12).unwrap().0 == "refused",
+        "{:?}",
+        of(12)
+    );
+    assert_eq!(of(13), Some(("refused", "Its sound tracks have no dub, whatever its name says.")));
+    assert_eq!(of(14), Some(("refused", "The season pack holds no file for it.")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_without_a_dub_replaces_nothing_and_is_blocked_by_name() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese_show(3).await;
+    w.state.lifecycle.transition(14, ItemState::Wanted, None).unwrap();
+    w.has_all(PACK);
+    w.night().await;
+    assert_eq!(w.open(), [PACK]);
+    let other = spoken(&film(&w, "other", "1920x1080", "y"), &["jpn"]);
+    let download = w.pack_is_here(&[(1, &other), (2, &other), (3, &other), (4, &other)]);
+    w.import(download).await.unwrap();
+    assert!((1..=3).all(|n| same(&w.file_of(n), &there)));
+    assert!(same(&w.file_of(4), &other), "the missing one is better than none");
+    assert!(w.files_in(2).1.is_empty());
+    let blocked = "SELECT count(DISTINCT item_id) FROM blocklist WHERE rule_key IS NOT NULL AND release_title = '";
+    assert_eq!(w.number(&format!("{blocked}{PACK}'")), 3);
+
+    // Nothing missing in it either: the same pack at another indexer is not taken again.
+    w.run("UPDATE season_search SET searched_at = 0");
+    *w.shelf.lock().unwrap() = vec![(PACK.to_string(), "another-id".to_string())];
+    let night = w.night().await;
+    assert!(night.iter().all(|i| i.1 == "nothing") && w.open().is_empty(), "{night:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_season_gets_three_packs_in_30_days_and_none_twice() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(5).await;
+    // Three packs came for the fifth episode alone, so that each other one has had no try.
+    for group in ["A", "B", "C"] {
+        let pack = w.download(&PACK.replace("PACK", group), "");
+        w.run(&format!(
+            "UPDATE download SET item_id = 15, wish = 'dub', state = 'failed', finished_at = 1 WHERE id = {pack};
+             INSERT INTO pack_item (download_id, item_id) VALUES ({pack}, 15);"
+        ));
+    }
+    w.has_all(PACK);
+    w.night().await;
+    assert_eq!(w.open(), [1, 2, 3, 4].map(single));
+    // A month later one may come, but none of those.
+    w.run(
+        "UPDATE download SET state = 'cancelled' WHERE state = 'queued'; DELETE FROM release;
+           UPDATE download SET created_at = created_at - 31 * 86400; UPDATE season_search SET searched_at = 0;",
+    );
+    w.has(&[&PACK.replace("PACK", "B").replace('.', " ")]);
+    w.night().await;
+    assert!(w.open().is_empty(), "{:?}", w.open());
+    w.run("UPDATE season_search SET searched_at = 0");
+    w.has_all(PACK);
+    w.night().await;
+    assert_eq!(w.open(), [PACK]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_does_not_fit_beside_the_kept_files_is_not_taken() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(3).await;
+    w.has_all(PACK);
+    w.state.settings.set("storage.min_free_gb", json!(100_000)).unwrap();
+    w.night().await;
+    assert_eq!(w.open(), [1, 2, 3].map(single));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_counts_with_all_its_files_for_the_night() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese().await;
+    w.japanese_show(3).await;
+    w.run("UPDATE item SET state = 'on_disk' WHERE id = 1");
+    w.state.settings.set("nightly.most_files", json!(2)).unwrap();
+    w.has_all(PACK);
+    w.shelf.lock().unwrap().push((DUAL.to_string(), "film".to_string()));
+    // The film comes first, and leaves room for one.
+    let night = w.night().await;
+    assert_eq!(w.open(), [DUAL], "{night:?}");
+    assert!(night.iter().any(|i| i.1 == "skipped" && i.2.contains("goes first the next night")), "{night:?}");
+    // The first of a night may be larger than the limit, and then it is enough.
+    w.run(
+        "UPDATE download SET state = 'cancelled' WHERE state = 'queued'; UPDATE release SET grabbed_at = NULL;
+           UPDATE download SET finished_at = 1;",
+    );
+    let night = w.night().await;
+    assert_eq!(w.open(), [PACK], "{night:?}");
+    assert!(night.iter().any(|i| i.1 == "skipped" && i.2.starts_with("2 better files are enough")), "{night:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_episode_somebody_watches_holds_the_whole_pack() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    let there = w.japanese_show(3).await;
+    w.has_all(PACK);
+    w.night().await;
+    let both = w.both();
+    let download = w.pack_is_here(&[(1, &both), (2, &both), (3, &both)]);
+    let request = json!({"itemId": 12, "profile": {"containers": ["mp4"], "video": [{"codec": "h264"}],
+        "audio": [{"codec": "aac"}], "subtitles": {"text": ["webvtt"]}}});
+    let started = w.state.streaming.start(1, serde_json::from_value(request).unwrap(), 0).await.unwrap();
+    let session = serde_json::to_value(started).unwrap()["sessionId"].as_str().unwrap().to_string();
+    // Reading to the end stands still meanwhile, so that is noted as done here.
+    let folder = w.state.usenet.folder_of(download).unwrap().unwrap();
+    let files = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path().to_string_lossy().into_owned());
+    let proof = json!(files.map(|f| (f, String::new())).collect::<std::collections::BTreeMap<_, _>>()).to_string();
+    w.db().write().execute("UPDATE download SET proof = ?1 WHERE id = ?2", params![proof, download]).unwrap();
+    assert_eq!(w.import(download).await.unwrap_err(), "somebody watches");
+    assert!((1..=3).all(|n| same(&w.file_of(n), &there)));
+    w.state.streaming.end(&session);
+    w.import(download).await.unwrap();
+    assert!((1..=3).all(|n| same(&w.file_of(n), &both)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dubbed_release_is_only_for_what_is_missing() {
+    if !have_tools() {
+        return;
+    }
+    const DUBBED: &str = "Made.Up.Film.2020.1080p.BluRay.Dubbed.H.265-ONLY";
+    let w = World::new().await;
+    w.run(
+        "UPDATE title SET original_language = 'ja' WHERE id = 1;
+           UPDATE library SET kind = 'anime', type_settings = '{\"dualAudio\": \"require\"}' WHERE id = 1;",
+    );
+    w.has(&[DUBBED]);
+    // Both sounds are required: not even where nothing is there.
+    assert_eq!(w.night().await[0].1, "nothing");
+    assert!(w.text("SELECT rejected_reason FROM release").contains("the original sound too"));
+    w.run("UPDATE library SET type_settings = '{\"dualAudio\": \"prefer\"}' WHERE id = 1");
+    assert_eq!((w.night().await[0].1.as_str(), w.open()), ("coming", vec![DUBBED.to_string()]));
+
+    // For a file with the original sound it is not fetched, though the quality is better.
+    let w = World::new().await;
+    w.japanese().await;
+    w.has(&[DUBBED]);
+    assert_eq!(w.night().await[0].1, "nothing");
+    w.run("UPDATE title SET preferences = '[]' WHERE id = 1");
+    let night = w.night().await;
+    assert_eq!((night[0].0.as_str(), night[0].1.as_str()), ("quality", "nothing"), "{night:?}");
+
+    // A season pack of it for missing episodes leaves the one that is there alone.
+    let there = w.japanese_show(1).await;
+    w.run("UPDATE title SET preferences = '[]' WHERE id = 2");
+    let english = spoken(&film(&w, "plain", "1920x1080", "x"), &["eng"]);
+    w.state.lifecycle.transition(12, ItemState::Wanted, None).unwrap();
+    w.state.lifecycle.transition(12, ItemState::Downloading, None).unwrap();
+    let download = w.download("Made.Up.Show.S01.1080p.BluRay.Dubbed.H.265-PACK", "");
+    w.run(&format!("UPDATE download SET item_id = 12 WHERE id = {download}"));
+    w.pack_is_here(&[(1, &english), (2, &english)]);
+    w.import(download).await.unwrap();
+    assert!(same(&w.file_of(1), &there) && same(&w.file_of(2), &english));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_kept_file_goes_early_for_a_pack() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let w = World::new().await;
+    // A kept file of 20 GB, which is empty and takes no room here.
+    let root = w.state.catalog.library_path(&w.state.catalog.library(1).unwrap());
+    let day = root.join(ar_import::REPLACED_FOLDER).join(ar_import::manual::day_name(now()));
+    std::fs::create_dir_all(&day).unwrap();
+    let kept = day.join("old.mp4");
+    std::fs::File::create(&kept).unwrap().set_len(20 * GB).unwrap();
+    // A download that would fit without it, and waits.
+    let waits = w.download(PACK, "");
+    let bytes = (fs4::available_space(&root).unwrap() + 10 * GB) / 2;
+    w.run(&format!(
+        "UPDATE download SET total_bytes = {bytes}, error = 'not enough disk space: x' WHERE id = {waits};
+         INSERT INTO pack_item (download_id, item_id) VALUES ({waits}, 1);"
+    ));
+    assert_eq!(w.state.lifecycle.make_room().unwrap(), (0, 0));
+    assert!(kept.is_file());
+    w.run("DELETE FROM pack_item");
+    assert_eq!(w.state.lifecycle.make_room().unwrap().0, 1, "for any other download it goes");
 }

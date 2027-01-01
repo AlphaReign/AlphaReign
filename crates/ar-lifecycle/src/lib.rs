@@ -2178,14 +2178,33 @@ impl Lifecycle {
         Ok(short.max(over))
     }
 
+    /// Whether a download of this size fits into a library with every replaced file still kept: beside what other
+    /// downloads have yet to fetch, and with the minimum free space left. `unpacked`: it lies there twice for a while.
+    pub fn fits_beside_kept_files(&self, library_id: i64, bytes: i64, unpacked: bool) -> LifecycleResult<bool> {
+        let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
+        let to_come: i64 = self.db.read()?.query_row(
+            "SELECT coalesce(sum(max(total_bytes - done_bytes, 0)), 0) FROM download
+              WHERE state NOT IN ('imported', 'failed', 'cancelled')",
+            [],
+            |r| r.get(0),
+        )?;
+        let needed = replaced::needed(bytes, unpacked, to_come).saturating_add(least);
+        let library = self.catalog.library_path(&self.catalog.library(library_id)?);
+        // A disk that cannot be measured is not seen as full.
+        let has_room = |folder: &Path| fs4::available_space(folder).map_or(true, |free| free >= needed);
+        Ok(has_room(&self.catalog.libraries_root()) && has_room(&library))
+    }
+
     /// Delete replaced files before their 30 days are over, when a disk has less than the minimum free space or a
     /// download waits for room that they take.
     fn make_room_in_replaced(&self) -> LifecycleResult<(usize, u64)> {
         let least = self.settings.get_int("storage.min_free_gb").max(0) as u64 * 1024 * 1024 * 1024;
-        // A download needs room for itself and for what is unpacked from it.
+        // A download needs room for itself and for what is unpacked from it. A season pack for a dub has to fit beside
+        // what is kept: nothing goes for it.
         let waits: i64 = self.db.read()?.query_row(
             "SELECT coalesce(max(total_bytes), 0) * 2 FROM download
-              WHERE state = 'queued' AND error LIKE 'not enough disk space%'",
+              WHERE state = 'queued' AND error LIKE 'not enough disk space%'
+                AND NOT EXISTS (SELECT 1 FROM pack_item p WHERE p.download_id = download.id)",
             [],
             |r| r.get(0),
         )?;

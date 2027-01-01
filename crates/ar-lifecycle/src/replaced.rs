@@ -103,6 +103,12 @@ fn files_below(folder: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The room a download takes: twice its size when it is unpacked, and what others have yet to fetch.
+pub(crate) fn needed(bytes: i64, unpacked: bool, to_come: i64) -> u64 {
+    let own = bytes.max(0) as u64;
+    own.saturating_mul(if unpacked { 2 } else { 1 }).saturating_add(to_come.max(0) as u64)
+}
+
 /// The folder of a library, and the free space its disk is to have.
 pub struct Room {
     pub library_root: PathBuf,

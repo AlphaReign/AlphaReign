@@ -336,7 +336,9 @@ pub struct FileRules {
 
 impl FileRules {
     pub fn new(db: Db, jobs: Jobs, lifecycle: Lifecycle, indexers: Indexers, streaming: Streaming) -> Self {
-        Self { db, jobs, lifecycle, indexers, streaming }
+        let rules = Self { db, jobs, lifecycle, indexers, streaming };
+        rules.tell_what_lacks_a_dub();
+        rules
     }
 
     // ----- the rules ---------------------------------------------------------------------------
@@ -738,7 +740,8 @@ impl FileRules {
         };
         // A release of the night: what it has to have comes first, then the rules, and the long reading last.
         let verdict = self.judge_wish(new, wish).await?;
-        if !matches!(verdict, Verdict::Take { .. }) {
+        // Nothing is replaced by it: it goes in as every first file does.
+        if !matches!(verdict, Verdict::Take { keep_replaced: true }) {
             return Ok(verdict);
         }
         let verdict = self.judge_by_rules(new).await?;
@@ -778,6 +781,17 @@ impl FileRules {
         let Some(old) = cases.first().copied().or_else(|| there.first()) else {
             return Ok(Verdict::Take { keep_replaced: false });
         };
+        // A season pack taken for a missing episode may be a better quality and have another sound alone.
+        if cases.is_empty()
+            && let Ok(facts) = self.streaming.probe_file(&new.source).await
+        {
+            for old in &there {
+                if let Some(code) = self.missing_sound(old, &facts)? {
+                    let name = ar_parser::language::language_name(&code);
+                    return Ok(Verdict::Refuse(format!("It has no sound in {name}, which the file there has.")));
+                }
+            }
+        }
         // Whatever is replaced is kept for a while.
         if rules.is_empty() && cases.is_empty() {
             return Ok(Verdict::Take { keep_replaced: true });
@@ -1054,6 +1068,10 @@ impl FileRules {
                 _ => why.to_string(),
             };
             self.indexers.refused_by_rule(download_id, *item_id, &reason)?;
+            self.db.write().execute(
+                "UPDATE pack_item SET refused = ?1 WHERE download_id = ?2 AND item_id = ?3",
+                params![why, download_id, item_id],
+            )?;
             if let Some((id, _)) = case {
                 self.db.write().execute(
                     "UPDATE file_case SET tries = tries + 1, download_id = NULL, proven_path = NULL, proven_error = NULL, proving = NULL,

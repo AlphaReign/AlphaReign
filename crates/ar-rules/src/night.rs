@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ar_indexers::SearchOutcome;
-use ar_indexers::night::{Wish, says_both};
+use ar_indexers::night::{PACK_ANOTHER_NIGHT, Wish, says_both};
 
 use super::*;
 
@@ -100,16 +100,6 @@ pub struct Night {
     pub found: i64,
 }
 
-/// What "Go" did.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct Gone {
-    /// So many better files are on their way.
-    pub started: usize,
-    /// So many come in the nights after: there is a limit, or somebody watches.
-    pub later: usize,
-}
-
 /// One thing a night looked for.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,6 +177,31 @@ impl FileRules {
             return Ok(Vec::new());
         }
         self.without_dub(&self.all_media()?)
+    }
+
+    /// Tell the searches which files lack a dub, so that a season pack is taken where enough of them do.
+    pub(super) fn tell_what_lacks_a_dub(&self) {
+        // This copy asks nobody itself: it would hold on to itself for ever.
+        let rules = Self { indexers: self.indexers.without_dub_packs(), ..self.clone() };
+        self.indexers.ask_what_lacks_a_dub(Arc::new(move |title_id| {
+            rules.lacking_dub_of(title_id).unwrap_or_else(|error| {
+                tracing::error!(title = title_id, %error, "the files without a dub could not be told");
+                Vec::new()
+            })
+        }));
+    }
+
+    fn lacking_dub_of(&self, title_id: i64) -> RuleResult<Vec<i64>> {
+        if !self.streaming.settings().get_bool("nightly.files") || !self.indexers.wants_dub(title_id)? {
+            return Ok(Vec::new());
+        }
+        let files: Vec<Media> = {
+            let conn = self.db.read()?;
+            let mut stmt =
+                conn.prepare(&format!("{MEDIA} AND i.title_id = ?1 ORDER BY i.season_number, i.episode_number"))?;
+            stmt.query_map([title_id], media)?.collect::<rusqlite::Result<_>>()?
+        };
+        self.without_dub(&files)
     }
 
     // ----- what files lack -----------------------------------------------------------------------
@@ -380,7 +395,9 @@ impl FileRules {
                   WHERE run_id = ?5 AND item_id = ?6",
                 params![row.state, row.detail, row.download, now(), run, item],
             )?;
-            conn.execute("UPDATE item SET night_at = ?1 WHERE id = ?2", params![now(), item])?;
+            // What waits for its season pack goes first the next night.
+            let at = (row.detail.as_deref() != Some(PACK_ANOTHER_NIGHT)).then(now);
+            conn.execute("UPDATE item SET night_at = ?1 WHERE id = ?2", params![at, item])?;
             drop(conn);
             if Instant::now() >= until {
                 return Ok(done);
@@ -388,14 +405,28 @@ impl FileRules {
         }
     }
 
+    /// The season pack for the dub that was taken tonight and is for this episode too.
+    fn dub_pack_of_night(&self, run: i64, item: i64) -> RuleResult<Option<i64>> {
+        let sql = "SELECT p.download_id FROM pack_item p JOIN night_item n ON n.download_id = p.download_id
+                    WHERE n.run_id = ?1 AND p.item_id = ?2 ORDER BY p.download_id DESC LIMIT 1";
+        Ok(self.db.read()?.query_row(sql, [run, item], |r| r.get(0)).optional()?)
+    }
+
     /// Look for one thing: what its row says then.
     async fn look_for(&self, indexers: &Indexers, run: i64, item: i64, why: &str) -> RuleResult<Row> {
         let outcome = match Wish::of(why) {
             None => indexers.search_missing(item).await?,
             Some(wish) => {
+                // It comes with the season pack that was taken for another episode tonight.
+                if let Some(pack) = self.dub_pack_of_night(run, item)? {
+                    return Ok(Row { state: "found", download: Some(pack), ..Row::default() });
+                }
                 let most = self.streaming.settings().get_int("nightly.most_files");
                 let came: i64 = self.db.read()?.query_row(
-                    "SELECT count(*) FROM night_item WHERE run_id = ?1 AND state = 'found' AND why != 'missing'",
+                    // A season pack counts with every file it is to replace.
+                    "SELECT count(*) FROM (
+                       SELECT item_id FROM night_item WHERE run_id = ?1 AND state = 'found' AND why != 'missing'
+                       UNION SELECT p.item_id FROM night_item n JOIN pack_item p ON p.download_id = n.download_id WHERE n.run_id = ?1)",
                     [run],
                     |r| r.get(0),
                 )?;
@@ -405,7 +436,9 @@ impl FileRules {
                 if self.lifecycle.is_item_active(item) {
                     return Ok(Row::why("skipped", WATCHED_NOW));
                 }
-                indexers.search_better(item, wish, self.has_wanted_dub(item)?).await?
+                // The first of a night may be a season of any length.
+                let room = (came > 0).then(|| (most - came) as usize);
+                indexers.search_better(item, wish, self.has_wanted_dub(item)?, room).await?
             }
         };
         Ok(match outcome {
@@ -413,6 +446,7 @@ impl FileRules {
                 Row { state: "found", download: Some(download_id), ..Row::default() }
             }
             Ok(_) => Row::why("skipped", "It was found or given up meanwhile, or comes with another download."),
+            Err(why) if why == PACK_ANOTHER_NIGHT => Row::why("skipped", why),
             Err(why) => Row::why("nothing", why),
         })
     }
@@ -431,15 +465,21 @@ impl FileRules {
     /// Whether a file that came to better others may take their place, except for reading it to its end. Everything
     /// is looked at anew: hours have gone by since the release was chosen.
     pub(super) async fn judge_wish(&self, new: &Candidate, wish: Wish) -> RuleResult<Verdict> {
-        let own_item: i64 =
-            self.db.read()?.query_row("SELECT item_id FROM download WHERE id = ?1", [new.download_id], |r| r.get(0))?;
+        // The episodes it was taken for: of a season pack several.
+        let pack = ar_import::dub_pack_items(&self.db, new.download_id)?;
+        let meant = if pack.is_empty() {
+            let own = "SELECT item_id FROM download WHERE id = ?1";
+            vec![self.db.read()?.query_row(own, [new.download_id], |r| r.get(0))?]
+        } else {
+            pack.clone()
+        };
         let refuse = |why: String| Ok(Verdict::Refuse(why));
         let mut there = Vec::new();
         for item in &new.item_ids {
             there.extend(self.media_of_item(*item)?);
         }
         if there.is_empty() {
-            // Another episode of a pack, which has no file.
+            // An episode of a pack that has no file: nothing is replaced, and anything is better.
             return Ok(Verdict::Take { keep_replaced: false });
         }
         if wish == Wish::Words && !self.streaming.settings().get_bool("nightly.words") {
@@ -471,7 +511,7 @@ impl FileRules {
         let brings = dub_of(Some(&facts), None, &dubs);
         for old in &there {
             let has = dub_of(old.facts.as_ref(), old.release_name.as_deref(), &dubs);
-            if wish == Wish::Dub && old.item_id == own_item {
+            if wish == Wish::Dub && meant.contains(&old.item_id) {
                 if has == Dub::Has {
                     return Ok(Verdict::NotWanted);
                 }
@@ -485,6 +525,10 @@ impl FileRules {
                     "Its quality {quality} comes after {} in the quality profile.",
                     old.quality.as_deref().unwrap_or("")
                 ));
+            }
+            // What the pack was not taken for stays, unless it is better in quality and has both sounds too.
+            if !pack.is_empty() && brings != Dub::Has {
+                return Ok(Verdict::NotWanted);
             }
             if has == Dub::Has && brings != Dub::Has && self.indexers.wants_dub(old.title_id)? {
                 return refuse("It has no dub, and the file there has one.".into());
@@ -622,12 +666,14 @@ impl FileRules {
         let mut stmt = conn.prepare(&format!(
             "SELECT i.id, t.id, t.name, i.kind, i.season_number, i.episode_number, i.name, n.why,
                     CASE WHEN n.state != 'found' THEN n.state
+                         WHEN p.refused IS NOT NULL THEN 'refused'
                          WHEN d.state = 'imported' THEN 'here'
                          WHEN d.state IN ('failed', 'cancelled') THEN 'refused'
                          ELSE 'coming' END,
-                    CASE WHEN n.state = 'found' THEN d.error ELSE n.detail END, d.name, i.good_enough
+                    CASE WHEN n.state = 'found' THEN coalesce(p.refused, d.error) ELSE n.detail END, d.name, i.good_enough
                FROM night_item n JOIN item i ON i.id = n.item_id JOIN title t ON t.id = i.title_id
                LEFT JOIN download d ON d.id = n.download_id
+               LEFT JOIN pack_item p ON p.download_id = n.download_id AND p.item_id = n.item_id
               WHERE {which}"
         ))?;
         Ok(stmt
