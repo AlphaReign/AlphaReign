@@ -943,7 +943,7 @@ async fn a_line_that_is_too_slow_is_measured_while_the_film_goes_out() {
         .write()
         .execute(
             "UPDATE media_facts SET size_bytes = ?1, modified_at = ?2,
-                    facts = json_set(facts, '$.bit_rate', 50000000)",
+                    facts = json_set(facts, '$.bitRate', 50000000)",
             ar_db::rusqlite::params![stamp.0, stamp.1],
         )
         .unwrap();

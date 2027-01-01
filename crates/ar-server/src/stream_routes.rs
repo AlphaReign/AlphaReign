@@ -7,8 +7,8 @@
 //! ffmpeg on purpose).
 
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use ar_db::rusqlite::OptionalExtension;
@@ -446,6 +446,26 @@ fn playlist(text: String) -> Response {
         .into_response()
 }
 
+/// Wakes the connection when a part was read. From then on nobody waits for the disk any more: when the
+/// connection does not come for it, it is the connection that is full.
+struct Reading {
+    connection: Waker,
+    meter: Arc<Meter>,
+    waiting: Mutex<Option<Waiting>>,
+}
+
+impl Wake for Reading {
+    fn wake(self: Arc<Self>) {
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+            if waiting.take().is_some() {
+                *waiting = Some(Waiting::new(&self.meter, Wait::Line));
+            }
+        }
+        self.connection.wake_by_ref();
+    }
+}
+
 /// A body that is measured while it goes out. It is asked for more when the connection took what it had.
 struct Measured<S> {
     inner: S,
@@ -454,13 +474,21 @@ struct Measured<S> {
     piece: Option<(bool, (f64, f64))>,
     /// Given out and not taken yet.
     out: Option<(u64, Waiting)>,
-    reading: Option<Waiting>,
+    reading: Option<Arc<Reading>>,
     bytes: u64,
 }
 
 impl<S> Measured<S> {
     fn new(inner: S, meter: Arc<Meter>, piece: Option<(bool, (f64, f64))>) -> Self {
         Measured { inner, meter, piece, out: None, reading: None, bytes: 0 }
+    }
+}
+
+impl<S> Drop for Measured<S> {
+    fn drop(&mut self) {
+        if let Some(reading) = self.reading.take() {
+            reading.waiting.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
     }
 }
 
@@ -478,11 +506,21 @@ where
             this.meter.sent(bytes, Instant::now());
             this.bytes += bytes;
         }
-        let Poll::Ready(next) = Pin::new(&mut this.inner).poll_next(cx) else {
-            this.reading.get_or_insert_with(|| Waiting::new(&this.meter, Wait::Making));
+        if let Some(before) = this.reading.take() {
+            // Its waker may live on for a while.
+            before.waiting.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+        let reading = Arc::new(Reading {
+            connection: cx.waker().clone(),
+            meter: this.meter.clone(),
+            waiting: Mutex::new(Some(Waiting::new(&this.meter, Wait::Making))),
+        });
+        let waker = Waker::from(reading.clone());
+        let Poll::Ready(next) = Pin::new(&mut this.inner).poll_next(&mut Context::from_waker(&waker)) else {
+            this.reading = Some(reading);
             return Poll::Pending;
         };
-        this.reading = None;
+        reading.waiting.lock().unwrap_or_else(|p| p.into_inner()).take();
         match &next {
             Some(Ok(b)) => this.out = Some((b.as_ref().len() as u64, Waiting::new(&this.meter, Wait::Line))),
             Some(Err(_)) => this.piece = None,
@@ -959,5 +997,55 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert_eq!(ask(&path, &[]).await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod measured_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A disk that has its part ready when it is told so.
+    struct Disk(Arc<Mutex<(bool, Option<Waker>)>>);
+
+    impl Stream for Disk {
+        type Item = Result<Vec<u8>, ()>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut state = self.0.lock().unwrap();
+            state.1 = Some(cx.waker().clone());
+            if state.0 { Poll::Ready(Some(Ok(vec![0; 10]))) } else { Poll::Pending }
+        }
+    }
+
+    #[test]
+    fn a_part_that_was_read_and_is_not_asked_for_waits_for_the_line() {
+        let meter = Arc::new(Meter::default());
+        let disk = Arc::new(Mutex::new((false, None)));
+        let mut body = Measured::new(Disk(disk.clone()), meter.clone(), None);
+        let mut cx = Context::from_waker(Waker::noop());
+        let pause = || std::thread::sleep(Duration::from_millis(60));
+        assert!(Pin::new(&mut body).poll_next(&mut cx).is_pending());
+        pause();
+        // Read now, but the connection is full and comes later.
+        let waker = {
+            let mut state = disk.lock().unwrap();
+            state.0 = true;
+            state.1.take().unwrap()
+        };
+        waker.wake();
+        let read = meter.waited(Wait::Making, Instant::now());
+        pause();
+        pause();
+        assert!(Pin::new(&mut body).poll_next(&mut cx).is_ready());
+        let (now, short) = (Instant::now(), Duration::from_millis(5));
+        assert!(read >= Duration::from_millis(60) && meter.waited(Wait::Making, now) < read + short);
+        assert!(meter.waited(Wait::Line, now) >= Duration::from_millis(119));
+        // Nothing waits any more once the body is gone.
+        drop(body);
+        let line = meter.waited(Wait::Line, Instant::now());
+        pause();
+        assert!(meter.waited(Wait::Line, Instant::now()) <= line + short);
     }
 }

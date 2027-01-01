@@ -261,6 +261,11 @@ impl Meter {
         said.or_else(|| bursts.max())
     }
 
+    /// How long was waited for this in the last two minutes.
+    pub fn waited(&self, what: Wait, now: Instant) -> Duration {
+        self.at(now).seconds.iter().map(|s| s.waited[what as usize]).sum()
+    }
+
     /// What held the viewer up at `position`. `needs`: bits a second of the stream, as far as the file or the
     /// conversion says it. `gave_up`: the conversion was ended for being too slow.
     pub fn limit(&self, position: f64, needs: u64, gave_up: bool, now: Instant) -> Limit {
