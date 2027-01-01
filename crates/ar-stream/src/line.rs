@@ -18,9 +18,10 @@ pub enum Limit {
     Converting,
     /// The server, but not by converting the picture: the disk, repackaging or the sound.
     Making,
-    /// The player had enough waiting, or the line and the server had room.
+    /// The player had enough waiting, or the line has shown that it has room.
     Player,
-    /// Nothing was measured, as after a new start of the server.
+    /// Nothing was measured, as after a new start of the server, or nothing that says it: small pieces vanish in
+    /// the buffers on the way, also when the line behind them is slow.
     Unknown,
 }
 
@@ -40,7 +41,7 @@ impl Limit {
             Limit::Converting => "the server, which converts the picture too slowly".into(),
             Limit::Making => "the server, which read or repackaged too slowly".into(),
             Limit::Player => "neither the line nor the server".into(),
-            Limit::Unknown => "not measured".into(),
+            Limit::Unknown => "not seen".into(),
         }
     }
 }
@@ -193,6 +194,16 @@ impl State {
         Some(one(&self.pieces[0])? + one(&self.pieces[1]).unwrap_or(0))
     }
 
+    /// What the player said lately.
+    fn said(&self, now: Instant) -> Option<u64> {
+        self.said.filter(|(at, _)| now - *at <= SAID_KEPT).map(|(_, bits)| bits)
+    }
+
+    fn room(&self, now: Instant) -> Option<u64> {
+        let bursts = self.rooms.iter().filter(|(at, _)| now - *at <= ROOM_KEPT).map(|(_, rate)| *rate);
+        self.said(now).or_else(|| bursts.max())
+    }
+
     /// The best the line did in any five seconds of the window.
     fn best(&self, from: u64) -> u64 {
         let recent: Vec<&Second> = self.seconds.iter().filter(|s| s.at >= from).collect();
@@ -255,10 +266,7 @@ impl Meter {
 
     /// Bits a second the line has shown it can carry: as the player says, else the best burst.
     pub fn room(&self, now: Instant) -> Option<u64> {
-        let state = self.at(now);
-        let said = state.said.filter(|(at, _)| now - *at <= SAID_KEPT).map(|(_, bits)| bits);
-        let bursts = state.rooms.iter().filter(|(at, _)| now - *at <= ROOM_KEPT).map(|(_, rate)| *rate);
-        said.or_else(|| bursts.max())
+        self.at(now).room(now)
     }
 
     /// How long was waited for this in the last two minutes.
@@ -292,15 +300,18 @@ impl Meter {
         if making >= LONG_ENOUGH && making >= line {
             return Limit::Making;
         }
+        let enough = |bits: u64| bits as f64 >= needs as f64 * LINE_MARGIN;
+        // What the player measured sees through every buffer on the way.
+        if let Some(carried) = state.said(now).filter(|said| needs > 0 && !enough(*said)) {
+            return Limit::Line { carried, needs };
+        }
         if line >= LONG_ENOUGH && needs > 0 {
             let carried = (bytes as f64 * 8.0 / line.as_secs_f64()) as u64;
             // A player that plays the file itself also stops taking when it has enough, and then takes a lot at once.
             let holds_back = lead.is_none() && state.best(from) as f64 >= needs as f64 * 1.5;
-            if (carried as f64) < needs as f64 * LINE_MARGIN && !holds_back {
-                return Limit::Line { carried, needs };
-            }
+            return if enough(carried) || holds_back { Limit::Player } else { Limit::Line { carried, needs } };
         }
-        if bytes == 0 && waited.iter().all(Duration::is_zero) { Limit::Unknown } else { Limit::Player }
+        if needs > 0 && state.room(now).is_some_and(enough) { Limit::Player } else { Limit::Unknown }
     }
 }
 
@@ -427,6 +438,25 @@ mod tests {
         let mut play = Play::new();
         (0..60).for_each(|_| play.send(30 * MB / 8, 1.0));
         assert!(matches!(play.limit(50.0), Limit::Line { .. }));
+    }
+
+    #[test]
+    fn a_slow_line_behind_large_buffers_is_seen_by_the_player() {
+        let mut play = Play::new();
+        // 720 lines at 1.5 Mbit/s: each piece is gone at once, and the next is asked for late.
+        for _ in 0..8 {
+            play.piece(1_125_000, 0.01);
+            play.pass(9.0);
+        }
+        assert_eq!(play.limit(47.0), Limit::Unknown, "nothing says that there is room");
+        play.meter.said(900_000, play.now);
+        assert_eq!(play.limit(47.0), Limit::Line { carried: 900_000, needs: 1_500_000 });
+        play.meter.said(50 * MB, play.now);
+        assert_eq!(play.limit(47.0), Limit::Player);
+        // What it said long ago does not count.
+        play.meter.said(900_000, play.now);
+        play.pass(61.0);
+        assert_eq!(play.limit(47.0), Limit::Unknown);
     }
 
     #[test]

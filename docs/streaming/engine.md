@@ -178,7 +178,8 @@ what was taken instead; of a repackaged original also its picture, and the level
   For a file played as it is, pieces say nothing: a player that takes a lot at once and then nothing holds back by itself.
 - **Room for more:** what the player says (`lineBits`), else bursts of 12 MB. The time the server needed counts against the line here, so
   the number is never too high.
-- **What it cannot see:** a proxy in front that takes everything at once and passes it on slowly. Then the line looks fast, and the picture becomes
+- **What it cannot see:** a proxy or large buffers on the way that take everything at once and pass it on slowly. Small pictures vanish in them even on a
+  plain line. The player's own `lineBits` shows such a line. Without it the limit is "not seen", and the picture becomes
   smaller only after the same way and the full size stalled as well. After a new start of the server nothing is measured, and the same holds.
 - The log line `play failed` names the limit: `stalled: file 12 repackaged kept stopping (...); the limit was the line, which carried 24.0 of
   50.0 Mbit/s; taken instead: ...`. A step up is the line `play goes on larger`.

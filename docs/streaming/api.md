@@ -158,8 +158,8 @@ picture smaller. Nothing changes in what a client sends.
   converted in its full size, and smaller only when that stalls as well. Each of these twice. Reason `stalled`.
 - So an answer after `stalled` may have the same `method` as before. That is right: play it.
 - **Chosen by hand** (`quality` other than `auto`, or a `versionId`; the original too): the same three times in all. Then the server chooses for the
-  rest of this play, by the rules above: the whole file first when nothing says that the chosen size was too much, and smaller when the line or the
-  conversion was the limit. `retry.message` says so once: "1080p kept stopping, so AlphaReign chooses the quality for now." The client goes on
+  rest of this play, by the rules above: the whole file first when the line has shown room, and smaller when the line or the
+  conversion was the limit, or nothing tells. `retry.message` says so once: "1080p kept stopping, so AlphaReign chooses the quality for now." The client goes on
   sending the same choice; the server knows. Another choice, or a start without `previous`, counts anew. A limit from the settings
   (`maxBitrate`, or the person's own) is no such choice and always stays.
 - After five minutes of playing, earlier stalls do not count any more for these steps.
@@ -178,7 +178,8 @@ smaller picture until its next start without `previous`.
   the limit of the person, nor above the `quality` while that counts.
 - `lineBits` in a progress report, optional: the bits a second the player gets **while it loads**, as it measured them (hls.js
   `bandwidthEstimate`, AVPlayer's `observedBitrate`). Send it if the player has it: a small picture needs so little that the server often
-  cannot see what else the line could do, and without that it offers nothing. It counts for 60 seconds.
+  cannot see what else the line could do, and without that it offers nothing. It also shows a slow line that the server cannot see behind buffers or a proxy: with a figure under 1.2 times
+  what the picture needs, a stall is put down to the line. It counts for 60 seconds.
 - `stalls` in a report is the count in this session so far; a higher number than before starts the five minutes again.
 
 Answer:

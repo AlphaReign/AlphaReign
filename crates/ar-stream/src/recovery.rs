@@ -277,7 +277,7 @@ pub(crate) fn next_way(
 /// - Else once more the same; then the file converted in its full size, when it was not converted; and only
 ///   when that stalls as well, smaller.
 /// - Chosen by hand: the same, a few times. Then the same rules, and the size that was chosen is no limit any more:
-///   the whole file first, unless what was chosen was already too much.
+///   the whole file first when the line has room, else as after any other stall.
 fn after_stall(
     tried: &Tried,
     limit: Limit,
@@ -298,16 +298,20 @@ fn after_stall(
     let how = if broke(Way::Transcode) { Way::Surest } else { Way::Transcode };
     let can_convert = !broke(Way::Surest);
     let converted = tried.way >= Way::Transcode;
-    if chooser == Chooser::AutoFromNow && !limit.wants_smaller() {
-        let whole =
-            source(own).filter(|s| s.direct || s.remux).filter(|_| !now().any(|g| g.file == own && g.way < how));
-        if let Some(s) = whole {
+    // More bits than what stalled only when something says that the line carries them.
+    let whole = || {
+        let whole = source(own).filter(|s| s.direct || s.remux);
+        if let Some(s) = whole.filter(|_| !now().any(|g| g.file == own && g.way < how)) {
             return Some((own, if s.direct { Way::Direct } else { Way::Remux }, None));
         }
         let more = source(own).is_some_and(|s| tried.height.is_some_and(|h| h < s.height));
-        if converted && more && can_convert {
-            return Some((own, how, None));
-        }
+        (converted && more && can_convert).then_some((own, how, None))
+    };
+    if chooser == Chooser::AutoFromNow
+        && limit == Limit::Player
+        && let Some(way) = whole()
+    {
+        return Some(way);
     }
     let full = tried.height.unwrap_or(0);
     let was_converted =
@@ -348,7 +352,10 @@ fn after_stall(
         }
     }
     let best = all.iter().filter(|w| fits(w.2)).max_by_key(|w| (w.0, w.1, w.2));
-    best.or_else(|| all.iter().min_by_key(|w| (w.2, w.0))).map(|w| w.3)
+    let smaller = best.or_else(|| all.iter().min_by_key(|w| (w.2, w.0))).map(|w| w.3);
+    // The smallest size was chosen by hand: what Auto would begin with is still left.
+    let last = || if chooser == Chooser::AutoFromNow && !matches!(limit, Limit::Line { .. }) { whole() } else { None };
+    smaller.or_else(last)
 }
 
 /// The way back up: what stalled before, or a size between, when the line has room for it. The largest that
@@ -1051,13 +1058,21 @@ mod tests {
         // The size was too much for the line or the server: smaller. Else the whole file, or all its lines.
         assert_eq!(next(&t, line(7), AutoFromNow, &file(true, 2160)), (Transcode, Some(720)));
         assert_eq!(next(&t, Limit::Converting, AutoFromNow, &file(true, 2160)), (Transcode, Some(720)));
+        assert_eq!(next(&t, Limit::Unknown, AutoFromNow, &file(true, 2160)), (Transcode, Some(720)));
         assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(true, 2160)), (Direct, None));
         assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(false, 2160)), (Transcode, None));
         assert_eq!(next(&t, Limit::Player, AutoFromNow, &file(false, 1080)), (Transcode, Some(720)));
+        // The smallest size: what Auto begins with is left, unless the line is too slow even for this.
+        let mut small = tried(10, Transcode, Some(480));
+        small.failed = vec![fell(Transcode, 480); 2];
+        assert_eq!(next(&small, Limit::Unknown, AutoFromNow, &file(true, 2160)), (Direct, None));
+        assert_eq!(next_way(&small, "stalled", line(1), AutoFromNow, &file(true, 2160)), None);
         // The original: converted in its full size.
         let mut original = tried(10, Direct, Some(2160));
         original.failed = vec![fell(Direct, 2160); 2];
-        assert_eq!(next(&original, Limit::Player, AutoFromNow, &file(true, 2160)), (Transcode, None));
+        for limit in [Limit::Player, Limit::Unknown, Limit::Making] {
+            assert_eq!(next(&original, limit, AutoFromNow, &file(true, 2160)), (Transcode, None));
+        }
         // After that it goes on as Auto does, and comes to an end.
         for direct in [true, false] {
             for limit in [line(1), Limit::Player, Limit::Converting] {

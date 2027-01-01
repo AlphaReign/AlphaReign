@@ -1069,7 +1069,7 @@ async fn a_quality_chosen_by_hand_that_keeps_stopping_is_left_to_the_server() {
     };
     let now = |s: &Started| (s.decision.method, s.decision.video.as_ref().and_then(|v| v.height));
     let said = |s: &Started| s.retry.as_ref().unwrap().message.clone();
-    // Three times 720p, then the file as it is: nothing says that 720 lines were too much.
+    // Three times 720p, then the file as it is: 720 lines were not too much.
     let first = start("720p", None, 0, None).await;
     let second = start("720p", None, 0, Some(&first)).await;
     let third = start("720p", None, 0, Some(&second)).await;
@@ -1077,6 +1077,9 @@ async fn a_quality_chosen_by_hand_that_keeps_stopping_is_left_to_the_server() {
         assert_eq!(now(s), (Method::Transcode, Some(720)));
     }
     assert_eq!(said(&third), "It kept stopping, so it starts again from here.");
+    // Much was waiting for the viewer when it stopped: it was not the line.
+    let session = server.streaming.by_id(&third.session_id).unwrap();
+    session.meter.piece(true, (0.0, 100.0), 50_000_000);
     let auto = start("720p", None, 0, Some(&third)).await;
     assert_eq!((auto.decision.method, &auto.decision.reasons[..]), (Method::Direct, &["stalled"][..]));
     assert_eq!(said(&auto), "720p kept stopping, so AlphaReign chooses the quality for now.");
@@ -1106,7 +1109,7 @@ async fn a_quality_chosen_by_hand_that_keeps_stopping_is_left_to_the_server() {
     }
 
     // A limit from the settings is none of these choices: it stays.
-    let limit = 1_000_000;
+    let limit = 4_500_000;
     let mut s = start("720p", None, limit, None).await;
     for _ in 0..3 {
         assert!(s.decision.video.as_ref().unwrap().bitrate.unwrap() <= limit);
