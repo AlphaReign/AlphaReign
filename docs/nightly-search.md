@@ -21,23 +21,15 @@ does not meet a wish of its library or title. This page was written before it wa
 - **Newest releases** are read every 15 minutes as before, and now also bring a dub for a file on disk. That costs no search.
 - **Films that are not out** have their details refreshed once a day (was every two days).
 
-## "Go": the first nights only look
+## It works by itself
 
-After an update of an installation that has files, the night **replaces nothing that is on disk** until an admin says "Go". What is missing is
-fetched as always. For files it searches as usual, and lists under Activity, Night search, what it would replace and by which release.
+Nobody has to say yes to anything, also not in the first night after an update. What keeps the files safe is below: every check at the
+import, the old file that is kept for 30 days, and the limits. What a person can do is a choice, and nothing waits for it:
 
-- **Go for all**: what is listed is fetched, as many as one night may bring (`nightly.most_files`), the rest in the nights after.
-  From then on the night works by itself.
-- **Go for one title**: the same for this title alone, also in the nights to come. The others go on waiting.
-- **Good enough** takes a file off the list for good.
-- Until then the newest releases bring no dub either, and a season pack the night took for a missing episode brings only what is missing.
-- At "Go" everything is looked at again: a file that has what it lacked, or was watched by everybody, is left alone. The release is the best
-  one known at that moment.
-- A fresh installation has no such step, unless it was given a library with files that AlphaReign did not fetch: its first night decides that.
+- **Good enough**: nothing better is looked for, for this file.
+- **Put back**: the old file comes back, see below.
 
-Tests: `the_first_night_after_an_update_replaces_nothing_until_go`, `go_for_one_title_leaves_the_others_waiting_and_go_for_all_keeps_the_limit`,
-`before_go_a_pack_of_the_night_brings_only_what_is_missing`, `a_fresh_installation_needs_no_go_unless_it_was_given_files`,
-`after_an_update_the_night_search_waits_for_go_where_there_are_files`.
+Test: `the_first_night_replaces_by_itself_also_files_it_did_not_fetch`.
 
 ## Whether a file has the dub
 
@@ -77,6 +69,25 @@ Not touched by the night: files of a case of a file rule (the rule searches), fi
 Cases from before, which stay as they are: a watched just-in-time file after its delay, room made on a full disk, a file rule's
 replacement, a release or a file chosen by hand, a season pack with a better quality, a title or library removed by a person.
 
+## Putting an old file back
+
+Activity, Night search lists the files that were replaced and are still kept, by title, whatever replaced them. For a title, or for one episode
+of it, the old file goes back to its place:
+
+- The file that is there now is kept for 30 days in turn, so this can be taken back too.
+- **The search ends**: the file is "good enough" then, and a file rule leaves it alone. For a whole title this holds for every file it has now. What
+  is missing is still looked for, and *Look again* starts the search again.
+- A season pack for other episodes does not replace it either, whatever its quality.
+- While somebody watches the file that is there, it is refused with that reason. So it is when another file is at its old place.
+- A file of two episodes comes back for both. When the file there now also serves an episode that had another one before, it stays for that one.
+- The list ends with the file: after 30 days, or earlier on a full disk.
+
+Files that were replaced before this version are in the same folder but not in the list: where they came from was not noted.
+
+Tests: `an_old_file_is_put_back_and_the_search_for_it_ends`, `a_title_is_put_back_with_all_its_episodes`,
+`a_kept_file_of_two_episodes_comes_back_for_both`,
+`an_old_file_is_not_put_back_while_somebody_watches_or_when_it_is_gone`.
+
 ## What keeping the old files costs
 
 For 30 days a replaced file takes its room **beside** the new one. So the room it costs is the size of everything that was replaced in the last
@@ -113,7 +124,7 @@ Test: `the_same_item_is_not_fetched_again_and_again`.
 ## The report
 
 Activity, Night search: each run with what was looked for and why, what was found and what became of it, and what is still missing with the
-reason. Above it, what waits for "Go". 30 nights are kept. A search that finds nothing writes nothing to the history.
+reason. Below it, the old files that can be put back. 30 nights are kept. A search that finds nothing writes nothing to the history.
 
 ## Not done
 

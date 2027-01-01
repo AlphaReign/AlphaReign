@@ -3,6 +3,7 @@
 pub mod convert;
 pub mod facts;
 pub mod folders;
+pub mod kept;
 pub mod manual;
 pub mod rename;
 
@@ -1053,8 +1054,9 @@ impl Importer {
             let mut stmt = conn.prepare(
                 "SELECT i.id, i.season_number, i.episode_number, i.state, i.pack_download_id, i.absolute_number,
                         i.alt_season, i.alt_episode,
-                        (SELECT f.quality FROM media_file f WHERE f.item_id = i.id AND f.deleted_at IS NULL
-                          ORDER BY f.id DESC LIMIT 1)
+                        -- None where a person said that the file is good enough: it is not replaced then.
+                        iif(i.good_enough, NULL, (SELECT f.quality FROM media_file f WHERE f.item_id = i.id
+                                                     AND f.deleted_at IS NULL ORDER BY f.id DESC LIMIT 1))
                    FROM item i WHERE i.title_id = ?1 AND i.kind = 'episode'",
             )?;
             stmt.query_map([title_id], |r| {
@@ -1191,9 +1193,9 @@ impl Importer {
         };
         if let Err(error) = placed {
             // The new one did not come: the one from before goes back to its place.
-            if let Some(aside) = aside
+            if let Some(aside) = &aside
                 && !target.exists()
-                && let Err(error) = put_back(&aside, &target)
+                && let Err(error) = put_back(aside, &target)
             {
                 tracing::error!(file = %aside.display(), %error, "a file that was set aside could not be put back");
             }
@@ -1235,6 +1237,9 @@ impl Importer {
         }
         tx.commit()?;
         drop(conn);
+        if let Some(aside) = &aside {
+            self.note_kept(place.library_id, &place.library_root, &relative, aside)?;
+        }
         for old in replaced.iter().filter(|old| **old != relative) {
             // Paths come from AlphaReign's own records; a path that tries to leave the library is not touched.
             if !old.split(['/', '\\']).any(|part| part == "..") && !std::path::Path::new(old).is_absolute() {
@@ -1253,10 +1258,13 @@ impl Importer {
                     continue;
                 }
                 if let Some(aside) = &place.keep_replaced {
-                    if old_file.is_file()
-                        && let Err(error) = set_aside(&place.library_root, old, aside)
-                    {
-                        tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
+                    if old_file.is_file() {
+                        match set_aside(&place.library_root, old, aside) {
+                            Ok(to) => self.note_kept(place.library_id, &place.library_root, old, &to)?,
+                            Err(error) => {
+                                tracing::warn!(file = %old_file.display(), %error, "a replaced file could not be set aside; it stays where it is");
+                            }
+                        }
                     }
                     continue;
                 }

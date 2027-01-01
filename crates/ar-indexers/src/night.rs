@@ -36,15 +36,6 @@ pub(super) struct Better {
     pub message: String,
 }
 
-/// What a search for a better file came to.
-#[derive(Debug)]
-pub enum Bettered {
-    /// Its download was started.
-    Taken(SearchOutcome),
-    /// The release that would be taken, by its name. Nothing was started.
-    Found(String),
-}
-
 /// Downloads that may come to better one file, and within how long.
 const MOST_DOWNLOADS: i64 = 3;
 const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
@@ -141,26 +132,21 @@ impl Indexers {
         })
     }
 
-    /// Search for a release that has what the file of an item lacks, and take it, or with `take` false only say
-    /// which. `has_dub`: the file has the dub that is wanted, and must not lose it.
+    /// Search for a release that has what the file of an item lacks, and take it. `has_dub`:
+    /// the file has the dub that is wanted, and must not lose it.
     pub async fn search_better(
         &self,
         item_id: i64,
         wish: Wish,
         has_dub: bool,
-        take: bool,
-    ) -> IndexerResult<Result<Bettered, String>> {
+    ) -> IndexerResult<Result<SearchOutcome, String>> {
         if let Some(why) = self.may_better(item_id)? {
             return Ok(Err(why.into()));
         }
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
         let (found, asked) = self.find_and_store(item_id, None, None, &[]).await?;
-        if let Some(better) = self.find_better(item_id, wish, has_dub)? {
-            return Ok(Ok(if take {
-                Bettered::Taken(self.start_better(item_id, &better)?)
-            } else {
-                Bettered::Found(better.release.title)
-            }));
+        if let Some(outcome) = self.take_better(item_id, wish, has_dub)? {
+            return Ok(Ok(outcome));
         }
         Ok(Err(if asked == 0 {
             "No indexer could be asked.".into()

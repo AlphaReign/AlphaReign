@@ -583,8 +583,6 @@ export interface Night {
   planned: number
   looked: number
   found: number
-  /** Better files that were found and wait for "Go". */
-  waits: number
 }
 
 /** One thing a night looked for, and what became of it. */
@@ -597,7 +595,7 @@ export interface NightItem {
   episode: number | null
   name: string | null
   why: 'missing' | 'dub' | 'words' | 'quality' | 'group'
-  state: 'planned' | 'nothing' | 'skipped' | 'waits' | 'coming' | 'here' | 'refused'
+  state: 'planned' | 'nothing' | 'skipped' | 'coming' | 'here' | 'refused'
   detail: string | null
   release: string | null
   goodEnough: boolean
@@ -606,13 +604,31 @@ export interface NightItem {
 export interface NightReport {
   enabled: boolean
   hour: number
-  /** Files on disk are only looked at until somebody says "Go". */
-  needsGo: boolean
-  /** What waits for it, of every night. */
-  waiting: NightItem[]
   run: number | null
   items: NightItem[]
   nights: Night[]
+  /** Replaced files that can be put back, the newest first. */
+  kept: KeptFile[]
+}
+
+/** A file that was replaced and is still kept. */
+export interface KeptFile {
+  mediaFileId: number
+  itemId: number
+  titleId: number
+  titleName: string
+  kind: string
+  season: number | null
+  episode: number | null
+  name: string | null
+  /** The release it came from, and that of the file there now. */
+  release: string
+  present: string
+  sizeBytes: number
+  replacedAt: number
+  /** It is deleted after this. */
+  until: number
+  goodEnough: boolean
 }
 
 /** A movie, an episode or an album AlphaReign is looking for and does not have. */
@@ -1437,8 +1453,9 @@ export const api = {
       'GET',
       run === undefined ? '/night-search' : `/night-search?run=${run}`,
     ),
-  /** The night search may replace files from now on: of one title, or all. */
-  nightSearchGo: (titleId?: number) => request<{ started: number; later: number }>('POST', '/night-search/go', { titleId }),
+  /** Put the kept old files of a title back, or only that of one item. Nothing better is looked for then. */
+  putBack: (titleId: number, itemId?: number) =>
+    request<{ putBack: number; failed: { itemId: number; why: string }[] }>('POST', '/night-search/put-back', { titleId, itemId }),
   beginNightSearch: () => request<{ started: boolean }>('POST', '/night-search'),
   setGoodEnough: (itemId: number, enough: boolean) =>
     request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),

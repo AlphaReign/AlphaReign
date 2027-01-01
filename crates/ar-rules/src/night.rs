@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ar_indexers::SearchOutcome;
-use ar_indexers::night::{Bettered, Wish, says_both};
+use ar_indexers::night::{Wish, says_both};
 
 use super::*;
 
@@ -17,10 +17,6 @@ const NIGHT_SECS: i64 = 6 * 3600;
 const WORK_FOR: Duration = Duration::from_secs(270);
 /// So many nights are kept.
 const KEPT: i64 = 30;
-
-/// The rows whose better release waits for "Go": of each item only the latest night that looked at it.
-const WAITS: &str = "n.state = 'waits' AND n.run_id = (SELECT max(x.run_id) FROM night_item x
-                                     WHERE x.item_id = n.item_id AND x.state != 'planned')";
 
 /// Whether a file has the sound of a dub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +98,6 @@ pub struct Night {
     pub planned: i64,
     pub looked: i64,
     pub found: i64,
-    /// Better files that were found and wait for "Go".
-    pub waits: i64,
 }
 
 /// What "Go" did.
@@ -129,10 +123,10 @@ pub struct NightItem {
     pub name: Option<String>,
     /// `missing`, `dub`, `words`, `quality` or `group`.
     pub why: String,
-    /// `planned`, `nothing`, `skipped`, `waits` (for "Go"); of what was found `coming`, `here`, or `refused` when it did not come.
+    /// `planned`, `nothing`, `skipped`; of what was found `coming`, `here`, or `refused` when it did not come.
     pub state: String,
     pub detail: Option<String>,
-    /// The release that was taken, or would be.
+    /// The release that was taken.
     pub release: Option<String>,
     pub good_enough: bool,
 }
@@ -149,8 +143,6 @@ struct Row {
     state: &'static str,
     detail: Option<String>,
     download: Option<i64>,
-    /// The release that waits for "Go".
-    release: Option<String>,
 }
 
 impl Row {
@@ -194,163 +186,7 @@ impl FileRules {
         if !self.streaming.settings().get_bool("nightly.files") {
             return Ok(Vec::new());
         }
-        let all = self.all_media()?;
-        let lacking = self.without_dub(&all)?;
-        if lacking.is_empty() || self.goes_by_itself()? {
-            return Ok(lacking);
-        }
-        let titles = self.titles_with_go()?;
-        let may: HashSet<i64> = all.iter().filter(|m| titles.contains(&m.title_id)).map(|m| m.item_id).collect();
-        Ok(lacking.into_iter().filter(|item| may.contains(item)).collect())
-    }
-
-    // ----- "Go" --------------------------------------------------------------------------------
-
-    /// Whether files are replaced without a person's word. Once it is given it holds. Where it was never
-    /// asked for, it is needed when there are files that AlphaReign did not fetch.
-    pub fn goes_by_itself(&self) -> RuleResult<bool> {
-        Ok(self.db.read()?.query_row(
-            "SELECT coalesce((SELECT go FROM night_state WHERE id = 1),
-                             NOT EXISTS (SELECT 1 FROM media_file f JOIN item i ON i.id = f.item_id
-                                          WHERE f.deleted_at IS NULL
-                                            AND NOT EXISTS (SELECT 1 FROM download d JOIN item x ON x.id = d.item_id
-                                                             WHERE x.title_id = i.title_id AND d.state = 'imported')))",
-            [],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// The titles "Go" was said for alone.
-    fn titles_with_go(&self) -> RuleResult<HashSet<i64>> {
-        let conn = self.db.read()?;
-        let mut stmt = conn.prepare("SELECT id FROM title WHERE night_go = 1")?;
-        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn may_replace_file_of(&self, item_id: i64) -> RuleResult<bool> {
-        Ok(self.goes_by_itself()?
-            || self.db.read()?.query_row(
-                "SELECT t.night_go FROM title t JOIN item i ON i.title_id = t.id WHERE i.id = ?1",
-                [item_id],
-                |r| r.get(0),
-            )?)
-    }
-
-    /// Whether a file came by a download of the night for something missing, is for others that have a file, and
-    /// the night only looks as yet.
-    pub(super) fn only_looked_at(&self, new: &Candidate) -> RuleResult<bool> {
-        let of_night: bool = self.db.read()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM night_item WHERE download_id = ?1)",
-            [new.download_id],
-            |r| r.get(0),
-        )?;
-        if !of_night {
-            return Ok(false);
-        }
-        for item in &new.item_ids {
-            if self.media_of_item(*item)?.is_none() || self.may_replace_file_of(*item)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// The rows that wait for "Go", with what their file lacks now: run, item, title. A file that is right by now, or
-    /// that something else comes for, waits no more.
-    fn waiting(&self) -> RuleResult<Vec<(i64, i64, i64, Wish)>> {
-        let rows: Vec<(i64, i64, i64)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(&format!(
-                "SELECT n.run_id, n.item_id, i.title_id FROM night_item n JOIN item i ON i.id = n.item_id
-                  WHERE {WAITS} ORDER BY n.run_id DESC, n.place"
-            ))?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let lacking: HashMap<i64, Wish> = self.files_to_better()?.into_iter().collect();
-        Ok(rows.into_iter().filter_map(|(run, item, title)| Some((run, item, title, *lacking.get(&item)?))).collect())
-    }
-
-    /// What waits for "Go", of every night.
-    pub fn waiting_items(&self) -> RuleResult<Vec<NightItem>> {
-        let waiting: HashSet<i64> = self.waiting()?.into_iter().map(|(_, item, ..)| item).collect();
-        if waiting.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut items =
-            self.rows(&format!("{WAITS} ORDER BY t.sort_name, t.id, i.season_number, i.episode_number"), [])?;
-        items.retain(|item| waiting.contains(&item.item_id));
-        Ok(items)
-    }
-
-    /// A person says "Go", for everything or for one title: what was found for it is fetched, as many as one night may
-    /// bring, and from now on the night goes ahead by itself there.
-    pub fn go(&self, title_id: Option<i64>) -> RuleResult<Gone> {
-        // Two at once would fetch two releases for one file.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
-        match title_id {
-            Some(title) => {
-                if self.db.write().execute("UPDATE title SET night_go = 1 WHERE id = ?1", [title])? == 0 {
-                    return Err(RuleError::NotFound("The title"));
-                }
-            }
-            None => {
-                let sql = "INSERT INTO night_state (id, go) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET go = 1";
-                self.db.write().execute(sql, [])?;
-            }
-        }
-        let most = self.most_files();
-        let mut gone = Gone { started: 0, later: 0 };
-        for (run, item, title, wish) in self.waiting()? {
-            if title_id.is_some_and(|only| only != title) {
-                continue;
-            }
-            let later = if gone.started as i64 >= most {
-                Some(enough_for_one_night(most))
-            } else if self.lifecycle.is_item_active(item) {
-                Some(WATCHED_NOW.to_string())
-            } else {
-                None
-            };
-            let (state, detail, download) = match later {
-                Some(why) => {
-                    gone.later += 1;
-                    ("skipped", Some(why), None)
-                }
-                None => match self.indexers.take_better(item, wish, self.has_wanted_dub(item)?)? {
-                    Some(SearchOutcome::Grabbed { download_id, .. }) => {
-                        gone.started += 1;
-                        ("found", None, Some(download_id))
-                    }
-                    _ => {
-                        gone.later += 1;
-                        (
-                            "nothing",
-                            Some("The release cannot be taken any more. Another is looked for the next night.".into()),
-                            None,
-                        )
-                    }
-                },
-            };
-            let conn = self.db.write();
-            conn.execute(
-                "UPDATE night_item SET state = ?1, detail = ?2, download_id = ?3 WHERE run_id = ?4 AND item_id = ?5",
-                params![state, detail, download, run, item],
-            )?;
-            if download.is_none() {
-                // It goes first the next night.
-                conn.execute("UPDATE item SET night_at = NULL WHERE id = ?1", [item])?;
-            }
-        }
-        tracing::info!(title = title_id, gone.started, gone.later, "the night search may replace files");
-        Ok(gone)
-    }
-
-    fn most_files(&self) -> i64 {
-        self.streaming.settings().get_int("nightly.most_files")
+        self.without_dub(&self.all_media()?)
     }
 
     // ----- what files lack -----------------------------------------------------------------------
@@ -462,9 +298,6 @@ impl FileRules {
     fn begin(&self, day: &str) -> RuleResult<i64> {
         // What aired or came out since the last look is asked for first.
         self.lifecycle.top_up_all(None)?;
-        // The first night decides whether files wait for a person's word.
-        let go = self.goes_by_itself()?;
-        self.db.write().execute("INSERT OR IGNORE INTO night_state (id, go) VALUES (1, ?1)", [go])?;
         let last: HashMap<i64, i64> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare("SELECT id, night_at FROM item WHERE night_at IS NOT NULL")?;
@@ -543,9 +376,9 @@ impl FileRules {
             done.found += usize::from(row.state == "found");
             let conn = self.db.write();
             conn.execute(
-                "UPDATE night_item SET state = ?1, detail = ?2, download_id = ?3, release = ?4, at = ?5
-                  WHERE run_id = ?6 AND item_id = ?7",
-                params![row.state, row.detail, row.download, row.release, now(), run, item],
+                "UPDATE night_item SET state = ?1, detail = ?2, download_id = ?3, at = ?4
+                  WHERE run_id = ?5 AND item_id = ?6",
+                params![row.state, row.detail, row.download, now(), run, item],
             )?;
             conn.execute("UPDATE item SET night_at = ?1 WHERE id = ?2", params![now(), item])?;
             drop(conn);
@@ -558,32 +391,28 @@ impl FileRules {
     /// Look for one thing: what its row says then.
     async fn look_for(&self, indexers: &Indexers, run: i64, item: i64, why: &str) -> RuleResult<Row> {
         let outcome = match Wish::of(why) {
-            None => indexers.search_missing(item).await?.map(Bettered::Taken),
+            None => indexers.search_missing(item).await?,
             Some(wish) => {
-                let (most, go) = (self.most_files(), self.may_replace_file_of(item)?);
+                let most = self.streaming.settings().get_int("nightly.most_files");
                 let came: i64 = self.db.read()?.query_row(
                     "SELECT count(*) FROM night_item WHERE run_id = ?1 AND state = 'found' AND why != 'missing'",
                     [run],
                     |r| r.get(0),
                 )?;
-                // Only looking changes nothing, so neither matters then.
-                if go && came >= most {
+                if came >= most {
                     return Ok(Row::why("skipped", enough_for_one_night(most)));
                 }
-                if go && self.lifecycle.is_item_active(item) {
+                if self.lifecycle.is_item_active(item) {
                     return Ok(Row::why("skipped", WATCHED_NOW));
                 }
-                indexers.search_better(item, wish, self.has_wanted_dub(item)?, go).await?
+                indexers.search_better(item, wish, self.has_wanted_dub(item)?).await?
             }
         };
         Ok(match outcome {
-            Ok(Bettered::Taken(SearchOutcome::Grabbed { download_id, .. })) => {
+            Ok(SearchOutcome::Grabbed { download_id, .. }) => {
                 Row { state: "found", download: Some(download_id), ..Row::default() }
             }
-            Ok(Bettered::Taken(_)) => {
-                Row::why("skipped", "It was found or given up meanwhile, or comes with another download.")
-            }
-            Ok(Bettered::Found(release)) => Row { state: "waits", release: Some(release), ..Row::default() },
+            Ok(_) => Row::why("skipped", "It was found or given up meanwhile, or comes with another download."),
             Err(why) => Row::why("nothing", why),
         })
     }
@@ -736,6 +565,27 @@ impl FileRules {
         Ok(())
     }
 
+    /// A person put replaced files back (each with its item): nothing better is looked for, and no rule is against them.
+    /// With `title_id` the search ends for every file of the title.
+    pub fn is_put_back(&self, files: &[(i64, i64)], title_id: Option<i64>) -> RuleResult<()> {
+        for (media_file_id, item_id) in files {
+            self.set_good_enough(*item_id, true)?;
+            let sql = "SELECT EXISTS(SELECT 1 FROM file_case WHERE media_file_id = ?1 AND state != 'kept')";
+            let had_case: bool = self.db.read()?.query_row(sql, [media_file_id], |r| r.get(0))?;
+            if had_case {
+                self.keep(*media_file_id)?;
+            }
+        }
+        if let Some(title_id) = title_id {
+            self.db.write().execute(
+                "UPDATE item SET good_enough = 1 WHERE title_id = ?1
+                    AND EXISTS (SELECT 1 FROM media_file f WHERE f.item_id = item.id AND f.deleted_at IS NULL)",
+                [title_id],
+            )?;
+        }
+        Ok(())
+    }
+
     // ----- the report ----------------------------------------------------------------------------
 
     /// The nights that are kept, the newest first.
@@ -743,9 +593,8 @@ impl FileRules {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT r.id, r.started_at, r.finished_at, r.ended, count(i.item_id),
-                    count(i.item_id) FILTER (WHERE i.state IN ('found', 'nothing', 'waits')),
-                    count(i.item_id) FILTER (WHERE i.state = 'found'),
-                    count(i.item_id) FILTER (WHERE i.state = 'waits')
+                    count(i.item_id) FILTER (WHERE i.state IN ('found', 'nothing')),
+                    count(i.item_id) FILTER (WHERE i.state = 'found')
                FROM night_run r LEFT JOIN night_item i ON i.run_id = r.id GROUP BY r.id ORDER BY r.id DESC",
         )?;
         Ok(stmt
@@ -758,7 +607,6 @@ impl FileRules {
                     planned: r.get(4)?,
                     looked: r.get(5)?,
                     found: r.get(6)?,
-                    waits: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -766,7 +614,7 @@ impl FileRules {
 
     /// What a night looked for: what was found first, then the rest in the order it was looked for.
     pub fn night_items(&self, run: i64) -> RuleResult<Vec<NightItem>> {
-        self.rows("n.run_id = ?1 ORDER BY n.state != 'found', n.state != 'waits', n.place LIMIT 1000", [run])
+        self.rows("n.run_id = ?1 ORDER BY n.state != 'found', n.place LIMIT 1000", [run])
     }
 
     fn rows(&self, which: &str, of: impl rusqlite::Params) -> RuleResult<Vec<NightItem>> {
@@ -777,7 +625,7 @@ impl FileRules {
                          WHEN d.state = 'imported' THEN 'here'
                          WHEN d.state IN ('failed', 'cancelled') THEN 'refused'
                          ELSE 'coming' END,
-                    CASE WHEN n.state = 'found' THEN d.error ELSE n.detail END, coalesce(d.name, n.release), i.good_enough
+                    CASE WHEN n.state = 'found' THEN d.error ELSE n.detail END, d.name, i.good_enough
                FROM night_item n JOIN item i ON i.id = n.item_id JOIN title t ON t.id = i.title_id
                LEFT JOIN download d ON d.id = n.download_id
               WHERE {which}"

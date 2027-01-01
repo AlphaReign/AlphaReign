@@ -1,4 +1,4 @@
-//! The search of the night: what it did, starting one now, and "good enough" (see docs/nightly-search.md). All of it
+//! The search of the night: what it did, starting one now, "good enough", and putting a replaced file back (see docs/nightly-search.md). All of it
 //! is for admins.
 
 use axum::extract::{Path, Query, State};
@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 use crate::AppState;
 use crate::auth::Admin;
 use crate::error::{ApiError, ApiResult};
+use crate::file_import_routes::{import_error, importer};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/night-search", get(report).post(begin))
-        .route("/night-search/go", post(go))
+        .route("/night-search/put-back", post(put_back))
         .route("/items/{id}/good-enough", put(good_enough).delete(not_good_enough))
 }
 
@@ -34,10 +35,9 @@ async fn report(State(state): State<AppState>, _admin: Admin, Query(which): Quer
     Ok(Json(json!({
         "enabled": state.settings.get_bool("nightly.enabled"),
         "hour": state.settings.get_int("nightly.hour"),
-        "needsGo": !state.file_rules.goes_by_itself()?,
-        "waiting": state.file_rules.waiting_items()?,
         "run": shown.map(|night| night.id),
         "items": items,
+        "kept": importer(&state).kept_files(None).map_err(import_error)?,
         "nights": nights,
     })))
 }
@@ -54,17 +54,49 @@ async fn begin(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Go {
-    /// Only for this title. Left out: for everything.
-    title_id: Option<i64>,
+struct PutBack {
+    /// Every kept file of a title,
+    title_id: i64,
+    /// or only that of one of its items.
+    item_id: Option<i64>,
 }
 
-/// The night may replace files from now on, and begins with what it found.
-async fn go(State(state): State<AppState>, Admin(admin): Admin, Json(go): Json<Go>) -> ApiResult<Json<Value>> {
-    let gone = state.file_rules.go(go.title_id)?;
-    tracing::info!(by = %admin.username, title = go.title_id, "the night search was told to go ahead");
+/// Put the kept old files of a title back. Nothing better is looked for then.
+async fn put_back(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    Json(which): Json<PutBack>,
+) -> ApiResult<Json<Value>> {
+    let importer = importer(&state);
+    let mut files: Vec<(i64, i64)> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    let kept = importer.kept_files(Some(which.title_id)).map_err(import_error)?;
+    for file in kept.iter().filter(|file| which.item_id.is_none_or(|item| item == file.item_id)) {
+        // It came back with another episode, whose file it is too.
+        if files.iter().any(|(_, item)| *item == file.item_id) {
+            continue;
+        }
+        match importer.put_back_kept(file.media_file_id) {
+            Ok(back) => files.extend(back),
+            Err(error) => failed.push(json!({"itemId": file.item_id, "why": why_not(error)})),
+        }
+    }
+    if files.is_empty() {
+        let why = failed.first().and_then(|f| f["why"].as_str()).unwrap_or("No old file is kept any more.");
+        return Err(ApiError::bad_request(why));
+    }
+    state.file_rules.is_put_back(&files, which.item_id.is_none().then_some(which.title_id))?;
+    tracing::info!(title = which.title_id, files = files.len(), failed = failed.len(), by = %admin.username, "replaced files were put back");
+    state.publish("titles", json!({"id": which.title_id}));
     state.publish("night_search", json!({}));
-    Ok(Json(json!(gone)))
+    Ok(Json(json!({"putBack": files.len(), "failed": failed})))
+}
+
+fn why_not(error: ar_import::ImportError) -> String {
+    match error {
+        ar_import::ImportError::Watched => "Somebody is watching the file that is there. Try again later.".into(),
+        other => other.to_string(),
+    }
 }
 
 async fn good_enough(State(state): State<AppState>, _admin: Admin, Path(id): Path<i64>) -> ApiResult<Json<Value>> {

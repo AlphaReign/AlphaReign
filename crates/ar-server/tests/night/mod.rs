@@ -512,145 +512,183 @@ async fn a_better_quality_keeps_the_old_file_for_a_while_too() {
     assert!(same(&std::fs::read(&kept[0]).unwrap(), &old));
 }
 
-/// As after an update of an installation that has files.
-const UPDATED: &str = "INSERT INTO night_state (id, go) VALUES (1, 0);";
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_night_replaces_by_itself_also_files_it_did_not_fetch() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese().await;
+    // As in a library that was there before AlphaReign: no download brought the file.
+    w.run("DELETE FROM download");
+    assert_eq!(w.number("SELECT count(*) FROM night_run"), 0);
+    let download = w.taken(DUAL).await;
+    let dub = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn", "eng"]);
+    w.arrived(download, &dub);
+    w.import(download).await.unwrap();
+    assert!(same(&w.there(), &dub));
+}
+
+impl World {
+    /// The old files of a title that can be put back, by their episodes.
+    fn kept(&self, title: i64) -> Vec<ar_import::kept::KeptFile> {
+        let mut kept = self.importer.kept_files(Some(title)).unwrap();
+        kept.sort_by_key(|k| k.item_id);
+        kept
+    }
+
+    fn put_back(&self, file: &ar_import::kept::KeptFile, whole_title: bool) -> Result<Vec<i64>, String> {
+        let back = self.importer.put_back_kept(file.media_file_id).map_err(|e| e.to_string())?;
+        self.state.file_rules.is_put_back(&back, whole_title.then_some(file.title_id)).unwrap();
+        Ok(back.into_iter().map(|(_, item)| item).collect())
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_night_after_an_update_replaces_nothing_until_go() {
+async fn an_old_file_is_put_back_and_the_search_for_it_ends() {
     if !have_tools() {
         return;
     }
     let w = World::new().await;
     let there = w.japanese().await;
-    w.run(UPDATED);
-    w.run(
-        "INSERT INTO title (id, kind, library_id, name, sort_name, year, added_at)
-           VALUES (5, 'movie', 1, 'Another Invented One', 'another', 2021, 1);
-         INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (5, 5, 'movie', 'wanted', 1);",
-    );
-    w.has(&[DUAL, "Another.Invented.One.2021.1080p.WEB-DL.H.265-ONE"]);
-    let night = w.night().await;
-    let states: Vec<_> = night.iter().map(|i| (i.0.as_str(), i.1.as_str())).collect();
-    assert_eq!(states, [("missing", "coming"), ("dub", "waits")], "what is missing comes as always");
-    let better = "SELECT count(*) FROM download WHERE wish IS NOT NULL";
-    assert_eq!(w.number(better), 0);
-    let waiting = w.state.file_rules.waiting_items().unwrap();
-    assert_eq!((waiting.len(), waiting[0].release.as_deref()), (1, Some(DUAL)));
-    assert_eq!(w.state.file_rules.nights().unwrap()[0].waits, 1);
-    // Nor do the newest releases bring anything, and the next night only looks too.
+    assert!(w.kept(1).is_empty());
+    // It lies there with a subtitle of its own, which goes and comes with it.
+    let old = w.films().0.remove(0);
+    std::fs::write(old.with_extension("en.srt"), "1").unwrap();
+    let download = w.taken(DUAL).await;
+    let dub = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn", "eng"]);
+    w.arrived(download, &dub);
+    w.import(download).await.unwrap();
+
+    let kept = w.kept(1);
+    assert_eq!((kept.len(), kept[0].release.as_str(), kept[0].present.as_str()), (1, FIRST, DUAL));
+    assert!(kept[0].until >= now() + 30 * 86_400 && kept[0].until <= now() + 31 * 86_400);
+    let back = w.put_back(&kept[0], true).unwrap();
+    assert_eq!(back, [1]);
+    assert!(same(&w.there(), &there) && old.is_file() && old.with_extension("en.srt").is_file());
+    assert_eq!(w.number("SELECT count(*) FROM media_file WHERE deleted_at IS NULL"), 1);
+    assert_eq!(w.text("SELECT state FROM item WHERE id = 1"), "on_disk");
+    // Nothing is looked for now, whatever there is.
+    w.run("UPDATE release SET grabbed_at = NULL");
+    w.has(&[DUAL, "Made.Up.Film.2020.2160p.BluRay.Dual-Audio.H.265-NEW"]);
+    assert_eq!(w.night().await, []);
     assert!(w.state.file_rules.files_without_dub().unwrap().is_empty());
-    assert_eq!(w.night().await[0].1, "waits");
-    assert_eq!((w.number(better), w.state.file_rules.waiting_items().unwrap().len()), (0, 1));
-    assert!(same(&w.there(), &there) && !w.state.file_rules.goes_by_itself().unwrap());
 
-    let gone = w.state.file_rules.go(None).unwrap();
-    assert_eq!((gone.started, gone.later, w.number(better)), (1, 0, 1));
-    let run = w.state.file_rules.nights().unwrap()[0].id;
-    let row = w.state.file_rules.night_items(run).unwrap().remove(0);
-    assert_eq!((row.state.as_str(), row.release.as_deref()), ("coming", Some(DUAL)));
-    assert!(w.state.file_rules.waiting_items().unwrap().is_empty());
-    // Once more changes nothing.
-    assert_eq!(w.state.file_rules.go(None).unwrap().started, 0);
-    assert_eq!(w.number(better), 1);
-
-    // From now on it works by itself.
-    w.run("UPDATE download SET state = 'cancelled' WHERE wish IS NOT NULL; UPDATE release SET grabbed_at = NULL");
-    assert_eq!(w.state.file_rules.files_without_dub().unwrap(), [1]);
-    assert_eq!(w.night().await[0].1, "coming");
+    // The new file is kept in turn: this can be taken back too.
+    let kept = w.kept(1);
+    assert_eq!((kept.len(), kept[0].release.as_str()), (1, DUAL));
+    w.put_back(&kept[0], false).unwrap();
+    assert!(same(&w.there(), &dub));
+    assert_eq!(w.kept(1)[0].release, FIRST);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn go_for_one_title_leaves_the_others_waiting_and_go_for_all_keeps_the_limit() {
+async fn an_old_file_is_not_put_back_while_somebody_watches_or_when_it_is_gone() {
     if !have_tools() {
         return;
     }
     let w = World::new().await;
     w.japanese().await;
-    let plain = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn"]);
-    w.series(&[&plain, &plain, &plain]).await;
-    w.run("UPDATE title SET original_language = 'ja', preferences = '[\"Dual Audio\"]' WHERE id = 2");
-    for file in [2, 3, 4] {
-        w.state.streaming.read_facts(file, true).await.unwrap();
+    let download = w.taken(DUAL).await;
+    let dub = spoken(&film(&w, "plain", "1920x1080", "x"), &["jpn", "eng"]);
+    w.arrived(download, &dub);
+    w.import(download).await.unwrap();
+    let kept = w.kept(1).remove(0);
+
+    let request = json!({"itemId": 1, "profile": {"containers": ["mp4"], "video": [{"codec": "h264"}],
+        "audio": [{"codec": "aac"}], "subtitles": {"text": ["webvtt"]}}});
+    let started = w.state.streaming.start(1, serde_json::from_value(request).unwrap(), 0).await.unwrap();
+    let session = serde_json::to_value(started).unwrap()["sessionId"].as_str().unwrap().to_string();
+    assert!(w.put_back(&kept, true).unwrap_err().contains("watching"));
+    assert!(same(&w.there(), &dub));
+    w.state.streaming.end(&session);
+
+    // Something else is at its old place.
+    let old = w.text("SELECT path FROM media_file WHERE kept_path IS NOT NULL");
+    let place = w.state.catalog.library_path(&w.state.catalog.library(1).unwrap()).join(&old);
+    if !place.exists() {
+        std::fs::write(&place, "not ours").unwrap();
+        assert!(w.put_back(&kept, true).unwrap_err().starts_with("Another file is where it was"));
+        std::fs::remove_file(&place).unwrap();
     }
-    w.run(UPDATED);
-    let episodes = [1, 2, 3].map(|n| format!("Made.Up.Show.S01E0{n}.1080p.WEB-DL.Dual-Audio.H.265-TWO"));
-    w.has(&[DUAL, &episodes[0], &episodes[1], &episodes[2]]);
-    w.night().await;
-    assert_eq!(w.state.file_rules.waiting_items().unwrap().len(), 4);
 
-    assert!(w.state.file_rules.go(Some(99)).is_err(), "there is no such title");
-    assert_eq!(w.state.file_rules.go(Some(1)).unwrap().started, 1);
-    assert_eq!(w.number("SELECT count(*) FROM download WHERE wish = 'dub'"), 1);
-    assert_eq!(w.number("SELECT item_id FROM download WHERE wish = 'dub'"), 1);
-    let titles: Vec<i64> = w.state.file_rules.waiting_items().unwrap().iter().map(|i| i.title_id).collect();
-    assert_eq!(titles, [2, 2, 2]);
-    // For that title the next night goes ahead, the others wait.
-    w.run("UPDATE download SET state = 'cancelled' WHERE wish = 'dub'; UPDATE release SET grabbed_at = NULL");
-    assert_eq!(w.state.file_rules.files_without_dub().unwrap(), [1]);
-    let night = w.night().await;
-    let of = |state: &str| night.iter().filter(|i| i.0 == "dub" && i.1 == state).count();
-    assert_eq!((of("coming"), of("waits")), (1, 3), "{night:?}");
-
-    w.state.settings.set("nightly.most_files", json!(1)).unwrap();
-    let gone = w.state.file_rules.go(None).unwrap();
-    assert_eq!((gone.started, gone.later), (1, 2), "no more than one night may bring");
-    assert_eq!(w.state.file_rules.go(None).unwrap().started, 0, "the rest comes at night");
-    w.state.settings.set("nightly.most_files", json!(20)).unwrap();
-    let night = w.night().await;
-    assert_eq!(night.iter().filter(|i| i.0 == "dub" && i.1 == "coming").count(), 2, "{night:?}");
+    // The disk was full, and it went before its time.
+    std::fs::remove_file(&w.films().1[0]).unwrap();
+    assert!(w.kept(1).is_empty());
+    assert_eq!(w.put_back(&kept, true).unwrap_err(), "The old file is not kept any more.");
+    assert!(same(&w.there(), &dub));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn before_go_a_pack_of_the_night_brings_only_what_is_missing() {
+async fn a_title_is_put_back_with_all_its_episodes() {
     if !have_tools() {
         return;
     }
     let w = World::new().await;
     let (plain, new) = (film(&w, "plain", "1920x1080", "x"), film(&w, "new", "1920x1080", "y"));
-    w.series(&[&plain, &plain]).await;
-    w.run(UPDATED);
+    w.series(&[&plain, &plain, &plain]).await;
+    // A season pack of a better quality, taken for the fourth episode, also replaces the others.
     let pack = async |missing: i64| {
         w.state.lifecycle.transition(10 + missing, ItemState::Wanted, None).unwrap();
         w.state.lifecycle.transition(10 + missing, ItemState::Downloading, None).unwrap();
         let download = w.download("Made.Up.Show.S01.1080p.BluRay.H.265-PACK", "");
-        w.run(&format!(
-            "UPDATE download SET item_id = {item} WHERE id = {download};
-             INSERT INTO night_run (day, started_at) VALUES ('', 1);
-             INSERT INTO night_item (run_id, place, item_id, why, state, download_id)
-               VALUES ((SELECT max(id) FROM night_run), 1, {item}, 'missing', 'found', {download});",
-            item = 10 + missing
-        ));
-        w.pack_arrived(download, &[("S01E01", &new), ("S01E02", &new), (&format!("S01E0{missing}"), &new)]);
+        w.run(&format!("UPDATE download SET item_id = {} WHERE id = {download}", 10 + missing));
+        let own = format!("S01E0{missing}");
+        w.pack_arrived(download, &[("S01E01", &new), ("S01E02", &new), ("S01E03", &new), (&own, &new)]);
         w.import(download).await.unwrap();
     };
-    pack(3).await;
-    assert!(same(&w.file_of(3), &new));
-    assert!(same(&w.file_of(1), &plain) && same(&w.file_of(2), &plain), "nothing that is there is replaced");
-
-    w.state.file_rules.go(None).unwrap();
     pack(4).await;
-    assert!(same(&w.file_of(4), &new) && same(&w.file_of(1), &new) && same(&w.file_of(2), &new));
-    assert_eq!(w.files_in(2).1.len(), 2, "what a pack replaces is kept for a while too");
+    let kept = w.kept(2);
+    assert_eq!(kept.iter().map(|k| k.episode.unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(w.importer.kept_files(None).unwrap().len() == 3 && w.kept(1).is_empty());
+
+    // One episode alone, which ends the search for that one.
+    w.put_back(&kept[1], false).unwrap();
+    assert!(same(&w.file_of(2), &plain) && same(&w.file_of(1), &new));
+    let enough = "SELECT group_concat(id) FROM (SELECT id FROM item WHERE good_enough = 1 ORDER BY id)";
+    assert_eq!(w.text(enough), "12");
+    // Another pack for what is missing leaves it alone, though the quality is better.
+    pack(5).await;
+    assert!(same(&w.file_of(2), &plain) && same(&w.file_of(5), &new));
+
+    // The rest of the title. What is missing is still looked for.
+    for file in w.kept(2).iter().filter(|k| k.item_id != 12) {
+        w.put_back(file, true).unwrap();
+    }
+    assert!(same(&w.file_of(1), &plain) && same(&w.file_of(3), &plain));
+    assert_eq!(w.text(enough), "11,12,13,14,15");
+    assert_eq!(w.files_in(2).0.len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fresh_installation_needs_no_go_unless_it_was_given_files() {
+async fn a_kept_file_of_two_episodes_comes_back_for_both() {
     if !have_tools() {
         return;
     }
-    // Its files all came by AlphaReign.
     let w = World::new().await;
-    assert!(w.state.file_rules.goes_by_itself().unwrap());
-    w.japanese().await;
-    w.taken(DUAL).await;
-    // Files found in a library later change nothing any more.
-    w.run("UPDATE download SET state = 'cancelled'");
-    assert!(w.state.file_rules.goes_by_itself().unwrap());
-
-    // A library that was there before.
-    let w = World::new().await;
-    w.japanese().await;
-    w.run("DELETE FROM download");
-    w.has(&[DUAL]);
-    assert_eq!(w.night().await[0].1, "waits");
+    let plain = film(&w, "plain", "1920x1080", "x");
+    w.series(&[&plain, &plain]).await;
+    // The first file holds both episodes.
+    w.run(
+        "UPDATE media_file SET deleted_at = 1 WHERE item_id = 12;
+         INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
+           SELECT 12, library_id, path, size_bytes, quality, release_name, added_at FROM media_file WHERE item_id = 11;",
+    );
+    let new = film(&w, "new", "1920x1080", "y");
+    w.state.lifecycle.transition(13, ItemState::Wanted, None).unwrap();
+    w.state.lifecycle.transition(13, ItemState::Downloading, None).unwrap();
+    let download = w.download("Made.Up.Show.S01.1080p.BluRay.H.265-PACK", "");
+    w.run(&format!("UPDATE download SET item_id = 13 WHERE id = {download}"));
+    w.pack_arrived(download, &[("S01E01", &new), ("S01E02", &new), ("S01E03", &new)]);
+    w.import(download).await.unwrap();
+    let kept = w.kept(2);
+    assert_eq!(kept.iter().map(|k| k.item_id).collect::<Vec<_>>(), [11, 12]);
+    assert_eq!(w.put_back(&kept[0], false).unwrap(), [11, 12]);
+    assert!(same(&w.file_of(1), &plain) && same(&w.file_of(2), &plain));
+    assert_eq!(
+        w.text("SELECT group_concat(DISTINCT path) FROM media_file WHERE item_id IN (11, 12) AND deleted_at IS NULL")
+            .matches("S01E01")
+            .count(),
+        1
+    );
 }

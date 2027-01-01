@@ -20,7 +20,7 @@ pub fn routes() -> Router<AppState> {
         .route("/libraries/{id}/rename", get(rename_library_preview).post(rename_library))
 }
 
-fn importer(state: &AppState) -> ar_import::Importer {
+pub(crate) fn importer(state: &AppState) -> ar_import::Importer {
     // Videos are checked and read with the ffmpeg/ffprobe streaming uses: the one its setting names.
     let s1 = state.streaming.clone();
     let s2 = state.streaming.clone();
@@ -28,7 +28,7 @@ fn importer(state: &AppState) -> ar_import::Importer {
         .with_tools(move || s1.ffmpeg(), move || s2.ffprobe())
 }
 
-fn import_error(error: ar_import::ImportError) -> ApiError {
+pub(crate) fn import_error(error: ar_import::ImportError) -> ApiError {
     match error {
         ar_import::ImportError::NotFound(what) => ApiError::not_found(format!("{what} was not found.")),
         ar_import::ImportError::Catalog(error) => error.into(),

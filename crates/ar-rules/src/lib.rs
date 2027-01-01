@@ -734,10 +734,6 @@ impl FileRules {
 
     async fn judge_now(&self, new: &Candidate) -> RuleResult<Verdict> {
         let Some(wish) = self.wish_of(new.download_id)? else {
-            // A pack the night took for a missing episode replaces nothing before the word was given.
-            if self.only_looked_at(new)? {
-                return Ok(Verdict::NotWanted);
-            }
             return self.judge_by_rules(new).await;
         };
         // A release of the night: what it has to have comes first, then the rules, and the long reading last.

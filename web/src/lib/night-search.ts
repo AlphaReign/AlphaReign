@@ -1,4 +1,4 @@
-import type { Night, NightItem } from '@/lib/api'
+import type { KeptFile, Night, NightItem } from '@/lib/api'
 
 const WHY: Record<NightItem['why'], string> = {
   missing: 'Missing',
@@ -27,8 +27,6 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
       return { label: 'Here', text: item.release ?? '' }
     case 'coming':
       return { label: 'Coming', text: item.release ?? '' }
-    case 'waits':
-      return { label: 'Waits for Go', text: item.release ?? '' }
     case 'refused':
       return { label: 'Not taken', text: [item.release, item.detail].filter(Boolean).join(': ') }
     case 'nothing':
@@ -40,29 +38,29 @@ export function outcome(item: NightItem, over: boolean): { label: string; text: 
   }
 }
 
-/** What waits for "Go", by title, in the order it came. */
-export function byTitle(items: NightItem[]): { titleId: number; titleName: string; items: NightItem[] }[] {
-  const titles = new Map<number, { titleId: number; titleName: string; items: NightItem[] }>()
-  for (const item of items) {
-    const title = titles.get(item.titleId) ?? { titleId: item.titleId, titleName: item.titleName, items: [] }
-    title.items.push(item)
-    titles.set(item.titleId, title)
+/** The old files that can be put back, by title, in the order they came; the episodes of each in their own order. */
+export function byTitle(files: KeptFile[]): { titleId: number; titleName: string; files: KeptFile[] }[] {
+  const titles = new Map<number, { titleId: number; titleName: string; files: KeptFile[] }>()
+  for (const file of files) {
+    const title = titles.get(file.titleId) ?? { titleId: file.titleId, titleName: file.titleName, files: [] }
+    title.files.push(file)
+    titles.set(file.titleId, title)
   }
+  const place = (file: KeptFile) => (file.season ?? 0) * 100_000 + (file.episode ?? 0)
+  for (const title of titles.values()) title.files.sort((a, b) => place(a) - place(b))
   return [...titles.values()]
 }
 
-/** What "Go" began, in one sentence. */
-export function goneText({ started, later }: { started: number; later: number }): string {
-  if (started + later === 0) return 'The night search goes ahead by itself now.'
-  const now = `${started} ${started === 1 ? 'file is' : 'files are'} on the way.`
-  return later > 0 ? `${now} ${later} more ${later === 1 ? 'comes' : 'come'} in the nights after.` : now
+/** What putting back did, in one or two sentences. */
+export function putBackText({ putBack, failed }: { putBack: number; failed: { why: string }[] }): string {
+  const done = putBack === 1 ? 'The old file is back.' : `${putBack} old files are back.`
+  return failed.length > 0 ? `${done} ${failed.length} could not be put back: ${failed[0].why}` : `${done} Nothing better is looked for.`
 }
 
 /** How a night went, in one sentence. */
 export function nightSummary(night: Night): string {
   if (night.planned === 0) return 'Nothing was missing, and no file waited for something better.'
-  const waits = night.waits > 0 ? ` ${night.waits} better ${night.waits === 1 ? 'file waits' : 'files wait'} for Go.` : ''
-  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.${waits}`
+  const counts = `${night.looked} of ${night.planned} looked for, ${night.found} found.`
   switch (night.ended) {
     case null:
       return `${counts} It goes on.`

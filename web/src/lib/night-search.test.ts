@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import type { Night, NightItem } from './api.ts'
-import { byTitle, goneText, nightItemLabel, nightSummary, outcome } from './night-search.ts'
+import type { KeptFile, Night, NightItem } from './api.ts'
+import { byTitle, nightItemLabel, nightSummary, outcome, putBackText } from './night-search.ts'
 
 const item = (more: Partial<NightItem>): NightItem => ({
   itemId: 1,
@@ -19,7 +19,7 @@ const item = (more: Partial<NightItem>): NightItem => ({
   goodEnough: false,
   ...more,
 })
-const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, waits: 0, ...more })
+const night = (more: Partial<Night>): Night => ({ id: 1, startedAt: 1, finishedAt: 2, ended: 'done', planned: 3, looked: 2, found: 1, ...more })
 
 test('says what was not reached only once the night is over', () => {
   assert.equal(outcome(item({}), false).label, 'Waiting')
@@ -42,17 +42,15 @@ test('names an episode and says how the night ended', () => {
   assert.ok(nightSummary(night({ planned: 0, looked: 0, found: 0 })).includes('Nothing was missing'))
 })
 
-test('says what waits for Go, by title, and what Go began', () => {
-  assert.deepEqual(outcome(item({ state: 'waits', why: 'dub', release: 'A-ONE' }), true), { label: 'Waits for Go', text: 'A-ONE' })
-  assert.ok(nightSummary(night({ waits: 1 })).endsWith('1 better file waits for Go.'))
-  const titles = byTitle([item({ itemId: 1 }), item({ itemId: 2, titleId: 2, titleName: 'Another' }), item({ itemId: 3 })])
+test('lists the old files by title, the episodes in order, and says what putting back did', () => {
+  const kept = (itemId: number, titleId: number, episode: number) => ({ itemId, titleId, titleName: `Title ${titleId}`, season: 1, episode }) as KeptFile
   assert.deepEqual(
-    titles.map((t) => [t.titleName, t.items.map((i) => i.itemId)]),
+    byTitle([kept(3, 1, 3), kept(9, 2, 1), kept(1, 1, 1)]).map((t) => [t.titleName, t.files.map((f) => f.itemId)]),
     [
-      ['Made Up Show', [1, 3]],
-      ['Another', [2]],
+      ['Title 1', [1, 3]],
+      ['Title 2', [9]],
     ],
   )
-  assert.equal(goneText({ started: 1, later: 0 }), '1 file is on the way.')
-  assert.equal(goneText({ started: 20, later: 3 }), '20 files are on the way. 3 more come in the nights after.')
+  assert.equal(putBackText({ putBack: 1, failed: [] }), 'The old file is back. Nothing better is looked for.')
+  assert.equal(putBackText({ putBack: 2, failed: [{ why: 'It is gone.' }] }), '2 old files are back. 1 could not be put back: It is gone.')
 })
