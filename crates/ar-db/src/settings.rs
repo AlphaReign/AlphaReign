@@ -499,7 +499,7 @@ pub fn definitions() -> &'static [SettingDef] {
             kind: SettingKind::Bool,
             group: "Requests",
             label: "Replace a file when a problem is reported",
-            help: "When somebody reports a problem with the picture or the sound, the release is blocked and AlphaReign fetches another one at once. Off: an admin decides for each report.",
+            help: "When somebody reports a problem with the picture or the sound, the release is blocked and AlphaReign looks for another one at once. The file stays until the new one is here. Off: an admin decides for each report.",
             default: || json!(false),
             min: None,
             max: None,

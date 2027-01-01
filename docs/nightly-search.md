@@ -8,6 +8,7 @@ does not meet a wish of its library or title. This page was written before it wa
 | Why | What | Since |
 |---|---|---|
 | `missing` | Every requested film, episode and album without a file that has aired or come out | The retries after 15 minutes, 1, 6 and 24 hours stay as they are; the night neither starts nor moves one |
+| `reported` | Files somebody reported, which are to be replaced. See *A file that was reported* | 0.2.0-pre.23 |
 | `dub` | Files without the dub, where dual audio is preferred or required; also just-in-time, while the file is not watched | New |
 | `codec` | Files that have the dub in AV1, where a release in H.265 or H.264 with the dub may be taken. See *H.265 and H.264 before AV1* | 0.2.0-pre.23 |
 | `words` | Files whose release has nothing of the preferred list, or lacks a required word | New, and **off** unless the setting `nightly.words` is switched on; only where the quality profile allows upgrades |
@@ -36,7 +37,7 @@ Indexers block accounts that ask too much, and then what is missing suffers too.
 
 **The order of a night**
 
-1. Missing items and files without the dub, every night, two and one in turn. The episodes of one season that lack the dub stand together.
+1. Files that were reported, every night. Then missing items and files without the dub, every night, two and one in turn. The episodes of one season that lack the dub stand together.
 2. Only then `codec`, `words`, `quality` and `group`, with what is left. Where nothing better was found, a file is looked for again after **7** nights, then after
    **14**, then every **30**. It starts anew when the file is another one, when something was found, or with *Look again*.
    A night that is begun by hand keeps to this too, and so does a file whose quality profile or preferred list was changed meanwhile.
@@ -173,6 +174,31 @@ Tests: `av1_comes_last_and_a_much_smaller_file_after_the_others_of_its_quality`,
 `a_dub_in_av1_gives_way_to_one_in_h265_and_is_kept`, `a_release_group_or_a_word_never_puts_av1_in_the_place_of_another_codec`,
 `a_pack_in_av1_waits_for_the_episodes_that_have_another_release`, and in `codec.rs` of ar-indexers
 `how_much_smaller_is_much_depends_on_the_codec_and_the_picture`.
+
+## A file that was reported
+
+Somebody says that a file is not right, and an admin chooses *Replace the file* (or the setting *Replace a file when a problem is reported* does it at
+once). **Nothing is deleted for it.** The report may be wrong, and there may be no other release.
+
+1. The release of the file is not taken again, by its name, at every indexer.
+2. Another one is looked for at once: in no lower quality than the file, with the dub if the file has the one that is wanted, in the usual order.
+3. It is judged at the import like every file the night brings, see *Every case in which a file goes*. Then it takes the place, and the old file is kept for 30 days.
+4. One that is not right is refused, and the next best is taken. After three a person decides, see *What stops the same item*.
+5. When nothing is found, the file stays. The page says so, and those who reported it and the admin are told once. Every night looks again, first of all. With
+   the nightly search switched off it is once a day.
+
+Three checks are different, as the file there is the one that may be wrong:
+
+- It may have been watched, be of a release chosen by hand, or be of a case of a file rule.
+- The **length** is compared with the running time of the title when that is shorter than the file.
+- The sound the file **begins with** has to be in the new one only when it is the title's own or one of the setting *Languages of releases*.
+
+It ends when the file is another one, when it is called *good enough*, when its release is taken off the blocklist, or when the file goes because it was watched.
+Albums are replaced by a release a person chooses. *Delete and search again* at a file still deletes it at once: that is what it says.
+
+Tests: `a_reported_file_stays_until_another_release_took_its_place_and_is_kept`, `without_another_release_the_reported_file_stays_and_the_night_looks_again`,
+`one_that_is_not_right_is_not_put_in_the_place_of_a_reported_file`, `a_wrong_language_or_length_of_a_reported_file_does_not_hold_the_right_one`,
+`a_reported_file_that_is_good_enough_after_all_stays`, `a_reported_file_that_is_gone_or_watched_is_no_reason_to_fail`.
 
 ## A release that is only "dubbed"
 

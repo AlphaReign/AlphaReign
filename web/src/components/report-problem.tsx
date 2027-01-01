@@ -24,7 +24,7 @@ export function ReportProblem({ itemId, label, compact }: { itemId: number; labe
   const report = useMutation({
     mutationFn: (kind: ProblemKind) => api.reportProblem(itemId, kind, ''),
     onSuccess: ({ problem }) => {
-      toast.success(problem.state === 'resolved' ? 'Thank you. AlphaReign is fetching another copy.' : 'Thank you. An admin will look at it.')
+      toast.success(problem.state === 'resolved' ? 'Thank you. AlphaReign is looking for another copy.' : 'Thank you. An admin will look at it.')
       for (const queryKey of [['problems'], ['title'], ['titles'], ['home']]) void queryClient.invalidateQueries({ queryKey })
     },
     onError: (error) => toast.error(error.message),
@@ -85,7 +85,7 @@ export function ProblemsCard() {
     <Card className="mb-6 border-amber-500/30 bg-card/60 backdrop-blur">
       <CardHeader>
         <CardTitle>Reported problems</CardTitle>
-        <CardDescription>Somebody says these files are not right. Replace blocks the release the file came from and fetches another one.</CardDescription>
+        <CardDescription>Somebody says these files are not right. Replace looks for another release. The file stays until the new one is here, and its own release is not taken again.</CardDescription>
       </CardHeader>
       <CardContent>
         <ul className="divide-y divide-border/60">

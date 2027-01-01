@@ -103,11 +103,11 @@ conversion, a scan or an import is** while one runs (`GET /versions`, `GET /libr
 
 **Problems.** `GET /problems` (anyone): `{"problems": [...]}`, for an admin the open ones of everybody: `id`, `userId`, `username`, `itemId`,
 `titleId`, `itemName`, `kind` (`video`, `audio`, `subtitles`, `other`), `note` (the person's words), `at`, `state`, `resolution`.
-`PUT /problems/{id}/resolve` with `{"action"}` answers all open reports on the same film or episode and tells those who reported:
+`PUT /problems/{id}/resolve` with `{"action"}` gives the `problem` as it is then. It answers all open reports on the same film or episode and tells those who reported:
 
 | `action` | Does |
 |---|---|
-| `replace` | **Asks first.** Deletes the file, keeps that release off, looks for another |
+| `replace` | Keeps that release off and looks for another. From 0.2.0-pre.23 on nothing is deleted: the file stays until the new one is in its place, and is kept for 30 days then. The answer's `resolution` says so, and the `stateDetail` of the movie or episode how far it is. Before that version the file was deleted at once, so an app **asks first** there |
 | `subtitles` | Takes the fetched subtitles away and looks for others |
 | `close` | Nothing else |
 
@@ -194,7 +194,7 @@ the file was watched and is about to go, or the title came with an import and is
   `failed` (how many of its downloads failed), `most` (how many better files it could bring; null when it did not come to one) and `mostWhy` (what that
   followed from: `files` the setting, `room` the free room on the disk, `time` the hours left). The last three are there from 0.2.0-pre.21 on.
   A night that is over can go on, `finishedAt` is null again then: one of its downloads failed.
-- An item: `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `why` (`missing`, `dub`, `words`, `quality`, `group`; from 0.2.0-pre.23 on `codec`: the dub is there in AV1; show a word you do not know as it is), `state` (`planned`,
+- An item: `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `why` (`missing`, `dub`, `words`, `quality`, `group`; from 0.2.0-pre.23 on `codec`: the dub is there in AV1, and `reported`: somebody reported the file; show a word you do not know as it is), `state` (`planned`,
   `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail` (why; from 0.2.0-pre.23 on also why a release was taken that is `coming` or `here`), `release`, `goodEnough`, `failed` (from 0.2.0-pre.21 on: `[{"release", "why"}]`, what was taken for it before in this night and
   failed; `release` is what came instead).
 - A kept file, the old one of something that was replaced: `mediaFileId`, `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `release` (the old

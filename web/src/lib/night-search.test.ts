@@ -46,6 +46,7 @@ test('gives the reason when the codec decided', () => {
   assert.deepEqual(outcome(row, true), { label: 'Coming', text: 'A-ONE: It has the dub in H.265.' })
   assert.equal(outcome({ ...row, state: 'here' }, true).text, 'A-ONE: It has the dub in H.265.')
   assert.equal(whyLabel('codec'), 'Dub in AV1')
+  assert.equal(whyLabel('reported'), 'Reported')
 })
 
 test('says what failed before, and what came instead', () => {

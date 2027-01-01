@@ -611,7 +611,7 @@ fn the_requester_is_told_and_a_reported_problem_has_the_file_replaced() {
     let request = w.lifecycle.request_title(ana, false, title).unwrap();
     assert_eq!(request.state, "pending");
     w.lifecycle.approve_request(request.id, admin).unwrap();
-    w.import(item, "Films", library, "Alien (1979)/Alien.mkv");
+    let file = w.import(item, "Films", library, "Alien (1979)/Alien.mkv");
     // The import step records this; the requester is told that the movie is there.
     w.lifecycle.record("imported", Some(title), Some(item), None, "Imported Alien").unwrap();
     let (notices, unread) = w.lifecycle.notices(ana).unwrap();
@@ -627,7 +627,10 @@ fn the_requester_is_told_and_a_reported_problem_has_the_file_replaced() {
     assert_eq!(w.lifecycle.problems(None, true).unwrap().len(), 1);
     let resolved = w.lifecycle.resolve_problem(problem.id, admin, "replace").unwrap();
     assert_eq!(resolved.state, "resolved");
-    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::Wanted);
+    // Nothing is deleted: the file stays until another one is in its place.
+    assert!(resolved.resolution.unwrap().ends_with("The file stays until the new one is here"));
+    assert_eq!(w.lifecycle.item_state(item).unwrap(), ItemState::OnDisk);
+    assert!(file.is_file() && w.lifecycle.is_reported(item).unwrap());
     assert!(w.lifecycle.problems(None, true).unwrap().is_empty());
     let (notices, unread) = w.lifecycle.notices(ana).unwrap();
     assert_eq!((notices[0].kind.as_str(), unread), ("problem", 1));

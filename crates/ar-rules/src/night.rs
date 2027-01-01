@@ -137,7 +137,7 @@ pub struct NightItem {
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub name: Option<String>,
-    /// `missing`, `dub`, `codec`, `words`, `quality` or `group`.
+    /// `missing`, `reported`, `dub`, `codec`, `words`, `quality` or `group`.
     pub why: String,
     /// `planned`, `nothing`, `skipped`, `not_reached`; of what was found `coming`, `here`, or `refused` when it did not come.
     pub state: String,
@@ -278,7 +278,7 @@ impl FileRules {
     }
 
     /// Whether the file of an item has the dub its title wants.
-    fn has_wanted_dub(&self, item_id: i64) -> RuleResult<bool> {
+    pub(super) fn has_wanted_dub(&self, item_id: i64) -> RuleResult<bool> {
         let Some(m) = self.media_of_item(item_id)? else { return Ok(false) };
         Ok(self.indexers.wants_dub(m.title_id)?
             && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.dub_languages(m.title_id)?) == Dub::Has)
@@ -305,6 +305,7 @@ impl FileRules {
     pub fn files_to_better(&self) -> RuleResult<Vec<(i64, Wish)>> {
         let all = self.all_media()?;
         let mut found: Vec<(i64, Wish)> = Vec::new();
+        let reported = self.reported_files()?.into_iter().map(|id| (id, Wish::Reported));
         let dubs = self.without_dub(&all)?.into_iter().map(|id| (id, Wish::Dub));
         let av1 = self.dubs_in_av1(&all)?.into_iter().map(|id| (id, Wish::Codec));
         let by_words = self.streaming.settings().get_bool("nightly.words");
@@ -314,9 +315,13 @@ impl FileRules {
         let group = self.indexers.group_upgrade_candidates(usize::MAX)?.into_iter().map(|id| (id, Wish::Group));
         let mut seen = HashSet::new();
         let by_item: HashMap<i64, &Media> = all.iter().map(|m| (m.item_id, m)).collect();
-        for (item_id, wish) in dubs.chain(av1).chain(words).chain(better).chain(group) {
+        for (item_id, wish) in reported.chain(dubs).chain(av1).chain(words).chain(better).chain(group) {
             let Some(media) = by_item.get(&item_id) else { continue };
-            if seen.insert(item_id) && self.is_free(media)? && self.indexers.may_better(item_id)?.is_none() {
+            let reported = wish == Wish::Reported;
+            if seen.insert(item_id)
+                && (reported || self.is_free(media)?)
+                && self.indexers.may_better_for(item_id, reported)?.is_none()
+            {
                 found.push((item_id, wish));
             }
         }
@@ -391,6 +396,7 @@ impl FileRules {
         missing.sort_by_key(waited);
         let files =
             if self.streaming.settings().get_bool("nightly.files") { self.files_to_better()? } else { Vec::new() };
+        let (reported, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, wish)| *wish == Wish::Reported);
         // What a Go has just handed over goes behind all that was here, or a whole library would take every place of many
         // nights. So it is until its takeover is done.
         let handed_over = ar_db::hands_off::came_and_not_done(&self.db)?;
@@ -403,9 +409,9 @@ impl FileRules {
             Ok((self.by_season(dubs.into_iter().map(|(id, _)| id).collect(), waited)?, others))
         };
         let (dubs, others) = in_line(files)?;
-        // What is missing and what lacks the dub is looked for every night, the rest with what is left.
+        // What is missing, what was reported and what lacks the dub is looked for every night, the rest with what is left.
         let (mut missing, mut dubs) = (missing.into_iter().peekable(), dubs.into_iter().peekable());
-        let mut plan: Vec<(i64, &str)> = Vec::new();
+        let mut plan: Vec<(i64, &str)> = reported.into_iter().map(|(id, wish)| (id, wish.as_str())).collect();
         while missing.peek().is_some() || dubs.peek().is_some() {
             plan.extend(missing.by_ref().take(2).map(|id| (id, "missing")));
             plan.extend(dubs.by_ref().take(1).map(|id| (id, Wish::Dub.as_str())));
@@ -504,7 +510,7 @@ impl FileRules {
             )?;
             // What was not reached, or was left out of what is not looked for every night, keeps its place in the line.
             // Of what is looked for every night nothing is counted.
-            let counts = !matches!(Wish::of(&why), None | Some(Wish::Dub));
+            let counts = !matches!(Wish::of(&why), None | Some(Wish::Dub | Wish::Reported));
             let for_pack = row.detail.as_deref() == Some(PACK_ANOTHER_NIGHT);
             let left_out = row.state == "skipped" && (counts || row.no_place && !for_pack);
             if row.state != "not_reached" && !left_out {
@@ -610,7 +616,11 @@ impl FileRules {
             return Ok(Verdict::NotWanted);
         }
         for old in &there {
-            if !self.is_free(old)? || self.lifecycle.everybody_has_watched(old.item_id)? {
+            let wanted = match wish {
+                Wish::Reported => self.is_to_be_replaced(old.item_id)?,
+                _ => self.is_free(old)? && !self.lifecycle.everybody_has_watched(old.item_id)?,
+            };
+            if !wanted {
                 return Ok(Verdict::NotWanted);
             }
         }
@@ -670,12 +680,18 @@ impl FileRules {
                 return refuse(format!("It has no sound in {name}, which the file there has."));
             }
             let Some(before) = &old.facts else { continue };
-            if facts.duration < before.duration * AS_LONG {
-                return refuse(format!(
-                    "It has {} minutes, the file there has {}.",
-                    clock(facts.duration),
-                    clock(before.duration)
-                ));
+            // A file that was reported may be another movie, or have too much in it: what the title says counts then.
+            let minutes = old.minutes.filter(|m| wish == Wish::Reported && *m > 0).map(|m| m as f64 * 60.0);
+            let long = minutes.map_or(before.duration, |m| m.min(before.duration));
+            if facts.duration < long * AS_LONG {
+                return refuse(match long < before.duration {
+                    true => format!("It has {} minutes, and it should have {}.", clock(facts.duration), clock(long)),
+                    false => format!(
+                        "It has {} minutes, the file there has {}.",
+                        clock(facts.duration),
+                        clock(before.duration)
+                    ),
+                });
             }
             if before.subtitles().next().is_some()
                 && facts.subtitles().next().is_none()

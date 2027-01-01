@@ -18,9 +18,11 @@ pub enum Wish {
     Group,
     /// It has the dub, in AV1, which the server has to convert for most players: the same in H.265 or H.264.
     Codec,
+    /// Somebody reported a problem with it: another release that is as good.
+    Reported,
 }
 
-const WISHES: [Wish; 5] = [Wish::Dub, Wish::Words, Wish::Quality, Wish::Group, Wish::Codec];
+const WISHES: [Wish; 6] = [Wish::Dub, Wish::Words, Wish::Quality, Wish::Group, Wish::Codec, Wish::Reported];
 
 impl Wish {
     pub fn as_str(self) -> &'static str {
@@ -30,6 +32,7 @@ impl Wish {
             Wish::Quality => "quality",
             Wish::Group => "group",
             Wish::Codec => "codec",
+            Wish::Reported => "reported",
         }
     }
 
@@ -68,6 +71,7 @@ pub fn only_dubbed(name: &str) -> bool {
 pub const PACK_ANOTHER_NIGHT: &str =
     "A season pack has it. With all its files it is too much after what came tonight; it goes first the next night.";
 
+pub const NOT_ASKED: &str = "No indexer could be asked.";
 /// Why nothing was looked for: each indexer that could be asked had reached its limit.
 pub const NOT_REACHED: &str = "The indexers' limit for the night was reached; it goes first the next night.";
 
@@ -143,6 +147,11 @@ impl Indexers {
 
     /// Why no release is to be taken now to better the file of an item; none when one may be.
     pub fn may_better(&self, item_id: i64) -> IndexerResult<Option<&'static str>> {
+        self.may_better_for(item_id, false)
+    }
+
+    /// The same. `reported`: for a file that somebody reported, of which only such tries count, and which may have been watched.
+    pub fn may_better_for(&self, item_id: i64, reported: bool) -> IndexerResult<Option<&'static str>> {
         if self.lifecycle.item_state(item_id)? != ItemState::OnDisk {
             return Ok(Some("It is not on disk, or was watched."));
         }
@@ -151,11 +160,12 @@ impl Indexers {
         }
         let (enough, refused, tried): (bool, i64, i64) = self.db.read()?.query_row(
             "SELECT i.good_enough,
-                    (SELECT count(*) FROM blocklist b WHERE b.item_id = i.id AND b.rule_key IS NOT NULL),
-                    (SELECT count(*) FROM download d WHERE d.wish IS NOT NULL AND d.created_at > ?2
+                    (SELECT count(*) FROM blocklist b WHERE b.item_id = i.id AND b.rule_key IS NOT NULL AND b.reason != ?4
+                        AND (?3 = 0 OR b.at >= coalesce((SELECT max(at) FROM blocklist o WHERE o.item_id = i.id AND o.reason = ?4), 0))),
+                    (SELECT count(*) FROM download d WHERE d.wish IS NOT NULL AND (?3 = 0 OR d.wish = 'reported') AND d.created_at > ?2
                         AND (d.item_id = i.id OR EXISTS (SELECT 1 FROM pack_item p WHERE p.download_id = d.id AND p.item_id = i.id)))
                FROM item i WHERE i.id = ?1",
-            params![item_id, now() - DOWNLOADS_WITHIN_SECS],
+            params![item_id, now() - DOWNLOADS_WITHIN_SECS, reported, ar_lifecycle::REPORTED],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         Ok(if enough {
@@ -169,7 +179,7 @@ impl Indexers {
             Some("Three downloads in 30 days are enough; it waits.")
         } else if self.grabs_paused_until(item_id)?.is_some() {
             Some("Two downloads failed within an hour; it waits for some hours.")
-        } else if self.lifecycle.everybody_has_watched(item_id)? {
+        } else if !reported && self.lifecycle.everybody_has_watched(item_id)? {
             Some("Everybody who asked for it has watched it.")
         } else {
             None
@@ -186,7 +196,7 @@ impl Indexers {
         has_dub: bool,
         room: Option<usize>,
     ) -> IndexerResult<Result<SearchOutcome, String>> {
-        if let Some(why) = self.may_better(item_id)? {
+        if let Some(why) = self.may_better_for(item_id, wish == Wish::Reported)? {
             return Ok(Err(why.into()));
         }
         self.db.write().execute("UPDATE item SET upgrade_checked_at = ?1 WHERE id = ?2", params![now(), item_id])?;
@@ -222,7 +232,7 @@ impl Indexers {
         Ok(Err(if asked + served + by_season == 0 && left_out > 0 {
             NOT_REACHED.into()
         } else if asked + served + by_season == 0 {
-            "No indexer could be asked.".into()
+            NOT_ASKED.into()
         } else if found == 0 && self.releases(item_id)?.iter().all(|r| r.other_episode) {
             "The indexers have no release for it.".into()
         } else {
@@ -231,6 +241,7 @@ impl Indexers {
                 Wish::Words => "No release that may be taken has what is preferred or required.",
                 Wish::Quality => "No release that may be taken has a better quality.",
                 Wish::Group => "No release that may be taken is of the group of its season.",
+                Wish::Reported => "No other release that may be taken is as good as the file by its name.",
                 Wish::Codec => "No release in H.265 or H.264 that may be taken says that it has the dub.",
             }
             .into()
@@ -260,7 +271,7 @@ impl Indexers {
         has_dub: bool,
         room: Option<usize>,
     ) -> IndexerResult<Result<SearchOutcome, String>> {
-        if let Some(why) = self.may_better(item_id)? {
+        if let Some(why) = self.may_better_for(item_id, wish == Wish::Reported)? {
             return Ok(Err(why.into()));
         }
         if let Some(better) = self.find_better(item_id, wish, has_dub)? {
@@ -315,6 +326,11 @@ impl Indexers {
                 && !r.other_episode
                 && match wish {
                     Wish::Dub => says_both(&r.title),
+                    Wish::Reported => {
+                        place(current.as_deref()).is_none_or(|now| rank <= now)
+                            && !only_dubbed(&r.title)
+                            && (!has_dub || says_both(&r.title))
+                    }
                     Wish::Codec => {
                         says_both(&r.title)
                             && matches!(Codec::said(&r.title), Some(Codec::H264 | Codec::H265))
@@ -356,6 +372,7 @@ impl Indexers {
         let mut message = match wish {
             Wish::Dub => format!("Grabbed {} for its dub", release.title),
             Wish::Codec => format!("Grabbed {} in place of a file in AV1", release.title),
+            Wish::Reported => format!("Grabbed {} in place of a file that somebody reported", release.title),
             _ => format!("Grabbed {} because it has what is preferred", release.title),
         };
         if let Some(why) = &why {

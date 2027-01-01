@@ -4,7 +4,10 @@
 //! only place that changes that state, so every move is checked and recorded.
 
 pub mod replaced;
+mod reported;
 mod state;
+
+pub use reported::{REPORTED, Replacing, name_key};
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +29,8 @@ pub const KEEP_MADE_FOLDERS_DAYS: i64 = 30;
 /// Job that tells the notifications about one history entry.
 pub const JOB_NOTIFY: &str = "notify";
 pub const JOB_SEARCH_ITEM: &str = "search_item";
+/// Goes on with the files that are to be replaced: by a file rule, or because somebody reported them.
+pub const JOB_RULES: &str = "file_rules";
 /// The place in the queue of a search a person just asked for, by a request or a change to it.
 pub const SEARCH_ASKED_PRIORITY: i64 = 15;
 /// The place in the queue of a search the regular look started.
@@ -503,7 +508,7 @@ impl Lifecycle {
     // ----- problems people report ------------------------------------------------
 
     /// Somebody says a file is not right. With the setting on, a problem with the picture or
-    /// the sound has the file replaced at once: the release is blocked and another is searched for.
+    /// the sound has the file replaced: the release is blocked and another is searched for at once.
     pub fn report_problem(&self, user_id: i64, item_id: i64, kind: &str, note: &str) -> LifecycleResult<Problem> {
         if !matches!(kind, "video" | "audio" | "subtitles" | "other") {
             return Err(LifecycleError::Invalid(
@@ -556,10 +561,18 @@ impl Lifecycle {
                 if note.is_empty() { String::new() } else { format!(": {note}") }
             ),
         )?;
-        if matches!(kind, "video" | "audio") && self.settings.get_bool("problems.auto_replace") {
+        if matches!(kind, "video" | "audio")
+            && self.settings.get_bool("problems.auto_replace")
+            && !self.is_album(item_id)?
+        {
             return self.resolve_problem(id, user_id, "replace");
         }
         Ok(problem)
+    }
+
+    fn is_album(&self, item_id: i64) -> LifecycleResult<bool> {
+        let sql = "SELECT kind = 'album' FROM item WHERE id = ?1";
+        Ok(self.db.read()?.query_row(sql, [item_id], |r| r.get(0))?)
     }
 
     fn problem(&self, id: i64) -> LifecycleResult<Problem> {
@@ -603,7 +616,8 @@ impl Lifecycle {
         Ok(rows)
     }
 
-    /// Close a report. `replace` blocks the release the file came from and searches for another;
+    /// Close a report. `replace` keeps the release the file came from off and looks for another, and the file stays until that
+    /// one is in its place;
     /// `subtitles` has the subtitles looked for again; `close` only closes it.
     pub fn resolve_problem(&self, id: i64, by_user: i64, action: &str) -> LifecycleResult<Problem> {
         let problem = self.problem(id)?;
@@ -611,15 +625,17 @@ impl Lifecycle {
             return Err(LifecycleError::Invalid("That report is closed already.".into()));
         }
         let (resolution, told) = match action {
+            "replace" if !matches!(self.item_state(problem.item_id)?, ItemState::OnDisk | ItemState::Watched) => {
+                ("The file is gone already", "Your report was looked at, and the file is gone already:")
+            }
+            "replace" if self.is_album(problem.item_id)? => {
+                return Err(LifecycleError::Invalid(
+                    "An album is replaced by a release you choose. Look for one on its page.".into(),
+                ));
+            }
             "replace" => {
-                // The file may be gone already, by another report or by hand.
-                if matches!(self.item_state(problem.item_id)?, ItemState::OnDisk | ItemState::Watched) {
-                    self.remove_file(problem.item_id, by_user, true, true)?;
-                }
-                (
-                    "The file was removed and AlphaReign is looking for another release",
-                    "AlphaReign is fetching another copy of",
-                )
+                self.replace_reported(problem.item_id)?;
+                (Replacing::Looking.resolution(), "AlphaReign is looking for another copy of")
             }
             "subtitles" => {
                 self.jobs.enqueue(JOB_FIND_SUBTITLES, json!({"itemId": problem.item_id}), 10)?;
@@ -642,6 +658,9 @@ impl Lifecycle {
             if reporter != by_user {
                 self.tell(reporter, "problem", Some(problem.title_id), &format!("{told} {}", problem.item_name))?;
             }
+        }
+        if resolution == Replacing::Looking.resolution() {
+            self.jobs.enqueue_unique(JOB_RULES, json!({}), 20)?;
         }
         self.problem(id)
     }

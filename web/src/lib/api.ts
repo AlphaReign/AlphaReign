@@ -629,7 +629,7 @@ export interface NightItem {
   season: number | null
   episode: number | null
   name: string | null
-  why: 'missing' | 'dub' | 'codec' | 'words' | 'quality' | 'group'
+  why: 'missing' | 'reported' | 'dub' | 'codec' | 'words' | 'quality' | 'group'
   state: 'planned' | 'nothing' | 'skipped' | 'not_reached' | 'coming' | 'here' | 'refused'
   detail: string | null
   release: string | null

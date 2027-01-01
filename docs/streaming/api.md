@@ -781,7 +781,7 @@ With `offline_downloads` in `capabilities`. Scoped to the signed-in person and d
 - **The search of the night: built** (0.2.0-pre.18; what it may replace: [nightly-search.md](../nightly-search.md)).
   `GET /api/v1/night-search?run=`: `{"enabled", "hour", "run", "nights": [{"id", "startedAt", "finishedAt", "ended", "planned",
   "looked", "found", "notReached"}], "items": [{"itemId", "titleId", "titleName", "kind", "season", "episode", "name", "why", "state", "detail", "release",
-  "goodEnough"}], "kept"}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`, from 0.2.0-pre.23 on also `codec` (the dub is there in AV1). `state`: `planned`, `nothing`,
+  "goodEnough"}], "kept"}`, without `run` the latest. `why`: `missing`, `dub`, `words`, `quality`, `group`, from 0.2.0-pre.23 on also `codec` (the dub is there in AV1) and `reported` (somebody reported the file, and it is to be replaced). `state`: `planned`, `nothing`,
   `skipped`, `not_reached`, `coming`, `here`, `refused`. `ended`: `done`, `time`, `limits`, `indexers`, null while it goes on. `POST` to the same begins one: `{"started"}`, false when one is going on.
   `kept`: the replaced files that can be put back: `{"mediaFileId", "itemId", "titleId", "titleName", "kind", "season", "episode", "name", "release",
   "present", "sizeBytes", "replacedAt", "until", "goodEnough", "newer"}`; `present` is the release of the file there now. `POST

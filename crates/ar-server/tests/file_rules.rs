@@ -15,6 +15,8 @@ mod night_places;
 
 #[path = "night/codec.rs"]
 mod night_codec;
+#[path = "night/reported.rs"]
+mod reported;
 
 #[path = "night/left_alone.rs"]
 mod left_alone;

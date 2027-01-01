@@ -15,7 +15,7 @@ use ar_catalog::{Catalog, CatalogError};
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, hands_off, now};
 use ar_jobs::Jobs;
-use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError};
+use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError, name_key};
 use night::Wish;
 use serde::Serialize;
 use serde_json::json;
@@ -210,11 +210,6 @@ const BLOCKED_BY_RULE: &str = "It is on the blocklist: ";
 const PACK_BRINGS_LITTLE: &str = "Most of its season is on disk: a season pack would bring little but this episode";
 /// So many releases refused by the rules, and no better quality is searched for any more.
 const REFUSED_BY_RULES: i64 = 3;
-
-/// A release's name without what differs between indexers: dots or blanks, capital letters.
-fn name_key(title: &str) -> String {
-    title.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
-}
 
 /// The lines of picture a quality stands for: 1080 of "WEBDL-1080p", 480 of "DVD".
 pub fn lines_of(quality: &str) -> u32 {
@@ -3461,7 +3456,7 @@ impl Indexers {
         Ok(())
     }
 
-    fn has_open_download(&self, item_id: i64) -> IndexerResult<bool> {
+    pub fn has_open_download(&self, item_id: i64) -> IndexerResult<bool> {
         Ok(self.db.read()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM download WHERE item_id = ?1 AND state NOT IN ('imported', 'failed', 'cancelled'))
                  OR EXISTS(SELECT 1 FROM pack_item p JOIN download d ON d.id = p.download_id

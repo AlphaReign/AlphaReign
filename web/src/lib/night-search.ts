@@ -2,6 +2,7 @@ import type { KeptFile, Night, NightItem } from '@/lib/api'
 
 const WHY: Record<NightItem['why'], string> = {
   missing: 'Missing',
+  reported: 'Reported',
   dub: 'No dub',
   codec: 'Dub in AV1',
   words: 'Nothing preferred',
@@ -45,7 +46,7 @@ export const failedLines = (item: Pick<NightItem, 'failed'>) =>
 
 /** The rows to show. Files that only wait for a better quality can be many hundred: the sentence above counts them until they are looked for. */
 export const shownItems = (items: NightItem[]) =>
-  items.filter((item) => item.failed.length > 0 || item.why === 'missing' || item.why === 'dub' || (item.state !== 'planned' && item.state !== 'not_reached'))
+  items.filter((item) => item.failed.length > 0 || item.why === 'missing' || item.why === 'reported' || item.why === 'dub' || (item.state !== 'planned' && item.state !== 'not_reached'))
 
 /** The old files that can be put back, by title, in the order they came; the episodes of each in their own order. */
 export function byTitle(files: KeptFile[]): { titleId: number; titleName: string; files: KeptFile[] }[] {

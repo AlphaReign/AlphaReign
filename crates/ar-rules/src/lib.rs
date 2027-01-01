@@ -15,6 +15,7 @@
 
 pub mod condition;
 pub mod night;
+mod reported;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -32,8 +33,8 @@ use ar_stream::reading::{ReadTo, Reading};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Looks at new files, goes on with the open cases. On a schedule, and after each import.
-pub const JOB_RULES: &str = "file_rules";
+/// Looks at new files, goes on with the open cases and the files that were reported. On a schedule, and after each import.
+pub use ar_lifecycle::JOB_RULES;
 /// Reads new files of a download to their end, then imports it: `{"downloadId", "files": [[path, [item]]]}`.
 pub const JOB_PROVE: &str = "prove_replacement";
 
@@ -919,6 +920,9 @@ impl FileRules {
         };
         let others = before.audio().filter_map(|a| a.spoken()).filter(|code| keep_all || wanted.contains(code));
         let kept = |code: &String| before.audio().any(|a| a.spoken().as_ref() == Some(code));
+        // Of a file that was reported, a language nobody takes may be just what is wrong.
+        let may_be_wrong = !keep_all && self.is_to_be_replaced(old.item_id)?;
+        let first = first.filter(|code| !may_be_wrong || wanted.contains(code));
         Ok(first.filter(kept).into_iter().chain(others).collect())
     }
 
@@ -1226,7 +1230,7 @@ impl FileRules {
         let met = self.look_at_new_files().await?;
         self.close_what_is_over()?;
         self.versions_for_those_that_wait()?;
-        let grabbed = self.search().await?;
+        let grabbed = self.search().await? + self.replace_reported().await?;
         Ok(json!({"met": met, "grabbed": grabbed}))
     }
 

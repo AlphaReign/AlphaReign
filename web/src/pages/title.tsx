@@ -542,7 +542,7 @@ export function TitlePage({ user }: { user: User }) {
                         : 'Request the series to start downloading episodes.'
                     : mine && state === 'not_on_disk' && t.releaseDate && t.releaseDate > TODAY_ISO
                       ? `Requested. It comes out on ${t.releaseDate}; AlphaReign starts looking for it then.`
-                      : item?.unplayable && (state === 'on_disk' || state === 'watched')
+                      : item?.unplayable && !item.stateDetail && (state === 'on_disk' || state === 'watched')
                         ? `This file cannot be played: ${item.unplayable}. Delete it and search again under Manage the file.`
                         : (item?.stateDetail ?? STATE_HELP[state])}
               </span>
