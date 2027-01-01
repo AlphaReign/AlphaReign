@@ -25,7 +25,7 @@ export function WatchHomePage({ user }: { user: User }) {
       {home.isPending && <Skeleton className="h-64 w-full" />}
       {!home.isPending && rows.length === 0 && (
         <EmptyState icon={TvIcon} title="Nothing to watch yet">
-          {chosen ? `Nothing in ${chosen.name} yet.` : 'Films and series show here once their files are in a library.'}
+          {chosen ? `Nothing in ${chosen.name} yet.` : 'Movies and series show here once their files are in a library.'}
         </EmptyState>
       )}
       {rows.map((row) => (

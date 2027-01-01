@@ -562,13 +562,13 @@ impl Streaming {
         let started = std::time::Instant::now();
         match self.make_previews(file, &path, &facts, stamp).await {
             Ok((made, how)) => {
-                tracing::debug!(file, how, count = made.count, took = ?started.elapsed(), "made the pictures of a film for its bar");
+                tracing::debug!(file, how, count = made.count, took = ?started.elapsed(), "made the pictures of a movie for its bar");
                 self.keep_previews(file, Some(stamp), Ok((made, how)))?;
             }
             // Not the fault of the film.
             Err(e @ (Error::Tool(_) | Error::Io(_) | Error::Stopped)) => return Err(e),
             Err(e) => {
-                tracing::info!(file, "no pictures could be made for the bar of a film: {e}");
+                tracing::info!(file, "no pictures could be made for the bar of a movie: {e}");
                 self.keep_previews(file, Some(stamp), Err(e.to_string()))?;
             }
         }

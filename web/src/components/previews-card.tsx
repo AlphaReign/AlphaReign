@@ -40,7 +40,7 @@ export function PreviewsCard() {
       <CardHeader>
         <CardTitle>Pictures while seeking</CardTitle>
         <CardDescription>
-          Small pictures of a film that an app shows above its bar while you look for a place. The server makes them at night, a few MB for a film, and takes
+          Small pictures of a movie that an app shows above its bar while you look for a place. The server makes them at night, a few MB for a movie, and takes
           those another program left beside the file. Switching a library off removes its pictures.
         </CardDescription>
       </CardHeader>

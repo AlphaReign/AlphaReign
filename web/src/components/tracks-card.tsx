@@ -43,7 +43,7 @@ export function TracksCard() {
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div className="min-w-48 flex-1">
             <Label htmlFor={`${id}-subtitle`}>Subtitles</Label>
-            <p className="text-xs text-muted-foreground">For shows and films you have picked nothing for.</p>
+            <p className="text-xs text-muted-foreground">For shows and movies you have picked nothing for.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <select

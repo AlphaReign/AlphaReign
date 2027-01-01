@@ -143,8 +143,8 @@ knows every way, and the client has no ladder of its own. Without it, a client k
 - The server gives each way at most once for one play: the file as it is, repackaged, a finished version, another file of the item, converted,
   converted on the processor. After `stalled` the same way may come a second time, and each smaller size follows. Then it answers 409 `no_way_left`.
 - **The end:** on 409 `no_way_left`, or any other error of a start, the client stops and shows the `message` as it is: one sentence for the
-  person, such as "This film does not play on this device. The server tried 4 ways.", or after
-  `stalled` "The connection is too slow for this film, also with a small picture. The server tried 4 ways." or "This film keeps
+  person, such as "This movie does not play on this device. The server tried 4 ways.", or after
+  `stalled` "The connection is too slow for this movie, also with a small picture. The server tried 4 ways." or "This movie keeps
   stopping, also with a small picture. The server tried 6 ways." It offers "Try again", which is a new start without
   `previous`. After `network` the client tries after 1, 3 and 10 seconds; when it did not play for 30 s in between, it shows its own
   sentence. As a guard, no client starts more than 12 times for one play without 60 s of playing in between.
@@ -499,6 +499,10 @@ The event stream sends `playback` events when sessions start and end.
     the library's id, or `all`. A value holds any of `sort`, `order`, `genre`, `year`, `rating`, `watched`, each as the list takes it, as text.
     `PUT /auth/preferences` with `{"libraryViews": {"3": {...}}}` takes the place of the view of that library and leaves the others; null
     forgets it. 400 for a name or a value the list does not take.
+  - **Discover, titles that are here already:** `discoverShowOwned` in the same preferences, `true` or `false`, the same on every device; a child's
+    profile has its own. Missing means `false`: the lists of Discover leave out what is here. `PUT /auth/preferences` with
+    `{"discoverShowOwned": true}` changes only this. The server only keeps the choice: an app
+    sends it with each list as `owned=show` or `owned=hide`. What is found by words shows them by itself, and hiding them there is not kept.
 - `GET /api/v1/play/titles/{id}/play[?season=N]`: what the series' Play button does,
   `{"play": {"action": "continue" | "next" | "start" | "again", "tile": {...}}}` or `{"play": null}`.
 

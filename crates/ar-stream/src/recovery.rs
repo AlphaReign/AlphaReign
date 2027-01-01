@@ -430,7 +430,7 @@ impl Ups {
     }
 }
 
-/// "film" or "episode", and what an item is made of besides. `limit`: after a stall.
+/// "movie" or "episode", and what an item is made of besides. `limit`: after a stall.
 fn ending(kind: &str, limit: Option<Limit>, ways: u32) -> String {
     let ways = if ways == 1 { "1 way".to_string() } else { format!("{ways} ways") };
     match limit {
@@ -746,7 +746,7 @@ impl Streaming {
         let kind: Option<String> = self.db().read().ok().and_then(|conn| {
             conn.query_row("SELECT kind FROM item WHERE id = ?1", [item_id], |r| r.get(0)).optional().ok().flatten()
         });
-        if kind.as_deref() == Some("episode") { "episode" } else { "film" }
+        if kind.as_deref() == Some("episode") { "episode" } else { "movie" }
     }
 
     /// The files the item can be played from now, and what this device takes of each without converting:
@@ -1166,7 +1166,7 @@ mod tests {
 
     #[test]
     fn the_person_gets_one_plain_sentence() {
-        assert_eq!(ending("film", None, 4), "This film does not play on this device. The server tried 4 ways.");
+        assert_eq!(ending("movie", None, 4), "This movie does not play on this device. The server tried 4 ways.");
         assert!(ending("episode", Some(line(1)), 1).ends_with("The server tried 1 way."));
         let said = |before, why, now| told(&before, why, now, None);
         let direct = || tried(10, Direct, None);

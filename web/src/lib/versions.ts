@@ -85,7 +85,7 @@ export function sizeName(width: number | null, height: number | null): string | 
 }
 
 export function versionTitle(row: VersionRow): string {
-  const name = row.titleName ?? 'A film that is gone'
+  const name = row.titleName ?? 'A movie that is gone'
   return row.seasonNumber != null && row.episodeNumber != null ? `${name} · S${row.seasonNumber} E${row.episodeNumber}` : name
 }
 

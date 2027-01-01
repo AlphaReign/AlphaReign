@@ -113,7 +113,7 @@ pub enum Error {
     NotPlayable(&'static str),
     /// A conversion that cannot keep up with watching. It stops instead of stuttering without end.
     #[error(
-        "The server cannot convert this film as fast as it plays. Start it again: the server then makes a smaller picture."
+        "The server cannot convert this movie as fast as it plays. Start it again: the server then makes a smaller picture."
     )]
     TooSlow,
     /// Every way was given and none played, in one sentence for the person.
@@ -140,9 +140,9 @@ const TRY: Duration = Duration::from_secs(25);
 /// The size a large Dolby Vision film is tried at. Reading it is most of the work: what is too slow
 /// here is too slow at every size.
 const TRY_HEIGHT: u32 = 480;
-const TOO_SLOW: &str = "This server is too slow to convert this film for your device, even as a small picture. It plays on a device that shows the original picture, or as another version of the film that needs no conversion.";
-const TOO_SLOW_DOVI: &str = "This server is too slow to convert this Dolby Vision film for your device, even as a small picture. It plays on a device that shows Dolby Vision, or as another version of the film in HDR10 or SDR.";
-const CANNOT_CONVERT: &str = "This server cannot convert this film for your device: it failed twice. It plays on a device that shows the original picture, or as another version of the film.";
+const TOO_SLOW: &str = "This server is too slow to convert this movie for your device, even as a small picture. It plays on a device that shows the original picture, or as another version of the movie that needs no conversion.";
+const TOO_SLOW_DOVI: &str = "This server is too slow to convert this Dolby Vision movie for your device, even as a small picture. It plays on a device that shows Dolby Vision, or as another version of the movie in HDR10 or SDR.";
+const CANNOT_CONVERT: &str = "This server cannot convert this movie for your device: it failed twice. It plays on a device that shows the original picture, or as another version of the movie.";
 
 /// What went wrong with converting a file a short while ago.
 #[derive(Debug, Default)]

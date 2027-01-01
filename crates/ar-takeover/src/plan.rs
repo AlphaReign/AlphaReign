@@ -235,7 +235,7 @@ impl<'a> Planner<'a> {
                 Err(format!(
                     "it is in the library {}, which is not for {}",
                     library.name,
-                    if series { "series" } else { "films" }
+                    if series { "series" } else { "movies" }
                 ))
             };
         }
@@ -513,7 +513,7 @@ impl<'a> Planner<'a> {
             for claim in self.claims.values_mut() {
                 if claim.folder.as_ref() == Ok(folder) && claim.title.series == new.movie {
                     claim.folder =
-                        Err(format!("the folder {folder} holds films and series, and a library is for one of them"));
+                        Err(format!("the folder {folder} holds movies and series, and a library is for one of them"));
                 }
             }
         }
@@ -775,7 +775,7 @@ impl<'a> Planner<'a> {
         slots.dedup();
         match (slots.is_empty(), miss) {
             (true, Some(why)) => Err(why),
-            (true, None) => Err("it is no film or episode of it".into()),
+            (true, None) => Err("it is no movie or episode of it".into()),
             _ => Ok(slots),
         }
     }
@@ -875,7 +875,7 @@ impl<'a> Planner<'a> {
             .or_else(|| of_kind().next())
             .map(|l| l.folder.clone())
             .or_else(|| self.new_folders.iter().find(|(_, new)| new.movie != app.series).map(|(f, _)| f.clone()))
-            .ok_or_else(|| format!("there is no library for {}", if app.series { "series" } else { "films" }))
+            .ok_or_else(|| format!("there is no library for {}", if app.series { "series" } else { "movies" }))
     }
 
     /// The libraries that come new, and those that get files.

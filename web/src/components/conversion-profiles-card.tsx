@@ -63,7 +63,7 @@ function ProfileForm({ initial, profile, onDone, onCopy }: { initial: Draft; pro
       <div className="grid max-w-sm gap-1.5">
         <Label htmlFor={`${id}-name`}>Name</Label>
         <Input id={`${id}-name`} required maxLength={64} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-        <p className="text-xs text-muted-foreground">Apps show it when somebody chooses between versions of a film.</p>
+        <p className="text-xs text-muted-foreground">Apps show it when somebody chooses between versions of a movie.</p>
       </div>
       <div className="grid gap-4 sm:grid-cols-3">
         <label className="grid content-start gap-1.5 text-sm">
@@ -106,12 +106,12 @@ function ProfileForm({ initial, profile, onDone, onCopy }: { initial: Draft; pro
         )}
         {check(
           'Only when the file becomes at least a quarter smaller',
-          'A short test shows it before a film is converted. The others are left alone, with the reason.',
+          'A short test shows it before a movie is converted. The others are left alone, with the reason.',
           settings.onlySmaller,
           (onlySmaller) => set({ onlySmaller }),
         )}
         {check('HDR becomes SDR', 'For screens that show no HDR. The picture is always converted then.', settings.sdr ?? false, (sdr) => set({ sdr }))}
-        {check('Surround sound beside stereo', 'As E-AC-3 5.1, for films that have it.', settings.surround, (surround) => set({ surround }))}
+        {check('Surround sound beside stereo', 'As E-AC-3 5.1, for movies that have it.', settings.surround, (surround) => set({ surround }))}
         {check('Dolby Atmos first', 'A track with Atmos becomes the one that plays by itself.', settings.atmosFirst, (atmosFirst) => set({ atmosFirst }))}
       </div>
       <p className="text-xs text-muted-foreground">
@@ -157,7 +157,7 @@ export function ConversionProfilesCard() {
       <CardHeader>
         <CardTitle>Conversion profiles</CardTitle>
         <CardDescription>
-          A library can keep a second version of its films beside the originals, made while nobody watches. A profile says what that version is like. Choose the
+          A library can keep a second version of its movies beside the originals, made while nobody watches. A profile says what that version is like. Choose the
           profiles of a library under Libraries.
         </CardDescription>
       </CardHeader>

@@ -542,7 +542,7 @@ impl Streaming {
             let film = &films[(2 * n + 1) * films.len() / (2 * wanted)];
             let _ = std::fs::create_dir_all(&folder);
             if let Err(e) = self.test_one(film, &settings, &folder).await {
-                tracing::info!(file = film.file, "a film could not be tested before converting: {e}");
+                tracing::info!(file = film.file, "a movie could not be tested before converting: {e}");
             }
             let _ = std::fs::remove_dir_all(&folder);
             set(n + 1);

@@ -62,7 +62,7 @@ export const CONDITIONS: { condition: string; label: string; choices?: Choice[];
     ],
   },
   { condition: 'bigger_than', label: 'A file larger than', number: { least: 1, most: 500, first: 40, unit: 'GB' } },
-  { condition: 'too_short', label: 'A film that is too short', number: { least: 10, most: 95, first: 70, unit: '% of its length, or less' } },
+  { condition: 'too_short', label: 'A movie that is too short', number: { least: 10, most: 95, first: 70, unit: '% of its length, or less' } },
 ]
 
 /** Converting helps against it: not when picture or minutes are missing. */
@@ -89,7 +89,7 @@ export const ACTIONS: Record<FileRule['action'], { label: string; help: string }
   convert: { label: 'Convert it', help: 'A version that plays everywhere is made beside it, while nobody watches. The file stays as it is.' },
   replace: {
     label: 'Look for another release',
-    help: 'This release goes on the blocklist of the film or episode. The file stays until another one is here that has at least its quality, its languages and its length, fits no such rule and was read to its end without an error. Then the old file is kept for 30 days more. One that is only some minutes shorter waits here for you to take it. At most three are downloaded for each file. For an episode, a season pack is taken when there is no release of the episode alone; the other episodes stay as they are.',
+    help: 'This release goes on the blocklist of the movie or episode. The file stays until another one is here that has at least its quality, its languages and its length, fits no such rule and was read to its end without an error. Then the old file is kept for 30 days more. One that is only some minutes shorter waits here for you to take it. At most three are downloaded for each file. For an episode, a season pack is taken when there is no release of the episode alone; the other episodes stay as they are.',
   },
 }
 

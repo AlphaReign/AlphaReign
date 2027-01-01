@@ -267,7 +267,7 @@ impl Takeover {
             }
         }
         Ok(match (done, why) {
-            (0, why) => Err(why.unwrap_or_else(|| "it is no film or episode".into())),
+            (0, why) => Err(why.unwrap_or_else(|| "it is no movie or episode".into())),
             (_, why) => Ok(why),
         })
     }

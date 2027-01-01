@@ -911,7 +911,7 @@ async fn what_a_device_could_not_play_is_remembered_until_something_changes() {
         ways.push(s.decision.method);
         assert_eq!(s.retry.as_ref().unwrap().attempt as usize, ways.len());
     };
-    assert_eq!(end, format!("This film does not play on this device. The server tried {} ways.", ways.len()));
+    assert_eq!(end, format!("This movie does not play on this device. The server tried {} ways.", ways.len()));
     assert_eq!(&ways[..3], &[Method::Direct, Method::Remux, Method::Transcode]);
     assert_eq!(rows(&server), 0, "nothing played, so nothing is known");
 

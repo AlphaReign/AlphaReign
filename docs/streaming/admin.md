@@ -138,8 +138,8 @@ one with `DELETE /play/sessions/{id}` (anyone): 204. What was watched: `GET /pla
 
 **History.** `GET /history`: `{"history": [...]}`, the last 200: `id`, `at`, `kind`, `titleId`, `titleName`, `username`, `message` (to show as it is).
 
-**Health.** `GET /system/health`: `{"problems": [...]}`, empty when all is well: `level` (`error`, `warning`), `message`, `fix` (what to do),
-`settingsTab` (the `id` of a section of the settings, or empty), `link` (a page of the web app; an app that has no such page shows only the text).
+**Health.** `GET /system/health`: `{"problems": [...]}`, empty when all is well: `level` (`error`: something does not work; `warning`: it needs a look;
+`info`: it works and could be better, such as an ffmpeg that cannot do everything), `message`, `fix` (what to do), `settingsTab` (the `id` of a section of the settings, or empty), `link` (a page of the web app; an app that has no such page shows only the text).
 `GET /system/status` (anyone): `version`, `uptimeSeconds`, `databaseBytes`, `diskFreeBytes`, `diskTotalBytes`, `os`, `arch`; `dataDir` and `mediaDir` only for an
 admin. `GET /jobs`: `{"jobs", "schedules"}`, the work in the background, for whoever wants to look closely.
 
@@ -172,7 +172,7 @@ the file was watched and is about to go, or the title came with an import and is
 
 | Call | What |
 |---|---|
-| `DELETE /items/{id}/file?searchAgain=false&block=false` | **Asks first.** Deletes the file of a film or episode. `searchAgain`: look for another at once; `block`: keep that release off; both false when left out. `{"ok", "freedBytes"}` |
+| `DELETE /items/{id}/file?searchAgain=false&block=false` | **Asks first.** Deletes the file of a movie or episode. `searchAgain`: look for another at once; `block`: keep that release off; both false when left out. `{"ok", "freedBytes"}` |
 | `POST /titles/{id}/files/delete` | **Asks first.** `{"searchAgain", "block"}` and, for one season, `"season"`: `{"ok", "files", "freedBytes"}` |
 | `POST /items/{id}/subtitles` | Look for subtitles now: `{"jobId"}`. 409 when they are not set up |
 | `POST /items/{id}/subtitles/wrong` | Take the fetched ones away, never those again, look for others: `{"removed"}` |

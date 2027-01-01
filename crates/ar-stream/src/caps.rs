@@ -126,7 +126,7 @@ impl Capabilities {
             out.push(("info", "This ffmpeg has no libass, so styled subtitles cannot be burned into the picture for devices that cannot draw them.".into(), "Use an ffmpeg built with libass, such as jellyfin-ffmpeg."));
         }
         if !self.has_filter("zscale") && !self.has_filter("tonemapx") && self.hardware.is_none() {
-            out.push(("info", "This ffmpeg cannot turn HDR into SDR well (no zscale), so HDR films look pale on SDR screens when converted.".into(), "Use an ffmpeg built with zimg, such as jellyfin-ffmpeg."));
+            out.push(("info", "This ffmpeg cannot turn HDR into SDR well (no zscale), so HDR movies look pale on SDR screens when converted.".into(), "Use an ffmpeg built with zimg, such as jellyfin-ffmpeg."));
         }
         out
     }
@@ -306,7 +306,7 @@ async fn tone_maps(ffmpeg: &Path, caps: &Capabilities, work: &Path) -> Vec<ToneM
     let mut out = Vec::new();
     let dir = work.join("tone-map-test");
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        tracing::warn!(error = %e, folder = %dir.display(), "streaming: the HDR test could not write its films");
+        tracing::warn!(error = %e, folder = %dir.display(), "streaming: the HDR test could not write its movies");
         return out;
     }
     let mut speeds: Vec<((Hardware, ToneMap), Option<f64>)> = Vec::new();

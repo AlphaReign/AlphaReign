@@ -17,7 +17,7 @@ export const PLAY_REASONS: Record<string, string> = {
   larger_again: 'it played well for a while, so the picture became larger again',
   failed_before: 'this way worked here the last time, and another one did not',
   keyframes_not_read: 'the file is not read yet',
-  server_slow: 'the server is too slow for a larger picture of this film',
+  server_slow: 'the server is too slow for a larger picture of this movie',
   server_busy: 'the server is busy, so a lighter picture is made',
 }
 
