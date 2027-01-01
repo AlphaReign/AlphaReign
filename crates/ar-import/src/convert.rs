@@ -45,6 +45,10 @@ pub fn needed(convert: &Conversion, info: &Value, extension: &str) -> Needed {
     }
 }
 
+fn extension_of(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
 /// The ffmpeg arguments between the input and the output file.
 pub fn ffmpeg_arguments(convert: &Conversion, needed: Needed, with_subtitles: bool) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
@@ -123,20 +127,44 @@ async fn run_ffmpeg(ffmpeg: &Path, source: &Path, arguments: &[String], target: 
 }
 
 impl Importer {
+    /// Items with a file that no conversion has looked at, each with its library, oldest first.
+    fn not_converted(&self) -> ImportResult<Vec<(i64, i64)>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT f.item_id, f.library_id FROM media_file f JOIN library l ON l.id = f.library_id
+              WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM hands_off h JOIN media_file o ON o.item_id = h.item_id
+                                 WHERE o.library_id = f.library_id AND o.path = f.path AND o.deleted_at IS NULL)
+              GROUP BY f.item_id ORDER BY min(f.id)",
+        )?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The files that wait for a conversion, each with what has to change in it, as far as what was read of it
+    /// before says; none when nobody has read it. Converts nothing and reads no file.
+    pub fn would_convert(&self) -> ImportResult<Vec<(i64, Option<Needed>)>> {
+        let mut out = Vec::new();
+        for (item_id, _) in self.not_converted()? {
+            for (file_id, library_id, relative) in self.files_of_item(item_id)? {
+                let Some(convert) = self.catalog.library(library_id)?.convert else { continue };
+                let info: Option<String> =
+                    self.db
+                        .read()?
+                        .query_row("SELECT media_info FROM media_file WHERE id = ?1", [file_id], |r| r.get(0))?;
+                let info = info.and_then(|info| serde_json::from_str::<Value>(&info).ok());
+                let needed = info.map(|info| needed(&convert, &info, &extension_of(Path::new(&relative))));
+                if needed.is_none_or(Needed::anything) {
+                    out.push((file_id, needed));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The items with a file that waits to be converted, oldest first, skipping items currently playing
     /// and libraries whose disk is not mounted right now.
     pub fn items_to_convert(&self, limit: i64) -> ImportResult<Vec<i64>> {
-        let candidates: Vec<(i64, i64)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT f.item_id, f.library_id FROM media_file f JOIN library l ON l.id = f.library_id
-                  WHERE l.convert IS NOT NULL AND l.kind != 'music' AND f.deleted_at IS NULL AND f.converted_at IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM hands_off h JOIN media_file o ON o.item_id = h.item_id
-                                     WHERE o.library_id = f.library_id AND o.path = f.path AND o.deleted_at IS NULL)
-                  GROUP BY f.item_id ORDER BY min(f.id)",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
+        let candidates = self.not_converted()?;
         let mut mounted: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
         let mut out = Vec::new();
         let want = limit.max(0) as usize;
@@ -166,14 +194,7 @@ impl Importer {
         if let Some(why) = ar_db::hands_off::reason_for_item(&*self.db.read()?, item_id)? {
             return Ok(why);
         }
-        // (file id, library id, path)
-        let files: Vec<(i64, i64, String)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT id, library_id, path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL ORDER BY id",
-            )?;
-            stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
-        };
+        let files = self.files_of_item(item_id)?;
         let mut done: Vec<String> = Vec::new();
         for (file_id, library_id, relative) in files {
             let library = self.catalog.library(library_id)?;
@@ -182,6 +203,15 @@ impl Importer {
             done.push(self.convert_file(file_id, &library, &root, &relative, &convert).await?);
         }
         Ok(if done.is_empty() { "the item has no file".into() } else { done.join("; ") })
+    }
+
+    /// The files of an item: id, library, path in it.
+    fn files_of_item(&self, item_id: i64) -> ImportResult<Vec<(i64, i64, String)>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, library_id, path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL ORDER BY id",
+        )?;
+        Ok(stmt.query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     async fn convert_file(
@@ -200,7 +230,7 @@ impl Importer {
             }
             return Ok("the file is not there now".into());
         }
-        let extension = source.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let extension = extension_of(&source);
         let mark = |media_info: Option<&Value>, path: &str, size: Option<u64>| -> ImportResult<()> {
             // A file that holds two episodes has a row for each: all of them follow the file.
             self.db.write().execute(

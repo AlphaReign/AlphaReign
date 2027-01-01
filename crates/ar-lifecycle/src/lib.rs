@@ -196,6 +196,18 @@ struct ItemRow {
     jit: bool,
 }
 
+/// What becomes of the file of an item that was watched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchedFate {
+    /// It came with the import and waits for its takeover.
+    LeftAlone,
+    /// It is not in a just-in-time library any more.
+    Kept,
+    /// It is deleted once the delay is over, its season is watched and nobody uses it.
+    Waits,
+    Goes,
+}
+
 #[derive(Clone)]
 pub struct Lifecycle {
     db: Db,
@@ -1978,41 +1990,82 @@ impl Lifecycle {
 
     // ----- deletion ---------------------------------------------------------
 
+    /// Items that nobody needs any more, each since when.
+    fn waiting_to_go(&self) -> LifecycleResult<Vec<(i64, i64)>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare("SELECT id, state_changed_at FROM item WHERE state = 'watched'")?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What becomes of the file of a watched item.
+    fn fate_of_watched(&self, item_id: i64, watched_at: i64, item: &ItemRow) -> LifecycleResult<WatchedFate> {
+        if hands_off::item(&self.db, item_id)? {
+            return Ok(WatchedFate::LeftAlone);
+        }
+        if !item.jit {
+            // The switch or the library policy changed: the file is kept after all.
+            return Ok(WatchedFate::Kept);
+        }
+        let delay = self.settings.get_int("jit.delete_delay_hours").max(0) * 3600;
+        let waits = watched_at + delay > now()
+            || self.is_item_active(item_id)
+            || self.has_pending_offline_download(item_id)?
+            // In a library that works a season at a time the file stays until the whole season is watched.
+            || !self.season_is_finished(item_id, item)?;
+        Ok(if waits { WatchedFate::Waits } else { WatchedFate::Goes })
+    }
+
+    /// The items whose files [`Self::sweep`] deletes because they were watched: now, or as soon as nothing keeps
+    /// them any more. Changes nothing.
+    pub fn goes_when_watched(&self) -> LifecycleResult<Vec<(i64, WatchedFate)>> {
+        let mut out = Vec::new();
+        for (item_id, watched_at) in self.waiting_to_go()? {
+            let fate = self.fate_of_watched(item_id, watched_at, &self.item(item_id)?)?;
+            if matches!(fate, WatchedFate::Goes | WatchedFate::Waits) {
+                out.push((item_id, fate));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look again at every just-in-time item with a file that somebody asks for: whether everybody has watched it. A
+    /// mark does so for its own item; this is for when the rules of many titles change at once.
+    pub fn settle_watched(&self) -> LifecycleResult<()> {
+        let items: Vec<i64> = {
+            let conn = self.db.read()?;
+            let mut stmt = conn.prepare(
+                "SELECT i.id FROM item i JOIN title t ON t.id = i.title_id LEFT JOIN library l ON l.id = t.library_id
+                  WHERE i.state IN ('on_disk', 'watched') AND coalesce(t.retention, l.retention, 'keep') = 'jit'
+                    AND EXISTS (SELECT 1 FROM request_item ri JOIN request r ON r.id = ri.request_id
+                                 WHERE ri.item_id = i.id AND r.state = 'active')",
+            )?;
+            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        for item_id in items {
+            self.sync_jit_watch_state(item_id, None)?;
+        }
+        Ok(())
+    }
+
     /// Delete the files of watched items whose delay has passed. Run on a schedule.
     pub fn sweep(&self) -> LifecycleResult<SweepReport> {
         // An episode that aired since the last run may now be owed to someone.
         let mut report = SweepReport { newly_wanted: self.top_up_all(None)?, ..Default::default() };
         report.stranded = self.free_stranded()?;
-        let delay = self.settings.get_int("jit.delete_delay_hours").max(0) * 3600;
-        let watched: Vec<(i64, i64)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare("SELECT id, state_changed_at FROM item WHERE state = 'watched'")?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-        };
-        for (item_id, watched_at) in watched {
-            if hands_off::item(&self.db, item_id)? {
-                continue;
-            }
+        for (item_id, watched_at) in self.waiting_to_go()? {
             let item = self.item(item_id)?;
-            if !item.jit {
-                // The switch or the library policy changed: the file is kept after all.
-                self.transition(item_id, ItemState::OnDisk, None)?;
-                report.kept_after_switch_off += 1;
-                continue;
+            match self.fate_of_watched(item_id, watched_at, &item)? {
+                WatchedFate::LeftAlone | WatchedFate::Waits => {}
+                WatchedFate::Kept => {
+                    self.transition(item_id, ItemState::OnDisk, None)?;
+                    report.kept_after_switch_off += 1;
+                }
+                WatchedFate::Goes => {
+                    let (files, bytes) = self.delete_item_files(item_id, &item, "Deleted the watched file of")?;
+                    report.deleted_files += files;
+                    report.freed_bytes += bytes;
+                }
             }
-            if watched_at + delay > now()
-                || self.is_item_active(item_id)
-                || self.has_pending_offline_download(item_id)?
-            {
-                continue;
-            }
-            // In a library that works a season at a time the file stays until the whole season is watched.
-            if !self.season_is_finished(item_id, &item)? {
-                continue;
-            }
-            let (files, bytes) = self.delete_item_files(item_id, &item, "Deleted the watched file of")?;
-            report.deleted_files += files;
-            report.freed_bytes += bytes;
         }
         let (files, bytes) = self.make_room()?;
         report.deleted_files += files;
@@ -2286,6 +2339,60 @@ impl Lifecycle {
         Ok(replaced::make_room(&rooms, &|folder| fs4::available_space(folder).ok()))
     }
 
+    /// Items whose files go first when room is needed, in that order. Whether one may go [`Self::may_go_for_room`] says.
+    fn first_to_go(&self) -> LifecycleResult<Vec<i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.id FROM item i
+             WHERE i.state = 'watched'
+                -- A file AlphaReign fetched for a request that has since ended. A file that was never
+                -- requested (one found in the folder, or kept from a season pack) is not AlphaReign's to delete.
+                OR (i.state = 'on_disk'
+                    AND EXISTS (SELECT 1 FROM request_item ri WHERE ri.item_id = i.id)
+                    AND NOT EXISTS (
+                      SELECT 1 FROM request_item ri JOIN request r ON r.id = ri.request_id
+                       WHERE ri.item_id = i.id AND r.state = 'active'))
+             ORDER BY (i.state != 'watched'), i.state_changed_at, i.id",
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn may_go_for_room(&self, item_id: i64, item: &ItemRow) -> LifecycleResult<bool> {
+        Ok(item.jit
+            && !self.is_item_active(item_id)
+            && !self.has_pending_offline_download(item_id)?
+            && !hands_off::item(&self.db, item_id)?
+            // Deleting it would give no room: a torrent that seeds holds the same file.
+            && !self.only_linked_files(item_id)?)
+    }
+
+    /// The items whose files [`Self::make_room`] deletes, besides `gone`, which free so many bytes by themselves.
+    /// Changes nothing.
+    pub fn goes_for_room(&self, gone: &std::collections::HashSet<i64>, freed: u64) -> LifecycleResult<Vec<i64>> {
+        let needed = self.space_needed()?.saturating_sub(freed);
+        let mut out = Vec::new();
+        if needed == 0 || !self.settings.get_bool("jit.enabled") {
+            return Ok(out);
+        }
+        let mut freed = 0;
+        for item_id in self.first_to_go()? {
+            if freed >= needed {
+                break;
+            }
+            if gone.contains(&item_id) || !self.may_go_for_room(item_id, &self.item(item_id)?)? {
+                continue;
+            }
+            let bytes: i64 = self.db.read()?.query_row(
+                "SELECT coalesce(sum(size_bytes), 0) FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL",
+                [item_id],
+                |r| r.get(0),
+            )?;
+            freed += bytes.max(0) as u64;
+            out.push(item_id);
+        }
+        Ok(out)
+    }
+
     /// Make room when the disk is too full or the libraries are over their limit: first replaced files that are
     /// kept for a while, in every library, when the disk is too full. Then only files in
     /// just-in-time libraries go, in this order: files that were watched and wait out the delete
@@ -2301,36 +2408,13 @@ impl Lifecycle {
         if needed == 0 || !self.settings.get_bool("jit.enabled") {
             return Ok((0, 0));
         }
-        let candidates: Vec<i64> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT i.id FROM item i
-                 WHERE i.state = 'watched'
-                    -- A file AlphaReign fetched for a request that has since ended. A file that was never
-                    -- requested (one found in the folder, or kept from a season pack) is not AlphaReign's to delete.
-                    OR (i.state = 'on_disk'
-                        AND EXISTS (SELECT 1 FROM request_item ri WHERE ri.item_id = i.id)
-                        AND NOT EXISTS (
-                          SELECT 1 FROM request_item ri JOIN request r ON r.id = ri.request_id
-                           WHERE ri.item_id = i.id AND r.state = 'active'))
-                 ORDER BY (i.state != 'watched'), i.state_changed_at, i.id",
-            )?;
-            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
         let (mut files, mut freed) = (0usize, 0u64);
-        for item_id in candidates {
+        for item_id in self.first_to_go()? {
             if freed >= needed {
                 break;
             }
-            if self.is_item_active(item_id) || self.has_pending_offline_download(item_id)? {
-                continue;
-            }
             let item = self.item(item_id)?;
-            if !item.jit || hands_off::item(&self.db, item_id)? {
-                continue;
-            }
-            // Deleting it would give no room: a torrent that seeds holds the same file.
-            if self.only_linked_files(item_id)? {
+            if !self.may_go_for_room(item_id, &item)? {
                 continue;
             }
             let (count, bytes) = self.delete_item_files(item_id, &item, "Made room: deleted the file of")?;

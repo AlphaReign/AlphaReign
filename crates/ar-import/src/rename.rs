@@ -39,6 +39,28 @@ pub struct RenamePlan {
     pub steps: Vec<RenameStep>,
 }
 
+impl RenamePlan {
+    /// Where a file of the title is once the plan is carried out, and why it does not get its name, when it does not.
+    pub fn path_after(&self, path: &str) -> (String, Option<&str>) {
+        let mut now = path.to_string();
+        for step in &self.steps {
+            if step.kind == "folder" {
+                if step.problem.is_none()
+                    && let Some(rest) = path.strip_prefix(&step.from).filter(|rest| rest.starts_with('/'))
+                {
+                    now = format!("{}{rest}", step.to);
+                }
+            } else if step.from == now {
+                return match &step.problem {
+                    Some(why) => (now, Some(why)),
+                    None => (step.to.clone(), None),
+                };
+            }
+        }
+        (now, None)
+    }
+}
+
 /// What renaming a title did.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]

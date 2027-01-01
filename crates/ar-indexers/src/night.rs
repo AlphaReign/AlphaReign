@@ -92,9 +92,18 @@ impl Indexers {
         if said_enough {
             return Ok(Some(0));
         }
-        // At most half of a day that has a limit, so that the day has the rest.
-        let most = indexer.daily_limit.map_or_else(|| self.catalog.settings().get_int("nightly.most_calls"), |l| l / 2);
-        Ok(Some(today.unwrap_or(i64::MAX).min(most - tonight)))
+        Ok(Some(today.unwrap_or(i64::MAX).min(self.most_a_night(indexer) - tonight)))
+    }
+
+    /// How many calls a whole night may send to an indexer: of the ones that are on, the one that may be sent the most.
+    /// None when there is none.
+    pub fn calls_a_night(&self) -> IndexerResult<Option<i64>> {
+        Ok(self.list()?.iter().filter(|i| i.enabled).map(|i| self.most_a_night(i)).max())
+    }
+
+    /// At most half of a day that has a limit, so that the day has the rest.
+    fn most_a_night(&self, indexer: &Indexer) -> i64 {
+        indexer.daily_limit.map_or_else(|| self.catalog.settings().get_int("nightly.most_calls"), |l| l / 2)
     }
 
     /// Whether so many more calls are more than an indexer may be sent.

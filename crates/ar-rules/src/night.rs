@@ -252,8 +252,18 @@ impl FileRules {
             .optional()?)
     }
 
+    /// The items the night looks for because they are missing.
+    pub fn missing(&self) -> RuleResult<Vec<i64>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM item WHERE state IN ('wanted', 'unavailable')
+                AND id NOT IN (SELECT item_id FROM hands_off) ORDER BY id",
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The files that lack something, each with the first thing it lacks.
-    fn files_to_better(&self) -> RuleResult<Vec<(i64, Wish)>> {
+    pub fn files_to_better(&self) -> RuleResult<Vec<(i64, Wish)>> {
         let all = self.all_media()?;
         let mut found: Vec<(i64, Wish)> = Vec::new();
         let dubs = self.without_dub(&all)?.into_iter().map(|id| (id, Wish::Dub));
@@ -337,14 +347,7 @@ impl FileRules {
             stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?
         };
         let waited = |id: &i64| last.get(id).map_or(0, |(night, _)| *night);
-        let mut missing: Vec<i64> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT id FROM item WHERE state IN ('wanted', 'unavailable')
-                    AND id NOT IN (SELECT item_id FROM hands_off) ORDER BY id",
-            )?;
-            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
+        let mut missing = self.missing()?;
         missing.sort_by_key(waited);
         let files =
             if self.streaming.settings().get_bool("nightly.files") { self.files_to_better()? } else { Vec::new() };
