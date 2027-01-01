@@ -372,6 +372,25 @@ async fn deleting_is_never_chosen_beforehand() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_show_watched_to_its_end_is_counted_among_what_goes() {
+    let w = world().await;
+    w.import().await;
+    let library = asked_and_watched(&w);
+    // Also what has no file: then nothing is left to ask for, and the request is over.
+    w.db.write()
+        .execute(
+            "INSERT OR IGNORE INTO watch_state (user_id, item_id, played_at) SELECT ?1, id, ?2 FROM item WHERE title_id = ?3",
+            params![w.sam, SEEN, w.find("Invented Show").unwrap()],
+        )
+        .unwrap();
+    let key = format!("jit:{library}");
+    let (_, summary) = w.list(&[]).await;
+    assert_eq!(rule(&summary, &key).deletes.unwrap().0, 2);
+    let (list, _) = w.list(&[(&key, Side::Ours)]).await;
+    assert_eq!(w.files_of(&list, What::Deleted).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_waits_to_be_deleted_counts_as_deleted() {
     let w = world().await;
     w.import().await;
@@ -652,6 +671,7 @@ async fn later_the_list_is_only_for_looking() {
     // Nobody asked for the film Radarr waited for.
     assert!(w.files_of(&list, What::Fetched).is_empty());
     assert_eq!(w.files_of(&list, What::Renamed).len(), 2);
+    assert!(rule(&summary, "names").notes[0].contains("only when somebody asks"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

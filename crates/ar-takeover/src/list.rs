@@ -442,8 +442,10 @@ pub fn take_over(
         }
         wanted(services, app, titles, &side, user, &mut out)?;
     }
-    services.lifecycle.top_up_all(None)?;
+    // What is watched first: a show that was watched to its end closes its request, and then nobody would ask whether
+    // its files go.
     services.lifecycle.settle_watched()?;
+    services.lifecycle.top_up_all(None)?;
     let renames: Vec<String> = apps
         .iter()
         .map(|app| {
@@ -466,7 +468,14 @@ pub fn take_over(
         verdict: if renames.is_empty() { "absent" } else { "differs" }.into(),
         theirs: (!renames.is_empty()).then(|| renames.join(". ")),
         ours: Some(format!("{folder}/{file}")),
-        notes: vec!["With theirs, files keep the names they have. New ones get AlphaReign's.".into()],
+        notes: vec![
+            if scope.everything {
+                "New files get these names. The ones that are there are renamed only when somebody asks for it in the library."
+            } else {
+                "With theirs, files keep the names they have. New ones get AlphaReign's."
+            }
+            .into(),
+        ],
         chosen,
         titles: scope.titles.len(),
         deletes: None,
