@@ -1,6 +1,6 @@
 # The admin's pages in an app
 
-Status: **built** on top of 0.2.0-pre.19, not released yet. Everything an admin does in the web app can be done in an app, over the
+Status: **built**, from 0.2.0-pre.20 on. Everything an admin does in the web app can be done in an app, over the
 same routes. This page says which, in the order the apps build them. The watching side is in [api.md](api.md).
 
 Every path here is under `/api/v1`. A route marked **(anyone)** answers everybody who is signed in, and gives an admin more; **all
@@ -340,4 +340,15 @@ its saved secret is used when that field is empty. A change with an empty secret
 Still changing: an app builds this last. [takeover.md](../takeover.md) says what it does.
 
 - `GET /takeover`, `POST /takeover/preview`, `GET /takeover/{id}`, `GET /takeover/{id}/lines`, `POST /takeover/{id}/import` (**asks first**), `POST /takeover/{id}/stop`.
+- **The list** of what AlphaReign will do with the files. It starts nothing. `GET /takeover-list`: `{"list", "newest", "waits", "outdated"}`: the one to look at, and the newest
+  when that is being made or did not get ready; `waits`: something is left alone until its takeover; `outdated`: more was imported since. A list: `id`, `state` (`making`, `ready`,
+  `failed`), `choices`, `createdAt`, `finishedAt`, `step`, `error`, `summary` (null until it is ready).
+  - `summary`: `onlyLooking` (nothing waits: no choices), `titles`, `files` (`files`, `bytes`), `counts` (the same for each kind), `fetchedBytes`, `betterBytes`, `search`, `warnings` (to show
+    first, as they are) and `rules`: `key`, `about`, `name`, `theirs`, `ours`, `verdict` (`same`, `differs`, `absent`), `notes`, `titles`, `deletes` (files and bytes that go with ours, or null) and
+    `chosen` (`theirs`, `ours`; null: nothing to choose).
+  - `POST /takeover-list` with `{"choices": {"<key>": "ours"}}` makes a new one: `{"newest"}`. 400 while one is made. `POST /takeover-list/{id}/stop` stops that. Ask again every 2 seconds while
+    `state` is `making`; no event tells of it.
+  - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "counts", "place"}], "next"}`; `next` goes into `after`, null at the end. `what`: one kind, of
+    `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted`. `GET /takeover-list/{id}/titles/{title}?what=`: `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path",
+    "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
 - The apps it comes from: `GET /import/sources`, `POST /import/sources/test`, `POST /import/sources`, `PUT /import/sources/{id}`, `DELETE /import/sources/{id}`; `POST /import/sources/{id}/run`, `GET /import/runs`.
