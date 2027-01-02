@@ -28,6 +28,7 @@ import { TYPE_SETTINGS_DEFAULT, TYPE_SETTINGS_TITLE } from '@/lib/type-settings'
 import { api, type Library, type LibraryKind, type QualityProfile, type Retention, type TypeSettings } from '@/lib/api'
 import { formatRelative } from '@/lib/format'
 import { selectClass } from '@/lib/styles'
+import { toJustInTime } from '@/lib/to-just-in-time'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 
@@ -170,7 +171,11 @@ function LibraryRow({
             className={`${selectClass} w-40`}
             value={library.retention}
             disabled={update.isPending || (!canJit && library.retention === 'keep')}
-            onChange={(e) => update.mutate({ retention: e.target.value as Retention })}
+            onChange={(e) => {
+              const retention = e.target.value as Retention
+              const question = toJustInTime(library, retention)
+              if (question === null || window.confirm(question)) update.mutate({ retention })
+            }}
           >
             <option value="keep">Keep files</option>
             <option value="jit" disabled={!canJit}>

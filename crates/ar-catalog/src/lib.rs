@@ -7,6 +7,7 @@ pub mod details;
 pub mod musicbrainz;
 mod subtitles;
 pub mod tmdb;
+pub mod type_fields;
 
 pub use subtitles::{SUBTITLE_EXTENSIONS, downloaded_subtitles, subtitle_siblings};
 
@@ -227,6 +228,10 @@ pub struct Library {
 /// What a release name says when it has the sound in more than one language, the dub among them.
 pub const DUAL_AUDIO: &str = "Dual Audio | Multi Audio | Dual | Dubbed | Dub | English Dub";
 
+/// The values of an anime library's `dualAudio`, with a name for each.
+const DUAL_AUDIO_CHOICES: &[(&str, &str)] =
+    &[("any", "Take any sound"), ("prefer", "Prefer dual audio"), ("require", "Only dual audio")];
+
 /// Whether an entry of what is preferred or required asks for the dub: one of its words is one of [`DUAL_AUDIO`].
 pub fn asks_for_dub(entry: &str) -> bool {
     let plain = |text: &str| {
@@ -284,7 +289,7 @@ impl TypeSettings {
         let invalid = |text: &str| Err(CatalogError::Invalid(text.into()));
         let mut kept = Self::default();
         if kind == "anime" {
-            if !["any", "prefer", "require"].contains(&self.dual_audio.as_str()) {
+            if !DUAL_AUDIO_CHOICES.iter().any(|(value, _)| *value == self.dual_audio) {
                 return invalid("Dual audio must be any, prefer or require.");
             }
             kept.dual_audio = self.dual_audio.clone();

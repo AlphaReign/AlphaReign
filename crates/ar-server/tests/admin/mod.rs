@@ -284,6 +284,12 @@ async fn an_app_can_draw_the_settings_from_what_the_server_says() {
         .map(|g| g["name"].as_str().unwrap())
         .collect();
     assert!(settings.iter().all(|s| groups.contains(s["group"].as_str().unwrap())));
+    // Each says itself in which section it is, and that one has its group.
+    for s in settings {
+        let section = all["sections"].as_array().unwrap().iter().find(|one| one["id"] == s["section"]);
+        let groups = section.unwrap_or_else(|| panic!("no section for {}", s["key"]))["groups"].as_array().unwrap();
+        assert!(groups.iter().any(|g| g["name"] == s["group"]), "{}", s["key"]);
+    }
     let of =
         |all: &Value, key: &str| all["settings"].as_array().unwrap().iter().find(|s| s["key"] == key).unwrap().clone();
     // A secret never comes back, and what is shown in its place changes nothing.
@@ -308,6 +314,51 @@ async fn an_app_can_draw_the_settings_from_what_the_server_says() {
     assert_eq!((status, &of(&now, "streaming.hardware")["value"]), (200, &json!("none")));
     assert_eq!(now["sections"], all["sections"]);
     assert_eq!(of(&now, "general.api_key")["action"]["label"], "Replace key");
+}
+
+#[tokio::test]
+async fn an_app_can_draw_the_type_settings_of_a_library() {
+    let server = Server::start().await;
+    server.admin().await;
+    let token = server.device(ADMIN.0, ADMIN.1).await;
+    let (status, all) = server.with_token(&token, "GET", "/libraries/type-settings", &json!({})).await;
+    assert_eq!(status, 200);
+    let keys = |kind: &str| -> Vec<&str> {
+        all["typeSettings"][kind].as_array().unwrap().iter().map(|f| f["key"].as_str().unwrap()).collect()
+    };
+    assert_eq!(keys("movie"), ["searchAfterDays", "maxGb"]);
+    assert_eq!(keys("series"), ["maxGb"]);
+    assert_eq!(keys("anime"), ["dualAudio", "anidb", "absoluteNumbers", "maxGb"]);
+    assert_eq!(keys("music"), ["albumKinds", "checkComplete", "writeTags"]);
+    let dual = &all["typeSettings"]["anime"][0];
+    assert_eq!(dual["choices"][1], json!({"value": "prefer", "label": "Prefer dual audio"}));
+    assert_eq!((&dual["default"], &dual["setting"]), (&json!("any"), &Value::Null));
+    let size = &all["typeSettings"]["movie"][1];
+    assert_eq!(
+        (&size["min"], &size["max"], &size["setting"]),
+        (&json!(0), &json!(1000), &json!("releases.max_movie_gb"))
+    );
+    assert!(size.as_object().unwrap().contains_key("format"));
+}
+
+#[tokio::test]
+async fn a_device_finds_itself_in_the_list() {
+    let server = Server::start().await;
+    let cookie = server.admin().await;
+    server.person("max").await;
+    let first = server.device(ADMIN.0, ADMIN.1).await;
+    let second = server.device(ADMIN.0, ADMIN.1).await;
+    server.device("max", "another made-up password").await;
+    let current = |all: &Value| -> Vec<i64> {
+        let all = all["devices"].as_array().unwrap();
+        all.iter().filter(|d| d["current"] == true).map(|d| d["id"].as_i64().unwrap()).collect()
+    };
+    let (_, a) = server.with_token(&first, "GET", "/auth/devices", &json!({})).await;
+    let (_, b) = server.with_token(&second, "GET", "/auth/devices", &json!({})).await;
+    assert_eq!((current(&a).len(), current(&b).len(), a["devices"].as_array().unwrap().len()), (1, 1, 3));
+    assert!(current(&a)[0] < current(&b)[0]);
+    // A browser is not one of them.
+    assert_eq!(current(&server.get(&cookie, "/auth/devices").await), [0i64; 0]);
 }
 
 #[tokio::test]

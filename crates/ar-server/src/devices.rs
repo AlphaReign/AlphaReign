@@ -217,8 +217,9 @@ async fn sign_in(
     Ok((StatusCode::CREATED, signed_in(&state, id, &token, &user)?))
 }
 
-/// The person's devices, newest first (an admin sees everyone's).
-async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value>> {
+/// The person's devices, newest first (an admin sees everyone's). `current` is the one that asks; a browser is none.
+async fn list(State(state): State<AppState>, user: User, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let asks = device_of(&state.db, &headers)?.map(|(id, _)| id);
     let conn = state.db.read()?;
     let mut stmt = conn.prepare(
         "SELECT d.id, d.name, d.created_at, d.last_used_at, u.username, d.user_id FROM device d JOIN user u ON u.id = d.user_id
@@ -229,7 +230,7 @@ async fn list(State(state): State<AppState>, user: User) -> ApiResult<Json<Value
             Ok(json!({
                 "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "createdAt": r.get::<_, i64>(2)?,
                 "lastUsedAt": r.get::<_, Option<i64>>(3)?, "username": r.get::<_, String>(4)?,
-                "mine": r.get::<_, i64>(5)? == user.id,
+                "mine": r.get::<_, i64>(5)? == user.id, "current": Some(r.get::<_, i64>(0)?) == asks,
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;

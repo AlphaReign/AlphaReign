@@ -33,6 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/titles/{id}/quality-profile", axum::routing::put(set_title_quality_profile))
         .route("/titles/{id}/library", axum::routing::put(move_title))
         .route("/libraries/order", axum::routing::put(set_library_order))
+        .route("/libraries/type-settings", get(type_settings))
         .route("/libraries/{id}/default", axum::routing::put(set_default_library))
         .route("/libraries/{id}/name", axum::routing::put(rename_library))
         .route("/libraries/{id}/type-settings", axum::routing::put(set_type_settings))
@@ -1136,6 +1137,14 @@ async fn create_library(
     tracing::info!(library = %library.name, by = %admin.username, "library created");
     state.publish("libraries", json!({"id": library.id}));
     Ok(Json(json!({"library": library})))
+}
+
+/// What the type settings of each kind of library may be, for an app that draws them.
+async fn type_settings(Admin(_): Admin) -> Json<Value> {
+    let kinds = ["movie", "series", "anime", "music"];
+    let all: serde_json::Map<String, Value> =
+        kinds.iter().map(|kind| (kind.to_string(), json!(ar_catalog::type_fields::fields(kind)))).collect();
+    Json(json!({"typeSettings": all}))
 }
 
 /// Save the settings only this type of library has: an anime library's dual audio, AniDB and

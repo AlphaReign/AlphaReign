@@ -9,6 +9,7 @@ pub mod newznab;
 pub mod night;
 pub mod nyaa;
 pub mod preferences;
+pub mod said;
 mod season_search;
 
 use ar_catalog::{Catalog, CatalogError};
@@ -194,6 +195,9 @@ pub struct Release {
     /// The page of the release at the indexer.
     pub info_url: Option<String>,
     pub freeleech: bool,
+    /// What its name says of the picture and the sound: `codec`, `languages` and `dub`.
+    #[serde(flatten)]
+    pub said: said::Said,
 }
 
 /// True for a setting of a site whose value is not shown again: a password, a cookie, a key.
@@ -1347,7 +1351,7 @@ impl Indexers {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.item_id, i.name, r.title, r.size_bytes, r.published_at, r.quality, r.release_group,
                     r.score, r.rejected_reason, r.grabbed_at, r.format_score, r.formats, r.preferred,
-                    r.protocol, r.seeders, r.info_url, r.freeleech
+                    r.protocol, r.seeders, r.info_url, r.freeleech, (SELECT kind FROM item WHERE id = r.item_id)
              FROM release r LEFT JOIN indexer i ON i.id = r.indexer_id
              WHERE r.item_id = ?1 ORDER BY (r.rejected_reason IS NOT NULL), r.score DESC, r.published_at DESC",
         )?;
@@ -1375,6 +1379,10 @@ impl Indexers {
                     seeders: r.get(15)?,
                     info_url: r.get(16)?,
                     freeleech: r.get(17)?,
+                    said: match r.get::<_, Option<String>>(18)?.as_deref() {
+                        Some("album") => said::Said::default(),
+                        _ => said::Said::by(&r.get::<_, String>(3)?),
+                    },
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

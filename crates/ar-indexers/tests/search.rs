@@ -703,6 +703,9 @@ async fn a_library_prefers_groups_and_words_in_order_and_keeps_a_season_with_one
     let order: Vec<&str> = releases.iter().map(|r| r.title.rsplit('-').next().unwrap()).collect();
     assert_eq!(&order[..2], ["BETA", "GAMMA"], "a listed group, then the listed words, then the rest");
     assert_eq!(releases[1].preferred, ["Dual Audio"]);
+    let said = serde_json::to_value(&releases[1]).unwrap();
+    assert_eq!((&said["dub"], said["languages"].as_array().map(Vec::len)), (&serde_json::json!("both"), Some(0)));
+    assert!(said.as_object().unwrap().contains_key("codec") && !said.as_object().unwrap().contains_key("said"));
 
     // The series itself can ask for more. Its own list comes first, and what it requires rules the rest out.
     let title: i64 =
