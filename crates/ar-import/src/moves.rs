@@ -298,6 +298,23 @@ fn remove_empty_above(path: &Path, root: &Path, most: usize) {
     }
 }
 
+/// In the transaction that tells the database of a file: where it came from, until that is gone.
+pub(crate) fn write_left_over(
+    tx: &rusqlite::Transaction<'_>,
+    library: i64,
+    source: &Path,
+    of: Mark,
+    becomes: &str,
+) -> rusqlite::Result<()> {
+    tx.execute("INSERT INTO file_move (known, at) VALUES (1, ?1)", [now()])?;
+    tx.execute(
+        "INSERT INTO file_move_step (move_id, path, library_id, becomes, size, modified, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'copied')",
+        params![tx.last_insert_rowid(), source.to_string_lossy(), library, becomes, of.0, of.1],
+    )?;
+    Ok(())
+}
+
 impl Importer {
     /// Give files and folders their new names, all of them or none. `change` changes the copy of a step that asks for it.
     /// `note` writes what the database then knows, in the transaction that ends it. An error says that everything has its

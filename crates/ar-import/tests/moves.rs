@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ar_catalog::Catalog;
 use ar_db::{Db, Settings, now};
-use ar_import::manual::day_name;
+use ar_import::manual::{ManualChoice, day_name};
 use ar_import::switch::{At, Turn, Turns};
 use ar_import::{Importer, REPLACED_FOLDER};
 use ar_jobs::Jobs;
@@ -372,6 +372,45 @@ async fn an_album_that_is_stopped_at_any_step_is_as_before_or_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_album_of_a_torrent_that_is_stopped_at_any_step_is_as_before_or_done() {
     stopped_everywhere(Work::Seeded).await;
+}
+
+/// A file that a person puts in by hand, killed at any step, has one name afterwards: also where it takes the place of
+/// another, and where the two names of one file are what a kill left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_in_by_hand_and_killed_at_any_step_has_one_name() {
+    for name in ["by hand.mkv", "Made.Up.2001.1080p.WEB-DL.mkv"] {
+        for (disk, always) in DISKS.into_iter().filter(|(disk, _)| *disk != "two disks") {
+            for nth in 1.. {
+                let when = format!("{name} on {disk}, killed at {nth}");
+                let mut w = world();
+                w.importer = w
+                    .importer
+                    .with_video_check(Arc::new(|_| Box::pin(async { ar_import::facts::VideoCheck::Readable })))
+                    .with_facts_reader(Arc::new(|_| Box::pin(async { None })));
+                let source = w.data.join("libraries/Films/old folder").join(name);
+                let mut bytes = b"<<film by hand>>".to_vec();
+                bytes.resize(2 << 20, 0);
+                std::fs::write(&source, bytes).unwrap();
+                let there = || w.disk().iter().filter(|(_, words)| words == "film by hand").count();
+                // A file of this title has the name already that the new one gets.
+                if name != "by hand.mkv" {
+                    w.importer.rename_apply(1).unwrap();
+                }
+                let top = if name == "by hand.mkv" { "old folder" } else { "Made Up (2001)" };
+                let choice = ManualChoice { path: format!("{top}/{name}"), item_ids: vec![1], replace: true };
+                let (turns, seen) = at(nth, Turn::Kill, always);
+                let importer = w.importer.clone().with_turns(turns);
+                let _ = importer.manual_import(1, std::slice::from_ref(&choice), false, None).await.unwrap();
+                w.importer.settle_switches().await.unwrap();
+                assert_eq!(there(), 1, "{when}: {:#?}", w.disk());
+                assert!(w.open_lines().is_empty(), "{when}: {:#?}", w.open_lines());
+                if seen.load(Ordering::Relaxed) < nth {
+                    assert!(nth > 5, "{when}");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Two that are about the same files: the second is refused, whoever of them began first has its way.

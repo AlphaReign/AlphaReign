@@ -1387,6 +1387,7 @@ impl Importer {
         // Subtitles the download brought go beside the video, under its new name.
         let subtitles = ar_catalog::downloaded_subtitles(source, place.only_video);
         let same_file = source == target.as_path();
+        let came_from = switch::mark(source).filter(|_| !place.keep_source && !same_file);
         let note = |tx: &rusqlite::Transaction<'_>| -> rusqlite::Result<()> {
             for item_id in item_ids {
                 // A file imported earlier for this item is replaced by this one.
@@ -1428,6 +1429,9 @@ impl Importer {
             for old in &old {
                 old.write_down(tx)?;
             }
+            if let Some(of) = came_from {
+                moves::write_left_over(tx, place.library_id, source, of, &relative)?;
+            }
             if let Some(download) = ends {
                 tx.execute(
                     "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
@@ -1443,9 +1447,7 @@ impl Importer {
                 ar_db::names::rename_new(source, &target)?;
             }
             self.db.write_through(note)?;
-            if !same_file && !same_letters && !place.keep_source {
-                std::fs::remove_file(source)?;
-            }
+            self.known_now()?;
         } else if target.is_file() {
             // The two change places so that a stop at any moment leaves one of them there.
             self.change_places(place, source, &relative, replaced.contains(&relative), &note)?;
@@ -1455,6 +1457,7 @@ impl Importer {
         }
         self.settle_beside()?;
         self.settle_old()?;
+        self.settle_moves()?;
         Ok((relative, size_bytes, file_name))
     }
 

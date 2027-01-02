@@ -315,7 +315,8 @@ Tests: `quick_rounds_keep_every_file_and_never_leave_none`, `a_name_that_is_take
 file, its episodes, and, with the last file, the end of the download. After a kill before that, the next start takes the file back to the download, and the import is
 done again for what is not in place yet. After a kill behind it, the next start does what is left: the subtitles go beside the video (`file_beside`), and an old file
 with another name goes to the kept ones (`file_old`). When the library is away just then, the download waits for it.
-Tests: `a_new_film_survives_a_kill_at_every_step`, `a_pack_survives_a_kill_at_every_step_of_every_file`,
+The name the file came from is written down in that transaction too, and goes last: so a file that was put in by hand has one name in the library afterwards, not two.
+Tests: `a_file_put_in_by_hand_and_killed_at_any_step_has_one_name`, `a_new_film_survives_a_kill_at_every_step`, `a_pack_survives_a_kill_at_every_step_of_every_file`,
 `a_better_film_with_another_name_survives_a_kill_at_every_step`, `a_better_film_with_the_same_name_survives_a_kill_also_when_nothing_is_kept`,
 `a_file_imported_by_hand_is_where_it_was_after_a_kill`, `a_download_waits_when_its_file_is_in_a_library_that_is_away`.
 
