@@ -669,8 +669,10 @@ impl Drop for Disk {
 }
 
 /// Numbers that look like chance, and are the same each time.
+#[cfg(target_os = "macos")]
 struct Dice(u64);
 
+#[cfg(target_os = "macos")]
 impl Dice {
     fn below(&mut self, most: u64) -> u64 {
         self.0 ^= self.0 << 13;
