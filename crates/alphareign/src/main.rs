@@ -271,7 +271,11 @@ impl JobHandler for TorrentDownload {
                 // No peer, nothing arriving, a file that could not be fetched: the torrent may be
                 // fine another time. It is kept off for a while, and blocked for good only when
                 // it fails again and again.
-                self.indexers.download_failed(id, &reason, ar_indexers::Blame::Moment).map_err(|e| e.to_string())?;
+                let blame = match ar_torrent::had_no_peers(&reason) {
+                    true => ar_indexers::Blame::NoPeers,
+                    false => ar_indexers::Blame::Moment,
+                };
+                self.indexers.download_failed(id, &reason, blame).map_err(|e| e.to_string())?;
                 Ok(json!({"outcome": "failed", "reason": reason}))
             }
             // Its first episodes were not right: that is a try for each episode it was meant for.

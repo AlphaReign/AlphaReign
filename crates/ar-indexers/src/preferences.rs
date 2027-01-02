@@ -117,6 +117,10 @@ pub const PACK_FIRST: i64 = 40_000_000;
 /// What a release loses that is much smaller than the file there: less than a step of quality, more than everything below it
 /// together, also more than a whole-season pack gains.
 pub const MUCH_SMALLER: i64 = 80_000_000;
+/// What a torrent loses that one seeder has or none, and a release of a group whose posts of the season are incomplete: less than
+/// a step of quality, more than a whole-season pack gains and every indexer rank together. So it comes after Usenet and after
+/// every other torrent of its quality, whatever indexer they came from.
+pub const LIKELY_TO_FAIL: i64 = 62_000_000;
 /// What a release loses for each place it stands behind (see `codec::Behind::places`): more than all qualities of a profile
 /// together. Three of them are less than a step of preference.
 pub const PLACE_BEHIND: i64 = 4_000_000_000;

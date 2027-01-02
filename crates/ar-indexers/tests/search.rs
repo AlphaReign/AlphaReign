@@ -977,7 +977,8 @@ async fn a_failure_of_the_moment_keeps_a_release_off_for_a_while_and_one_not_its
     let blocked = rows();
     assert_eq!(blocked.len(), 1);
     assert!(blocked[0].1.is_some_and(|until| until > ar_db::now() + 11 * 3600), "{blocked:?}");
-    assert_eq!(release(best).rejected_reason, None);
+    let why = release(best).rejected_reason.unwrap();
+    assert!(why.ends_with("it is tried again in 12 hours"), "a page says it too: {why}");
     assert_eq!(w.lifecycle.item_state(w.item).unwrap(), ItemState::Downloading);
     assert!(release("Heat.1995.1080p.WEB-DL.x264-WEB").grabbed_at.is_some());
 

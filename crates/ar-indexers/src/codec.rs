@@ -175,6 +175,11 @@ const AFTER_LARGE: &str = "Comes after every other release of 720 lines or more"
 const AFTER_ALL: &str = "Comes after every other release";
 const AFTER_ITS_QUALITY: &str = "Comes after the others of its quality";
 
+/// Why a release that will likely fail stands behind the others of its quality, for the page.
+pub(super) fn likely_to_fail(why: &str) -> String {
+    format!("{AFTER_ITS_QUALITY}: {why}.")
+}
+
 /// The sentence of a release that stands behind others and was taken all the same.
 pub(super) fn taken_although(behind: &str) -> String {
     let taken = [

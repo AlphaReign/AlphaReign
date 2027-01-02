@@ -164,7 +164,7 @@ slowest of them: show that it works, and give the call more time than others. 50
 
 A release: `id`, `title`, `indexerName`, `protocol`, `sizeBytes`, `publishedAt`, `quality`, `releaseGroup`, `score`, `formatScore`, `formats`,
 `preferred` (the library's wishes it meets), `pack` (more than one episode), `seeders`, `freeleech`, `infoUrl`, `grabbedAt`, `behind` (from 0.2.0-pre.23 on: why it stands behind others that may be taken too, a sentence, or null), `codec`, `languages`, `dub` (below), `rejectedReason` (why it
-would not be taken by itself; null: it would) and `otherEpisode` (it is for another episode: leave it out, or show it last).
+would not be taken by itself; null: it would. From 0.2.0-pre.24 on also as long as a release rests after it failed) and `otherEpisode` (it is for another episode: leave it out, or show it last).
 
 From 0.2.0-pre.24 on a release also has what its **name** says, so an app need not read it. Nobody looked into the file, and a name that says nothing is no proof:
 

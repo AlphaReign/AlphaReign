@@ -10,6 +10,10 @@ CREATE TABLE takeover_press (
 ) STRICT, WITHOUT ROWID;
 -- The old apps a Go waits for because they do not answer, as JSON. It holds as long as `why` does.
 ALTER TABLE takeover_go ADD COLUMN waits_for TEXT;
+-- A torrent nobody seeds rests at every indexer: by its info hash, or by its name in small letters and digits where the hash of
+-- one of the two is not known. Only entries for that reason have them.
+ALTER TABLE blocklist ADD COLUMN torrent_key TEXT;
+ALTER TABLE blocklist ADD COLUMN info_hash TEXT;
 -- Several files and folders that change their names together: a rename, a put-back by hand, a title that goes to another
 -- library, an album. Written down before the first name changes, until the last is done. As long as known is 0 the
 -- database has the old names, and a stop takes all of it back; the transaction that tells it the new ones sets it, and

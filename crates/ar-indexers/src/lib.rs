@@ -9,6 +9,7 @@ pub mod newznab;
 pub mod night;
 pub mod nyaa;
 pub mod preferences;
+mod rest;
 pub mod said;
 mod season_search;
 
@@ -144,10 +145,13 @@ pub enum Blame {
     /// The release itself is bad: an incomplete post, a broken archive, no video in it. It is
     /// not taken again, for this item or another.
     Release,
-    /// It may be the moment's and not the release's: no peer answered, nothing arrived, the
-    /// file could not be fetched. Kept off for [`RETRY_AFTER_SECS`]; the
+    /// It may be the moment's and not the release's: the file could not be fetched, a server did
+    /// not answer. Kept off for [`RETRY_AFTER_SECS`]; the
     /// [`MOMENT_FAILURES_FOR_GOOD`]th such failure blocks it for good.
     Moment,
+    /// A torrent for which no peer answered, or from which nothing arrived. As [`Blame::Moment`], but the same torrent is kept off at
+    /// every indexer, and for [`rest::NO_PEERS_REST_SECS`].
+    NoPeers,
     /// Not the release's at all: the item was no longer wanted, a person stopped it, the
     /// downloader could not start. Nothing goes on the blocklist.
     NotTheRelease,
@@ -416,6 +420,8 @@ struct Scoring<'a> {
     both_sounds: bool,
     /// The languages that count as the dub of the title.
     dubs: Dubs,
+    /// What failed and is kept off.
+    resting: rest::Resting,
     /// What the releases are held against, for each item they are judged for.
     beside: std::collections::HashMap<i64, codec::Beside>,
 }
@@ -482,6 +488,12 @@ pub struct FeedReport {
     pub grabbed: usize,
     /// A dub that came for a file on disk.
     pub dubs: usize,
+}
+
+/// Whether a torrent has one seeder or none, by what the indexer says. That one is often gone when it is asked. Nothing said is no
+/// reason against it.
+fn has_few_seeders(seeders: Option<i64>) -> bool {
+    seeders.is_some_and(|seeders| seeders <= 1)
 }
 
 /// What a torrent gains for its seeders: nothing for none or one, more for each doubling, at
@@ -1042,40 +1054,54 @@ impl Indexers {
 
     /// Put a release on the blocklist as `blame` says. See [`Blame`].
     fn block(&self, release_id: i64, reason: &str, blame: Blame) -> IndexerResult<()> {
-        let insert = |reason: &str, until: Option<i64>| -> IndexerResult<()> {
-            self.db.write().execute(
-                "INSERT INTO blocklist (item_id, guid, release_title, reason, at, until, protocol)
-                 SELECT item_id, guid, title, ?1, ?2, ?3, protocol FROM release WHERE id = ?4",
-                params![reason, now(), until, release_id],
-            )?;
-            Ok(())
+        if blame == Blame::NotTheRelease {
+            return Ok(());
+        }
+        type Row = (i64, String, String, String, Option<i64>, Option<String>);
+        let row: Option<Row> = self
+            .db
+            .read()?
+            .query_row(
+                "SELECT item_id, guid, title, download_url, published_at,
+                        (SELECT info_hash FROM download WHERE release_id = release.id ORDER BY id DESC LIMIT 1)
+                   FROM release WHERE id = ?1",
+                [release_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((item_id, guid, title, link, published_at, hash)) = row else { return Ok(()) };
+        let torrent = (blame == Blame::NoPeers).then(|| {
+            let known = rest::Torrent::of(&link, &title);
+            rest::Torrent { hash: hash.map(|hash| hash.to_lowercase()).or(known.hash), ..known }
+        });
+        let (key, hash) = torrent.map_or((None, None), |torrent| (Some(torrent.key), torrent.hash));
+        let conn = self.db.write();
+        let earlier: i64 = conn.query_row(
+            "SELECT count(*) FROM blocklist WHERE rule_key IS NULL
+                AND (guid = ?1 OR (info_hash IS NOT NULL AND info_hash = ?2) OR (item_id = ?3 AND torrent_key = ?4))",
+            params![guid, hash, item_id, key],
+            |r| r.get(0),
+        )?;
+        let for_good = blame == Blame::Release || earlier + 1 >= MOMENT_FAILURES_FOR_GOOD;
+        let reason = match blame {
+            Blame::Release => reason.to_string(),
+            _ if for_good => format!("{reason} (it failed {} times)", earlier + 1),
+            _ => reason.to_string(),
         };
-        match blame {
-            Blame::NotTheRelease => {}
-            Blame::Release => {
-                insert(reason, None)?;
-                self.db.write().execute(
-                    "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
-                    params![format!("It failed to download: {reason}"), release_id],
-                )?;
-            }
-            Blame::Moment => {
-                let earlier: i64 = self.db.read()?.query_row(
-                    "SELECT count(*) FROM blocklist WHERE guid = (SELECT guid FROM release WHERE id = ?1)",
-                    [release_id],
-                    |r| r.get(0),
-                )?;
-                if earlier + 1 >= MOMENT_FAILURES_FOR_GOOD {
-                    return self.block(
-                        release_id,
-                        &format!("{reason} (it failed {} times)", earlier + 1),
-                        Blame::Release,
-                    );
-                }
-                insert(reason, Some(now() + RETRY_AFTER_SECS))?;
-                // It may be taken again once the block has run out.
-                self.db.write().execute("UPDATE release SET grabbed_at = NULL WHERE id = ?1", [release_id])?;
-            }
+        let until = (!for_good).then(|| now() + rest::rest_for(blame, published_at));
+        conn.execute(
+            "INSERT INTO blocklist (item_id, guid, release_title, reason, at, until, protocol, torrent_key, info_hash)
+             SELECT item_id, guid, title, ?1, ?2, ?3, protocol, ?4, ?5 FROM release WHERE id = ?6",
+            params![reason, now(), until, key, hash, release_id],
+        )?;
+        if for_good {
+            conn.execute(
+                "UPDATE release SET rejected_reason = ?1 WHERE id = ?2",
+                params![format!("It failed to download: {reason}"), release_id],
+            )?;
+        } else {
+            // It may be taken again once the block has run out.
+            conn.execute("UPDATE release SET grabbed_at = NULL WHERE id = ?1", [release_id])?;
         }
         Ok(())
     }
@@ -1224,11 +1250,14 @@ impl Indexers {
             self.db.write().execute("DELETE FROM blocklist WHERE id = ?1", [id])?;
             return Ok(());
         }
-        let guid: Option<String> =
-            self.db.read()?.query_row("SELECT guid FROM blocklist WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-        let guid = guid.ok_or(IndexerError::NotFound("The blocklist entry"))?;
+        let entry: Option<(Option<i64>, String)> = self
+            .db
+            .read()?
+            .query_row("SELECT item_id, guid FROM blocklist WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (item_id, guid) = entry.ok_or(IndexerError::NotFound("The blocklist entry"))?;
         let conn = self.db.write();
-        conn.execute("DELETE FROM blocklist WHERE guid = ?1 AND rule_key IS NULL", [&guid])?;
+        self.forget_failure(&conn, item_id, &guid)?;
         // The stored release is allowed again until the next search judges it afresh.
         conn.execute(
             "UPDATE release SET rejected_reason = NULL, grabbed_at = NULL
@@ -1330,8 +1359,17 @@ impl Indexers {
     pub fn releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
         let mut releases = self.stored_releases(item_id)?;
         if releases.is_empty() {
-            return Ok(releases);
+            return Ok(Vec::new());
         }
+        // What was stored with it is from the last search, and something may have failed or be over since.
+        let resting = self.resting(item_id)?;
+        for (r, guid, link) in &mut releases {
+            if r.rejected_reason.as_deref().is_none_or(|why| why.starts_with(rest::RESTS)) {
+                r.rejected_reason = resting.why(guid, link, &r.title);
+            }
+        }
+        let mut releases: Vec<Release> = releases.into_iter().map(|(release, ..)| release).collect();
+        releases.sort_by_key(|r| (r.rejected_reason.is_some(), std::cmp::Reverse(r.score)));
         let beside = self.beside(item_id)?;
         let is_whole = |r: &Release| r.preferred.iter().any(|p| p == preferences::WHOLE_SEASON);
         let episodes = match releases.iter().any(is_whole) {
@@ -1344,12 +1382,17 @@ impl Indexers {
                 true => None,
                 false => Some(r.size_bytes),
             };
-            r.behind = beside.sentence(beside.behind(&r.title, r.quality.as_deref(), bytes), bytes);
+            let behind = beside.behind(&r.title, r.quality.as_deref(), bytes);
+            r.behind = beside.sentence(behind, bytes);
+            if !behind.small && r.behind.is_none() && r.protocol == "torrent" && has_few_seeders(r.seeders) {
+                r.behind = Some(codec::likely_to_fail("the indexer knows of one seeder at most, who is often gone"));
+            }
         }
         Ok(releases)
     }
 
-    fn stored_releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
+    /// The releases of an item as they were stored, each with its guid and its link.
+    fn stored_releases(&self, item_id: i64) -> IndexerResult<Vec<(Release, String, String)>> {
         let sql = "SELECT title_id FROM item WHERE id = ?1";
         let title_id: Option<i64> = self.db.read()?.query_row(sql, [item_id], |r| r.get(0)).optional()?;
         let dubs = title_id.map(|id| self.dubs_of(id)).transpose()?.unwrap_or_default();
@@ -1357,13 +1400,14 @@ impl Indexers {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.item_id, i.name, r.title, r.size_bytes, r.published_at, r.quality, r.release_group,
                     r.score, r.rejected_reason, r.grabbed_at, r.format_score, r.formats, r.preferred,
-                    r.protocol, r.seeders, r.info_url, r.freeleech, (SELECT kind FROM item WHERE id = r.item_id)
+                    r.protocol, r.seeders, r.info_url, r.freeleech, (SELECT kind FROM item WHERE id = r.item_id),
+                    r.guid, r.download_url
              FROM release r LEFT JOIN indexer i ON i.id = r.indexer_id
-             WHERE r.item_id = ?1 ORDER BY (r.rejected_reason IS NOT NULL), r.score DESC, r.published_at DESC",
+             WHERE r.item_id = ?1 ORDER BY (r.rejected_reason IS NOT NULL), r.score DESC, r.published_at DESC, r.id",
         )?;
         let rows = stmt
             .query_map([item_id], |r| {
-                Ok(Release {
+                let release = Release {
                     id: r.get(0)?,
                     item_id: r.get(1)?,
                     indexer_name: r.get(2)?,
@@ -1389,7 +1433,8 @@ impl Indexers {
                         Some("album") => said::Said::default(),
                         _ => said::Said::by(&r.get::<_, String>(3)?, &dubs),
                     },
-                })
+                };
+                Ok((release, r.get(19)?, r.get(20)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
@@ -1762,6 +1807,7 @@ impl Indexers {
                 _ => None,
             },
             dubs: self.dubs_of(title_id)?,
+            resting: self.resting(item_id)?,
             both_sounds: library.kind == "anime" && library.type_settings.dual_audio == "require",
             beside: std::iter::once(&item_id)
                 .chain(also)
@@ -2266,13 +2312,7 @@ impl Indexers {
         wanted: &Target,
         scoring: &Scoring,
     ) -> IndexerResult<JudgedRelease> {
-        // (blocked for good, blocked until): only blocks that are in force count.
-        let (for_good, until): (i64, Option<i64>) = self.db.read()?.query_row(
-            "SELECT count(*) FILTER (WHERE until IS NULL), max(until) FILTER (WHERE until > ?2)
-               FROM blocklist WHERE guid = ?1 AND rule_key IS NULL",
-            params![&release.guid, now()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let rests = scoring.resting.why(&release.guid, &release.download_url, &release.title);
         let by_rule: Option<String> = self
             .db
             .read()?
@@ -2312,16 +2352,10 @@ impl Indexers {
             && verdict.rejected.is_none()
         {
             verdict.rejected = Some(why.into());
-        } else if for_good > 0 {
-            verdict.rejected = Some("It is on the blocklist after an earlier failure".into());
         } else if let Some(reason) = by_rule {
             verdict.rejected = Some(format!("{BLOCKED_BY_RULE}{reason}"));
-        } else if let Some(until) = until {
-            let hours = ((until - now()) as f64 / 3600.0).ceil().max(1.0) as i64;
-            verdict.rejected = Some(format!(
-                "It failed to download a short while ago, which may not be its fault; it is tried again in {hours} {}",
-                if hours == 1 { "hour" } else { "hours" }
-            ));
+        } else if let Some(why) = rests {
+            verdict.rejected = Some(why);
         }
         if verdict.rejected.is_none() && release.passworded {
             verdict.rejected = Some("The indexer says it needs a password".into());
@@ -2452,7 +2486,13 @@ impl Indexers {
         )
         + if whole_season && verdict.rejected.is_none() { preferences::PACK_FIRST } else { 0 }
         - behind.places() * preferences::PLACE_BEHIND
-        - if behind.small { preferences::MUCH_SMALLER } else { 0 }
+        - if behind.small {
+            preferences::MUCH_SMALLER
+        } else if protocol == "torrent" && has_few_seeders(release.seeders) {
+            preferences::LIKELY_TO_FAIL
+        } else {
+            0
+        }
         // The last word between releases that are equal in everything else: the exact count.
         + release.seeders.unwrap_or(0).clamp(0, 500);
         Ok(JudgedRelease {
@@ -2903,21 +2943,11 @@ impl Indexers {
         let dub_season = self.dub_season(item_id)?;
         // A pack that would bring little but the dub was allowed for that alone. What was true then may not be now.
         let only_for_dub = self.packs_refused(item_id)? == Some(PACK_BRINGS_LITTLE);
-        let allowed: Vec<(i64, String, i64, String, String)> = {
-            let conn = self.db.read()?;
-            let mut stmt = conn.prepare(
-                "SELECT id, title, size_bytes, protocol, preferred FROM release r
-                 WHERE item_id = ?1 AND rejected_reason IS NULL AND grabbed_at IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM blocklist b WHERE b.guid = r.guid AND b.rule_key IS NULL
-                                     AND (b.until IS NULL OR b.until > ?2))
-                 ORDER BY score DESC, published_at DESC, id",
-            )?;
-            stmt.query_map(params![item_id, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
         let mut best = None;
-        for (id, title, size, protocol, preferred) in allowed {
-            let whole_season = preferred.contains(preferences::WHOLE_SEASON);
+        let releases = self.releases(item_id)?;
+        for r in releases.into_iter().filter(|r| r.rejected_reason.is_none() && r.grabbed_at.is_none()) {
+            let Release { id, title, size_bytes: size, protocol, preferred, .. } = r;
+            let whole_season = preferred.iter().any(|p| p == preferences::WHOLE_SEASON);
             let for_dub = match &dub_season {
                 Some(season) if whole_season && is_pack(&title) => self.is_dub_pack(season, &title, size, &protocol)?,
                 _ => false,
@@ -3026,7 +3056,12 @@ impl Indexers {
         }
         // The person chose this release: that goes before every reason AlphaReign had not to take it,
         // also an earlier failure. It comes off the blocklist and is tried again.
-        self.db.write().execute("DELETE FROM blocklist WHERE guid = ?1 AND rule_key IS NULL", [&guid])?;
+        {
+            let conn = self.db.write();
+            self.forget_failure(&conn, Some(item_id), &guid)?;
+            let same = "DELETE FROM blocklist WHERE rule_key IS NULL AND item_id = ?1 AND torrent_key = ?2";
+            conn.execute(same, params![item_id, name_key(&title)])?;
+        }
         self.unblock_by_rule(item_id, Some(&title))?;
         // With a file on disk the release replaces it: the file stays until the new one is imported.
         let replaces = match self.lifecycle.item_state(item_id)? {

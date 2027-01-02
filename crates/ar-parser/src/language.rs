@@ -427,14 +427,14 @@ impl Dubs {
         }
         let spoken = spoken(name, title_in(name).as_deref());
         let original = |code: &&str| self.original.as_deref() == Some(*code);
-        if spoken.codes.iter().all(|code| original(code)) {
+        if spoken.codes.iter().all(original) {
             return false;
         }
         if !spoken.codes.iter().any(|code| self.counts(code)) {
             return true;
         }
         let exactly_two = words(name).iter().any(|w| w == "dual" || w == "dl") && spoken.codes.len() == 2;
-        spoken.several && exactly_two && self.original.is_some() && !spoken.codes.iter().any(|code| original(code))
+        spoken.several && exactly_two && self.original.is_some() && !spoken.codes.iter().any(original)
     }
 }
 

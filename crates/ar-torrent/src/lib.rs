@@ -60,6 +60,14 @@ pub enum Outcome {
     },
 }
 
+const NO_PEER: &str = "no peer answered";
+const NOTHING_ARRIVED: &str = "nothing arrived for";
+
+/// Whether a download failed because nobody seeds the torrent, by the reason of [`Outcome::Failed`].
+pub fn had_no_peers(reason: &str) -> bool {
+    reason.starts_with(NO_PEER) || reason.starts_with(NOTHING_ARRIVED)
+}
+
 /// How often the bytes of a running torrent are written to the database.
 pub const PROGRESS_WRITE_SECS: u64 = 20;
 
@@ -600,7 +608,7 @@ impl Torrents {
         };
         let handle: Arc<ManagedTorrent> = match added {
             Err(_) => {
-                return Ok(Outcome::Failed { reason: "no peer answered, so the torrent could not be started".into() });
+                return Ok(Outcome::Failed { reason: format!("{NO_PEER}, so the torrent could not be started") });
             }
             Ok(Err(error)) => {
                 return Ok(Outcome::Failed { reason: format!("the torrent could not be added: {error:#}") });
@@ -808,7 +816,7 @@ impl Torrents {
             if now() - last_progress_at > wait_for_peers.as_secs() as i64 {
                 return Ok(Outcome::Failed {
                     reason: format!(
-                        "nothing arrived for {} minutes; nobody seems to seed it",
+                        "{NOTHING_ARRIVED} {} minutes; nobody seems to seed it",
                         wait_for_peers.as_secs() / 60
                     ),
                 });

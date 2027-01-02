@@ -152,7 +152,9 @@ wherever releases are put in an order: at night, for season packs, for what is m
    order is theirs. A preferred release group or word other than the dub does not bring AV1 forward.
    Who wants AV1 writes `AV1` into the preferred or required list: then it is as good as any.
 3. The quality.
-4. **One that is much smaller than the file there after the others of its quality**: after single episodes, season packs and every indexer.
+4. **One that is much smaller than the file there after the others of its quality**: after single episodes, season packs and every indexer. Before those, and after
+   all others of the quality: **a torrent that has one seeder by what its indexer says**. So Usenet goes first, then torrents with two seeders or more, or whose
+   indexer says nothing of them, whatever indexer the library prefers. One with no seeder is not taken at all, as before.
 5. The rest as before: a whole season, the indexer, proper, seeders, custom formats.
 
 **Much smaller** is less than **half** of what the same picture would take in the codec of the release. H.265 counts as 60 % of H.264, AV1 as 50 %, older codecs such as
@@ -238,6 +240,23 @@ release name decides, and only "has it" counts as known: a file nobody can tell 
 
 "Wanted" is the library's *dual audio* setting, or an entry of the preferred or required list of the library or title that says the same
 (`Dual Audio`, `Multi Audio`, `Dubbed` ...). A title whose own language is among those taken has no dub to wait for.
+
+### What failed is not taken again at once
+
+A torrent that **no peer answered** for, or from which nothing arrived for `torrents.stall_minutes`, held its place for half an hour. The same torrent then rests
+for **7 days**, from whichever indexer it comes, and the next best release may be taken at once. It is known by its info hash; where the hash of
+one of the two is not known, such as behind a link to a torrent file, by its name within the title. Two torrents of one name and different hashes are two.
+
+- Why 7 days: a swarm that is gone rarely comes back within days, so a shorter rest costs half an hour a night for nothing. A longer one would miss a torrent whose only
+  seeder was away. It is also the first wait of the night after nothing better was found.
+- One that was **published less than two days ago** rests for 12 hours, as its first peers may still come. That is longer than a night.
+- After the third failure it is blocked for good, as before. Who takes it by hand, or takes it off the blocklist, can have it at once.
+
+What else failed by the moment, such as a file the indexer did not give, rests for 12 hours as before, and the night goes by that now too. The list of a title says
+until when a release rests.
+
+Tests: `a_torrent_no_peer_answered_for_is_not_taken_again_from_any_indexer`, `a_missing_film_does_not_take_a_dead_torrent_from_another_indexer`,
+`two_torrents_of_one_name_are_told_apart_by_their_hashes`, `a_torrent_with_one_seeder_comes_after_the_others_of_its_quality`.
 
 ### What a name says of the dub
 
