@@ -26,7 +26,7 @@ pub struct Entry {
 }
 
 /// One step on the disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Step {
     /// The folder with everything in it. Else one file.
     pub folder: bool,
@@ -36,6 +36,9 @@ pub struct Step {
     pub copies: bool,
     pub size: i64,
     pub modified: i64,
+    /// For a title that goes into another library: `path` is in that one already, as its folder went there before.
+    /// `becomes` always is.
+    pub there: bool,
 }
 
 /// What the Go does with the files of a title.
@@ -78,30 +81,30 @@ fn of_the_system(name: &str) -> bool {
 
 /// Which disk something is on.
 #[cfg(unix)]
-fn disk(path: &Path) -> Option<u64> {
+pub fn disk(path: &Path) -> Option<u64> {
     Some(std::os::unix::fs::MetadataExt::dev(&std::fs::symlink_metadata(path).ok()?))
 }
 
 #[cfg(not(unix))]
-fn disk(_path: &Path) -> Option<u64> {
+pub fn disk(_path: &Path) -> Option<u64> {
     None
 }
 
 /// The same for a folder: where a link leads, not where it lies.
-fn disk_in(path: &Path) -> Option<u64> {
+pub fn disk_in(path: &Path) -> Option<u64> {
     disk(&std::fs::canonicalize(path).ok()?)
 }
 
-fn folder_of(path: &str) -> &str {
+pub fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-fn name_of(path: &str) -> &str {
+pub fn name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
 /// The name of a file without its ending.
-fn stem(name: &str) -> &str {
+pub fn stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => name,
@@ -109,7 +112,7 @@ fn stem(name: &str) -> &str {
 }
 
 /// What a name has after the name of a video it belongs to: `.en.srt`, `.nfo`, `-poster.jpg`.
-fn after_stem<'n>(name: &'n str, video: &str) -> Option<&'n str> {
+pub fn after_stem<'n>(name: &'n str, video: &str) -> Option<&'n str> {
     name.strip_prefix(stem(video)).filter(|rest| rest.starts_with(['.', '-']))
 }
 
@@ -172,11 +175,12 @@ pub fn lying(root: &Path, folders: &[String], videos: &BTreeSet<String>) -> Resu
     Ok(all)
 }
 
-/// Which thing of a title is not where it was to be afterwards.
-pub fn lost(root: &Path, listed: &[Entry]) -> Option<String> {
+/// Which thing of a title is not where it was to be afterwards. What has a new place has it in `into`, the folder of the
+/// library the title goes to, which is mostly its own.
+pub fn lost(root: &Path, into: &Path, listed: &[Entry]) -> Option<String> {
     let of = |entry: &&Entry| {
-        let path = entry.becomes.as_ref().unwrap_or(&entry.path);
-        about(&root.join(path)).is_ok_and(|is| is == (entry.size, entry.modified))
+        let path = entry.becomes.as_ref().map_or_else(|| root.join(&entry.path), |path| into.join(path));
+        about(&path).is_ok_and(|is| is == (entry.size, entry.modified))
     };
     listed.iter().find(|entry| !of(entry)).map(|entry| entry.becomes.clone().unwrap_or_else(|| entry.path.clone()))
 }
@@ -221,8 +225,22 @@ impl Whose {
         Ok(Self { files, claimed: HashMap::new() })
     }
 
+    /// Whether a file is that of two titles.
+    pub fn is_shared(&self, library: i64, path: &str) -> bool {
+        self.files.get(&library).and_then(|files| files.get(path)).is_some_and(|titles| titles.len() > 1)
+    }
+
+    /// A title gets a folder by the Go.
+    pub fn claim(&mut self, library: i64, top: &str, title: i64) {
+        self.claimed.insert((library, top.to_lowercase()), title);
+    }
+
+    pub fn claimed_by_another(&self, library: i64, top: &str, title: i64) -> bool {
+        self.claimed.get(&(library, top.to_lowercase())).is_some_and(|other| *other != title)
+    }
+
     /// Whether a file of another title lies in a folder.
-    fn shared(&self, library: i64, folder: &str, title: i64) -> bool {
+    pub fn shared(&self, library: i64, folder: &str, title: i64) -> bool {
         let from = format!("{folder}/");
         self.files.get(&library).is_some_and(|files| {
             files
@@ -233,7 +251,7 @@ impl Whose {
     }
 
     /// The folders of some files that hold files of no other title.
-    fn own(&self, library: i64, title: i64, videos: &BTreeSet<String>) -> Vec<String> {
+    pub fn own(&self, library: i64, title: i64, videos: &BTreeSet<String>) -> Vec<String> {
         let tops: BTreeSet<&str> = videos.iter().filter_map(|path| path.split_once('/')).map(|(top, _)| top).collect();
         tops.into_iter().filter(|top| !self.shared(library, top, title)).map(String::from).collect()
     }
@@ -308,9 +326,7 @@ pub fn steps(
                     folder: true,
                     path: step.from.clone(),
                     becomes: step.to.clone(),
-                    copies: false,
-                    size: 0,
-                    modified: 0,
+                    ..Default::default()
                 });
                 whole = Some((step.from.clone(), step.to.clone()));
             }
@@ -370,6 +386,7 @@ pub fn steps(
                 copies,
                 size: entry.size,
                 modified: entry.modified,
+                there: false,
             });
         }
         entry.becomes = (entry.path != now).then_some(now);
@@ -379,8 +396,7 @@ pub fn steps(
         return moves;
     }
     for step in &moves.steps {
-        let top = step.becomes.split('/').next().unwrap_or_default().to_lowercase();
-        whose.claimed.insert((library, top), title);
+        whose.claim(library, step.becomes.split('/').next().unwrap_or_default(), title);
     }
     moves
 }
@@ -394,16 +410,12 @@ fn two_titles(
     plan: &RenamePlan,
     videos: &BTreeSet<String>,
 ) -> Option<String> {
-    if videos
-        .iter()
-        .any(|path| whose.files.get(&library).and_then(|files| files.get(path)).is_some_and(|titles| titles.len() > 1))
-    {
+    if videos.iter().any(|path| whose.is_shared(library, path)) {
         return Some("One of its files is another title's too.".into());
     }
     let tops: BTreeSet<&str> = plan.steps.iter().filter_map(|step| step.to.split('/').next()).collect();
     for top in tops {
-        let claimed = whose.claimed.get(&(library, top.to_lowercase())).is_some_and(|other| *other != title);
-        if claimed {
+        if whose.claimed_by_another(library, top, title) {
             return Some(format!("Another title gets the folder {top}."));
         }
         if root.join(top).exists() && whose.shared(library, top, title) {
@@ -431,6 +443,6 @@ fn other_disk(root: &Path, path: &str, becomes: &str, whole: Option<&(String, St
 }
 
 /// A link whose target is said from the folder it lies in.
-fn points_elsewhere(path: &Path) -> bool {
+pub fn points_elsewhere(path: &Path) -> bool {
     std::fs::read_link(path).is_ok_and(|target| target.is_relative())
 }

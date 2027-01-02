@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::hands::{self, Stands, Trouble};
+use crate::into::{self, Copied};
 use crate::list::{AppRead, Choices, Scope, Services, Stage, end_hands_off, take_over};
 use crate::moves::{self, Entry};
-use crate::{TakeoverError, TakeoverResult, apps};
+use crate::{TakeoverError, TakeoverResult, apps, gone};
 
 /// Job that goes on with a Go, or takes something back. No payload: what there is to do is in the database.
 pub const JOB_GO: &str = "takeover_go";
@@ -350,14 +351,25 @@ struct Title {
     go_id: i64,
     title_id: i64,
     library_id: Option<i64>,
+    /// The library its files go into, when that is another one.
+    into: Option<i64>,
     title: String,
     state: String,
     before: Option<Before>,
 }
 
+impl Title {
+    fn libraries(&self) -> impl Iterator<Item = i64> {
+        self.library_id.into_iter().chain(self.into)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Step {
     id: i64,
+    /// The library `path` is in, and the one `becomes` is in. Mostly the same.
+    library: i64,
+    into: i64,
     folder: bool,
     path: String,
     becomes: String,
@@ -365,6 +377,20 @@ struct Step {
     size: i64,
     modified: i64,
     state: String,
+}
+
+/// The folders of the libraries a title is in and goes to.
+type Roots = HashMap<i64, PathBuf>;
+
+impl Step {
+    /// Where the thing is before and after.
+    fn old(&self, roots: &Roots) -> PathBuf {
+        roots[&self.library].join(&self.path)
+    }
+
+    fn new(&self, roots: &Roots) -> PathBuf {
+        roots[&self.into].join(&self.becomes)
+    }
 }
 
 struct Current {
@@ -475,14 +501,13 @@ pub(crate) fn now_of_title(title: &str, list: &str) -> String {
     )
 }
 
-/// The titles of a list that wait for their takeover and can have it with this list, in its order: id, library, name.
-pub(crate) fn titles_for(
-    conn: &Connection,
-    list_id: i64,
-    only: Only,
-) -> TakeoverResult<Vec<(i64, Option<i64>, String)>> {
+/// A title of a list: its id, its library, its name, and the library it goes into when that is another one.
+pub(crate) type Listed = (i64, Option<i64>, String, Option<i64>);
+
+/// The titles of a list that wait for their takeover and can have it with this list, in its order.
+pub(crate) fn titles_for(conn: &Connection, list_id: i64, only: Only) -> TakeoverResult<Vec<Listed>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT n.title_id, n.library_id, n.title FROM takeover_list_title n JOIN title t ON t.id = n.title_id
+        "SELECT n.title_id, n.library_id, n.title, n.into_library FROM takeover_list_title n JOIN title t ON t.id = n.title_id
            LEFT JOIN library l ON l.id = n.library_id
           WHERE n.list_id = ?1 AND (?2 IS NULL OR n.library_id = ?2) AND (?3 IS NULL OR n.title_id = ?3)
             AND {} = 'waits'
@@ -490,7 +515,9 @@ pub(crate) fn titles_for(
         now_of_title("n.title_id", "?1")
     ))?;
     let titles = stmt
-        .query_map(params![list_id, only.library(), only.title()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![list_id, only.library(), only.title()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(titles)
 }
@@ -607,9 +634,8 @@ impl Go {
         let list = list.filter(|list| list.id == list_id).ok_or_else(|| {
             TakeoverError::Invalid("There is a newer list, or this one is not ready. Look at the newest first.".into())
         })?;
-        if list.summary.as_ref().is_none_or(|summary| summary.only_looking) {
-            return Err(TakeoverError::Invalid("Nothing waits for its takeover.".into()));
-        }
+        let summary = list.summary.filter(|summary| !summary.only_looking);
+        let summary = summary.ok_or_else(|| TakeoverError::Invalid("Nothing waits for its takeover.".into()))?;
         let made = self.made(list_id)?;
         if let Some(what) = self.changed(&made)? {
             return Err(TakeoverError::Invalid(format!("{what} Make the list again, and look at it first.")));
@@ -631,6 +657,7 @@ impl Go {
                 false => "None of these titles waits for its takeover any more.".into(),
             }));
         }
+        self.can_cross(list_id, &summary.folders, &titles)?;
         let apps = self.in_the_way(&titles.iter().map(|title| title.0).collect(), &made, off).await?;
         if !apps.is_empty() {
             return self.refuse(press, apps);
@@ -663,11 +690,11 @@ impl Go {
             ));
         }
         let id = tx.last_insert_rowid();
-        for (title_id, library_id, title) in &titles {
+        for (title_id, library_id, title, into) in &titles {
             tx.execute(
-                "INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at)
-                 VALUES (?1, ?2, ?3, ?4, 'waits', ?5)",
-                params![id, title_id, library_id, title, now()],
+                "INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at, into_library)
+                 VALUES (?1, ?2, ?3, ?4, 'waits', ?5, ?6)",
+                params![id, title_id, library_id, title, now(), into],
             )?;
         }
         let pressed = Pressed::Begun { id };
@@ -677,6 +704,43 @@ impl Go {
         tx.commit()?;
         tracing::info!(go = id, ?only, by = user, "a takeover begins");
         Ok(pressed)
+    }
+
+    /// Whether the files of old folders can go into their libraries: nothing begins that would stop half way.
+    fn can_cross(&self, list_id: i64, folders: &[into::OldFolder], titles: &[Listed]) -> TakeoverResult<()> {
+        let goes: HashMap<i64, (i64, i64)> =
+            titles.iter().filter_map(|(title, library, _, into)| Some((*title, ((*library)?, (*into)?)))).collect();
+        for folder in folders.iter().filter(|folder| folder.how.as_deref() == Some("refused")) {
+            if goes.values().any(|(from, _)| *from == folder.library_id) {
+                let why = folder.why.as_deref().unwrap_or_default();
+                return Err(TakeoverError::Invalid(format!(
+                    "The files of {} cannot go into another library. {why} Make that possible, or choose that they stay, and make the list again.",
+                    folder.library
+                )));
+            }
+        }
+        let libraries: HashMap<i64, PathBuf> = {
+            let all = self.services.catalog.libraries()?;
+            all.iter().map(|library| (library.id, self.services.catalog.library_path(library))).collect()
+        };
+        let copied: Vec<Copied> = {
+            let conn = self.db().read()?;
+            let mut stmt = conn.prepare(
+                "SELECT title_id, path, size FROM takeover_list_step WHERE list_id = ?1 AND copies = 1 AND there = 0",
+            )?;
+            let steps = stmt
+                .query_map([list_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, String, i64)>>>()?;
+            let of = |(title, path, size): (i64, String, i64)| {
+                let (from, into) = goes.get(&title)?;
+                Some(Copied { file: libraries.get(from)?.join(path), into: *into, size })
+            };
+            steps.into_iter().filter_map(of).collect()
+        };
+        match into::no_room(&into::copies(&self.services, &copied, &self.room)?) {
+            Some(why) => Err(TakeoverError::Invalid(why)),
+            None => Ok(()),
+        }
     }
 
     /// An old app is in the way: nothing was begun.
@@ -730,7 +794,7 @@ impl Go {
         Ok(pressed)
     }
 
-    fn titles_for(&self, list_id: i64, only: Only) -> TakeoverResult<Vec<(i64, Option<i64>, String)>> {
+    fn titles_for(&self, list_id: i64, only: Only) -> TakeoverResult<Vec<Listed>> {
         titles_for(&*self.db().read()?, list_id, only)
     }
 
@@ -784,7 +848,9 @@ impl Go {
     fn deleted_when(&self, list_id: i64, only: Only) -> TakeoverResult<String> {
         let (watched, by_season): (i64, bool) = self.db().read()?.query_row(
             "SELECT coalesce(sum(f.rule = 'jit'), 0), coalesce(max(l.by_season), 0)
-               FROM takeover_list_file f JOIN title t ON t.id = f.title_id LEFT JOIN library l ON l.id = t.library_id
+               FROM takeover_list_file f JOIN title t ON t.id = f.title_id
+               LEFT JOIN takeover_list_title n ON n.list_id = f.list_id AND n.title_id = f.title_id
+               LEFT JOIN library l ON l.id = coalesce(n.into_library, t.library_id)
               WHERE f.list_id = ?1 AND f.what = 'deleted'
                 AND (?2 IS NULL OR t.library_id = ?2) AND (?3 IS NULL OR t.id = ?3)",
             params![list_id, only.library(), only.title()],
@@ -883,7 +949,7 @@ impl Go {
     /// anything else looks for files. Moves nothing.
     pub fn recover(&self) -> TakeoverResult<()> {
         for title in self.titles_in("('moving', 'backing', 'undoing')")? {
-            let Some((library, root)) = self.root(&title)? else { continue };
+            let Ok(roots) = self.roots(&title)? else { continue };
             let back = title.state != "moving";
             let mut steps = self.steps(title.id)?;
             if back {
@@ -892,9 +958,9 @@ impl Go {
             let _names = self.services.lifecycle.hold_names();
             for step in &steps {
                 // A copy is settled when its title goes on: until then the database has one of the two.
-                match hands::stands(&root.join(&step.path), &root.join(&step.becomes)) {
-                    Stands::New if !back || step.state != "undone" => self.write_path(library, step, false)?,
-                    Stands::Old => self.write_path(library, step, true)?,
+                match hands::stands(&step.old(&roots), &step.new(&roots)) {
+                    Stands::New if !back || step.state != "undone" => self.write_path(step, false)?,
+                    Stands::Old => self.write_path(step, true)?,
                     _ => {}
                 }
             }
@@ -985,7 +1051,7 @@ impl Go {
     fn titles_in(&self, states: &str) -> TakeoverResult<Vec<Title>> {
         let conn = self.db().read()?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, go_id, title_id, library_id, title, state, before FROM takeover_go_title
+            "SELECT id, go_id, title_id, library_id, title, state, before, into_library FROM takeover_go_title
               WHERE state IN {states} ORDER BY id"
         ))?;
         let titles = stmt
@@ -995,6 +1061,7 @@ impl Go {
                     go_id: r.get(1)?,
                     title_id: r.get(2)?,
                     library_id: r.get(3)?,
+                    into: r.get(7)?,
                     title: r.get(4)?,
                     state: r.get(5)?,
                     before: r.get::<_, Option<String>>(6)?.and_then(|before| serde_json::from_str(&before).ok()),
@@ -1011,13 +1078,16 @@ impl Go {
     fn steps(&self, go_title: i64) -> TakeoverResult<Vec<Step>> {
         let conn = self.db().read()?;
         let mut stmt = conn.prepare(
-            "SELECT id, kind, path, becomes, copies, size, modified, state FROM takeover_go_step
+            "SELECT id, kind, path, becomes, copies, size, modified, state, library_id, coalesce(into_library, library_id)
+               FROM takeover_go_step
               WHERE go_title_id = ?1 ORDER BY id",
         )?;
         let steps = stmt
             .query_map([go_title], |r| {
                 Ok(Step {
                     id: r.get(0)?,
+                    library: r.get(8)?,
+                    into: r.get(9)?,
                     folder: r.get::<_, String>(1)? == "folder",
                     path: r.get(2)?,
                     becomes: r.get(3)?,
@@ -1031,11 +1101,16 @@ impl Go {
         Ok(steps)
     }
 
-    /// The library of a title and its folder. None when the library is not there any more.
-    fn root(&self, title: &Title) -> TakeoverResult<Option<(i64, PathBuf)>> {
-        let Some(id) = title.library_id else { return Ok(None) };
-        let library = self.services.catalog.libraries()?.into_iter().find(|library| library.id == id);
-        Ok(library.map(|library| (id, self.services.catalog.library_path(&library))))
+    /// The folder of the library of a title, and of the one it goes into. Else why not: one is not there any more.
+    fn roots(&self, title: &Title) -> TakeoverResult<Result<Roots, String>> {
+        let all = self.services.catalog.libraries()?;
+        let roots: Roots = title
+            .libraries()
+            .filter_map(|id| all.iter().find(|library| library.id == id))
+            .map(|library| (library.id, self.services.catalog.library_path(library)))
+            .collect();
+        let there = title.library_id.is_some() && title.libraries().all(|id| roots.contains_key(&id));
+        Ok(if there { Ok(roots) } else { Err("Its library is not there any more.".into()) })
     }
 
     fn set(&self, title: &Title, state: &str, why: Option<&str>) -> TakeoverResult<()> {
@@ -1071,7 +1146,7 @@ impl Go {
         for title in self.titles_in("('backing', 'undoing')")?.into_iter().rev() {
             let result = if title.state == "backing" { self.back(&title) } else { self.undo(&title) };
             match result {
-                Ok(()) => changed.extend(title.library_id),
+                Ok(()) => changed.extend(self.libraries_of(title.id)?),
                 Err(Halt::Why(why)) if title.state == "backing" => self.set(&title, "held", Some(&why))?,
                 Err(Halt::Why(why)) => {
                     // What it asks for may still be open.
@@ -1091,6 +1166,35 @@ impl Go {
             }
         }
         self.look_again(changed)
+    }
+
+    /// The libraries of a title of a Go as they are now: one that had gone has come back.
+    fn libraries_of(&self, go_title: i64) -> TakeoverResult<Vec<i64>> {
+        let (library, into): (Option<i64>, Option<i64>) = self.db().read()?.query_row(
+            "SELECT library_id, into_library FROM takeover_go_title WHERE id = ?1",
+            [go_title],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(library.into_iter().chain(into).collect())
+    }
+
+    /// The libraries of old folders whose files are all in others now.
+    fn empty_libraries(&self, go_id: i64) -> TakeoverResult<()> {
+        for section in gone::remove_empty(&self.services, go_id)? {
+            let about = json!({"libraryId": null, "serverId": section.server, "serverKey": section.key});
+            self.services.jobs.enqueue_unique(JOB_LIBRARY_CHANGED, about, 5)?;
+        }
+        Ok(())
+    }
+
+    /// The library of an old folder that went is there again, with its folder. Returns its id.
+    fn bring_back(&self, id: i64) -> Result<i64, Halt> {
+        let library = gone::bring_back(self.db(), id)?
+            .ok_or_else(|| Halt::Why("The library of the old folder is not there any more.".into()))?;
+        let root = self.services.catalog.library_path(&self.services.catalog.library(library)?);
+        std::fs::create_dir_all(&root)
+            .map_err(|error| Halt::Why(format!("The folder {} could not be made: {error}.", root.display())))?;
+        Ok(library)
     }
 
     /// Ask the media servers to look at these libraries again.
@@ -1113,7 +1217,7 @@ impl Go {
             self.take_back()?;
             self.say(go_id, Some(&title.title), None)?;
             match self.move_title(&title, made) {
-                Ok(moved) => changed.extend(title.library_id.filter(|_| moved)),
+                Ok(moved) => changed.extend(title.libraries().filter(|_| moved)),
                 Err(Halt::Why(why)) => self.hold_back(&title, &why)?,
                 // Nobody waits for room or for a disk any more.
                 Err(Halt::Pause(why)) if self.state(go_id)? == "stopped" => self.hold_back(&title, &why)?,
@@ -1165,12 +1269,15 @@ impl Go {
         let libraries: BTreeSet<i64> = {
             let conn = self.db().read()?;
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT s.library_id FROM takeover_go_step s JOIN takeover_go_title t ON t.id = s.go_title_id
-                  WHERE t.go_id = ?1 AND s.state = 'done'",
+                "SELECT s.library_id FROM takeover_go_step s JOIN takeover_go_title t ON t.id = s.go_title_id
+                  WHERE t.go_id = ?1 AND s.state = 'done'
+                 UNION SELECT s.into_library FROM takeover_go_step s JOIN takeover_go_title t ON t.id = s.go_title_id
+                  WHERE t.go_id = ?1 AND s.state = 'done' AND s.into_library IS NOT NULL",
             )?;
             stmt.query_map([go_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
         self.look_again(libraries)?;
+        self.empty_libraries(go_id)?;
         self.db().write().execute(
             "UPDATE takeover_go SET state = iif(state = 'going', 'done', state), step = NULL,
                     why = iif(state = 'going', NULL, why), finished_at = coalesce(finished_at, ?2) WHERE id = ?1",
@@ -1278,12 +1385,12 @@ impl Go {
             |r| r.get(0),
         )?;
         if has_files || !entries.is_empty() {
-            let Some((library, root)) = self.root(title)? else {
-                return Err(Halt::Why("Its library is not there any more.".into()));
-            };
-            self.reachable(title, &root)?;
+            let roots = self.roots(title)?.map_err(Halt::Why)?;
+            self.reachable(title, &roots, &[])?;
             self.nobody_watches(title.title_id)?;
-            match moves::now_of(self.db(), &root, title.title_id, library, &folders)? {
+            let library = title.library_id.unwrap_or(0);
+            let (root, into_root) = (&roots[&library], &roots[&title.into.unwrap_or(library)]);
+            match moves::now_of(self.db(), root, title.title_id, library, &folders)? {
                 Ok(is) => {
                     // Files of a title that AlphaReign looked after before are not the list's matter.
                     let known: HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
@@ -1303,9 +1410,12 @@ impl Go {
                 }
                 Err(why) => return Err(Halt::Why(why)),
             }
-            let copied: i64 = steps.iter().filter(|step| step.copies).map(|step| step.size).sum();
+            let target = steps.iter().find(|step| step.copies).map(|step| into_root.join(&step.becomes));
+            let files: Vec<(PathBuf, i64)> =
+                steps.iter().filter(|step| step.copies).map(|step| (root.join(&step.path), step.size)).collect();
+            let onto = title.into.and_then(|_| moves::disk_in(into_root));
+            let copied = into::needs(files.iter().map(|(file, size)| (file.as_path(), *size)), onto);
             if copied > 0 {
-                let target = steps.iter().find(|step| step.copies).map(|step| root.join(&step.becomes));
                 let taken = self.services.lifecycle.room_spoken_for(None).map_err(TakeoverError::from)?;
                 let free = target.as_deref().and_then(Path::parent).and_then(|folder| (self.room)(folder));
                 if free.is_some_and(|free| free < taken.saturating_add(copied as u64)) {
@@ -1317,18 +1427,22 @@ impl Go {
             }
         }
         let library = title.library_id.unwrap_or(0);
+        let into = title.into;
         self.db().write_through(|tx| {
             tx.execute(
                 "UPDATE takeover_go_title SET state = 'moving', why = NULL, before = ?2, changed_at = ?3 WHERE id = ?1",
                 params![title.id, serde_json::to_string(&before).unwrap_or_default(), now()],
             )?;
             let mut stmt = tx.prepare(
-                "INSERT INTO takeover_go_step (go_title_id, library_id, kind, path, becomes, copies, size, modified)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO takeover_go_step (go_title_id, library_id, kind, path, becomes, copies, size, modified, into_library)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for s in &steps {
                 let kind = if s.folder { "folder" } else { "file" };
-                stmt.execute(params![title.id, library, kind, s.path, s.becomes, s.copies, s.size, s.modified])?;
+                let (library, into) = if s.there { (into.unwrap_or(library), None) } else { (library, into) };
+                stmt.execute(params![
+                    title.id, library, kind, s.path, s.becomes, s.copies, s.size, s.modified, into
+                ])?;
             }
             Ok(())
         })?;
@@ -1337,16 +1451,36 @@ impl Go {
         Ok(true)
     }
 
-    /// The disk of the library is there.
-    fn reachable(&self, title: &Title, root: &Path) -> Result<(), Halt> {
-        if std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some()) {
-            return Ok(());
+    /// The disks of its libraries are there. `steps`: what was begun.
+    fn reachable(&self, title: &Title, roots: &Roots, steps: &[Step]) -> Result<(), Halt> {
+        for id in title.libraries() {
+            let root = &roots[&id];
+            let mut entries = std::fs::read_dir(root);
+            if entries.as_mut().is_ok_and(|entries| entries.next().is_some()) {
+                continue;
+            }
+            // An empty one is right when files go from one library into another: none has come yet, or all have gone.
+            if entries.is_ok() && title.into.is_some() {
+                let has: bool = self.db().read()?.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM media_file WHERE library_id = ?1 AND deleted_at IS NULL)",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                // The last one may have gone just now, and the database not know it yet.
+                let gone = |step: &Step| match id == step.library {
+                    true => hands::stands(&step.old(roots), &step.new(roots)) == Stands::New,
+                    false => hands::stands(&step.old(roots), &step.new(roots)) == Stands::Old,
+                };
+                if !has || steps.iter().any(gone) {
+                    continue;
+                }
+            }
+            let name = self.services.catalog.library(id).map(|library| library.name).unwrap_or_default();
+            return Err(Halt::Pause(format!(
+                "The folder of the library {name} is not there, or is empty. Is its disk connected?"
+            )));
         }
-        let name = title.library_id.and_then(|id| self.services.catalog.library(id).ok()).map(|library| library.name);
-        Err(Halt::Pause(format!(
-            "The folder of the library {} is not there, or is empty. Is its disk connected?",
-            name.unwrap_or_default()
-        )))
+        Ok(())
     }
 
     fn nobody_watches(&self, title_id: i64) -> Result<(), Halt> {
@@ -1420,7 +1554,7 @@ impl Go {
             .collect::<rusqlite::Result<_>>()?;
         let steps = conn
             .prepare(
-                "SELECT kind, path, becomes, copies, size, modified FROM takeover_list_step
+                "SELECT kind, path, becomes, copies, size, modified, there FROM takeover_list_step
                   WHERE list_id = ?1 AND title_id = ?2 ORDER BY id",
             )?
             .query_map(of, |r| {
@@ -1431,6 +1565,7 @@ impl Go {
                     copies: r.get(3)?,
                     size: r.get(4)?,
                     modified: r.get(5)?,
+                    there: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -1443,68 +1578,76 @@ impl Go {
     fn forwards(&self, title: &mut Title) -> Result<(), Halt> {
         let steps = self.steps(title.id)?;
         if !steps.is_empty() {
-            let Some((library, root)) = self.root(title)? else {
-                return Err(Halt::Why("Its library is not there any more.".into()));
-            };
-            self.reachable(title, &root)?;
+            let roots = self.roots(title)?.map_err(Halt::Why)?;
+            self.reachable(title, &roots, &steps)?;
             for step in &steps {
-                self.forward(title, library, &root, step)?;
+                self.forward(title, &roots, step)?;
             }
             self.at(Point::AllSteps)?;
             let (_, entries, _) = self.listed(title)?;
-            if let Some(path) = moves::lost(&root, &entries) {
+            let library = title.library_id.unwrap_or(0);
+            if let Some(path) = moves::lost(&roots[&library], &roots[&title.into.unwrap_or(library)], &entries) {
                 return Err(Halt::Why(format!("{path} was changed while the files got their names.")));
             }
-            self.tidy(&root, &steps, |step| &step.path, |step| &step.becomes);
+            self.tidy(&roots, &steps, false);
         }
-        self.set(title, "moved", None)?;
+        // From here on it is a title of the other library, whose rules it gets next.
+        self.db().write_through(|tx| {
+            if let (Some(from), Some(into)) = (title.library_id, title.into) {
+                change_library(tx, title.title_id, from, into)?;
+            }
+            tx.execute(
+                "UPDATE takeover_go_title SET state = 'moved', why = NULL, changed_at = ?2 WHERE id = ?1",
+                [title.id, now()],
+            )
+        })?;
         title.state = "moved".into();
         self.at(Point::Moved)
     }
 
     /// The folders that the files left, when nothing is in them any more; and everything is written to the disk.
-    fn tidy<'s>(
-        &self,
-        root: &Path,
-        steps: &'s [Step],
-        left: impl Fn(&'s Step) -> &'s String,
-        now_at: impl Fn(&'s Step) -> &'s String,
-    ) {
-        let folder = |path: &str| root.join(path).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+    fn tidy(&self, roots: &Roots, steps: &[Step], back: bool) {
+        let folder = |path: PathBuf| path.parent().map(Path::to_path_buf).unwrap_or(path);
         for step in steps.iter().filter(|step| !step.folder) {
-            hands::remove_if_empty(root, &folder(left(step)));
+            let (left, root) = if back { (step.new(roots), step.into) } else { (step.old(roots), step.library) };
+            hands::remove_if_empty(&roots[&root], &folder(left));
         }
         let mut folders: BTreeSet<PathBuf> = BTreeSet::new();
         for step in steps {
-            folders.extend([folder(left(step)), folder(now_at(step))]);
+            folders.extend([folder(step.old(roots)), folder(step.new(roots))]);
         }
         folders.iter().filter(|folder| folder.is_dir()).for_each(|folder| hands::flush_folder(folder));
     }
 
     /// Where a file or folder is, in the database. `back`: under its old name.
-    fn write_path(&self, library: i64, step: &Step, back: bool) -> TakeoverResult<()> {
-        let (from, to, state) =
-            if back { (&step.becomes, &step.path, "undone") } else { (&step.path, &step.becomes, "done") };
+    fn write_path(&self, step: &Step, back: bool) -> TakeoverResult<()> {
         // A step forwards that is not done yet is simply open.
-        let state = if back && step.state == "open" { "open" } else { state };
-        self.write_path_as(library, step, from, to, state)
+        let state = match back {
+            true if step.state == "open" => "open",
+            true => "undone",
+            false => "done",
+        };
+        self.write_path_as(step, back, state)
     }
 
-    fn write_path_as(&self, library: i64, step: &Step, from: &str, to: &str, state: &str) -> TakeoverResult<()> {
+    fn write_path_as(&self, step: &Step, back: bool, state: &str) -> TakeoverResult<()> {
+        let (old, new) = ((step.library, &step.path), (step.into, &step.becomes));
+        let ((library, from), (into, to)) = if back { (new, old) } else { (old, new) };
         let mut conn = self.db().write();
         let tx = conn.transaction()?;
         if step.folder {
             // The folder is the title's own, so every file in it is meant. "0" comes right after "/".
             tx.execute(
-                "UPDATE media_file SET path = ?1 || substr(path, length(?3) + 1)
+                "UPDATE media_file SET path = ?1 || substr(path, length(?3) + 1), library_id = ?5
                   WHERE library_id = ?2 AND deleted_at IS NULL AND path >= ?3 AND path < ?4",
-                params![format!("{to}/"), library, format!("{from}/"), format!("{from}0")],
+                params![format!("{to}/"), library, format!("{from}/"), format!("{from}0"), into],
             )?;
         } else {
             // A file of two episodes has a row for each.
             tx.execute(
-                "UPDATE media_file SET path = ?1 WHERE library_id = ?2 AND deleted_at IS NULL AND path = ?3",
-                params![to, library, from],
+                "UPDATE media_file SET path = ?1, library_id = ?4
+                  WHERE library_id = ?2 AND deleted_at IS NULL AND path = ?3",
+                params![to, library, from, into],
             )?;
         }
         tx.execute("UPDATE takeover_go_step SET state = ?2 WHERE id = ?1", params![step.id, state])?;
@@ -1520,8 +1663,8 @@ impl Go {
     }
 
     /// Make the folder for a file, and remember which ones were made.
-    fn folder_for(&self, title: &mut Title, root: &Path, path: &str, like: &str) -> Result<(), Halt> {
-        let (folder, like) = (root.join(path), root.join(like));
+    fn folder_for(&self, title: &mut Title, root: &Path, path: &str, like: &Path) -> Result<(), Halt> {
+        let folder = root.join(path);
         let (Some(folder), Some(like)) = (folder.parent(), like.parent()) else { return Ok(()) };
         if folder.is_dir() {
             return Ok(());
@@ -1551,8 +1694,8 @@ impl Go {
         Ok(())
     }
 
-    fn forward(&self, title: &mut Title, library: i64, root: &Path, step: &Step) -> Result<(), Halt> {
-        let (old, new) = (root.join(&step.path), root.join(&step.becomes));
+    fn forward(&self, title: &mut Title, roots: &Roots, step: &Step) -> Result<(), Halt> {
+        let (old, new) = (step.old(roots), step.new(roots));
         match hands::stands(&old, &new) {
             Stands::Nowhere => return Err(Halt::Why(format!("{} is not there any more.", step.path))),
             Stands::New => {
@@ -1560,7 +1703,7 @@ impl Go {
                     return Err(Halt::Why(format!("{} is another file than the one that was meant.", step.becomes)));
                 }
                 if step.state != "done" {
-                    self.write_path(library, step, false)?;
+                    self.write_path(step, false)?;
                     self.at(Point::Written)?;
                 }
                 return Ok(());
@@ -1568,18 +1711,18 @@ impl Go {
             Stands::Both if step.folder || !matches!(step.state.as_str(), "copied" | "named") => {
                 return Err(Halt::Why(format!("The name {} is taken.", step.becomes)));
             }
-            Stands::Both => return self.second_half(library, step, &old, &new, false),
+            Stands::Both => return self.second_half(step, &old, &new, false),
             Stands::Old => {}
         }
         if !step.folder && !hands::is_it(&old, step.size, step.modified) {
             return Err(Halt::Why(format!("{} was changed.", step.path)));
         }
-        self.folder_for(title, root, &step.becomes, &step.path)?;
+        self.folder_for(title, &roots[&step.into], &step.becomes, &old)?;
         if !step.copies {
             let _names = self.services.lifecycle.hold_names();
             if hands::rename(&old, &new)? {
                 self.at(Point::Renamed)?;
-                self.write_path(library, step, false)?;
+                self.write_path(step, false)?;
                 self.at(Point::Written)?;
                 return Ok(());
             }
@@ -1587,11 +1730,11 @@ impl Go {
                 return Err(Halt::Why(format!("The folder {} is on another disk than its library.", step.path)));
             }
         }
-        self.over(library, step, &old, &new, false)
+        self.over(step, &old, &new, false)
     }
 
     /// Bring a file to another disk: a copy that is compared, and only then the file goes.
-    fn over(&self, library: i64, step: &Step, from: &Path, to: &Path, back: bool) -> Result<(), Halt> {
+    fn over(&self, step: &Step, from: &Path, to: &Path, back: bool) -> Result<(), Halt> {
         let folder = to.parent().unwrap_or(to);
         let hidden = folder.join(format!(".alphareign-moving-{}", step.id));
         match std::fs::remove_file(&hidden) {
@@ -1626,11 +1769,11 @@ impl Go {
         }
         hands::flush_folder(folder);
         self.at(Point::CopyNamed)?;
-        self.second_half(library, step, from, to, back)
+        self.second_half(step, from, to, back)
     }
 
     /// The copy has its name. The database gets to know it, and the file it was made of goes.
-    fn second_half(&self, library: i64, step: &Step, from: &Path, to: &Path, back: bool) -> Result<(), Halt> {
+    fn second_half(&self, step: &Step, from: &Path, to: &Path, back: bool) -> Result<(), Halt> {
         match hands::same_bytes(from, to) {
             Ok(true) => {}
             Ok(false) => {
@@ -1638,10 +1781,10 @@ impl Go {
             }
             Err(error) => return Err(Halt::Why(format!("{} could not be compared: {error}", step.becomes))),
         }
-        let (old, new) = if back { (&step.becomes, &step.path) } else { (&step.path, &step.becomes) };
+        let old = if back { &step.becomes } else { &step.path };
         {
             let _names = self.services.lifecycle.hold_names();
-            self.write_path_as(library, step, old, new, "named")?;
+            self.write_path_as(step, back, "named")?;
         }
         // The next write is on the disk before the file goes.
         self.note(step, "named")?;
@@ -1654,22 +1797,24 @@ impl Go {
     }
 
     /// Give the files of a title their old names, from the last step to the first. Returns what had to be passed over.
-    fn backwards(&self, title: &mut Title, library: i64, root: &Path) -> Result<Vec<String>, Halt> {
+    fn backwards(&self, title: &Title, roots: &Roots) -> Result<Vec<String>, Halt> {
         let mut steps = self.steps(title.id)?;
         steps.reverse();
         // Folders that were made for it, the deepest first, as far as nothing is in them.
         let mut made = title.before.as_ref().map(|before| before.made.clone()).unwrap_or_default();
         made.sort_by_key(|folder| std::cmp::Reverse(folder.len()));
-        let remove_made = || made.iter().for_each(|folder| drop(std::fs::remove_dir(root.join(folder))));
+        let made_in = title.into.or(title.library_id).and_then(|id| roots.get(&id));
+        let remove_made =
+            || made.iter().for_each(|folder| drop(made_in.map(|root| std::fs::remove_dir(root.join(folder)))));
         let mut passed = Vec::new();
         for step in &steps {
-            let (old, new) = (root.join(&step.path), root.join(&step.becomes));
+            let (old, new) = (step.old(roots), step.new(roots));
             let hidden = [&old, &new].map(|path| path.with_file_name(format!(".alphareign-moving-{}", step.id)));
             match hands::stands(&old, &new) {
                 Stands::Old => {
                     hidden.iter().for_each(|hidden| drop(std::fs::remove_file(hidden)));
                     if step.state != "undone" {
-                        self.write_path(library, step, true)?;
+                        self.write_path(step, true)?;
                     }
                 }
                 // A copy that was under way, in whichever direction: the old place is the one that holds.
@@ -1678,7 +1823,7 @@ impl Go {
                         passed.push(step.becomes.clone());
                         continue;
                     }
-                    self.second_half(library, step, &new, &old, true)?;
+                    self.second_half(step, &new, &old, true)?;
                 }
                 Stands::New if step.folder || hands::is_it(&new, step.size, step.modified) => {
                     if step.folder {
@@ -1686,14 +1831,14 @@ impl Go {
                         remove_made();
                     }
                     if let Some(folder) = old.parent().filter(|folder| !folder.is_dir()) {
-                        hands::make_folder(folder, new.parent().unwrap_or(root))?;
+                        hands::make_folder(folder, new.parent().unwrap_or(&new))?;
                     }
                     let renamed = {
                         let _names = self.services.lifecycle.hold_names();
                         let renamed = !step.copies && hands::rename(&new, &old)?;
                         if renamed {
                             self.at(Point::Renamed)?;
-                            self.write_path(library, step, true)?;
+                            self.write_path(step, true)?;
                         }
                         renamed
                     };
@@ -1702,7 +1847,7 @@ impl Go {
                     } else if step.folder {
                         return Err(Halt::Why(format!("The folder {} is on another disk now.", step.becomes)));
                     } else {
-                        self.over(library, step, &new, &old, true)?;
+                        self.over(step, &new, &old, true)?;
                     }
                 }
                 // This step was never done, or is taken back already.
@@ -1712,24 +1857,23 @@ impl Go {
         }
         self.at(Point::AllSteps)?;
         remove_made();
-        self.tidy(root, &steps, |step| &step.becomes, |step| &step.path);
+        self.tidy(roots, &steps, true);
         Ok(passed)
     }
 
     /// Something went wrong in a title: it is as before, and held back.
     fn back(&self, title: &Title) -> Result<(), Halt> {
-        let mut title = title.clone();
         let why: Option<String> =
             self.db().read()?.query_row("SELECT why FROM takeover_go_title WHERE id = ?1", [title.id], |r| r.get(0))?;
         let mut why = why.unwrap_or_else(|| "Something went wrong.".into());
-        if let Some((library, root)) = self.root(&title)? {
-            self.reachable(&title, &root)?;
-            let passed = self.backwards(&mut title, library, &root)?;
+        if let Ok(roots) = self.roots(title)? {
+            self.reachable(title, &roots, &self.steps(title.id)?)?;
+            let passed = self.backwards(title, &roots)?;
             if let Some(path) = passed.first() {
                 why = format!("{why} {path} could not get its old name back.");
             }
         }
-        self.set(&title, "held", Some(&why))?;
+        self.set(title, "held", Some(&why))?;
         Ok(())
     }
 
@@ -1745,13 +1889,22 @@ impl Go {
         if !there {
             return Err(Halt::Why("The title is not in AlphaReign any more.".into()));
         }
-        let place = self.root(&title)?;
+        // The library of the old folder went when it was empty.
+        if let Some(gone) = title.library_id.filter(|library| *library < 0) {
+            title.library_id = Some(self.bring_back(-gone)?);
+        }
+        let steps = self.steps(title.id)?;
+        let place = self.roots(&title)?;
+        // Without the library they went into, nobody can say where they are.
+        if let (Err(why), true) = (&place, title.into.is_some() && !steps.is_empty()) {
+            return Err(Halt::Why(why.clone()));
+        }
         if !before.undone {
             self.nobody_watches(title.title_id)?;
-            if let Some((_, root)) = &place {
-                self.reachable(&title, root)?;
-                for step in self.steps(title.id)? {
-                    let stands = hands::stands(&root.join(&step.path), &root.join(&step.becomes));
+            if let Ok(roots) = &place {
+                self.reachable(&title, roots, &steps)?;
+                for step in &steps {
+                    let stands = hands::stands(&step.old(roots), &step.new(roots));
                     if stands == Stands::Both && step.state == "done" {
                         return Err(Halt::Why(format!("The name {} is taken now.", step.path)));
                     }
@@ -1794,15 +1947,21 @@ impl Go {
             self.services.lifecycle.cancel_request(user, true, request)?;
         }
         let mut passed = Vec::new();
-        if let Some((library, root)) = place {
-            passed = self.backwards(&mut title, library, &root)?;
+        if let Ok(roots) = &place {
+            self.reachable(&title, roots, &steps)?;
+            passed = self.backwards(&title, roots)?;
         }
         self.at(Point::AllBack)?;
         let profile = before.profile.filter(|id| self.services.catalog.quality_profile(*id).is_ok());
-        self.db().write().execute(
-            "UPDATE title SET quality_profile_id = ?2, retention = ?3 WHERE id = ?1",
-            params![title.title_id, profile, before.retention],
-        )?;
+        self.db().write_through(|tx| {
+            if let (Some(from), Some(into)) = (title.library_id, title.into) {
+                change_library(tx, title.title_id, into, from)?;
+            }
+            tx.execute(
+                "UPDATE title SET quality_profile_id = ?2, retention = ?3 WHERE id = ?1",
+                params![title.title_id, profile, before.retention],
+            )
+        })?;
         let why = (!passed.is_empty()).then(|| {
             let more = if passed.len() > 1 { format!(", and {} more", passed.len() - 1) } else { String::new() };
             format!("Passed over, as it was replaced, renamed or deleted since: {}{more}.", passed[0])
@@ -1853,6 +2012,19 @@ impl Go {
         })?;
         Ok(())
     }
+}
+
+/// A title is one of another library from now on. Its live files are there already. Those that were deleted are its
+/// history, and go along.
+fn change_library(conn: &Connection, title: i64, from: i64, into: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE title SET library_id = ?3 WHERE id = ?1 AND library_id = ?2", [title, from, into])?;
+    conn.execute(
+        "UPDATE media_file SET library_id = ?3
+          WHERE library_id = ?2 AND deleted_at IS NOT NULL AND kept_path IS NULL
+            AND item_id IN (SELECT id FROM item WHERE title_id = ?1)",
+        [title, from, into],
+    )?;
+    Ok(())
 }
 
 /// Work with files does not hold up the others.

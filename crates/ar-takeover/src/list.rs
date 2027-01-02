@@ -22,8 +22,8 @@ use ar_sources::{AppKind, AppProfile, AppRules, AppTitle, Connections, Ids};
 use ar_stream::Streaming;
 use serde::{Deserialize, Serialize};
 
+use crate::into::{self, Copies, Crossings, Into, OldFolder};
 use crate::moves::{self, Moves, Whose};
-
 use crate::rules::{self, Taken};
 use crate::titles::{code, label};
 use crate::{TakeoverError, TakeoverResult, counted};
@@ -143,6 +143,12 @@ pub struct Summary {
     pub search: Search,
     pub warnings: Vec<String>,
     pub rules: Vec<Rule>,
+    /// The old folders that the import made libraries for, and where their files go.
+    #[serde(default)]
+    pub folders: Vec<OldFolder>,
+    /// Files that are written once more because they go to another disk, for each disk. Empty: none is.
+    #[serde(default)]
+    pub copies: Vec<Copies>,
 }
 
 /// One thing that becomes of one file.
@@ -193,6 +199,8 @@ pub struct List {
     /// `making`, `ready` or `failed`.
     pub state: String,
     pub choices: Choices,
+    /// What was chosen for the old folders.
+    pub into: Into,
     pub created_at: i64,
     pub finished_at: Option<i64>,
     pub step: Option<String>,
@@ -215,7 +223,8 @@ impl Lists {
     pub fn all(&self) -> TakeoverResult<Vec<List>> {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
-            "SELECT id, state, choices, created_at, finished_at, step, error, summary FROM takeover_list ORDER BY id DESC",
+            "SELECT id, state, choices, created_at, finished_at, step, error, summary, into_libraries
+               FROM takeover_list ORDER BY id DESC",
         )?;
         let lists = stmt
             .query_map([], |r| {
@@ -223,6 +232,7 @@ impl Lists {
                     id: r.get(0)?,
                     state: r.get(1)?,
                     choices: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    into: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
                     created_at: r.get(3)?,
                     finished_at: r.get(4)?,
                     step: r.get(5)?,
@@ -240,16 +250,26 @@ impl Lists {
 
     /// Begin a new list. The one before stays until this one is ready.
     pub fn begin(&self, user_id: i64, choices: &Choices) -> TakeoverResult<List> {
+        self.begin_into(user_id, choices, &Into::new())
+    }
+
+    /// The same, with what was chosen for the old folders.
+    pub fn begin_into(&self, user_id: i64, choices: &Choices, into: &Into) -> TakeoverResult<List> {
         let id = {
             let conn = self.db.write();
             let made = conn.execute(
-                "INSERT INTO takeover_list (user_id, state, choices, created_at)
-                 SELECT ?1, 'making', ?2, ?3
+                "INSERT INTO takeover_list (user_id, state, choices, created_at, into_libraries)
+                 SELECT ?1, 'making', ?2, ?3, ?4
                   WHERE NOT EXISTS (SELECT 1 FROM takeover_list WHERE state = 'making')
                     AND NOT EXISTS (SELECT 1 FROM takeover_run WHERE state = 'importing')
                     AND NOT EXISTS (SELECT 1 FROM takeover_go WHERE state IN ('going', 'paused'))
                     AND NOT EXISTS (SELECT 1 FROM takeover_go_title WHERE state IN ('backing', 'undoing'))",
-                params![user_id, serde_json::to_string(choices).unwrap_or_default(), now()],
+                params![
+                    user_id,
+                    serde_json::to_string(choices).unwrap_or_default(),
+                    now(),
+                    serde_json::to_string(into).unwrap_or_default()
+                ],
             )?;
             if made == 0 {
                 return Err(TakeoverError::Invalid(
@@ -935,6 +955,8 @@ fn wanted(
 /// A file of the scope, with every item it holds.
 struct Held {
     library_id: i64,
+    /// The library whose rules hold after the Go: where its title is then.
+    governs: String,
     media_files: Vec<i64>,
     items: Vec<i64>,
     title_id: i64,
@@ -964,13 +986,13 @@ pub struct Line {
     pub bytes: i64,
 }
 
-fn held(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Held>> {
+fn held(services: &Services, scope: &Scope, crossings: &Crossings) -> TakeoverResult<Vec<Held>> {
     let conn = services.db.read()?;
     let mut stmt = conn.prepare(
         "SELECT f.id, f.item_id, i.title_id, t.name, t.year, l.name, i.season_number, i.episode_number, f.path,
-                f.size_bytes, f.quality, i.kind, f.library_id
+                f.size_bytes, f.quality, i.kind, f.library_id, coalesce(r.name, l.name)
            FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
-           JOIN library l ON l.id = f.library_id
+           JOIN library l ON l.id = f.library_id LEFT JOIN library r ON r.id = t.library_id
           WHERE f.deleted_at IS NULL AND i.kind IN ('movie', 'episode')
           ORDER BY l.name, t.sort_name, t.id, i.season_number, i.episode_number, f.path",
     )?;
@@ -983,7 +1005,12 @@ fn held(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Held>> {
         if !scope.has(item) {
             continue;
         }
-        let (path, library_id): (String, i64) = (r.get(8)?, r.get(12)?);
+        let (mut path, mut library_id, mut library): (String, i64, String) = (r.get(8)?, r.get(12)?, r.get(5)?);
+        let title_id: i64 = r.get(2)?;
+        // In this database it is where the Go brings it. It is shown where it is.
+        if let (Some(now), Some(crossing)) = (crossings.paths.get(&id), crossings.titles.get(&title_id)) {
+            (path, library_id, library) = (now.clone(), crossing.from, crossing.from_name.clone());
+        }
         let of_episode = code(season.zip(number));
         // Two episodes in one file are one file.
         if let Some(known) = place.get(&(library_id, path.clone())) {
@@ -998,12 +1025,13 @@ fn held(services: &Services, scope: &Scope) -> TakeoverResult<Vec<Held>> {
         let title = label(&r.get::<_, String>(3)?, r.get(4)?);
         files.push(Held {
             library_id,
+            governs: r.get(13)?,
             media_files: vec![id],
             items: vec![item],
-            title_id: r.get(2)?,
+            title_id,
             label: if movie { title.clone() } else { of_episode },
             title,
-            library: r.get(5)?,
+            library,
             path,
             bytes: r.get(9)?,
             quality: r.get(10)?,
@@ -1018,9 +1046,11 @@ pub fn lines(
     services: &Services,
     scope: &Scope,
     over: &TakenOver,
+    crossings: &Crossings,
+    whose: Option<&mut Whose>,
     step: Step<'_>,
 ) -> TakeoverResult<(Vec<Line>, Facts)> {
-    let files = held(services, scope)?;
+    let files = held(services, scope, crossings)?;
     let mut by_item: HashMap<i64, usize> = HashMap::new();
     for (at, file) in files.iter().enumerate() {
         by_item.extend(file.items.iter().map(|item| (*item, at)));
@@ -1067,11 +1097,22 @@ pub fn lines(
         of_title.push(at);
     }
     let mut plans = HashMap::new();
-    let mut whose = (!scope.everything).then(|| Whose::read(&services.db)).transpose()?;
+    let mut whose = whose;
     for title in titles {
         let mine: Vec<&Held> = by_title[&title].iter().map(|at| &files[*at]).collect();
-        let plan = if over.names { Some(services.importer.rename_plan(title)?) } else { None };
-        if let Some(whose) = &mut whose {
+        let crossing = crossings.titles.get(&title);
+        if let Some(crossing) = crossing.filter(|crossing| crossing.moves.held.is_none()) {
+            facts.titles.push(TitleMoves {
+                title_id: title,
+                library_id: crossing.from,
+                title: mine[0].title.clone(),
+                moves: crossing.moves.clone(),
+            });
+            continue;
+        }
+        // One that was to go into another library and cannot stays just as it is.
+        let plan = if over.names && crossing.is_none() { Some(services.importer.rename_plan(title)?) } else { None };
+        if let Some(whose) = whose.as_deref_mut() {
             let goes = by_title[&title].iter().filter(|at| !of_file[**at].is_empty()).map(|at| files[*at].path.clone());
             let of = moves_of(services, whose, title, &mine, plan.as_ref(), &goes.collect())?;
             facts.titles.push(TitleMoves {
@@ -1090,12 +1131,27 @@ pub fn lines(
     for (at, file) in files.iter().enumerate() {
         let Some(line) = of_file[at].first_mut() else { continue };
         let after = moved.get(&file.title_id).map_or(file.path.as_str(), |moves| moves.after(&file.path));
-        if after != file.path {
+        if crossings.into(file.title_id).is_some() {
+            line.becomes = Some(after.to_string());
+            line.why += &format!(" Until then it is in the library {}.", file.governs);
+        } else if after != file.path {
             line.becomes = Some(after.to_string());
             line.why += " Until then it goes along with its folder.";
         }
     }
     let mut held_back = HashMap::new();
+    for (at, file) in files.iter().enumerate().filter(|(at, _)| of_file[*at].is_empty()).collect::<Vec<_>>() {
+        let Some(crossing) = crossings.titles.get(&file.title_id) else { continue };
+        if let Some(why) = &crossing.moves.held {
+            held_back.insert(at, ("into", format!("It stays in the library {}. {why}", crossing.from_name)));
+            continue;
+        }
+        let after = crossing.moves.after(&file.path);
+        let names = if over.names { ", with AlphaReign's names" } else { "" };
+        let why = format!("Its folder goes into the library {}{names}.", crossing.into_name);
+        let line = Line { becomes: Some(after.to_string()), ..line(at, What::Moved, "into", why) };
+        of_file[at].push(line);
+    }
     for (at, file) in files.iter().enumerate() {
         let Some(plan) = plans.get(&file.title_id).filter(|_| of_file[at].is_empty()) else { continue };
         let (mut after, mut problem) = plan.path_after(&file.path);
@@ -1104,7 +1160,7 @@ pub fn lines(
             problem = moves.held.as_deref().or(problem);
         }
         if let Some(problem) = problem {
-            held_back.insert(at, format!("It keeps its name. {problem}"));
+            held_back.insert(at, ("names", format!("It keeps its name. {problem}")));
         }
         if after == file.path {
             continue;
@@ -1125,7 +1181,7 @@ pub fn lines(
         if of_file[at].iter().any(|l| matches!(l.what, What::Deleted | What::Converted)) {
             continue;
         }
-        let library = &files[at].library;
+        let library = &files[at].governs;
         let why = match needed {
             Some(needed) => format!("The library {library} converts its files: {}.", changes(needed)),
             None => {
@@ -1193,7 +1249,7 @@ pub fn lines(
     let still = Scope::of(&services.db)?.items;
     for (at, lines) in of_file.iter_mut().enumerate().filter(|(_, lines)| lines.is_empty()) {
         let (rule, why) = match held_back.remove(&at) {
-            Some(why) => ("names", why),
+            Some(held) => held,
             None if files[at].items.iter().any(|item| still.contains(item)) => (
                 "jit",
                 "It stays left alone: its title is just-in-time, and the file would go once it was watched."
@@ -1398,6 +1454,8 @@ pub struct ListMaker {
     connections: Connections,
     data_dir: PathBuf,
     libraries: PathBuf,
+    way: into::WayOf,
+    room: into::Room,
 }
 
 /// The copy of the database, gone when the list is made or given up.
@@ -1446,7 +1504,20 @@ impl ListMaker {
             Copy(data_dir.join(name)).remove();
         }
         let connections = Connections::new(db.clone());
-        Self { db, connections, data_dir: data_dir.to_path_buf(), libraries: libraries.to_path_buf() }
+        Self {
+            db,
+            connections,
+            data_dir: data_dir.to_path_buf(),
+            libraries: libraries.to_path_buf(),
+            way: Arc::new(into::way),
+            room: Arc::new(crate::hands::room),
+        }
+    }
+
+    /// For tests: as if the folders were on other disks.
+    pub fn with_disks(mut self, way: into::WayOf, room: into::Room) -> Self {
+        (self.way, self.room) = (way, room);
+        self
     }
 
     /// The work of the job.
@@ -1456,7 +1527,7 @@ impl ListMaker {
         if list.state != "making" {
             return Ok(list);
         }
-        if let Err(error) = self.make(id, &list.choices).await
+        if let Err(error) = self.make(id, &list.choices, &list.into).await
             && !matches!(error, TakeoverError::ByHand)
         {
             tracing::warn!(list = id, %error, "the list of the takeover could not be made");
@@ -1483,7 +1554,7 @@ impl ListMaker {
         )?)
     }
 
-    async fn make(&self, id: i64, choices: &Choices) -> TakeoverResult<()> {
+    async fn make(&self, id: i64, choices: &Choices, into: &Into) -> TakeoverResult<()> {
         let scope = Scope::of(&self.db)?;
         let (mut apps, mut warnings) = (Vec::new(), Vec::new());
         // Once the takeover is over, nobody asks the old apps any more.
@@ -1511,8 +1582,9 @@ impl ListMaker {
                 },
             }
         }
-        let (maker, choices) = (self.clone(), choices.clone());
-        let made = tokio::task::spawn_blocking(move || maker.decide(id, &scope, &apps, &choices, warnings)).await;
+        let (maker, choices, into) = (self.clone(), choices.clone(), into.clone());
+        let made =
+            tokio::task::spawn_blocking(move || maker.decide(id, &scope, &apps, (&choices, &into), warnings)).await;
         made.map_err(|error| TakeoverError::Stopped(format!("It broke off: {error}")))?
     }
 
@@ -1521,7 +1593,7 @@ impl ListMaker {
         id: i64,
         scope: &Scope,
         apps: &[AppRead],
-        choices: &Choices,
+        (choices, into): (&Choices, &Into),
         warnings: Vec<String>,
     ) -> TakeoverResult<()> {
         let user: Option<i64> =
@@ -1531,18 +1603,30 @@ impl ListMaker {
         let copy = Copy::of(&self.db, &self.data_dir)?;
         let step = |what: &str| self.step(id, what);
         let rules;
+        let crossings;
         let jit = !scope.everything && self.may_delete()?;
         let second = jit.then(|| copy.again(&self.data_dir)).transpose()?;
         let (lines, mut summary, titles) = {
             let services = copy.services(&self.data_dir, &self.libraries)?;
             rules = crate::apps::standing(&services.db, &services.settings)?;
-            what_if(&services, scope, apps, choices, user, warnings, &step)?
+            let mut whose = None;
+            crossings = if scope.everything {
+                Crossings::default()
+            } else {
+                into::check(&services.db, &services.catalog.libraries()?, into)?;
+                step("Looking where the files of the old folders go")?;
+                let names = choices.get("names") != Some(&Side::Theirs);
+                let whose = whose.insert(Whose::read(&services.db)?);
+                into::cross(&services, scope, whose, into, names, &self.way, &self.room)?
+            };
+            what_if(&services, scope, apps, choices, user, warnings, (&crossings, whose.as_mut()), &step)?
         };
         drop(copy);
         if let Some(second) = second {
             self.step(id, "Counting what just-in-time would delete")?;
             let services = second.services(&self.data_dir, &self.libraries)?;
-            would_delete(&services, scope, apps, choices, user, &mut summary.rules)?;
+            into::move_all(&services.db, &crossings)?;
+            would_delete(&services, scope, apps, choices, user, &crossings, &mut summary.rules)?;
         }
         self.step(id, "Writing the list down")?;
         for some in lines.chunks(1000) {
@@ -1575,7 +1659,7 @@ impl ListMaker {
             tx.commit()?;
         }
         if !scope.everything {
-            self.write_moves(id, scope, &titles)?;
+            self.write_moves(id, scope, &titles, &crossings)?;
         }
         self.db.write().execute(
             "UPDATE takeover_list SET state = 'ready', step = NULL, finished_at = ?2, summary = ?3, apps = ?4, rules = ?5
@@ -1592,31 +1676,34 @@ impl ListMaker {
     }
 
     /// What lies in the folders of each title, and the steps the Go takes.
-    fn write_moves(&self, id: i64, scope: &Scope, titles: &[TitleMoves]) -> TakeoverResult<()> {
+    fn write_moves(&self, id: i64, scope: &Scope, titles: &[TitleMoves], crossings: &Crossings) -> TakeoverResult<()> {
         for some in titles.chunks(50) {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
             {
                 let mut title = tx.prepare(
-                    "INSERT INTO takeover_list_title (list_id, title_id, library_id, title, folders) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO takeover_list_title (list_id, title_id, library_id, title, folders, into_library)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?;
                 let mut entry = tx.prepare(
                     "INSERT INTO takeover_list_entry (list_id, title_id, path, becomes, size, modified, video)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
                 let mut step = tx.prepare(
-                    "INSERT INTO takeover_list_step (list_id, title_id, kind, path, becomes, copies, size, modified)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO takeover_list_step (list_id, title_id, kind, path, becomes, copies, size, modified, there)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for TitleMoves { title_id, library_id, title: name, moves } in some {
                     let folders = serde_json::to_string(&moves.folders).unwrap_or_default();
-                    title.execute(params![id, title_id, library_id, name, folders])?;
+                    title.execute(params![id, title_id, library_id, name, folders, crossings.into(*title_id)])?;
                     for e in &moves.entries {
                         entry.execute(params![id, title_id, e.path, e.becomes, e.size, e.modified, e.video])?;
                     }
                     for s in &moves.steps {
                         let kind = if s.folder { "folder" } else { "file" };
-                        step.execute(params![id, title_id, kind, s.path, s.becomes, s.copies, s.size, s.modified])?;
+                        step.execute(params![
+                            id, title_id, kind, s.path, s.becomes, s.copies, s.size, s.modified, s.there
+                        ])?;
                     }
                 }
             }
@@ -1627,9 +1714,10 @@ impl ListMaker {
         let tx = conn.transaction()?;
         for title in &scope.titles {
             tx.execute(
-                "INSERT OR IGNORE INTO takeover_list_title (list_id, title_id, library_id, title)
-                 SELECT ?1, id, library_id, name || CASE WHEN year IS NULL THEN '' ELSE ' (' || year || ')' END FROM title WHERE id = ?2",
-                [id, *title],
+                "INSERT OR IGNORE INTO takeover_list_title (list_id, title_id, library_id, title, into_library)
+                 SELECT ?1, id, library_id, name || CASE WHEN year IS NULL THEN '' ELSE ' (' || year || ')' END, ?3
+                   FROM title WHERE id = ?2",
+                params![id, title, crossings.into(*title)],
             )?;
         }
         tx.commit()?;
@@ -1695,11 +1783,12 @@ fn what_if(
     choices: &Choices,
     user: i64,
     mut warnings: Vec<String>,
+    (crossings, whose): (&Crossings, Option<&mut Whose>),
     step: Step<'_>,
 ) -> TakeoverResult<(Vec<Line>, Summary, Vec<TitleMoves>)> {
     step("Comparing the rules")?;
     let mut over = take_over(services, scope, apps, choices, user, Stage::All)?;
-    let (lines, facts) = lines(services, scope, &over, step)?;
+    let (lines, facts) = lines(services, scope, &over, crossings, whose, step)?;
     warnings.append(&mut over.warnings);
     if facts.unread > 0 {
         warnings.push(format!(
@@ -1737,6 +1826,8 @@ fn what_if(
             search,
             warnings,
             rules,
+            folders: crossings.folders.clone(),
+            copies: crossings.copies.clone(),
         },
         facts.titles,
     ))
@@ -1749,6 +1840,7 @@ fn would_delete(
     apps: &[AppRead],
     choices: &Choices,
     user: i64,
+    crossings: &Crossings,
     rules: &mut [Rule],
 ) -> TakeoverResult<()> {
     let keys = rules.iter().filter(|rule| rule.key.starts_with(JIT)).map(|rule| (rule.key.clone(), Side::Ours));
@@ -1756,8 +1848,9 @@ fn would_delete(
     take_over(services, scope, apps, &choices, user, Stage::All)?;
     let gone: HashSet<i64> = deleted(services)?.into_iter().map(|(item, ..)| item).collect();
     let mut by_library: HashMap<String, (usize, i64)> = HashMap::new();
-    for file in held(services, scope)?.into_iter().filter(|f| f.items.iter().any(|item| gone.contains(item))) {
-        let sum = by_library.entry(file.library).or_default();
+    for file in held(services, scope, crossings)?.into_iter().filter(|f| f.items.iter().any(|item| gone.contains(item)))
+    {
+        let sum = by_library.entry(file.governs).or_default();
         sum.0 += 1;
         sum.1 += file.bytes;
     }

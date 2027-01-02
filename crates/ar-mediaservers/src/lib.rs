@@ -556,18 +556,26 @@ impl MediaServers {
         let mut told = 0;
         for server in self.list()?.into_iter().filter(|s| s.enabled) {
             let Some(link) = server.links.iter().find(|l| l.library_id == library_id) else { continue };
-            match server.client()?.scan(&link.server_key).await {
-                Ok(()) => {
-                    told += 1;
-                    self.set_error(server.id, None);
-                }
-                Err(error) => {
-                    tracing::warn!(server = %server.name, %error, "could not start a library scan");
-                    self.set_error(server.id, Some(&error.to_string()));
-                }
-            }
+            told += usize::from(self.look_at(&server, &link.server_key).await?);
         }
         Ok(told)
+    }
+
+    /// The same for one section of a server, also when no library here has it any more.
+    pub async fn section_changed(&self, server_id: i64, key: &str) -> MediaServerResult<bool> {
+        match self.list()?.into_iter().find(|server| server.id == server_id && server.enabled) {
+            Some(server) => self.look_at(&server, key).await,
+            None => Ok(false),
+        }
+    }
+
+    async fn look_at(&self, server: &MediaServer, key: &str) -> MediaServerResult<bool> {
+        let asked = server.client()?.scan(key).await;
+        if let Err(error) = &asked {
+            tracing::warn!(server = %server.name, %error, "could not start a library scan");
+        }
+        self.set_error(server.id, asked.as_ref().err().map(|error| error.to_string()).as_deref());
+        Ok(asked.is_ok())
     }
 
     /// The catalogue items of a library that have a file now, by what media servers know them by:

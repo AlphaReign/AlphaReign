@@ -7,7 +7,7 @@
 //! taken on disk, or by another file of the plan, is skipped. Movies and episodes only: an
 //! album keeps the names of its tracks.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use ar_db::rusqlite::{self, params};
@@ -80,7 +80,29 @@ struct LiveFile {
 }
 
 impl Importer {
-    fn live_files(&self, title_id: i64) -> ImportResult<Option<Vec<LiveFile>>> {
+    /// The folder a title gets in a library, and the name of each of its files there that are now in the library `from`.
+    /// Nothing is looked at on the disk.
+    pub fn names_in(
+        &self,
+        title_id: i64,
+        from: i64,
+        library: &ar_catalog::Library,
+    ) -> ImportResult<(String, HashMap<String, String>)> {
+        let title = self.catalog.title(title_id)?;
+        let folder = folder_name(&title.name, title.year);
+        let mut names = HashMap::new();
+        for mut file in self.live_files(title_id, Some(from))?.unwrap_or_default() {
+            file.episodes.sort();
+            let extension = extension_of(&file.path);
+            let (base, name) =
+                library_name(&folder, library.season_folders, &file.episodes, file.quality.as_deref(), &extension);
+            names.insert(file.path, format!("{base}/{name}"));
+        }
+        Ok((folder, names))
+    }
+
+    /// `library`: only the files in it.
+    fn live_files(&self, title_id: i64, library: Option<i64>) -> ImportResult<Option<Vec<LiveFile>>> {
         // (path, quality, item kind, season, episode, episode name)
         type Row = (String, Option<String>, String, Option<i64>, Option<i64>, Option<String>);
         let rows: Vec<Row> = {
@@ -88,10 +110,13 @@ impl Importer {
             let mut stmt = conn.prepare(
                 "SELECT f.path, f.quality, i.kind, i.season_number, i.episode_number, i.name
                    FROM media_file f JOIN item i ON i.id = f.item_id
-                  WHERE i.title_id = ?1 AND f.deleted_at IS NULL ORDER BY f.path, i.season_number, i.episode_number",
+                  WHERE i.title_id = ?1 AND (?2 IS NULL OR f.library_id = ?2) AND f.deleted_at IS NULL
+                  ORDER BY f.path, i.season_number, i.episode_number",
             )?;
-            stmt.query_map([title_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            stmt.query_map(params![title_id, library], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
         if rows.iter().any(|row| !matches!(row.2.as_str(), "movie" | "episode")) {
             return Ok(None);
@@ -120,7 +145,7 @@ impl Importer {
         let Some(library_id) = title.library_id else { return Ok(plan) };
         let library = self.catalog.library(library_id)?;
         let root = self.catalog.library_path(&library);
-        let Some(files) = self.live_files(title_id)? else { return Ok(plan) };
+        let Some(files) = self.live_files(title_id, None)? else { return Ok(plan) };
         let new_folder = folder_name(&title.name, title.year);
 
         // The title's folder moves as a whole (extras and pictures along) when the new name is
@@ -176,10 +201,7 @@ impl Importer {
                 (Some(old), Some((top, rest))) if top == old => format!("{new_folder}/{rest}"),
                 _ => file.path.clone(),
             };
-            let extension = Path::new(&file.path)
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_else(|| "mkv".into());
+            let extension = extension_of(&file.path);
             let mut episodes = file.episodes.clone();
             episodes.sort();
             let (base, name) =
@@ -315,6 +337,10 @@ impl Importer {
         })
         .map_err(|e| format!("The file could not be renamed: {e}"))
     }
+}
+
+fn extension_of(path: &str) -> String {
+    Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "mkv".into())
 }
 
 /// Whether two paths are the same thing on disk: on a disk that does not tell case apart,

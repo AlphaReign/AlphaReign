@@ -1494,6 +1494,11 @@ struct LibraryChanged(ar_mediaservers::MediaServers);
 #[async_trait]
 impl JobHandler for LibraryChanged {
     async fn run(&self, payload: Value) -> Result<Value, String> {
+        // A library that is not there any more: the section that showed it finds nothing now.
+        if let (Some(server), Some(key)) = (payload["serverId"].as_i64(), payload["serverKey"].as_str()) {
+            let told = self.0.section_changed(server, key).await.map_err(|e| e.to_string())?;
+            return Ok(json!({"serversTold": usize::from(told)}));
+        }
         let library_id = payload["libraryId"].as_i64().ok_or("the job has no libraryId")?;
         let told = self.0.library_changed(library_id).await.map_err(|e| e.to_string())?;
         Ok(json!({"serversTold": told}))
