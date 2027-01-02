@@ -267,7 +267,8 @@ mod copy_tests {
         conn.pragma_update(None, "user_version", 82).unwrap();
         conn.execute_batch(
             "INSERT INTO takeover_list (id, state, created_at, finished_at, summary) VALUES (1, 'ready', 3, 4, '{}');
-             INSERT INTO takeover_go (id, list_id, state, why, created_at) VALUES (1, 1, 'going', 'Radarr does not answer.', 5);",
+             INSERT INTO takeover_go (id, list_id, state, why, created_at) VALUES (1, 1, 'going', 'Radarr does not answer.', 5);
+             INSERT INTO blocklist (guid, release_title, reason, at) VALUES ('g', 'Made.Up.Film', 'no peer answered', 6);",
         )
         .unwrap();
         let go = "SELECT state || ' ' || why || ' ' || created_at FROM takeover_go";
@@ -286,6 +287,9 @@ mod copy_tests {
             conn.execute("INSERT INTO takeover_press (id, what, answer, at) VALUES ('made-up-1', '', '', 1)", [])
                 .is_err()
         );
+        // What failed before rests by its guid, as it did.
+        let failed = "SELECT count(*) FROM blocklist WHERE guid = 'g' AND torrent_key IS NULL AND info_hash IS NULL";
+        assert_eq!(conn.query_row::<i64, _, _>(failed, [], |r| r.get(0)).unwrap(), 1);
         // Files that change their names together: a step goes with its work.
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
