@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::manual::inside;
 use crate::moves::{Spot, Step};
-use crate::{ImportError, Importer};
+use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER};
 
 /// The folder of a library in which converted versions of its files are kept.
 const VERSIONS_FOLDER: &str = ".alphareign-versions";
@@ -71,6 +71,9 @@ impl Importer {
         let from = from_id.map(|id| self.catalog.library(id)).transpose()?;
         let mut steps: Vec<Step> = Vec::new();
         let mut count = 0;
+        // Each kept file, and what it is called in the new library.
+        let mut kept: Vec<(String, String)> = Vec::new();
+        let mut chosen = None;
         if let Some(from) = &from {
             // What an import has yet to put away is a file of the library it came to.
             self.settle_old().map_err(said)?;
@@ -101,9 +104,26 @@ impl Importer {
                     steps.push(step(&source, &target)?);
                 }
             }
+            // So do the replaced files that are still kept: they can be put back there, and are deleted on their day.
+            chosen = Some(crate::switch::one());
+            for (path, shared) in self.kept_of(title_id, from.id)? {
+                let Some(source) = inside(&from_root, &path).filter(|file| file.is_file()) else { continue };
+                let target = self.kept_there(&to_root, to.id, &path).map_err(said)?;
+                let video = step(&source, &target)?.stays(shared);
+                kept.push((path, video.to.path.clone()));
+                steps.extend(video.subtitles().into_iter().map(|subtitle| subtitle.stays(shared)));
+                steps.push(video);
+            }
         }
         // All of it is in one library, at every moment, also after a stop.
         let known = |tx: &rusqlite::Transaction<'_>| {
+            for (path, becomes) in kept.iter().filter(|(path, becomes)| path != becomes) {
+                tx.execute(
+                    "UPDATE media_file SET kept_path = ?1
+                      WHERE kept_path = ?2 AND item_id IN (SELECT id FROM item WHERE title_id = ?3)",
+                    params![becomes, path, title_id],
+                )?;
+            }
             tx.execute("UPDATE title SET library_id = ?1 WHERE id = ?2", params![to.id, title_id])?;
             // The rows of files that were deleted earlier go too: they are the title's history.
             tx.execute(
@@ -117,10 +137,11 @@ impl Importer {
             )?;
             Ok(())
         };
+        let chosen = chosen.unwrap_or_else(crate::switch::one);
         if steps.is_empty() {
             self.db.write_through(known)?;
         } else {
-            self.together(steps, true, &|_| Ok(()), known).map_err(|error| match error {
+            self.together_chosen(steps, true, chosen, &|_| Ok(()), known).map_err(|error| match error {
                 ImportError::Io(error) => LifecycleError::Invalid(format!(
                     "{name} could not be moved to {}: {error}. Nothing was changed.",
                     to.name
@@ -144,6 +165,39 @@ impl Importer {
         // The new library may keep more ahead, or keep everything.
         self.lifecycle.top_up_all(Some(title_id))?;
         Ok(count)
+    }
+
+    /// The kept files of a title in its library, each with whether another title has the same one.
+    fn kept_of(&self, title_id: i64, library: i64) -> LifecycleResult<Vec<(String, bool)>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT f.kept_path,
+                    EXISTS (SELECT 1 FROM media_file o JOIN item x ON x.id = o.item_id
+                             WHERE o.library_id = f.library_id AND o.kept_path = f.kept_path AND x.title_id != ?1)
+               FROM media_file f JOIN item i ON i.id = f.item_id
+              WHERE i.title_id = ?1 AND f.library_id = ?2 AND f.kept_path IS NOT NULL ORDER BY f.id",
+        )?;
+        let rows = stmt.query_map(params![title_id, library], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Where a kept file goes in another library: the same name when it is free, and in any case the folder of the day it
+    /// was replaced on, which says when it is deleted.
+    fn kept_there(&self, root: &Path, library: i64, path: &str) -> ImportResult<PathBuf> {
+        let same = inside(root, path).ok_or_else(|| ImportError::Unusable("the file is not in its library".into()))?;
+        let stem = same.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        let on_record: bool = self.db.read()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM media_file WHERE library_id = ?1 AND kept_path = ?2)",
+            params![library, path],
+            |r| r.get(0),
+        )?;
+        if !on_record && !same.parent().map_or(Ok(false), |folder| crate::has_named(folder, &stem))? {
+            return Ok(same);
+        }
+        match path.splitn(3, '/').collect::<Vec<_>>()[..] {
+            [REPLACED_FOLDER, day, name] => self.kept_name(root, name, &root.join(REPLACED_FOLDER).join(day)),
+            _ => Err(ImportError::Refused(format!("{path} is there already."))),
+        }
     }
 
     /// What has to be renamed to take a title's files from one library folder to another:

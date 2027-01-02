@@ -816,7 +816,7 @@ impl Importer {
             .collect();
         let tags = |file: &Path| write_album_tags(file, &title.name, album, year);
         let placed = std::cell::RefCell::new(Vec::new());
-        self.together_chosen(steps, chosen, &tags, |tx| {
+        self.together_chosen(steps, false, chosen, &tags, |tx| {
             tx.execute(
                 "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
                 params![now(), item_id],
@@ -2012,8 +2012,8 @@ impl Importer {
         }
     }
 
-    /// Whether a record has a kept file of this name, which is without its ending. In any library: a title can have moved
-    /// to another one, and its kept files stay.
+    /// Whether a record has a kept file of this name, which is without its ending. In any library: a title can move to
+    /// another one, with its kept files.
     fn is_kept_name(&self, library_root: &Path, name: &Path) -> ImportResult<bool> {
         let Ok(inside) = name.strip_prefix(library_root) else { return Ok(false) };
         Ok(self.db.read()?.query_row(

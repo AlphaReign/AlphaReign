@@ -79,8 +79,9 @@ impl Importer {
                    FROM media_file f JOIN item i ON i.id = f.item_id JOIN title t ON t.id = i.title_id
                    JOIN media_file n ON n.item_id = i.id AND n.deleted_at IS NULL
                   WHERE f.kept_path IS NOT NULL AND (?2 IS NULL OR t.id = ?2)
-                    AND (f.deleted_at > ?1 OR EXISTS (SELECT 1 FROM takeover_go_title g WHERE g.library_id = f.library_id))
-                    -- It would come back in the library the title has left.
+                    AND (f.deleted_at > ?1 OR EXISTS (SELECT 1 FROM takeover_go_title g LEFT JOIN title x ON x.id = g.title_id
+                                                       WHERE f.library_id IN (g.library_id, x.library_id)))
+                    -- One from before kept files went along would come back in the library the title has left.
                     AND f.library_id = n.library_id
                   ORDER BY f.deleted_at DESC, t.sort_name, t.id, i.season_number, i.episode_number, f.id DESC",
             )?;

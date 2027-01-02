@@ -331,6 +331,10 @@ Tests: `a_rename_that_is_stopped_at_any_step_is_as_before_or_done`, `a_put_back_
 `a_title_on_its_way_to_another_library_that_is_stopped_at_any_step_is_as_before_or_done`, `an_album_that_is_stopped_at_any_step_is_as_before_or_done`,
 `an_album_of_a_torrent_that_is_stopped_at_any_step_is_as_before_or_done`, `files_that_are_being_moved_are_not_moved_by_another`, `an_album_writes_over_nothing`, `a_subtitle_whose_name_is_taken_stays`.
 
+**The kept files of a title that goes to another library go along**, with their subtitles, into the folder of the same day there. So *Put back* works where the title
+is now, they are deleted on the day they would have been, and the library the title left can be removed. Those of a takeover stay until that is *Done*, and 30 days
+more, in the new library too. To another disk they are copied, which takes their room there. Test: `kept_files_go_along_to_another_library`.
+
 ## What keeping the old files costs
 
 For 30 days a replaced file takes its room **beside** the new one. So the room it costs is the size of everything that was replaced in the last

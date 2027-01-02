@@ -91,7 +91,8 @@ pub enum Keeps {
 pub fn keeps_replaced(db: &Db, library_id: i64) -> DbResult<Keeps> {
     let (begun, done): (Option<i64>, Option<i64>) = db.read()?.query_row(
         "WITH newest AS (SELECT max(g.created_at) AS at FROM takeover_go g JOIN takeover_go_title t ON t.go_id = g.id
-                          WHERE t.library_id = ?1)
+                          -- Kept files go along with a title that moves to another library.
+                          LEFT JOIN title x ON x.id = t.title_id WHERE ?1 IN (t.library_id, x.library_id))
          SELECT newest.at, (SELECT min(d.at) FROM takeover_done d WHERE d.at >= newest.at) FROM newest",
         [library_id],
         |r| Ok((r.get(0)?, r.get(1)?)),

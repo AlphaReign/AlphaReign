@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ar_catalog::Catalog;
 use ar_db::{Db, Settings, now};
-use ar_import::manual::{ManualChoice, day_name};
+use ar_import::manual::{ManualChoice, clear_replaced, day_name};
 use ar_import::switch::{At, Turn, Turns};
 use ar_import::{Importer, REPLACED_FOLDER};
 use ar_jobs::Jobs;
@@ -249,7 +249,10 @@ impl World {
     fn holds(&self, when: &str) {
         assert!(self.open_lines().is_empty(), "{when}: {:#?}", self.open_lines());
         let folder = |library: &str| ["", "Films", "Other", "Shows", "Music"][library.parse::<usize>().unwrap()];
-        for row in self.text("SELECT library_id, path, release_name FROM media_file WHERE deleted_at IS NULL") {
+        for row in self.text(
+            "SELECT library_id, path, release_name FROM media_file WHERE deleted_at IS NULL
+             UNION ALL SELECT library_id, kept_path, release_name FROM media_file WHERE kept_path IS NOT NULL",
+        ) {
             let cells: Vec<&str> = row.split(" | ").collect();
             let file = self.data.join("libraries").join(folder(cells[0])).join(cells[1]);
             let is = words(&file);
@@ -411,6 +414,59 @@ async fn a_file_put_in_by_hand_and_killed_at_any_step_has_one_name() {
             }
         }
     }
+}
+
+/// The kept files of a title that goes to another library go along: they can be put back there, and are deleted on the
+/// day they would have been. The library it left can be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_files_go_along_to_another_library() {
+    let kept = format!("{REPLACED_FOLDER}/{}/old folder/the first", yesterday());
+    for taken in [false, true] {
+        let w = world();
+        // Something in the other library has the same name among the kept files.
+        let there = w.data.join("libraries/Other").join(format!("{kept}.mkv"));
+        if taken {
+            std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+            std::fs::write(&there, "<<of somebody>>").unwrap();
+        }
+        assert_eq!(w.importer.kept_files(Some(1)).unwrap().len(), 1);
+        w.work(Work::NewLibrary, None).await.unwrap();
+        w.holds("it moved");
+        assert_eq!(words(&there), if taken { "of somebody" } else { "first film" });
+        assert!(!w.data.join("libraries/Films").join(REPLACED_FOLDER).exists());
+        let file = w.text("SELECT kept_path FROM media_file WHERE id = 1").remove(0);
+        assert!(file.starts_with(&kept), "the folder of its day: {file}");
+
+        // Back in its place, in the library where the title is now, and the other one is kept there.
+        let listed = w.importer.kept_files(Some(1)).unwrap();
+        assert_eq!(listed.iter().map(|file| file.media_file_id).collect::<Vec<_>>(), [1]);
+        w.importer.put_back_kept(1).unwrap();
+        w.holds("it is back");
+        let folder = w.data.join("libraries/Other/old folder");
+        assert_eq!(words(&folder.join("the first.mkv")), "first film");
+        assert_eq!(words(&folder.join("the first.en.srt")), "first english");
+        assert_eq!(w.importer.kept_files(Some(1)).unwrap()[0].media_file_id, 2);
+
+        let catalog = Catalog::new(w.db.clone(), Settings::load(w.db.clone()).unwrap(), &w.data);
+        catalog.delete_library(1).unwrap();
+    }
+    // It is deleted there when its 30 days are over, and not before.
+    let w = world();
+    w.work(Work::NewLibrary, None).await.unwrap();
+    let root = w.data.join("libraries/Other");
+    assert!(clear_replaced(&root, now() + 29 * 86_400).is_empty());
+    assert_eq!(clear_replaced(&root, now() + 30 * 86_400).len(), 2);
+
+    // Those of a takeover stay until that is done, also there.
+    w.db.write()
+        .execute_batch(
+            "INSERT INTO takeover_list (id, state, created_at, finished_at, summary) VALUES (1, 'ready', 3, 4, '{}');
+             INSERT INTO takeover_go (id, list_id, state, created_at) VALUES (1, 1, 'done', 5);
+             INSERT INTO takeover_go_title (go_id, title_id, library_id, title, state, changed_at) VALUES (1, 1, 1, 'Made Up', 'done', 5);",
+        )
+        .unwrap();
+    assert!(!ar_lifecycle::replaced::may_go(&w.db, 2, now()).unwrap());
+    assert!(ar_lifecycle::replaced::may_go(&w.db, 3, now()).unwrap());
 }
 
 /// Two that are about the same files: the second is refused, whoever of them began first has its way.

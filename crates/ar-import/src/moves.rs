@@ -334,11 +334,12 @@ impl Importer {
     pub(crate) fn together_chosen(
         &self,
         steps: Vec<Step>,
+        tidies: bool,
         chosen: std::sync::MutexGuard<'static, ()>,
         change: &dyn Fn(&Path) -> Result<(), String>,
         note: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
     ) -> ImportResult<()> {
-        let group = self.write_moves(steps, false)?;
+        let group = self.write_moves(steps, tidies)?;
         drop(chosen);
         self.carry_moves(group, change, note)
     }
