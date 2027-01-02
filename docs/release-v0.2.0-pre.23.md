@@ -25,7 +25,7 @@ When somebody reports a problem and you choose *Replace the file*, the file now 
 - **New files with secrets are closed from the start.** Copies of the database, lists and logs no longer take over wide rights of the folder they are in, as can happen on a Synology or another NAS.
 - **Backups:** only copies that the server made itself are counted, aged and removed. A copy you made by hand stays.
 - **A new file that could not be checked on a busy machine is not refused any more.** The old file stays, and the import is tried again.
-- **A helper program that breaks off is not held against the file.** When ffmpeg, ffprobe or an unpacker is ended by the system, as when memory runs out, or crashes, no file is refused and nothing is deleted. The work is tried again, three times at most.
+- **A helper program that breaks off is not held against the file.** When ffmpeg, ffprobe or an unpacker is ended by the system, as when memory runs out, or crashes, the work is tried again, three times at most. No file of your library is deleted for it, and no release is refused for good. Only when an unpacker was ended three times is the folder of that download emptied, and the release is kept off for 12 hours.
 - **Work that breaks off while the server stops does not count as a try.** It goes on after the next start.
 - The release list of a movie no longer says "episode".
 - Clearer words on some pages, and corrections in the docs for apps.
