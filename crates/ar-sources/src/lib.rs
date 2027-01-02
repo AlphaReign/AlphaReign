@@ -75,6 +75,17 @@ impl Source {
     }
 }
 
+const KEY_AGAIN: &str = "Enter the API key again when changing the app's address.";
+
+/// Whether both addresses lead to the same server: scheme, name and port. What is no address is never the same.
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |text: &str| {
+        let url = reqwest::Url::parse(text.trim()).ok()?;
+        Some((url.scheme().to_string(), url.host_str()?.to_lowercase(), url.port_or_known_default()))
+    };
+    origin(a).is_some_and(|a| Some(a) == origin(b))
+}
+
 /// The saved connections to other apps. Needs only the database.
 #[derive(Clone)]
 pub struct Connections {
@@ -115,6 +126,20 @@ impl Connections {
         AppClient::new(kind, url, api_key).check().await
     }
 
+    /// The same for a change of an app that is saved. A key left empty is the saved one, which goes only to the address it was given
+    /// for.
+    pub async fn check_change(&self, id: i64, url: &str, api_key: &str) -> SourceResult<String> {
+        let saved = self.get(id)?;
+        let url = self.whole_address(Some(id), url)?;
+        if !api_key.trim().is_empty() {
+            return self.check(&saved.kind, &url, api_key).await;
+        }
+        if !same_origin(&saved.url, &url) {
+            return Err(SourceError::Invalid(KEY_AGAIN.into()));
+        }
+        self.check(&saved.kind, &url, &saved.api_key).await
+    }
+
     /// The address from a form, with the password that is saved for this app where the form shows it hidden.
     pub fn whole_address(&self, id: Option<i64>, url: &str) -> SourceResult<String> {
         let saved = id.map(|id| self.get(id)).transpose()?.map(|source| source.url).unwrap_or_default();
@@ -139,21 +164,8 @@ impl Connections {
                 if key.is_empty() {
                     let old_url: Option<String> =
                         conn.query_row("SELECT url FROM import_source WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-                    let origin = |u: &str| {
-                        reqwest::Url::parse(u).ok().map(|p| {
-                            (
-                                p.scheme().to_ascii_lowercase(),
-                                p.host_str().unwrap_or_default().to_ascii_lowercase(),
-                                p.port_or_known_default(),
-                            )
-                        })
-                    };
-                    let same_origin = old_url.as_deref().and_then(origin).is_some()
-                        && old_url.as_deref().and_then(origin) == origin(url);
-                    if !same_origin {
-                        return Err(SourceError::Invalid(
-                            "Enter the API key again when changing the app's address.".into(),
-                        ));
+                    if !old_url.is_some_and(|old| same_origin(&old, url)) {
+                        return Err(SourceError::Invalid(KEY_AGAIN.into()));
                     }
                 }
                 conn.execute(

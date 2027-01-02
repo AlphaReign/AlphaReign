@@ -417,3 +417,4 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
   - `POST /takeover-done/may-stay`, where a `mayStay` is true: what could not come in may stay as it is. Answers as the `GET`.
   - It is said once: a message of the person (`notices`), and the event `takeover_done` of the notifications.
 - The apps it comes from: `GET /import/sources`, `POST /import/sources/test`, `POST /import/sources`, `PUT /import/sources/{id}`, `DELETE /import/sources/{id}`; `POST /import/sources/{id}/run`, `GET /import/runs`.
+  The test takes `id` too, for one that is saved: with an empty `apiKey` its saved key is used, only at the saved address (scheme, host and port); for another it has to be typed again (400).

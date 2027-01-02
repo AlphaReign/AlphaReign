@@ -652,3 +652,20 @@ async fn adding_an_anime_from_anidb_names_the_real_reason_and_needs_no_hashing()
     let why = sources.add_anime(9001, w.anime).await.unwrap_err();
     assert!(why.contains("Add and update titles from AniDB"), "{why}");
 }
+
+#[tokio::test]
+async fn a_saved_app_is_tested_with_its_saved_key_only_at_its_saved_address() {
+    let w = world().await;
+    let (here, seen) = (sonarr(Seen::default()).await, Seen::default());
+    let elsewhere = sonarr(seen.clone()).await;
+    let id = w.connections.save(None, "sonarr", "", &here, "app-key").unwrap().id;
+    assert!(w.connections.check_change(id, &here, " ").await.unwrap().contains("4.0.14"));
+
+    let refused = w.connections.check_change(id, &elsewhere, "").await.unwrap_err().to_string();
+    assert_eq!(refused, "Enter the API key again when changing the app's address.");
+    assert!(seen.lock().unwrap().is_empty(), "the key went to another server");
+    // A key that is typed is what is tested, there and here.
+    assert!(w.connections.check_change(id, &elsewhere, "app-key").await.is_ok());
+    assert!(w.connections.check_change(id, &here, "wrong").await.is_err());
+    assert!(w.connections.check_change(id + 1, &here, "").await.is_err());
+}

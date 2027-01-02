@@ -25,6 +25,8 @@ pub fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceBody {
+    /// To test one that is saved: its key is used when the field is empty.
+    id: Option<i64>,
     #[serde(default)]
     kind: String,
     #[serde(default)]
@@ -39,7 +41,10 @@ async fn list(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Va
 }
 
 async fn test(State(state): State<AppState>, _admin: Admin, Json(body): Json<SourceBody>) -> ApiResult<Json<Value>> {
-    let version = state.import_sources.check(&body.kind, &body.url, &body.api_key).await?;
+    let version = match body.id {
+        Some(id) => state.import_sources.check_change(id, &body.url, &body.api_key).await?,
+        None => state.import_sources.check(&body.kind, &body.url, &body.api_key).await?,
+    };
     Ok(Json(json!({"version": version})))
 }
 
