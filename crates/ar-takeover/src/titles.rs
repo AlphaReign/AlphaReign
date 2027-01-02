@@ -39,8 +39,16 @@ pub struct Shape {
     pub slots: Vec<Slot>,
     /// The title is left alone as a whole already.
     pub hands_off: bool,
-    /// Here, and nobody asks for it: no file, no open request, nothing wanted or on its way.
-    pub idle: bool,
+    /// Here, and nobody asks for it: no file, no open request, nothing wanted or on its way. Nothing but its name is in
+    /// its library, so it can go where its files are.
+    pub free: bool,
+}
+
+impl Shape {
+    /// Free, and not left alone yet.
+    pub fn idle(&self) -> bool {
+        self.free && !self.hands_off
+    }
 }
 
 pub fn label(name: &str, year: Option<i64>) -> String {
@@ -122,12 +130,11 @@ impl Shape {
                 gets: None,
             })
             .collect();
-        let idle = !hands_off
-            && !asked
+        let free = !asked
             && slots.iter().all(|slot| {
                 slot.files.is_empty() && matches!(slot.state.as_str(), "not_on_disk" | "deleted" | "unavailable")
             });
-        Ok(Self { label: label(&title.name, title.year), library_id: title.library_id, slots, hands_off, idle })
+        Ok(Self { label: label(&title.name, title.year), library_id: title.library_id, slots, hands_off, free })
     }
 }
 

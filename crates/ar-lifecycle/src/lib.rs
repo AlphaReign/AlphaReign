@@ -1757,9 +1757,11 @@ impl Lifecycle {
     /// Take every title of a library out of the catalogue, with its requests, releases and
     /// history, so that the library can be removed. The files stay on disk: a person who
     /// removes a library has not asked for the folder to be emptied. Returns how many titles went.
+    ///
+    /// A title that an import took out of another library, where it was without a file, goes back there.
     pub fn forget_library_titles(&self, library_id: i64, by_user: i64) -> LifecycleResult<usize> {
         let library = self.catalog.library(library_id)?;
-        let removed = {
+        let (back, removed) = {
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
             // Work that waits for one of the items has nothing left to do.
@@ -1770,18 +1772,21 @@ impl Lifecycle {
             )?;
             // The rows of the files name the library itself, so they go first.
             tx.execute("DELETE FROM media_file WHERE library_id = ?1", [library_id])?;
+            let back = give_back(&tx, library_id)?;
             let removed = tx.execute("DELETE FROM title WHERE library_id = ?1", [library_id])?;
             tx.commit()?;
-            removed
+            (back, removed)
         };
+        let name = &library.name;
         if removed > 0 {
-            self.record(
-                "removed",
-                None,
-                None,
-                Some(by_user),
-                &format!("Removed the {removed} titles of the library {}; their files stay on disk", library.name),
-            )?;
+            let what = format!("Removed the {removed} titles of the library {name}; their files stay on disk");
+            self.record("removed", None, None, Some(by_user), &what)?;
+        }
+        if back > 0 {
+            let what = format!(
+                "{back} titles of the library {name} are back in the library they were in before the import, without a file; the files stay on disk"
+            );
+            self.record("removed", None, None, Some(by_user), &what)?;
         }
         Ok(removed)
     }
@@ -2827,6 +2832,43 @@ pub fn free_room(folder: &Path) -> Option<u64> {
 }
 
 /// Whether the file has another name on the disk, so that deleting this one frees nothing.
+/// Titles that an import put in this library and that were in another one before, as a name without a file: they are so
+/// again, and nobody asks for them. Their watch marks stay. Returns how many.
+fn give_back(tx: &rusqlite::Transaction<'_>, library_id: i64) -> rusqlite::Result<usize> {
+    let titles: Vec<(i64, Option<i64>)> = tx
+        .prepare(
+            "SELECT p.title_id, p.from_library FROM takeover_place p JOIN title t ON t.id = p.title_id
+              WHERE p.library_id = ?1 AND t.library_id = ?1",
+        )?
+        .query_map([library_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (title, from) in &titles {
+        tx.execute(
+            "UPDATE request SET state = 'cancelled', closed_at = ?2 WHERE title_id = ?1 AND state IN ('active', 'pending')",
+            params![title, now()],
+        )?;
+        tx.execute(
+            "UPDATE item SET state = 'not_on_disk', state_changed_at = ?2
+              WHERE title_id = ?1 AND state != 'not_on_disk'
+                AND NOT EXISTS (SELECT 1 FROM media_file f WHERE f.item_id = item.id AND f.deleted_at IS NULL)",
+            params![title, now()],
+        )?;
+        // The rules the takeover gave it go too.
+        tx.execute(
+            "UPDATE title SET retention = json_extract(b.before, '$.retention'),
+                    quality_profile_id = (SELECT id FROM quality_profile WHERE id = json_extract(b.before, '$.profile'))
+               FROM (SELECT before FROM takeover_go_title WHERE title_id = ?1 AND before IS NOT NULL ORDER BY id LIMIT 1) b
+              WHERE title.id = ?1",
+            [title],
+        )?;
+        tx.execute("UPDATE title SET library_id = ?2 WHERE id = ?1", params![title, from])?;
+        tx.execute("DELETE FROM hands_off_title WHERE title_id = ?1", [title])?;
+        tx.execute("DELETE FROM hands_off_item WHERE item_id IN (SELECT id FROM item WHERE title_id = ?1)", [title])?;
+        tx.execute("DELETE FROM takeover_place WHERE title_id = ?1", [title])?;
+    }
+    Ok(titles.len())
+}
+
 fn has_other_links(path: &Path) -> bool {
     #[cfg(unix)]
     {

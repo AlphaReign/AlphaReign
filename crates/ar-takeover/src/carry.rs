@@ -123,7 +123,11 @@ impl Takeover {
             Err(CatalogError::Invalid(why)) => return Ok(Err(why)),
             Err(error) => return Err(error.into()),
         };
-        self.mark_library(library.id)?;
+        self.db.write().execute(
+            "INSERT INTO hands_off_library (library_id, at, made) VALUES (?1, ?2, 1)
+             ON CONFLICT (library_id) DO UPDATE SET made = 1",
+            params![library.id, now()],
+        )?;
         for (server, key) in &data.links {
             // So that what is watched there later keeps coming in.
             if let Err(error) = self.servers.link_library(*server, library.id, Some(key)) {
@@ -169,15 +173,26 @@ impl Takeover {
             }
         };
         let shape = Shape::of(&self.db, &self.catalog.title(id)?)?;
-        if shape.hands_off {
+        if shape.hands_off && !shape.free {
             return Ok(Ok(None));
         }
-        if !shape.idle {
+        if !shape.free {
             return Ok(Ok(Some("Somebody asked for it meanwhile, so only its files are left alone".into())));
         }
-        self.db
-            .write()
-            .execute("INSERT OR IGNORE INTO hands_off_title (title_id, at) VALUES (?1, ?2)", params![id, now()])?;
+        let follows = matches!(data.title.found, Found::Here(_)) && shape.library_id != Some(library.id);
+        let mut conn = self.db.write();
+        let tx = conn.transaction()?;
+        if follows {
+            // It goes where its files are. Its place from before is remembered, for when this library is taken away.
+            tx.execute(
+                "INSERT INTO takeover_place (title_id, from_library, library_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (title_id) DO UPDATE SET library_id = excluded.library_id",
+                params![id, shape.library_id, library.id],
+            )?;
+            tx.execute("UPDATE title SET library_id = ?2 WHERE id = ?1", [id, library.id])?;
+        }
+        tx.execute("INSERT OR IGNORE INTO hands_off_title (title_id, at) VALUES (?1, ?2)", params![id, now()])?;
+        tx.commit()?;
         Ok(Ok(None))
     }
 

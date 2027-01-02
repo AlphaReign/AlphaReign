@@ -93,6 +93,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (81, include_str!("../migrations/0081_night_places.sql")),
     (82, include_str!("../migrations/0082_takeover_go.sql")),
     (83, include_str!("../migrations/0083_takeover_press.sql")),
+    (84, include_str!("../migrations/0084_old_folders.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -311,6 +312,54 @@ mod copy_tests {
         run(&mut conn, &path).unwrap();
         assert_eq!(conn.query_row::<String, _, _>(go, [], |r| r.get(0)).unwrap(), was);
         drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_an_import_made_in_83_is_known_in_84() {
+        let dir = std::env::temp_dir().join(format!("ar-migrate-83-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alphareign.db");
+        let mut conn = Connection::open(&path).unwrap();
+        for (_, sql) in MIGRATIONS.iter().filter(|m| m.0 <= 83) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 83).unwrap();
+        // One library the import made, and one that was here and got files too.
+        conn.execute_batch(
+            r#"INSERT INTO library (id, name, kind, folder, retention, quality_profile_id, created_at)
+                 SELECT n.column1, n.column2, 'movie', n.column2, 'keep', min(p.id), 1
+                   FROM (VALUES (1, 'Old'), (2, 'Films')) n, quality_profile p GROUP BY n.column1;
+               INSERT INTO hands_off_library (library_id, at) VALUES (1, 5), (2, 5);
+               INSERT INTO takeover_run (id, state, sources, created_at, finished_at) VALUES (1, 'done', '{}', 1, 2);
+               INSERT INTO takeover_line (run_id, part, plan, label, data, result, note) VALUES
+                 (1, 'library', 'take', 'Old', '{"library":{"folder":"Old"}}', 'done', NULL),
+                 (1, 'library', 'here', 'Films', '{"library":{"folder":"Films"}}', NULL, NULL);
+               INSERT INTO takeover_list (id, state, created_at, finished_at, summary) VALUES (1, 'ready', 3, 4, '{}');
+               INSERT INTO takeover_list_title (list_id, title_id, library_id, title) VALUES (1, 9, 1, 'Made Up Film');"#,
+        )
+        .unwrap();
+        run(&mut conn, &path).unwrap();
+        let made: Vec<(i64, bool)> = conn
+            .prepare("SELECT library_id, made FROM hands_off_library ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(made, [(1, true), (2, false)]);
+        // A list from before sends nothing to another library.
+        let into: (String, Option<i64>) = conn
+            .query_row("SELECT l.into_libraries, t.into_library FROM takeover_list l, takeover_list_title t", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(into, ("{}".into(), None));
+        drop(conn);
+        let back = Connection::open(dir.join("alphareign.v83.bak")).unwrap();
+        assert_eq!(back.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0)).unwrap(), 83);
+        drop(back);
         let _ = std::fs::remove_dir_all(dir);
     }
 

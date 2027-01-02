@@ -105,11 +105,92 @@ async fn an_item_that_is_being_fetched_is_left_out() {
     assert!(!ar_db::hands_off::item(&w.db, item).unwrap(), "what AlphaReign fetches stays under its rules");
 }
 
+/// A title that is here as a name only, in a library of its own folder.
+async fn listed(w: &World, tmdb: i64, library: i64) -> i64 {
+    w.catalog.add_movie(tmdb, library).await.unwrap().id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_title_follows_its_files() {
+    let w = world().await;
+    let mine = w.catalog.create_library("Mine", "movie", "keep", 1).unwrap();
+    let id = listed(&w, 101, mine.id).await;
+    let run = w.preview().await;
+    let said = w.lines(&run, |f| f.part = Some(Part::Title));
+    let line = said.iter().find(|l| l.label.starts_with("Invented Film")).unwrap();
+    assert_eq!(line.plan, "take");
+    let why = line.why.as_deref().unwrap();
+    assert!(why.contains("without a file, in the library Mine") && why.contains("left alone from now on"), "{why}");
+    w.import().await;
+    let (title, films) = (w.title("Invented Film"), w.title("Made Up Film").library_id);
+    assert_eq!((title.id, title.library_id), (id, films));
+    assert_eq!(title.files.len(), 1);
+    assert_eq!(w.files().len(), 4);
+    assert!(w.importer.rename_plan(id).unwrap().steps.is_empty(), "it is left alone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_that_followed_its_files_goes_back_when_their_library_is_taken_away() {
+    let w = world().await;
+    let mine = w.catalog.create_library("Mine", "movie", "keep", 1).unwrap();
+    let id = listed(&w, 101, mine.id).await;
+    let shape = |w: &World| {
+        let conn = w.db.read().unwrap();
+        conn.query_row(
+            "SELECT t.library_id, i.state, (SELECT count(*) FROM media_file f WHERE f.item_id = i.id),
+                    EXISTS (SELECT 1 FROM hands_off h WHERE h.item_id = i.id)
+               FROM title t JOIN item i ON i.title_id = t.id WHERE t.id = ?1",
+            [id],
+            |r| Ok::<(i64, String, i64, bool), _>((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    };
+    let before = (shape(&w), w.on_the_disk());
+    w.import().await;
+    assert_ne!(shape(&w), before.0);
+    let films = w.title("Made Up Film").library_id.unwrap();
+    w.lifecycle.forget_library_titles(films, w.sam).unwrap();
+    w.catalog.delete_library(films).unwrap();
+    assert_eq!((shape(&w), w.on_the_disk()), before);
+    // The others came with the import, and go with its library.
+    assert!(w.find("Made Up Film").is_none());
+    assert_eq!(w.count("SELECT count(*) FROM takeover_place"), 0);
+    // It can come in once more, with its watch mark.
+    w.import().await;
+    assert_eq!(w.title("Invented Film").files.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_with_files_here_and_there_goes_where_most_are() {
+    let w = world().await;
+    let mine = w.catalog.create_library("Mine", "series", "keep", 1).unwrap();
+    w.catalog.add_series(201, mine.id).await.unwrap();
+    // One episode lies in its own library, and two in the old folder.
+    let other = "Invented Show/Season 02/Invented.Show.S02E01.720p.WEB.x264-GRP.mkv";
+    w.file(&format!("Mine/{other}"), 20);
+    {
+        let (files, episodes) = sonarr_files(&[(1, 1, E1), (1, 2, E2), (2, 1, other)]);
+        let mut apps = w.fake.apps.lock().unwrap();
+        apps.episode_files.insert(1, files);
+        apps.episodes.insert(1, episodes);
+    }
+    let run = w.preview().await;
+    assert!(w.skipped(&run, Part::File, "S02E01").contains("most files of Invented Show (2015) are in another folder"));
+    w.carry_out(&run).await;
+    let title = w.title("Invented Show");
+    assert_eq!(title.files.len(), 2);
+    assert_ne!(title.library_id, Some(mine.id));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_a_title_in_another_library_is_left_out() {
     let w = world().await;
     let library = w.catalog.create_library("Mine", "movie", "keep", 1).unwrap();
-    w.catalog.add_movie(101, library.id).await.unwrap();
+    let id = listed(&w, 101, library.id).await;
+    // Somebody asks for it, so it is not idle.
+    w.db.write()
+        .execute("INSERT INTO request (title_id, user_id, created_at) VALUES (?1, ?2, 1)", [id, w.sam])
+        .unwrap();
     let run = w.preview().await;
     assert!(w.skipped(&run, Part::File, FILM).contains("is in the library Mine"));
     w.carry_out(&run).await;

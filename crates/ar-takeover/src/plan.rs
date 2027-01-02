@@ -11,7 +11,7 @@ use ar_sources::{AppFile, AppKind, AppTitle, Ids};
 
 use crate::disk::{Disk, MIN_EPISODE_BYTES, MIN_MOVIE_BYTES, Tie, folder_of, parts};
 use crate::marks::{Mark, Resume, change};
-use crate::titles::{Episode, TitleRef, Titles, code, label};
+use crate::titles::{Episode, Shape, TitleRef, Titles, code, label};
 use crate::{
     Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData, counted,
 };
@@ -623,7 +623,8 @@ impl<'a> Planner<'a> {
     /// One line for each file. Returns for each title the folder its files are taken into.
     fn plan_files(&mut self) -> Result<HashMap<TitleRef, String>, TakeoverError> {
         let known = self.known_files()?;
-        // A title lives in one library. A new one goes where most of its files are.
+        // A title lives in one library. A new one goes where most of its files are, and so does one that is here as a
+        // name only.
         let mut votes: HashMap<TitleRef, BTreeMap<String, usize>> = HashMap::new();
         for claim in self.claims.values() {
             if let Ok(folder) = &claim.folder {
@@ -633,7 +634,12 @@ impl<'a> Planner<'a> {
         let home: HashMap<TitleRef, String> = votes
             .into_iter()
             .filter_map(|(title, folders)| {
-                let most = folders.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+                // Of two that have as many, the one it is in.
+                let own = self.titles.get(&title).and_then(|shape| self.folder_of_shape(shape));
+                let most = folders.into_iter().max_by(|a, b| {
+                    let is_own = |folder: &String| own == Some(folder.as_str());
+                    a.1.cmp(&b.1).then(is_own(&a.0).cmp(&is_own(&b.0))).then(b.0.cmp(&a.0))
+                })?;
                 Some((title, most.0))
             })
             .collect();
@@ -710,6 +716,12 @@ impl<'a> Planner<'a> {
         Ok(taken)
     }
 
+    /// The folder of the library a title is in.
+    fn folder_of_shape(&self, shape: &Shape) -> Option<&str> {
+        let id = shape.library_id?;
+        self.libraries.iter().find(|library| library.id == id).map(|library| library.folder.as_str())
+    }
+
     fn library_name(&self, folder: &str) -> String {
         match self.library_of(folder) {
             Some(library) => library.name.clone(),
@@ -721,7 +733,8 @@ impl<'a> Planner<'a> {
     fn slots_for(&self, at: usize, path: &str, folder: &str, home: Option<&String>) -> Result<Vec<usize>, String> {
         let claim = &self.claims[&at];
         let shape = self.titles.get(&claim.title).ok_or("the title could not be read")?;
-        match shape.library_id.map(|id| self.libraries.iter().find(|l| l.id == id)) {
+        let bound = shape.library_id.filter(|_| !shape.free);
+        match bound.map(|id| self.libraries.iter().find(|l| l.id == id)) {
             Some(Some(library)) if library.folder != folder => {
                 return Err(format!("{} is in the library {}, and this file is not", shape.label, library.name));
             }
@@ -781,7 +794,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Why a film or episode gets no file.
-    fn why_not(&self, shape: &crate::titles::Shape, at: usize) -> Option<String> {
+    fn why_not(&self, shape: &Shape, at: usize) -> Option<String> {
         let slot = &shape.slots[at];
         let name = format!("{} {}", shape.label, code(slot.episode)).trim().to_string();
         if let Some(other) = &slot.gets {
@@ -821,15 +834,22 @@ impl<'a> Planner<'a> {
             let label = shape.label.clone();
             let gets_files = taken.get(&title);
             if let Found::Here(_) = title.found {
-                let folder = shape
-                    .library_id
-                    .and_then(|id| self.libraries.iter().find(|l| l.id == id))
-                    .map(|l| l.folder.clone())
-                    .unwrap_or_default();
-                let (plan, why) = if shape.idle && gets_files.is_some() {
-                    (Plan::Take, Some("It is here without a file. It is left alone from now on".to_string()))
-                } else {
-                    (Plan::Here, None)
+                let own = self.folder_of_shape(shape).unwrap_or_default().to_string();
+                let (plan, why, folder) = match gets_files.filter(|_| shape.free) {
+                    Some(folder) if *folder != own => {
+                        let from = match own.is_empty() {
+                            true => "in no library".to_string(),
+                            false => format!("in the library {}", self.library_name(&own)),
+                        };
+                        let why = format!(
+                            "It is here without a file, {from}. It goes to the library of its files, and is left alone from now on"
+                        );
+                        (Plan::Take, Some(why), folder.clone())
+                    }
+                    Some(_) if shape.idle() => {
+                        (Plan::Take, Some("It is here without a file. It is left alone from now on".to_string()), own)
+                    }
+                    _ => (Plan::Here, None, own),
                 };
                 let shown = self.library_name(&folder);
                 self.line(Part::Title, plan, label, why, shown, Data::Title(TitleData { title, folder }));
