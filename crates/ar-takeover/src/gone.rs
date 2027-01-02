@@ -53,7 +53,7 @@ fn tables(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
 
 fn rows(conn: &Connection, table: &str, column: &str, id: i64) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table} WHERE {column} = ?1"))?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+    let names: Vec<String> = stmt.column_names().map(String::from).collect();
     let row = |r: &rusqlite::Row<'_>| {
         let mut row = Row::new();
         for (at, name) in names.iter().enumerate() {

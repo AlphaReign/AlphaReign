@@ -170,7 +170,7 @@ function Folders({
                 </div>
                 <select
                   id={`folder-${folder.libraryId}`}
-                  className={`${selectClass} max-w-full`}
+                  className={`${selectClass} max-w-full min-w-0`}
                   disabled={disabled}
                   value={into ?? ''}
                   onChange={(event) => onPick(folder.libraryId, event.target.value === '' ? null : Number(event.target.value))}

@@ -1626,7 +1626,7 @@ impl ListMaker {
                 let whose = whose.insert(Whose::read(&services.db)?);
                 into::cross(&services, scope, whose, into, names, &self.way, &self.room)?
             };
-            what_if(&services, scope, apps, choices, user, warnings, (&crossings, whose.as_mut()), &step)?
+            what_if(&services, scope, apps, (choices, user), warnings, (&crossings, whose.as_mut()), &step)?
         };
         drop(copy);
         if let Some(second) = second {
@@ -1787,8 +1787,7 @@ fn what_if(
     services: &Services,
     scope: &Scope,
     apps: &[AppRead],
-    choices: &Choices,
-    user: i64,
+    (choices, user): (&Choices, i64),
     mut warnings: Vec<String>,
     (crossings, whose): (&Crossings, Option<&mut Whose>),
     step: Step<'_>,

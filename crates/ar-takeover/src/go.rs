@@ -384,11 +384,11 @@ type Roots = HashMap<i64, PathBuf>;
 
 impl Step {
     /// Where the thing is before and after.
-    fn old(&self, roots: &Roots) -> PathBuf {
+    fn old_path(&self, roots: &Roots) -> PathBuf {
         roots[&self.library].join(&self.path)
     }
 
-    fn new(&self, roots: &Roots) -> PathBuf {
+    fn new_path(&self, roots: &Roots) -> PathBuf {
         roots[&self.into].join(&self.becomes)
     }
 }
@@ -958,7 +958,7 @@ impl Go {
             let _names = self.services.lifecycle.hold_names();
             for step in &steps {
                 // A copy is settled when its title goes on: until then the database has one of the two.
-                match hands::stands(&step.old(&roots), &step.new(&roots)) {
+                match hands::stands(&step.old_path(&roots), &step.new_path(&roots)) {
                     Stands::New if !back || step.state != "undone" => self.write_path(step, false)?,
                     Stands::Old => self.write_path(step, true)?,
                     _ => {}
@@ -1470,8 +1470,8 @@ impl Go {
                 )?;
                 // The last one may have gone just now, and the database not know it yet.
                 let gone = |step: &Step| match id == step.library {
-                    true => hands::stands(&step.old(roots), &step.new(roots)) == Stands::New,
-                    false => hands::stands(&step.old(roots), &step.new(roots)) == Stands::Old,
+                    true => hands::stands(&step.old_path(roots), &step.new_path(roots)) == Stands::New,
+                    false => hands::stands(&step.old_path(roots), &step.new_path(roots)) == Stands::Old,
                 };
                 if !has || steps.iter().any(gone) {
                     continue;
@@ -1611,12 +1611,13 @@ impl Go {
     fn tidy(&self, roots: &Roots, steps: &[Step], back: bool) {
         let folder = |path: PathBuf| path.parent().map(Path::to_path_buf).unwrap_or(path);
         for step in steps.iter().filter(|step| !step.folder) {
-            let (left, root) = if back { (step.new(roots), step.into) } else { (step.old(roots), step.library) };
+            let (left, root) =
+                if back { (step.new_path(roots), step.into) } else { (step.old_path(roots), step.library) };
             hands::remove_if_empty(&roots[&root], &folder(left));
         }
         let mut folders: BTreeSet<PathBuf> = BTreeSet::new();
         for step in steps {
-            folders.extend([folder(step.old(roots)), folder(step.new(roots))]);
+            folders.extend([folder(step.old_path(roots)), folder(step.new_path(roots))]);
         }
         folders.iter().filter(|folder| folder.is_dir()).for_each(|folder| hands::flush_folder(folder));
     }
@@ -1697,7 +1698,7 @@ impl Go {
     }
 
     fn forward(&self, title: &mut Title, roots: &Roots, step: &Step) -> Result<(), Halt> {
-        let (old, new) = (step.old(roots), step.new(roots));
+        let (old, new) = (step.old_path(roots), step.new_path(roots));
         match hands::stands(&old, &new) {
             Stands::Nowhere => return Err(Halt::Why(format!("{} is not there any more.", step.path))),
             Stands::New => {
@@ -1810,7 +1811,7 @@ impl Go {
             || made.iter().for_each(|folder| drop(made_in.map(|root| std::fs::remove_dir(root.join(folder)))));
         let mut passed = Vec::new();
         for step in &steps {
-            let (old, new) = (step.old(roots), step.new(roots));
+            let (old, new) = (step.old_path(roots), step.new_path(roots));
             let hidden = [&old, &new].map(|path| path.with_file_name(format!(".alphareign-moving-{}", step.id)));
             match hands::stands(&old, &new) {
                 Stands::Old => {
@@ -1907,7 +1908,7 @@ impl Go {
             if let Ok(roots) = &place {
                 self.reachable(&title, roots, &steps)?;
                 for step in &steps {
-                    let stands = hands::stands(&step.old(roots), &step.new(roots));
+                    let stands = hands::stands(&step.old_path(roots), &step.new_path(roots));
                     if stands == Stands::Both && step.state == "done" {
                         return Err(Halt::Why(format!("The name {} is taken now.", step.path)));
                     }
