@@ -98,97 +98,19 @@ async fn the_go_does_what_the_list_says() {
     assert!(w.fake.seen.lock().unwrap().iter().all(|request| request.starts_with("GET ")));
 }
 
-const POINTS: &[Point] = &[
-    Point::Noted,
-    Point::FolderMade,
-    Point::Renamed,
-    Point::Written,
-    Point::AllSteps,
-    Point::Moved,
-    Point::Ruled,
-    Point::Freed,
-    Point::AllFree,
-    Point::Asked,
-    Point::LastDone,
-    Point::PartCopied,
-    Point::Copied,
-    Point::CopyNamed,
-    Point::CopyWritten,
-    Point::OldRemoved,
-    Point::HandsOffAgain,
-    Point::AllBack,
-];
-
-/// Carry out what waits, and break off when a point is reached for the nth time. Returns whether it was.
-async fn broken_at(s: &Stand, point: Point, nth: usize) -> bool {
-    let many = Arc::new(AtomicUsize::new(0));
-    let seen = many.clone();
-    let hook = Arc::new(move |at: Point| at == point && seen.fetch_add(1, Ordering::SeqCst) + 1 == nth);
-    match s.go().with_hook(hook).work().await {
-        Err(TakeoverError::BrokenOff) => true,
-        Ok(_) => false,
-        Err(error) => panic!("{point:?} {nth}: {error}"),
-    }
-}
-
-/// The server starts again: first the disk is looked at, then the files are looked for, then the job goes on.
-async fn start_again(s: Stand) -> Stand {
-    let dir = s.dir.clone();
-    std::mem::forget(s);
-    let mut s = Stand::open(&dir);
-    s.remove = true;
-    s.go().recover().unwrap();
-    s.nothing_is_lost();
-    let report = s.services.lifecycle.forget_vanished_files().unwrap();
-    assert_eq!(report.gone, 0);
-    s.go().work().await.unwrap();
-    s
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn every_point_survives_a_kill() {
     let w = ready().await;
     let mut tried = BTreeMap::new();
     for copies in [false, true] {
-        // How it is without a kill.
-        let whole = Stand::of(&w);
-        if copies {
-            whole.copies();
-        }
-        let old = (whole.disk(), whole.folders());
-        let go = whole.through(Only::Everything).await.id;
-        let new = (whole.disk(), whole.folders(), whole.rules());
-        whole.undone(go).await;
-        let back = (whole.disk(), whole.folders(), whole.rules());
-        assert_eq!((&back.0, &back.1), (&old.0, &old.1));
-        for undo in [false, true] {
-            for point in POINTS {
-                for nth in 1.. {
-                    let s = Stand::of(&w);
-                    if copies {
-                        s.copies();
-                    }
-                    let go = s.press(Only::Everything).await;
-                    if undo {
-                        s.go().work().await.unwrap();
-                        s.goes().undo(go, None).unwrap();
-                    }
-                    if !broken_at(&s, *point, nth).await {
-                        break;
-                    }
-                    *tried.entry(format!("{point:?}")).or_insert(0) += 1;
-                    let s = start_again(s).await;
-                    let at = format!("{point:?} {nth}, copies {copies}, undo {undo}");
-                    let is = s.goes().get(go).unwrap();
-                    assert_eq!(is.titles.get(if undo { "undone" } else { "done" }), Some(&5), "{at}: {is:?}");
-                    let (disk, folders, rules) = if undo { &back } else { &new };
-                    assert!(s.disk() == *disk, "{at}: {:#?}", s.disk().keys());
-                    assert_eq!(&s.folders(), folders, "{at}");
-                    assert_eq!(&s.rules(), rules, "{at}");
-                    s.nothing_is_lost();
-                }
+        let make = || {
+            let s = Stand::of(&w);
+            if copies {
+                s.copies();
             }
-        }
+            s
+        };
+        survives(make, &mut tried).await;
     }
     // Each was reached, most of them more than once.
     assert_eq!(tried.len(), POINTS.len(), "{tried:?}");

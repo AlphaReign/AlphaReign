@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use ar_db::Db;
 use ar_db::rusqlite::params;
-use ar_takeover::go::{Go, GoTitle, GoView, Goes, Only, Pressed};
+use ar_takeover::TakeoverError;
+use ar_takeover::go::{Go, GoTitle, GoView, Goes, Only, Point, Pressed};
 use ar_takeover::list::{Choices, List, ListMaker, Lists, Services, Side};
 use serde_json::json;
 
@@ -92,6 +94,13 @@ pub fn monitored(w: &World, radarr: usize) {
 
 /// The household with small files and what lies beside them, imported. Sonarr waits for season 1.
 pub async fn household() -> World {
+    let w = not_imported().await;
+    w.import().await;
+    w
+}
+
+/// The same before the import.
+pub async fn not_imported() -> World {
     let w = world().await;
     for path in [FILM, FILM2, LOOSE, LOOSE_NFO] {
         small(&w.root.join("Films").join(path));
@@ -115,7 +124,6 @@ pub async fn household() -> World {
         apps.sonarr[0]["seasons"] =
             json!([{"seasonNumber": 1, "monitored": true}, {"seasonNumber": 2, "monitored": false}]);
     }
-    w.import().await;
     w
 }
 
@@ -300,6 +308,91 @@ impl Stand {
     /// As if every file went to another disk.
     pub fn copies(&self) {
         self.db().write().execute("UPDATE takeover_list_step SET copies = 1 WHERE kind = 'file'", params![]).unwrap();
+    }
+}
+
+pub const POINTS: &[Point] = &[
+    Point::Noted,
+    Point::FolderMade,
+    Point::Renamed,
+    Point::Written,
+    Point::AllSteps,
+    Point::Moved,
+    Point::Ruled,
+    Point::Freed,
+    Point::AllFree,
+    Point::Asked,
+    Point::LastDone,
+    Point::PartCopied,
+    Point::Copied,
+    Point::CopyNamed,
+    Point::CopyWritten,
+    Point::OldRemoved,
+    Point::HandsOffAgain,
+    Point::AllBack,
+];
+
+/// Carry out what waits, and break off when a point is reached for the nth time. Returns whether it was.
+pub async fn broken_at(s: &Stand, point: Point, nth: usize) -> bool {
+    let many = Arc::new(AtomicUsize::new(0));
+    let seen = many.clone();
+    let hook = Arc::new(move |at: Point| at == point && seen.fetch_add(1, Ordering::SeqCst) + 1 == nth);
+    match s.go().with_hook(hook).work().await {
+        Err(TakeoverError::BrokenOff) => true,
+        Ok(_) => false,
+        Err(error) => panic!("{point:?} {nth}: {error}"),
+    }
+}
+
+/// The server starts again: first the disk is looked at, then the files are looked for, then the job goes on.
+pub async fn start_again(s: Stand) -> Stand {
+    let dir = s.dir.clone();
+    std::mem::forget(s);
+    let mut s = Stand::open(&dir);
+    s.remove = true;
+    s.go().recover().unwrap();
+    s.nothing_is_lost();
+    let report = s.services.lifecycle.forget_vanished_files().unwrap();
+    assert_eq!(report.gone, 0);
+    s.go().work().await.unwrap();
+    s
+}
+
+/// Break off at every point there is, forwards and with an undo, and go on: it ends as it does without a kill.
+/// `tried`: how often each point was reached.
+pub async fn survives(make: impl Fn() -> Stand, tried: &mut BTreeMap<String, usize>) {
+    let whole = make();
+    let old = (whole.disk(), whole.folders());
+    let go = whole.through(Only::Everything).await;
+    let many = go.titles["done"];
+    let new = (whole.disk(), whole.folders(), whole.rules());
+    whole.undone(go.id).await;
+    let back = (whole.disk(), whole.folders(), whole.rules());
+    assert_eq!((&back.0, &back.1), (&old.0, &old.1));
+    for undo in [false, true] {
+        for point in POINTS {
+            for nth in 1.. {
+                let s = make();
+                let go = s.press(Only::Everything).await;
+                if undo {
+                    s.go().work().await.unwrap();
+                    s.goes().undo(go, None).unwrap();
+                }
+                if !broken_at(&s, *point, nth).await {
+                    break;
+                }
+                *tried.entry(format!("{point:?}")).or_insert(0) += 1;
+                let s = start_again(s).await;
+                let at = format!("{point:?} {nth}, undo {undo}");
+                let is = s.goes().get(go).unwrap();
+                assert_eq!(is.titles.get(if undo { "undone" } else { "done" }), Some(&many), "{at}: {is:?}");
+                let (disk, folders, rules) = if undo { &back } else { &new };
+                assert!(s.disk() == *disk, "{at}: {:#?}", s.disk().keys());
+                assert_eq!(&s.folders(), folders, "{at}");
+                assert_eq!(&s.rules(), rules, "{at}");
+                s.nothing_is_lost();
+            }
+        }
     }
 }
 

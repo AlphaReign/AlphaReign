@@ -378,7 +378,8 @@ fn over_there(
     // A name is free when nothing has it there, no other one gets it, and no other one has it on its way.
     let mut choose = |at: usize, wished: Option<String>| {
         // The last is for two old folders of one title that have a thing of the same name.
-        let apart = names.map(|(folder, _)| format!("{folder}/{}", moves.entries[at].path));
+        let twice = std::fs::symlink_metadata(into_root.join(&homes[at])).is_err();
+        let apart = names.filter(|_| twice).map(|(folder, _)| format!("{folder}/{}", moves.entries[at].path));
         let found = wished.into_iter().chain([homes[at].clone()]).chain(apart).find(|name| {
             let low = name.to_lowercase();
             !taken.contains(&low)

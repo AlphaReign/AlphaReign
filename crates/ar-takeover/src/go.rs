@@ -1146,7 +1146,10 @@ impl Go {
         for title in self.titles_in("('backing', 'undoing')")?.into_iter().rev() {
             let result = if title.state == "backing" { self.back(&title) } else { self.undo(&title) };
             match result {
-                Ok(()) => changed.extend(self.libraries_of(title.id)?),
+                Ok(()) => {
+                    let (library, into) = self.libraries_of(title.id)?;
+                    changed.extend(library.into_iter().chain(into));
+                }
                 Err(Halt::Why(why)) if title.state == "backing" => self.set(&title, "held", Some(&why))?,
                 Err(Halt::Why(why)) => {
                     // What it asks for may still be open.
@@ -1169,13 +1172,12 @@ impl Go {
     }
 
     /// The libraries of a title of a Go as they are now: one that had gone has come back.
-    fn libraries_of(&self, go_title: i64) -> TakeoverResult<Vec<i64>> {
-        let (library, into): (Option<i64>, Option<i64>) = self.db().read()?.query_row(
+    fn libraries_of(&self, go_title: i64) -> TakeoverResult<(Option<i64>, Option<i64>)> {
+        Ok(self.db().read()?.query_row(
             "SELECT library_id, into_library FROM takeover_go_title WHERE id = ?1",
             [go_title],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(library.into_iter().chain(into).collect())
+        )?)
     }
 
     /// The libraries of old folders whose files are all in others now.
@@ -1889,7 +1891,8 @@ impl Go {
         if !there {
             return Err(Halt::Why("The title is not in AlphaReign any more.".into()));
         }
-        // The library of the old folder went when it was empty.
+        // The library of the old folder went when it was empty. Another title may have brought it back just now.
+        (title.library_id, title.into) = self.libraries_of(title.id)?;
         if let Some(gone) = title.library_id.filter(|library| *library < 0) {
             title.library_id = Some(self.bring_back(-gone)?);
         }

@@ -184,6 +184,8 @@ pub struct ListTitle {
     pub title_id: i64,
     pub title: String,
     pub library: String,
+    /// The library its files go into, when that is another one. `becomes` of them is inside that one.
+    pub into: Option<String>,
     pub counts: BTreeMap<String, Sum>,
     /// The place of the title in the list, to ask for the ones after it.
     pub place: i64,
@@ -307,7 +309,9 @@ impl Lists {
             "WITH page AS (
                 SELECT title_id, min(id) AS place FROM takeover_list_file WHERE list_id = ?1 GROUP BY title_id
                 HAVING place > ?3 AND (?2 IS NULL OR sum(what = ?2) > 0) ORDER BY place LIMIT ?4)
-             SELECT f.title_id, f.title, f.library, p.place, f.what, count(*), sum(f.bytes), {now}
+             SELECT f.title_id, f.title, f.library, p.place, f.what, count(*), sum(f.bytes), {now},
+                    (SELECT l.name FROM takeover_list_title n JOIN library l ON l.id = n.into_library
+                      WHERE n.list_id = ?1 AND n.title_id = f.title_id)
                FROM page p JOIN takeover_list_file f ON f.list_id = ?1 AND f.title_id = p.title_id
               GROUP BY p.place, f.what ORDER BY p.place",
         ))?;
@@ -320,6 +324,7 @@ impl Lists {
                     title_id,
                     title: r.get(1)?,
                     library: r.get(2)?,
+                    into: r.get(8)?,
                     place: r.get(3)?,
                     now: r.get(7)?,
                     counts: BTreeMap::new(),
