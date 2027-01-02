@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { api, type CustomFormat, type QualityProfile, type QualityProfileInput } from '@/lib/api'
+import { withQuality } from '@/lib/quality-order'
 
 function toInput(profile: QualityProfile): QualityProfileInput {
   return {
@@ -53,16 +54,9 @@ function ProfileForm({
     onError: (error) => toast.error(error.message),
   })
   function toggle(quality: string, on: boolean) {
-    // The profile keeps AlphaReign's own order, best first, whatever order the boxes were ticked in.
-    const chosen = new Set(form.qualities)
-    if (on) chosen.add(quality)
-    else chosen.delete(quality)
+    const chosen = withQuality(form.qualities, quality, on, qualities)
     // A cutoff that is no longer in the profile is dropped with its quality.
-    setForm({
-      ...form,
-      qualities: qualities.filter((q) => chosen.has(q)),
-      cutoff: form.cutoff && chosen.has(form.cutoff) ? form.cutoff : null,
-    })
+    setForm({ ...form, qualities: chosen, cutoff: form.cutoff && chosen.includes(form.cutoff) ? form.cutoff : null })
   }
   function submit(event: FormEvent) {
     event.preventDefault()
@@ -81,7 +75,7 @@ function ProfileForm({
         />
       </div>
       <fieldset>
-        <legend className="mb-2 text-sm font-medium">Allowed qualities, best first</legend>
+        <legend className="mb-2 text-sm font-medium">Allowed qualities</legend>
         <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 sm:grid-cols-3 lg:grid-cols-4">
           {qualities.map((quality) => (
             <label key={quality} className="flex items-center gap-2 text-sm">
@@ -95,6 +89,7 @@ function ProfileForm({
             </label>
           ))}
         </div>
+        {form.qualities.length > 0 && <p className="mt-2 text-xs text-muted-foreground">Best first: {form.qualities.join(', ')}</p>}
         <p className="mt-2 text-xs text-muted-foreground">
           The best allowed quality that is available is taken. CAM, BR-DISK, Raw-HD and Unknown are best left off.
         </p>
