@@ -2516,6 +2516,16 @@ impl Indexers {
     /// brought up to date.
     fn save_judged(&self, judged: &[JudgedRelease]) -> IndexerResult<()> {
         for batch in judged.chunks(SAVE_BATCH) {
+            // What is there of them is read before the writer is taken: on a busy disk each page that is not in memory takes
+            // its time, and the write finds them there.
+            {
+                let conn = self.db.read()?;
+                let mut there =
+                    conn.prepare_cached("SELECT length(formats) FROM release WHERE item_id = ?1 AND guid = ?2")?;
+                for one in batch {
+                    there.query_row(params![one.item_id, one.release.guid], |r| r.get::<_, i64>(0)).optional()?;
+                }
+            }
             let mut conn = self.db.write();
             let tx = conn.transaction()?;
             {

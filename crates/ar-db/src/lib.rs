@@ -135,8 +135,9 @@ struct Changes {
 /// Kept to be seen in the log and asked for by [`Db::slow_writes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlowWrite {
-    /// The writer was held this long by the code at `at`.
-    Held { at: String, ms: u64, background: bool },
+    /// The writer was held this long by the code at `at`. `commit_ms`: how much of it came after its last commit began, which
+    /// is the disk alone. The rest is the work itself, and what it had to read from the disk.
+    Held { at: String, ms: u64, commit_ms: u64, background: bool },
     /// A write of the page at `at` waited this long, behind the code at `behind`.
     Waited { at: String, ms: u64, behind: Option<String> },
 }
@@ -182,6 +183,8 @@ pub struct WriteGuard<'a> {
     gate: &'a WriteGate,
     changes: &'a Changes,
     slow: &'a Mutex<VecDeque<SlowWrite>>,
+    /// When the last commit of the writer began.
+    committing: &'a Mutex<Option<Instant>>,
     at: &'static Location<'static>,
     since: Instant,
     background: bool,
@@ -203,14 +206,16 @@ impl DerefMut for WriteGuard<'_> {
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         self.conn.take();
+        let committing = self.committing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         // Only now others can read it.
         self.changes.done.fetch_or(self.changes.now.swap(0, Ordering::Relaxed), Ordering::Release);
         self.gate.leave();
         let held = self.since.elapsed();
         if held > SLOW_HOLD {
             let ms = held.as_millis() as u64;
-            tracing::warn!(ms, at = %self.at, background = self.background, "a write held the database writer for long");
-            note(self.slow, SlowWrite::Held { at: self.at.to_string(), ms, background: self.background });
+            let commit_ms = committing.map_or(0, |began| began.elapsed().as_millis() as u64);
+            tracing::warn!(ms, commit_ms, at = %self.at, background = self.background, "a write held the database writer for long");
+            note(self.slow, SlowWrite::Held { at: self.at.to_string(), ms, commit_ms, background: self.background });
         }
     }
 }
@@ -238,6 +243,7 @@ pub struct Db {
     changes: Arc<Changes>,
     /// Writes that held the writer for long, and page writes that waited long for it.
     slow: Arc<Mutex<VecDeque<SlowWrite>>>,
+    committing: Arc<Mutex<Option<Instant>>>,
     readers: r2d2::Pool<SqliteConnectionManager>,
     background_readers: r2d2::Pool<SqliteConnectionManager>,
     path: Arc<PathBuf>,
@@ -319,6 +325,13 @@ impl Db {
             }
         }))?;
 
+        let committing: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let began = committing.clone();
+        writer.commit_hook(Some(move || {
+            *began.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+            false
+        }))?;
+
         let writer = Arc::new(Mutex::new(writer));
         start_checkpoints(path, Arc::downgrade(&writer));
         Ok(Self {
@@ -326,6 +339,7 @@ impl Db {
             gate: Arc::new(WriteGate::default()),
             changes,
             slow: Arc::default(),
+            committing,
             readers,
             background_readers,
             path: Arc::new(path.to_path_buf()),
@@ -384,6 +398,7 @@ impl Db {
             gate: &self.gate,
             changes: &self.changes,
             slow: &self.slow,
+            committing: &self.committing,
             at,
             since: Instant::now(),
             background,
@@ -514,12 +529,16 @@ fn backup_made(name: &str) -> Option<(String, u32)> {
 
 /// How often it is looked whether the write-ahead log should be copied into the database.
 const CHECKPOINT_LOOK: Duration = Duration::from_secs(10);
-/// It is copied when it holds so many pages (4 MB), or after this time.
+/// It is copied when it holds so many pages (32 MB), or after this time.
 ///
 /// Not more often: when all of it was copied, the next write begins the log anew, and SQLite then waits for
 /// the disk inside that write, to be safe when the power fails. On a disk that is busy with a download this took
 /// seconds, in a write of one row that held the writer. Copied every ten seconds, it met one write in each ten seconds.
-const CHECKPOINT_PAGES: i64 = 1_000;
+/// Copied at 4 MB, it met a write of the night again and again, which stores many thousands of releases beside downloads
+/// at full speed: 8.5 s for 25 of them. It cannot be taken out of the write, only be made seldom.
+const CHECKPOINT_PAGES: i64 = 8_000;
+/// A log that has grown past this is cut back to nothing once all of it is copied.
+const LARGE_LOG: i64 = 2 * CHECKPOINT_PAGES;
 const CHECKPOINT_AFTER: Duration = Duration::from_secs(15 * 60);
 
 /// A passive checkpoint: it takes no write lock, so writes go on meanwhile.
@@ -564,9 +583,9 @@ fn start_checkpoints(path: &Path, alive: std::sync::Weak<Mutex<Connection>>) {
                             "the database log was copied in"
                         );
                     }
-                    // PASSIVE never shrinks the -wal file. Once the log has grown past ~16 MB and
+                    // PASSIVE never shrinks the -wal file. Once the log has grown past that and
                     // all pages are copied in, try a fast TRUNCATE when no writer/reader blocks it.
-                    if log > 4_000 && copied >= log {
+                    if log > LARGE_LOG && copied >= log {
                         let _ = conn.busy_timeout(Duration::from_millis(50));
                         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
                         let _ = conn.busy_timeout(Duration::from_secs(5));
@@ -1074,13 +1093,56 @@ mod tests {
         assert_eq!(begun_anew(&db), before + 5);
 
         // It is copied when much has come together, or after a time, and not when nothing waits.
-        db.write().execute_batch("CREATE TABLE b (x BLOB); INSERT INTO b VALUES (zeroblob(5000000))").unwrap();
+        db.write().execute_batch("CREATE TABLE b (x BLOB); INSERT INTO b VALUES (zeroblob(40000000))").unwrap();
         assert!(checkpoint_due(&look, last).unwrap());
         db.checkpoint().unwrap();
         let long_ago = Instant::now() - CHECKPOINT_AFTER;
         assert!(!checkpoint_due(&look, long_ago).unwrap());
         db.write().execute("UPDATE t SET x = 9", []).unwrap();
         assert!(!checkpoint_due(&look, last).unwrap() && checkpoint_due(&look, long_ago).unwrap());
+    }
+
+    #[test]
+    fn a_night_of_writes_begins_the_log_anew_only_now_and_then() {
+        let db = Db::open_temp().unwrap();
+        db.write().execute_batch("CREATE TABLE t (x BLOB)").unwrap();
+        let look = Connection::open(db.path()).unwrap();
+        let (before, last) = (begun_anew(&db), Instant::now());
+        // 48 MB, twenty pages at a time, with a look after each.
+        for _ in 0..600 {
+            db.write().execute("INSERT INTO t (x) VALUES (zeroblob(80000))", []).unwrap();
+            if checkpoint_due(&look, last).unwrap() {
+                db.checkpoint().unwrap();
+            }
+        }
+        assert_eq!(begun_anew(&db), before + 1, "each time one write waits for the disk");
+    }
+
+    #[test]
+    fn a_long_hold_says_how_much_of_it_was_the_commit() {
+        let db = Db::open_temp().unwrap();
+        {
+            let mut conn = db.write();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            tx.commit().unwrap();
+        }
+        {
+            // After the commit began: what takes long here stands for the disk.
+            let conn = db.write();
+            conn.execute("INSERT INTO t VALUES (1)", []).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        let of_commit: Vec<bool> = db
+            .slow_writes()
+            .iter()
+            .filter_map(|n| match n {
+                SlowWrite::Held { ms, commit_ms, .. } => Some(commit_ms * 2 > *ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(of_commit, [false, true], "{:?}", db.slow_writes());
     }
 
     #[test]
@@ -1110,7 +1172,7 @@ mod tests {
         );
         assert!(
             notes.iter().any(
-                |n| matches!(n, SlowWrite::Held { at, ms, background: true } if at.starts_with(here) && *ms >= 500)
+                |n| matches!(n, SlowWrite::Held { at, ms, background: true, .. } if at.starts_with(here) && *ms >= 500)
             ),
             "{notes:?}"
         );
