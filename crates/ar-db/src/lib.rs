@@ -5,6 +5,7 @@ pub mod closed;
 pub mod ended;
 pub mod hands_off;
 mod hidden;
+pub mod media;
 mod migrate;
 pub mod names;
 pub mod settings;

@@ -159,6 +159,8 @@ pub struct Usenet {
     settings: Settings,
     /// Where downloads live when no media folder is set.
     default_root: PathBuf,
+    /// The folder in the media folder that the downloads are in, when that is mounted higher than it was.
+    inside: Option<String>,
     /// A downloads folder given at start. It wins over the setting.
     fixed_root: Option<PathBuf>,
     http: reqwest::Client,
@@ -217,6 +219,7 @@ impl Usenet {
         Self {
             db,
             settings,
+            inside: None,
             default_root: data_dir.join("downloads").join("usenet"),
             fixed_root: None,
             http,
@@ -255,7 +258,7 @@ impl Usenet {
         if set.trim().is_empty() {
             self.default_root.clone()
         } else {
-            PathBuf::from(set.trim()).join("downloads").join("usenet")
+            ar_db::media::downloads(Path::new(set.trim()), self.inside.as_deref()).join("usenet")
         }
     }
 
@@ -292,6 +295,12 @@ impl Usenet {
 
     pub fn with_default_downloads_root(mut self, root: PathBuf) -> Self {
         self.default_root = root;
+        self
+    }
+
+    /// The downloads are in this folder of a media folder that is set in the app.
+    pub fn with_inside(mut self, inside: Option<String>) -> Self {
+        self.inside = inside;
         self
     }
 

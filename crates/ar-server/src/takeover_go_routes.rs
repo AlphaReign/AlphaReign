@@ -153,7 +153,13 @@ async fn players(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json
     let libraries: BTreeMap<i64, ar_catalog::Library> = {
         let taken: Vec<i64> = {
             let conn = state.db.read()?;
-            let mut stmt = conn.prepare("SELECT library_id FROM hands_off_library")?;
+            // Those of the old folders, and those their files go into.
+            let mut stmt = conn.prepare(
+                "SELECT library_id FROM hands_off_library
+                 UNION SELECT into_library FROM takeover_go_title WHERE into_library IS NOT NULL
+                 UNION SELECT into_library FROM takeover_list_title WHERE into_library IS NOT NULL
+                    AND list_id = (SELECT max(id) FROM takeover_list WHERE state = 'ready')",
+            )?;
             stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
         };
         state.catalog.libraries()?.into_iter().filter(|l| taken.contains(&l.id)).map(|l| (l.id, l)).collect()

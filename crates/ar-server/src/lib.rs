@@ -100,7 +100,8 @@ impl AppState {
         default_media_dir: PathBuf,
     ) -> Self {
         let (events, _) = broadcast::channel(512);
-        let downloads = default_media_dir.join("downloads");
+        let inside = ar_db::media::inside(&db).ok().flatten();
+        let downloads = ar_db::media::downloads(&default_media_dir, inside.as_deref());
         let mut catalog =
             Catalog::new(db.clone(), settings.clone(), &data_dir).with_default_libraries_root(default_media_dir);
         if let Some(media) = &media_dir {
@@ -146,17 +147,19 @@ impl AppState {
         };
         let mut torrents = Torrents::new(db.clone(), settings.clone(), &data_dir)
             .with_default_downloads_root(downloads.join("torrents"))
+            .with_inside(inside.clone())
             .with_files_known(pack_check.clone())
             .with_files_check(files_check.clone());
         if let Some(media) = &media_dir {
-            torrents = torrents.with_downloads_root(media.join("downloads").join("torrents"));
+            torrents = torrents.with_downloads_root(ar_db::media::downloads(media, inside.as_deref()).join("torrents"));
         }
         let mut usenet = Usenet::new(db.clone(), settings.clone(), &data_dir)
             .with_default_downloads_root(downloads.join("usenet"))
+            .with_inside(inside.clone())
             .with_files_known(pack_check)
             .with_files_check(files_check);
         if let Some(media) = &media_dir {
-            usenet = usenet.with_downloads_root(media.join("downloads").join("usenet"));
+            usenet = usenet.with_downloads_root(ar_db::media::downloads(media, inside.as_deref()).join("usenet"));
         }
         let media_servers = MediaServers::new(db.clone(), lifecycle.clone());
         let import_sources = ar_sources::Connections::new(db.clone());

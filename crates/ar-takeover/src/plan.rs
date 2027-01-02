@@ -107,7 +107,8 @@ impl<'a> Planner<'a> {
         let apps = self.read_apps(choice).await?;
         let servers = self.read_servers(choice).await?;
         self.step("Looking through the folders")?;
-        self.disk = Disk::read(&self.on.catalog.libraries_root());
+        let inside = ar_db::media::inside(&self.on.db)?;
+        self.disk = Disk::read(&self.on.catalog.libraries_root(), inside.as_deref());
         if self.disk.files.is_empty() {
             return Err(TakeoverError::Stopped(format!(
                 "There is no video in the media folder {}. Is the disk connected, and is it the folder the other apps use?",

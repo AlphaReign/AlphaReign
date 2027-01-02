@@ -41,9 +41,9 @@ pub fn parts(path: &str) -> Vec<&str> {
 
 impl Disk {
     /// Look through the media folder. Only names and sizes are read.
-    pub fn read(root: &Path) -> Self {
+    pub fn read(root: &Path, inside: Option<&str>) -> Self {
         let mut files = Vec::new();
-        walk(root, "", 0, &mut files);
+        walk(root, inside, "", 0, &mut files);
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Self::of(files)
     }
@@ -84,19 +84,20 @@ impl Disk {
     }
 }
 
-fn walk(root: &Path, inside: &str, depth: usize, out: &mut Vec<DiskFile>) {
-    let Ok(entries) = std::fs::read_dir(root.join(inside)) else { return };
+/// `old`: the folder that was the media folder before, with the downloads in it.
+fn walk(root: &Path, old: Option<&str>, folder: &str, depth: usize, out: &mut Vec<DiskFile>) {
+    let Ok(entries) = std::fs::read_dir(root.join(folder)) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         // Links are not followed, as everywhere. Hidden folders hold replaced files and what other apps keep.
         let Ok(kind) = entry.file_type() else { continue };
-        if name.starts_with('.') || (depth == 0 && name.eq_ignore_ascii_case("downloads")) {
+        let path = if folder.is_empty() { name.clone() } else { format!("{folder}/{name}") };
+        if name.starts_with('.') || ar_db::media::is_of_downloads(&path, old) {
             continue;
         }
-        let path = if inside.is_empty() { name.clone() } else { format!("{inside}/{name}") };
         if kind.is_dir() {
             if depth < DEPTH {
-                walk(root, &path, depth + 1, out);
+                walk(root, old, &path, depth + 1, out);
             }
         } else if kind.is_file()
             && ar_import::is_video_name(&name)

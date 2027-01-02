@@ -131,6 +131,8 @@ pub struct Torrents {
     db: Db,
     settings: Settings,
     default_root: PathBuf,
+    /// The folder in the media folder that the downloads are in, when that is mounted higher than it was.
+    inside: Option<String>,
     fixed_root: Option<PathBuf>,
     /// Where librqbit keeps what it needs to go on after a restart.
     state_dir: PathBuf,
@@ -191,6 +193,7 @@ impl Torrents {
         Self {
             db,
             settings,
+            inside: None,
             default_root: data_dir.join("downloads").join("torrents"),
             fixed_root: None,
             state_dir: data_dir.join("torrent-state"),
@@ -229,6 +232,12 @@ impl Torrents {
         self
     }
 
+    /// The downloads are in this folder of a media folder that is set in the app.
+    pub fn with_inside(mut self, inside: Option<String>) -> Self {
+        self.inside = inside;
+        self
+    }
+
     /// Keep torrent folders in `root` and not under the data folder.
     pub fn with_downloads_root(mut self, root: PathBuf) -> Self {
         self.fixed_root = Some(root);
@@ -244,7 +253,7 @@ impl Torrents {
         if set.trim().is_empty() {
             self.default_root.clone()
         } else {
-            PathBuf::from(set.trim()).join("downloads").join("torrents")
+            ar_db::media::downloads(Path::new(set.trim()), self.inside.as_deref()).join("torrents")
         }
     }
 

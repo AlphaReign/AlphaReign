@@ -884,7 +884,9 @@ fn prepare_media_folder(state: &AppState, value: &Value) -> ApiResult<String> {
     if !custom_cache.trim().is_empty() && paths_overlap(&folder, std::path::Path::new(custom_cache.trim())) {
         return Err(ApiError::bad_request("The media folder must not overlap with the streaming cache folder."));
     }
-    let mut wanted = vec![folder.join("downloads").join("usenet"), folder.join("downloads").join("torrents")];
+    let inside = ar_db::media::inside(&state.db)?;
+    let downloads = ar_db::media::downloads(&folder, inside.as_deref());
+    let mut wanted = vec![downloads.join("usenet"), downloads.join("torrents")];
     for library in state.catalog.libraries()? {
         wanted.push(folder.join(&library.folder));
     }

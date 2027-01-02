@@ -220,11 +220,16 @@ impl Config {
     pub fn create_layout(&self) -> Result<()> {
         let logs = self.logs_dir();
         ar_db::closed::create_folder(&logs).with_context(|| format!("cannot create {}", logs.display()))?;
-        let mut folders = vec![self.data_dir.join("cache")];
-        // Downloads sit beside the libraries, on the same disk, so an import is a move and not a copy.
+        let cache = self.data_dir.join("cache");
+        std::fs::create_dir_all(&cache).with_context(|| format!("cannot create {}", cache.display()))
+    }
+
+    /// The folders of the downloads. `inside`: the folder in the media folder they are in, when that is mounted higher
+    /// than it was.
+    pub fn create_downloads(&self, inside: Option<&str>) -> Result<()> {
         let media = self.media_dir.as_ref().unwrap_or(&self.default_media_dir);
-        folders.extend(["downloads/usenet", "downloads/torrents"].iter().map(|dir| media.join(dir)));
-        for path in folders {
+        for kind in ["usenet", "torrents"] {
+            let path = ar_db::media::downloads(media, inside).join(kind);
             std::fs::create_dir_all(&path).with_context(|| format!("cannot create {}", path.display()))?;
         }
         Ok(())
@@ -321,6 +326,7 @@ mod tests {
         assert!(settings.set("jit.keep_ahead", serde_json::json!(2)).is_err());
         // With a media folder given, the downloads are made in it.
         config.create_layout().unwrap();
+        config.create_downloads(None).unwrap();
         assert!(dir.join("logs").is_dir());
         assert!(config.media_dir.as_ref().unwrap().join("downloads/usenet").is_dir());
 

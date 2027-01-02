@@ -7,6 +7,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use ar_takeover::into::Into;
 use ar_takeover::list::{Choices, JOB_LIST, Lists, What};
 
 use crate::AppState;
@@ -48,10 +49,13 @@ async fn overview(State(state): State<AppState>, _admin: Admin) -> ApiResult<Jso
 struct Begin {
     #[serde(default)]
     choices: Choices,
+    /// Old folders, by the id of their library, and the library their files go into. Null: they stay.
+    #[serde(default)]
+    into: Into,
 }
 
 async fn begin(State(state): State<AppState>, Admin(admin): Admin, Json(body): Json<Begin>) -> ApiResult<Json<Value>> {
-    let list = Lists::new(state.db.clone()).begin(admin.id, &body.choices)?;
+    let list = Lists::new(state.db.clone()).begin_into(admin.id, &body.choices, &body.into)?;
     state.jobs.enqueue(JOB_LIST, json!({"listId": list.id}), 10)?;
     Ok(Json(json!({"newest": list})))
 }

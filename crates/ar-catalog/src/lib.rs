@@ -957,6 +957,7 @@ impl Catalog {
             return Err(CatalogError::Invalid("Only a series or anime library can work a season at a time.".into()));
         }
         let type_settings = options.type_settings.clone().unwrap_or_default().for_kind(kind)?;
+        let inside = ar_db::media::inside(&self.db)?;
         let folder = match options.folder.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
             Some(chosen) => library_folder(chosen)?,
             None => folder_name(name),
@@ -964,6 +965,18 @@ impl Catalog {
         if folder.is_empty() {
             return Err(CatalogError::Invalid("The library name needs at least one letter or digit.".into()));
         }
+        if ar_db::media::is_of_downloads(&folder, inside.as_deref()) {
+            return Err(CatalogError::Invalid(
+                "The folder cannot be used: downloads is where unfinished downloads are kept.".into(),
+            ));
+        }
+        // Beside the others, when the media folder is mounted one folder higher than it was.
+        let folder = match inside {
+            Some(inside) if options.folder.as_deref().is_none_or(|typed| typed.trim().is_empty()) => {
+                format!("{inside}/{folder}")
+            }
+            _ => folder,
+        };
         for other in self.libraries()? {
             if other.name.eq_ignore_ascii_case(name) {
                 return Err(CatalogError::Invalid("A library with that name already exists.".into()));

@@ -1830,6 +1830,31 @@ fn lock_data_dir(data_dir: &std::path::Path) -> Result<std::fs::File> {
     anyhow::bail!("another AlphaReign is running with the data folder {}. Stop it first.", data_dir.display())
 }
 
+/// The media folder can be mounted one folder higher since the last start. The libraries are looked for before anything
+/// makes a folder or looks for a file, and then the folders of the downloads are made where they belong.
+fn follow_media_folder(config: &Config, db: &Db, settings: &Settings) -> Result<()> {
+    use ar_takeover::mount::{Followed, follow, follow_torrents};
+    let set = settings.get_text("storage.media_dir");
+    let root = match &config.media_dir {
+        Some(fixed) => fixed.clone(),
+        None if set.trim().is_empty() => config.default_media_dir.clone(),
+        None => std::path::PathBuf::from(set.trim()),
+    };
+    match follow(db, &root) {
+        Ok(Followed::Lost(why)) => tracing::warn!("{why} Nothing was changed. Is the disk connected?"),
+        Ok(_) => {}
+        Err(error) => tracing::error!(%error, "the media folder could not be looked at"),
+    }
+    let inside = ar_db::media::inside(db)?;
+    let downloads = ar_db::media::downloads(&root, inside.as_deref());
+    match follow_torrents(&config.data_dir, &root, &downloads) {
+        Ok(0) => {}
+        Ok(many) => tracing::info!(many, "torrents go on in the folder where the downloads are now"),
+        Err(error) => tracing::warn!(%error, "the folders of the torrents could not be put right"),
+    }
+    config.create_downloads(inside.as_deref())
+}
+
 /// Start everything and run until a stop signal. This runs on the threads of background work;
 /// the web server is started on `page`, the threads that answer the page.
 async fn run(
@@ -1868,6 +1893,7 @@ async fn run(
         tracing::info!(downloads = ?stranded, "downloads left waiting for their import are imported again");
     }
 
+    follow_media_folder(&config, &db, &settings)?;
     let state = AppState::new(
         db,
         settings,
