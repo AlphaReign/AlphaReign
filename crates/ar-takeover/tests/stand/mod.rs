@@ -11,6 +11,7 @@ use ar_db::Db;
 use ar_db::rusqlite::params;
 use ar_takeover::TakeoverError;
 use ar_takeover::go::{Go, GoTitle, GoView, Goes, Only, Point, Pressed};
+use ar_takeover::into::Way;
 use ar_takeover::list::{Choices, List, ListMaker, Lists, Services, Side};
 use serde_json::json;
 
@@ -127,6 +128,11 @@ pub async fn not_imported() -> World {
     w
 }
 
+/// As if every folder were on a disk of its own, with room for everything.
+pub fn on_other_disks(maker: ListMaker) -> ListMaker {
+    maker.with_disks(Arc::new(|_, _| Way::Copied), Arc::new(|_| None))
+}
+
 pub async fn list_of(w: &World, choices: &[(&str, Side)]) -> List {
     let lists = Lists::new(w.db.clone());
     let choices: Choices = choices.iter().map(|(key, side)| (key.to_string(), *side)).collect();
@@ -137,7 +143,7 @@ pub async fn list_of(w: &World, choices: &[(&str, Side)]) -> List {
     list
 }
 
-fn copy_folder(from: &Path, to: &Path) {
+pub fn copy_folder(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
         let (old, new) = (entry.path(), to.join(entry.file_name()));
@@ -206,8 +212,13 @@ impl Stand {
 
     /// Make the list once more, on a copy.
     pub async fn list_again(&self) -> i64 {
+        self.list_with(|maker| maker).await
+    }
+
+    pub async fn list_with(&self, disks: impl FnOnce(ListMaker) -> ListMaker) -> i64 {
         let begun = Lists::new(self.db().clone()).begin(self.sam, &Default::default()).unwrap();
-        let list = ListMaker::new(self.db().clone(), &self.dir, &self.root).work(begun.id).await.unwrap();
+        let maker = disks(ListMaker::new(self.db().clone(), &self.dir, &self.root));
+        let list = maker.work(begun.id).await.unwrap();
         assert_eq!(list.state, "ready", "{:?}", list.error);
         list.id
     }

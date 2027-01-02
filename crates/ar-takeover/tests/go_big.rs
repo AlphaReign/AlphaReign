@@ -23,12 +23,27 @@ struct Size {
     films: i64,
     shows: i64,
     kills: usize,
+    /// The files go into other libraries.
+    into: bool,
+}
+
+impl Size {
+    /// The list as it is when every file is copied, or none.
+    async fn list(self, s: &mut Stand, copies: bool) {
+        if self.into && copies {
+            s.list = s.list_with(on_other_disks).await;
+        } else if self.into {
+            s.list = s.list_again().await;
+        } else if copies {
+            s.copies();
+        }
+    }
 }
 
 /// For every run of the tests.
-const SMALL: Size = Size { films: 40, shows: 10, kills: 5 };
+const SMALL: Size = Size { films: 40, shows: 10, kills: 5, into: false };
 /// Some thousand files. Takes minutes, so it is run by hand: `cargo test -p ar-takeover --test go_big -- --ignored`.
-const BIG: Size = Size { films: 500, shows: 120, kills: 50 };
+const BIG: Size = Size { films: 500, shows: 120, kills: 50, into: false };
 
 /// Numbers that look random. The first is printed, so that a run can be done again.
 struct Dice(u64);
@@ -77,11 +92,17 @@ fn name_of(kind: &str, n: i64) -> String {
 
 /// A household with a big library, all of it left alone, its list ready and nothing monitored any more.
 async fn big(size: Size) -> World {
-    let Size { films: many_films, shows: many_shows, .. } = size;
+    let Size { films: many_films, shows: many_shows, into, .. } = size;
     let w = world().await;
     std::fs::remove_dir_all(&w.root).unwrap();
     let films = w.catalog.create_library("Films", "movie", "keep", 1).unwrap().id;
     let shows = w.catalog.create_library("Shows", "series", "keep", 1).unwrap().id;
+    if into {
+        w.catalog.create_library("Movies", "movie", "keep", 1).unwrap();
+        w.catalog.create_library("TV", "series", "keep", 1).unwrap();
+        let made = "INSERT INTO hands_off_library (library_id, at, made) VALUES (?1, 1, 1), (?2, 1, 1)";
+        w.db.write().execute(made, [films, shows]).unwrap();
+    }
     let (mut radarr, mut sonarr) = (Vec::new(), Vec::new());
     let mut n = 0;
     let mut lay = |path: String| {
@@ -195,8 +216,11 @@ fn listed(s: &Stand) -> HashMap<String, String> {
     let conn = s.db().read().unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT l.folder || '/' || path, l.folder || '/' || coalesce(becomes, path) FROM takeover_list_entry e
-               JOIN title t ON t.id = e.title_id JOIN library l ON l.id = t.library_id",
+            "SELECT l.folder || '/' || path, coalesce(o.folder, l.folder) || '/' || coalesce(becomes, path)
+               FROM takeover_list_entry e JOIN title t ON t.id = e.title_id
+               JOIN takeover_list_title n ON n.title_id = e.title_id AND n.list_id = e.list_id
+               JOIN library l ON l.id = n.library_id LEFT JOIN library o ON o.id = n.into_library
+              WHERE e.list_id = (SELECT max(id) FROM takeover_list WHERE state = 'ready')",
         )
         .unwrap();
     stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
@@ -231,13 +255,22 @@ async fn thousands_of_files_go_and_come_back_as_they_were() {
     goes_and_comes_back(BIG).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_goes_into_another_one_and_comes_back_as_it_was() {
+    goes_and_comes_back(Size { into: true, ..SMALL }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn thousands_of_files_go_into_other_libraries_and_come_back_as_they_were() {
+    goes_and_comes_back(Size { into: true, ..BIG }).await;
+}
+
 async fn goes_and_comes_back(size: Size) {
     let (w, titles) = (big(size).await, size.films + size.shows);
     for copies in [false, true] {
-        let s = Stand::of(&w);
-        if copies {
-            s.copies();
-        }
+        let mut s = Stand::of(&w);
+        size.list(&mut s, copies).await;
         let before = (s.disk(), s.folders(), s.known());
         let shall = after_the_go(&s, &before.0);
         let begun = Instant::now();
@@ -343,20 +376,30 @@ async fn a_server_that_is_killed_at_any_moment_loses_nothing() {
     killed_at_any_moment(BIG).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_killed_on_the_way_to_another_library_loses_nothing() {
+    killed_at_any_moment(Size { into: true, ..SMALL }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn a_server_that_is_killed_at_any_moment_on_the_way_to_another_library_loses_nothing() {
+    killed_at_any_moment(Size { into: true, ..BIG }).await;
+}
+
 async fn killed_at_any_moment(size: Size) {
     let (w, titles) = (big(size).await, size.films + size.shows);
     let mut dice = Dice::new();
     for copies in [false, true] {
         let mut s = Stand::of(&w);
-        if copies {
-            s.copies();
-        }
+        size.list(&mut s, copies).await;
         let (dir, root): (PathBuf, PathBuf) = (s.dir.clone(), s.root.clone());
         let before = (s.disk(), s.folders(), s.known());
         let shall = after_the_go(&s, &before.0);
         // What was asked for and which rules hold, without a kill.
         let rules = {
-            let whole = Stand::of(&w);
+            let mut whole = Stand::of(&w);
+            size.list(&mut whole, copies).await;
             whole.through(Only::Everything).await;
             whole.rules()
         };
@@ -389,9 +432,7 @@ async fn killed_at_any_moment(size: Size) {
             lists_are_the_same(&s, &before.1, &before.2);
             // What was undone needs a new list.
             s.list = s.list_again().await;
-            if copies {
-                s.copies();
-            }
+            size.list(&mut s, copies).await;
         }
         println!("copies {copies}: killed {going} times while going, {undoing} times while undoing");
     }
@@ -424,6 +465,45 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         let _ = Command::new("hdiutil").args(["detach", "-force"]).arg(&self.at).output();
+    }
+}
+
+/// An old folder is a disk of its own, and its films go into a library on another one: the list finds out by itself that
+/// they are copied.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes a small disk: run by hand"]
+async fn an_old_folder_on_a_real_other_disk() {
+    for system in ["APFS", "ExFAT"] {
+        let w = big(Size { films: 16, shows: 2, into: true, ..SMALL }).await;
+        let (films, aside) = (w.root.join("Films"), w.root.with_file_name("aside"));
+        std::fs::rename(&films, &aside).unwrap();
+        let _disk = Disk::new(&w.root.with_file_name("films.dmg"), &films, 40, system);
+        copy_folder(&aside, &films);
+        let mut s = Stand::open_at(w.db.path(), &w.root);
+        s.list = s.list_again().await;
+        let list = ar_takeover::list::Lists::new(w.db.clone()).get(s.list).unwrap().summary.unwrap();
+        let how: BTreeMap<_, _> =
+            list.folders.iter().map(|f| (f.library.as_str(), f.how.as_deref().unwrap())).collect();
+        assert_eq!(how, BTreeMap::from([("Films", "copied"), ("Shows", "renamed")]));
+        assert_eq!(list.copies.len(), 1);
+        println!("{system}: {:?}", list.copies);
+        assert!(list.copies[0].needs == list.copies[0].bytes && list.copies[0].free.is_some());
+        // What the system itself keeps on a disk, and what ExFAT makes of rights, is not the matter here.
+        let files = || {
+            let all = files_below(&w.root).into_iter().filter(|(path, _)| !path.contains("/."));
+            all.map(|(path, (bytes, date, _))| (path, (bytes, date / 1_000_000_000))).collect::<BTreeMap<_, _>>()
+        };
+        let before = files();
+        let go = s.through(Only::Everything).await;
+        assert_eq!(go.titles.get("done"), Some(&18), "{system}: {:?}", s.titles(go.id));
+        let after = files();
+        assert!(after.keys().all(|path| path.starts_with("Movies/") || path.starts_with("TV/")), "{:?}", after.keys());
+        assert_eq!(after.len(), before.len());
+        s.nothing_is_lost();
+        let go = s.undone(go.id).await;
+        assert_eq!(go.titles.get("undone"), Some(&18), "{system}: {:?}", s.titles(go.id));
+        assert!(files() == before, "{system}");
     }
 }
 
