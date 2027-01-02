@@ -274,12 +274,11 @@ fn name_is_refused(rules: &[Rule], library_id: i64, name: &str) -> bool {
 }
 
 /// Whether a release need not be fetched for a file: a rule would not want it, or its name gives its languages
-/// and one that must stay is not among them. A name that only says there are several (DUAL, MULTi) lets it through.
-fn name_does_not_fit(rules: &[Rule], old: &Media, sounds: &[String], name: &str) -> bool {
+/// and one that must stay is not among them. A name that only says there are several (DUAL, MULTi) lets it through; one that
+/// says which was added (German.DL) has that and the original, in which the title was `made_in`.
+fn name_does_not_fit(rules: &[Rule], old: &Media, sounds: &[String], made_in: Option<&str>, name: &str) -> bool {
     let spoken = ar_parser::language::spoken(name, Some(&old.title_name));
-    let lacks = !spoken.several
-        && !spoken.codes.is_empty()
-        && sounds.iter().any(|sound| !spoken.codes.iter().any(|code| code == sound));
+    let lacks = sounds.iter().any(|sound| !spoken.may_have(sound, made_in));
     lacks || name_is_refused(rules, old.library_id, name)
 }
 
@@ -1391,7 +1390,8 @@ impl FileRules {
     /// Search once for a case, and take what is found. Returns how many downloads began.
     async fn search_for(&self, case: &Searched, rules: &[Rule]) -> RuleResult<usize> {
         let sounds = self.sounds_to_keep(&case.media)?;
-        let skip = |name: &str| name_does_not_fit(rules, &case.media, &sounds, name);
+        let made_in = self.indexers.dubs_of(case.media.title_id)?.original;
+        let skip = |name: &str| name_does_not_fit(rules, &case.media, &sounds, made_in.as_deref(), name);
         let item = case.media.item_id;
         if let Some(release) = self.look_for_single(case, rules).await? {
             return self.take(case, &release, &[]);
@@ -1416,7 +1416,8 @@ impl FileRules {
         for other in others.drain(..) {
             let id = other.media.item_id;
             let sounds = self.sounds_to_keep(&other.media)?;
-            let skip = |name: &str| name_does_not_fit(rules, &other.media, &sounds, name);
+            let made_in = self.indexers.dubs_of(other.media.title_id)?.original;
+            let skip = |name: &str| name_does_not_fit(rules, &other.media, &sounds, made_in.as_deref(), name);
             let fits = self.indexers.another_pack(id, other.lines, &skip, Some(&pack.title))?.is_some();
             if !fits || !self.indexers.may_take_another(id)? {
                 continue;
@@ -1465,7 +1466,8 @@ impl FileRules {
             params![now() + wait, case.id],
         )?;
         let sounds = self.sounds_to_keep(&case.media)?;
-        let skip = |name: &str| name_does_not_fit(rules, &case.media, &sounds, name);
+        let made_in = self.indexers.dubs_of(case.media.title_id)?.original;
+        let skip = |name: &str| name_does_not_fit(rules, &case.media, &sounds, made_in.as_deref(), name);
         let found = self.indexers.look_for_another(case.media.item_id, case.lines, &skip).await?;
         // The search took time: something else may have begun meanwhile.
         Ok(if self.indexers.may_take_another(case.media.item_id)? { found } else { None })

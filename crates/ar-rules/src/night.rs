@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use ar_indexers::SearchOutcome;
-use ar_indexers::night::{NOT_REACHED, PACK_ANOTHER_NIGHT, Wish, says_both};
+use ar_indexers::night::{NOT_REACHED, PACK_ANOTHER_NIGHT, Wish};
+use ar_parser::language::Dubs;
 
 use super::*;
 
@@ -35,8 +36,8 @@ enum Dub {
 
 /// The dub of a file whose sound may be in one of the languages of `dubs`. Its tracks say it; its release name only
 /// when they do not.
-fn dub_of(facts: Option<&MediaFacts>, name: Option<&str>, dubs: &DubLanguages) -> Dub {
-    let by_name = || if name.is_some_and(says_both) { Dub::Has } else { Dub::Unknown };
+fn dub_of(facts: Option<&MediaFacts>, name: Option<&str>, dubs: &Dubs) -> Dub {
+    let by_name = || if name.is_some_and(|name| dubs.says_both(name)) { Dub::Has } else { Dub::Unknown };
     let Some(facts) = facts else { return by_name() };
     let mut unmarked = false;
     for track in facts.audio().filter(|t| ar_stream::chosen::kind(t) == "main") {
@@ -57,25 +58,6 @@ fn is_av1(m: &Media) -> bool {
 fn lines_there(m: &Media) -> u32 {
     let read = m.facts.as_ref().and_then(MediaFacts::video).map(condition::size_of);
     read.unwrap_or_else(|| ar_indexers::lines_of(m.quality.as_deref().unwrap_or("")))
-}
-
-/// The languages that count as a dub of a title.
-struct DubLanguages {
-    /// None: any but the original.
-    taken: Option<Vec<String>>,
-    original: Option<String>,
-}
-
-impl DubLanguages {
-    fn counts(&self, code: &str) -> bool {
-        self.original.as_deref() != Some(code)
-            && self.taken.as_ref().is_none_or(|taken| taken.iter().any(|t| t == code))
-    }
-
-    /// A title made in the only language that is taken has no dub to wait for.
-    fn any(&self) -> bool {
-        self.taken.as_ref().is_none_or(|taken| taken.iter().any(|t| self.original.as_deref() != Some(t)))
-    }
 }
 
 /// The lines a quality says by its name: 1080 for "WEB-1080p".
@@ -188,18 +170,6 @@ impl Row {
 type Line = (Vec<i64>, Vec<(i64, Wish)>);
 
 impl FileRules {
-    fn dub_languages(&self, title_id: i64) -> RuleResult<DubLanguages> {
-        let original: Option<String> =
-            self.db.read()?.query_row("SELECT original_language FROM title WHERE id = ?1", [title_id], |r| r.get(0))?;
-        let setting = self.streaming.settings().get_text("releases.languages");
-        let setting = if setting.trim().is_empty() { "en".to_string() } else { setting };
-        let any = setting.split(',').any(|part| part.trim().eq_ignore_ascii_case("any"));
-        Ok(DubLanguages {
-            taken: (!any).then(|| setting.split(',').filter_map(ar_parser::language::track_language).collect()),
-            original: original.as_deref().and_then(ar_parser::language::track_language),
-        })
-    }
-
     /// Whether the file of an item may be looked at for something better: it is on disk, came by no person's
     /// choice, and no rule is at work on it.
     fn is_free(&self, media: &Media) -> RuleResult<bool> {
@@ -253,12 +223,12 @@ impl FileRules {
     // ----- what files lack -----------------------------------------------------------------------
 
     fn without_dub(&self, all: &[Media]) -> RuleResult<Vec<i64>> {
-        let mut titles: HashMap<i64, Option<DubLanguages>> = HashMap::new();
+        let mut titles: HashMap<i64, Option<Dubs>> = HashMap::new();
         let mut lacking = Vec::new();
         for m in all {
             if let std::collections::hash_map::Entry::Vacant(place) = titles.entry(m.title_id) {
                 let wanted = self.indexers.wants_dub(m.title_id)?;
-                place.insert(wanted.then(|| self.dub_languages(m.title_id)).transpose()?.filter(DubLanguages::any));
+                place.insert(wanted.then(|| self.indexers.dubs_of(m.title_id)).transpose()?.filter(Dubs::any));
             }
             let Some(dubs) = &titles[&m.title_id] else { continue };
             if dub_of(m.facts.as_ref(), m.release_name.as_deref(), dubs) == Dub::Lacks
@@ -278,7 +248,7 @@ impl FileRules {
         for m in all.iter().filter(|m| is_av1(m)) {
             if self.indexers.wants_dub(m.title_id)?
                 && !self.indexers.wants_av1(m.title_id)?
-                && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.dub_languages(m.title_id)?) == Dub::Has
+                && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.indexers.dubs_of(m.title_id)?) == Dub::Has
             {
                 found.push(m.item_id);
             }
@@ -290,7 +260,7 @@ impl FileRules {
     pub(super) fn has_wanted_dub(&self, item_id: i64) -> RuleResult<bool> {
         let Some(m) = self.media_of_item(item_id)? else { return Ok(false) };
         Ok(self.indexers.wants_dub(m.title_id)?
-            && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.dub_languages(m.title_id)?) == Dub::Has)
+            && dub_of(m.facts.as_ref(), m.release_name.as_deref(), &self.indexers.dubs_of(m.title_id)?) == Dub::Has)
     }
 
     fn media_of_item(&self, item_id: i64) -> RuleResult<Option<Media>> {
@@ -649,7 +619,7 @@ impl FileRules {
         {
             return refuse(format!("Its picture has {lines} lines, its name says {named}."));
         }
-        let dubs = self.dub_languages(there[0].title_id)?;
+        let dubs = self.indexers.dubs_of(there[0].title_id)?;
         // The name does not count here: the file is at hand.
         let brings = dub_of(Some(&facts), None, &dubs);
         for old in &there {
@@ -897,8 +867,8 @@ mod tests {
         MediaFacts { container: "matroska,webm".into(), streams: streams.collect(), ..Default::default() }
     }
 
-    fn english() -> DubLanguages {
-        DubLanguages { taken: Some(vec!["en".into()]), original: Some("ja".into()) }
+    fn english() -> Dubs {
+        Dubs { taken: Some(vec!["en".into()]), original: Some("ja".into()) }
     }
 
     #[test]
@@ -915,7 +885,7 @@ mod tests {
 
     #[test]
     fn a_title_made_in_the_language_that_is_taken_waits_for_no_dub() {
-        let of = |taken: Option<&[&str]>, original: &str| DubLanguages {
+        let of = |taken: Option<&[&str]>, original: &str| Dubs {
             taken: taken.map(|t| t.iter().map(|s| s.to_string()).collect()),
             original: Some(original.into()),
         };

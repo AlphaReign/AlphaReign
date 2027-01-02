@@ -239,6 +239,37 @@ release name decides, and only "has it" counts as known: a file nobody can tell 
 "Wanted" is the library's *dual audio* setting, or an entry of the preferred or required list of the library or title that says the same
 (`Dual Audio`, `Multi Audio`, `Dubbed` ...). A title whose own language is among those taken has no dub to wait for.
 
+### What a name says of the dub
+
+Before anything is fetched only the name is there. It is read in one place for the night, season packs, what is missing with dual audio
+preferred or required, the newest releases, file rules and the list a person sees. Below: a title made in Japanese, and a library that takes English.
+
+| Shape | Read as | Has the dub |
+|---|---|---|
+| `DUAL`, `Dual-Audio`, `Multi-Audio`, `MULTi`, and no language | The original and one that is not named | Yes |
+| The same with `ENGLISH`, `ENG`, `JA+EN`, also beside others (`MULTi.FRENCH.ENGLISH`) | The dub is named | Yes |
+| The same with only `JPN` | The original is named, the other is not | Yes |
+| `German.DL`, `GER.DL`, `German.ML` | German and the original | No |
+| `iTALiAN.MULTi`, `MULTi.VFF`, `PL.DUAL`, `DUAL.PL`, `LATINO.DUAL`, `DUAL.PT-BR`, `Dual Áudio`, `MULTi.CZ.SK`, `Hindi.DUAL` | The named ones and the original | No |
+| `DUAL.Hindi.English` | Two sounds, and neither is the original | No |
+| `MULTi.VOSTFR`, `VOSTFR.MULTi` | French and the original, as French releases write it | No |
+| `VOSTFR`, `Multi-Subs`, `MSubs`, `ENG.SUBS`, `SUB.ITA.ENG` | Subtitles only | No |
+| `WEB-DL`, `TV-DL`, and `DL` without German in the name | A download, no second sound | No |
+| `JPN` alone | The original alone | No |
+| `DUBBED`, `English Dub` | The dub alone; the original may be gone | Only for what is missing, and not where dual audio is required |
+
+Where two meanings are possible:
+
+- `DL` means two languages only in German names, so it counts only where German is named, and never after `WEB`, `TV` or `HDTV`.
+- `MULTi` without a language is mostly French, but also used for English. It counts: one download too many is found out at the import, a dub that
+  is passed over is not. It is no match for the word `Dual Audio`, so a release that says that goes first where it is preferred.
+- Two letters such as `PL`, `ES` or `DE` are a language only in a row with a word for the sound. `iT` never is: `iT.WEB-DL` is a shop.
+- `JPN.ENG.SUBS`: the word for subtitles belongs to the language before it, unless one follows it (`ITA.ENG.SUB.ITA`).
+
+Tests: `a_dub_counts_only_in_a_language_that_is_wanted`, `a_dub_in_another_language_counts_where_that_is_taken`,
+`short_forms_count_only_beside_a_word_for_the_sound`, `a_night_takes_no_dub_of_another_language`, `no_season_pack_in_another_language_comes_for_the_dub`,
+`a_missing_film_that_must_have_the_dub_takes_none_of_another_language`, `a_missing_film_that_prefers_the_dub_does_not_prefer_another_language`.
+
 ## Every case in which a file goes
 
 The search by itself never deletes or moves anything. It starts a download, and the file there stays. **The import** is the one

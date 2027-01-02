@@ -3,9 +3,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use ar_parser::language::Dubs;
+
 use super::*;
 use crate::codec::Codec;
-use crate::night::{DOWNLOADS_WITHIN_SECS, MOST_DOWNLOADS, says_both};
+use crate::night::{DOWNLOADS_WITHIN_SECS, MOST_DOWNLOADS};
 
 /// Which episodes on disk of a title lack the dub that is wanted. Their sound tracks say it, which the file rules read.
 pub type LacksDub = Arc<dyn Fn(i64) -> Vec<i64> + Send + Sync>;
@@ -15,6 +17,7 @@ pub(super) struct DubSeason {
     /// The episodes on disk that lack the dub and may get another file now.
     pub lacking: Vec<i64>,
     library_id: i64,
+    dubs: Dubs,
     /// The packs that were taken for it before, by their names.
     tried: HashSet<String>,
 }
@@ -67,7 +70,7 @@ impl Indexers {
             return Ok(None);
         }
         let tried = before.iter().map(|(name, _)| name_key(name)).collect();
-        Ok(Some(DubSeason { lacking, library_id, tried }))
+        Ok(Some(DubSeason { lacking, library_id, dubs: self.dubs_of(info.title_id)?, tried }))
     }
 
     /// The episodes of a season that lack the dub and may get another file now.
@@ -101,7 +104,7 @@ impl Indexers {
         let one_season =
             decision::pack_seasons(name).is_none_or(|(seasons, _)| matches!(seasons, decision::PackSeasons::One(_)));
         Ok(one_season
-            && says_both(name)
+            && season.dubs.says_both(name)
             && !season.tried.contains(&name_key(name))
             && !self.av1_pack_waits(season, name)?
             && self.lifecycle.fits_beside_kept_files(season.library_id, bytes, protocol == "usenet")?)
@@ -120,7 +123,7 @@ impl Indexers {
                     && !r.other_episode
                     && r.rejected_reason.is_none()
                     && r.grabbed_at.is_none()
-                    && says_both(&r.title)
+                    && season.dubs.says_both(&r.title)
                     && Codec::said(&r.title) != Some(Codec::Av1)
                     && !beside.is_low(r.quality.as_deref())
             };

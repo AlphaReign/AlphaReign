@@ -170,7 +170,7 @@ From 0.2.0-pre.24 on a release also has what its **name** says, so an app need n
 
 - `codec`: `h264`, `h265`, `av1`, `older` (such as MPEG-2 or Xvid), or null when the name does not say it.
 - `languages`: the languages of the sound it names, as codes of two letters (`["it", "en"]`). Empty when it names none. Those of subtitles are not in it.
-- `dub`: `both` (the original sound and another), `only` (it says that it is dubbed; the original may be gone), or null. `both` may come with empty `languages`.
+- `dub`: `both` (the original sound and the dub that counts here: in a language of the setting *Languages of releases*, or in one the name does not say; `German.DL` in a library that takes English is null, with `["de"]`), `only` (it says that it is dubbed; the original may be gone), or null. `both` may come with empty `languages`.
 
 For an album they are null and empty.
 

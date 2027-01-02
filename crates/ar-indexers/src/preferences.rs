@@ -4,6 +4,8 @@
 //! Preferences decide among releases of the same quality. They are ranked strictly: a release
 //! that matches an earlier entry beats every release that does not, whatever else it matches.
 
+use ar_parser::language::Dubs;
+
 /// The most entries a library may have. Each entry outweighs all later ones together,
 /// which takes one bit of the score for each.
 pub const MAX_ENTRIES: usize = 20;
@@ -36,9 +38,18 @@ pub fn matches(entry: &str, release_title: &str) -> bool {
     entry.split('|').map(plain).any(|part| part.trim() != "" && title.contains(&part))
 }
 
+/// The same for an entry of what is preferred or required. A word that asks for the dub (`Dual Audio`) is not met by the dub of
+/// a language that nobody here waits for (`PL.DUAL`); any other word of the entry counts as it is written.
+pub fn is_met(entry: &str, release_title: &str, dubs: &Dubs) -> bool {
+    matches(entry, release_title)
+        && (!ar_catalog::asks_for_dub(entry)
+            || entry.split('|').any(|part| matches(part, release_title) && !ar_catalog::asks_for_dub(part))
+            || !dubs.is_of_another(release_title))
+}
+
 /// The first thing a release must have and does not.
-pub fn missing<'a>(required: &'a [String], release_title: &str) -> Option<&'a str> {
-    required.iter().map(String::as_str).find(|entry| !matches(entry, release_title))
+pub fn missing<'a>(required: &'a [String], release_title: &str, dubs: &Dubs) -> Option<&'a str> {
+    required.iter().map(String::as_str).find(|entry| !is_met(entry, release_title, dubs))
 }
 
 /// The group that made a release: the one the parser found, else the first `[tag]` of the
@@ -71,6 +82,7 @@ pub fn score(
     season_group: Option<&str>,
     release_title: &str,
     release_group: Option<&str>,
+    dubs: &Dubs,
 ) -> (i64, Vec<String>) {
     let mut total = 0i64;
     let mut matched = Vec::new();
@@ -81,7 +93,7 @@ pub fn score(
         matched.push(SAME_GROUP.to_string());
     }
     for (index, entry) in entries.iter().take(MAX_ENTRIES).enumerate() {
-        if matches(entry, release_title) {
+        if is_met(entry, release_title, dubs) {
             total += 1 << (MAX_ENTRIES - 1 - index);
             matched.push(entry.trim().to_string());
         }
@@ -155,7 +167,38 @@ pub fn final_score(verdict_score: i64, preference: i64, indexer_rank: i64, forma
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{missing as missing_for, score as score_for, *};
+
+    /// English is taken, for a title made in Japanese.
+    fn english() -> Dubs {
+        Dubs::of("en", Some("ja"))
+    }
+
+    fn missing<'a>(required: &'a [String], name: &str) -> Option<&'a str> {
+        missing_for(required, name, &english())
+    }
+
+    fn score(entries: &[String], season_group: Option<&str>, name: &str, group: Option<&str>) -> (i64, Vec<String>) {
+        score_for(entries, season_group, name, group, &english())
+    }
+
+    #[test]
+    fn a_dub_in_a_language_nobody_waits_for_meets_no_wish_for_the_dub() {
+        let wish = list(&[ar_catalog::DUAL_AUDIO]);
+        for name in [
+            "Made.Up.Show.S01E07.PL.DUAL.1080p.WEB-DL.H.264-GRP",
+            "Made.Up.Show.S01E07.LATINO.DUAL.1080p.WEB.H264-GRP",
+            "Made.Up.Show.S01E07.GERMAN.DUBBED.DL.1080p.WEB.H264-GRP",
+        ] {
+            assert_eq!(missing(&wish, name), Some(ar_catalog::DUAL_AUDIO), "{name}");
+            assert_eq!(score(&wish, None, name, None).0, 0, "{name}");
+            assert_eq!(missing_for(&wish, name, &Dubs::of("any", Some("ja"))), None, "{name}");
+            // Another word of the same entry, and a word that is not about the dub, count as they are written.
+            assert_eq!(missing(&list(&["Dual Audio | GRP"]), name), None, "{name}");
+            assert_eq!(missing(&list(&["1080p"]), name), None, "{name}");
+        }
+        assert_eq!(missing(&wish, "Made.Up.Show.S01E07.DUAL.1080p.WEB.H264-GRP"), None);
+    }
 
     fn list(entries: &[&str]) -> Vec<String> {
         entries.iter().map(|e| e.to_string()).collect()

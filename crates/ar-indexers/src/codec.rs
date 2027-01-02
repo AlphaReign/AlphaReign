@@ -194,13 +194,14 @@ pub(super) fn liking(
     name: &str,
     group: Option<&str>,
     av1_is_asked_for: bool,
+    dubs: &Dubs,
 ) -> i64 {
     if av1_is_asked_for || Codec::said(name) != Some(Codec::Av1) {
-        return preferences::score(entries, season_group, name, group).0;
+        return preferences::score(entries, season_group, name, group, dubs).0;
     }
     let only_dub: Vec<String> =
         entries.iter().map(|e| if ar_catalog::asks_for_dub(e) { e.clone() } else { String::new() }).collect();
-    preferences::score(&only_dub, None, name, None).0
+    preferences::score(&only_dub, None, name, None, dubs).0
 }
 
 /// Whether one of the entries names AV1.
@@ -356,11 +357,11 @@ mod tests {
     #[test]
     fn only_the_dub_brings_av1_forward() {
         let list: Vec<String> = ["ONE", "Dual Audio"].map(String::from).into();
-        let of = |name: &str, asked| liking(&list, Some("ONE"), name, Some("ONE"), asked);
+        let of = |name: &str, asked| liking(&list, Some("ONE"), name, Some("ONE"), asked, &Dubs::default());
         let (av1, other) = ("Show.S01E01.Dual-Audio.AV1-ONE", "Show.S01E01.Dual-Audio.x265-TWO");
-        assert_eq!(of(av1, false), liking(&list, None, other, Some("TWO"), false));
+        assert_eq!(of(av1, false), liking(&list, None, other, Some("TWO"), false, &Dubs::default()));
         assert!(of(av1, true) > of(av1, false));
-        assert!(of(av1, false) > liking(&list, None, "Show.S01E01.x265-TWO", Some("TWO"), false));
+        assert!(of(av1, false) > liking(&list, None, "Show.S01E01.x265-TWO", Some("TWO"), false, &Dubs::default()));
         assert!(asks_for_av1(["x265 | AV1".to_string()].iter()) && !asks_for_av1(list.iter()));
     }
 }

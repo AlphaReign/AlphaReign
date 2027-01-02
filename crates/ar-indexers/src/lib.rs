@@ -17,6 +17,7 @@ use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, DbError, hands_off, now};
 use ar_jobs::Jobs;
 use ar_lifecycle::{ItemState, JOB_SEARCH_ITEM, Lifecycle, LifecycleError, name_key};
+use ar_parser::language::{Dubs, says_two_sounds};
 use night::Wish;
 use serde::Serialize;
 use serde_json::json;
@@ -413,6 +414,8 @@ struct Scoring<'a> {
     dub_season: Option<dub_pack::DubSeason>,
     /// The library requires both sounds, so one that may have lost the original is not taken.
     both_sounds: bool,
+    /// The languages that count as the dub of the title.
+    dubs: Dubs,
     /// What the releases are held against, for each item they are judged for.
     beside: std::collections::HashMap<i64, codec::Beside>,
 }
@@ -1347,6 +1350,9 @@ impl Indexers {
     }
 
     fn stored_releases(&self, item_id: i64) -> IndexerResult<Vec<Release>> {
+        let sql = "SELECT title_id FROM item WHERE id = ?1";
+        let title_id: Option<i64> = self.db.read()?.query_row(sql, [item_id], |r| r.get(0)).optional()?;
+        let dubs = title_id.map(|id| self.dubs_of(id)).transpose()?.unwrap_or_default();
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT r.id, r.item_id, i.name, r.title, r.size_bytes, r.published_at, r.quality, r.release_group,
@@ -1381,7 +1387,7 @@ impl Indexers {
                     freeleech: r.get(17)?,
                     said: match r.get::<_, Option<String>>(18)?.as_deref() {
                         Some("album") => said::Said::default(),
-                        _ => said::Said::by(&r.get::<_, String>(3)?),
+                        _ => said::Said::by(&r.get::<_, String>(3)?, &dubs),
                     },
                 })
             })?
@@ -1755,6 +1761,7 @@ impl Indexers {
                 Target::Episode(_) => self.dub_season(item_id)?,
                 _ => None,
             },
+            dubs: self.dubs_of(title_id)?,
             both_sounds: library.kind == "anime" && library.type_settings.dual_audio == "require",
             beside: std::iter::once(&item_id)
                 .chain(also)
@@ -2346,7 +2353,7 @@ impl Indexers {
                 Some("It says that it is dubbed, and the library requires the original sound too".into());
         }
         if verdict.rejected.is_none()
-            && let Some(entry) = preferences::missing(&scoring.required, &release.title)
+            && let Some(entry) = preferences::missing(&scoring.required, &release.title, &scoring.dubs)
         {
             verdict.rejected = Some(format!("It does not have “{entry}”, which is required"));
         }
@@ -2411,7 +2418,7 @@ impl Indexers {
         let group = preferences::group_of(&release.title, parsed.and_then(|p| p.release_group.as_deref()));
         let season_group = scoring.season_group.as_deref();
         let (_, mut preferred) =
-            preferences::score(&scoring.preferences, season_group, &release.title, group.as_deref());
+            preferences::score(&scoring.preferences, season_group, &release.title, group.as_deref(), &scoring.dubs);
         let (beside, quality) = (scoring.beside.get(&item_id), parsed.map(|p| p.quality).or(music_quality));
         let is_album = matches!(wanted, Target::Album(_));
         let behind = beside.filter(|_| !is_album).map_or_else(codec::Behind::default, |beside| {
@@ -2428,6 +2435,7 @@ impl Indexers {
             &release.title,
             group.as_deref(),
             is_album || beside.is_some_and(|beside| beside.av1_is_asked_for),
+            &scoring.dubs,
         );
         // A pack of a season still airing comes after every single episode (it is partial or
         // fake). A whole pack of an aired season comes first at its quality.
@@ -2914,8 +2922,7 @@ impl Indexers {
                 Some(season) if whole_season && is_pack(&title) => self.is_dub_pack(season, &title, size, &protocol)?,
                 _ => false,
             };
-            if for_dub || !(only_for_dub && whole_season && self.lacks_dub.get().is_some() && night::says_both(&title))
-            {
+            if for_dub || !(only_for_dub && whole_season && self.lacks_dub.get().is_some() && says_two_sounds(&title)) {
                 best = Some((id, title, size, for_dub));
                 break;
             }
@@ -3232,9 +3239,10 @@ impl Indexers {
 
         // What is preferred goes before quality: a file is not replaced by a better quality that
         // matches less of what the title and its library prefer.
+        let title_id: i64 =
+            self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
+        let dubs = self.dubs_of(title_id)?;
         let entries: Vec<String> = {
-            let title_id: i64 =
-                self.db.read()?.query_row("SELECT title_id FROM item WHERE id = ?1", [item_id], |r| r.get(0))?;
             let title = self.catalog.title(title_id)?;
             let library = match title.library_id {
                 Some(id) => self.catalog.library(id)?.release_preferences(),
@@ -3246,7 +3254,7 @@ impl Indexers {
         let season = if same_group { self.season_group(item_id)? } else { None };
         let beside = self.beside(item_id)?;
         let liking = |name: &str, group: Option<&str>| {
-            codec::liking(&entries, season.as_deref(), name, group, beside.av1_is_asked_for)
+            codec::liking(&entries, season.as_deref(), name, group, beside.av1_is_asked_for, &dubs)
         };
         let file_liking = liking(file_name.as_deref().unwrap_or(""), file_group.as_deref());
         // The best allowed release that was not tried before and is a better quality than the file,
@@ -3254,7 +3262,7 @@ impl Indexers {
         let better = self.releases(item_id)?.into_iter().find(|r| {
             let Some(release_rank) = r.quality.as_deref().and_then(rank) else { return false };
             // One that is only dubbed may have lost the original sound, which the file has.
-            if (has_dub && !night::says_both(&r.title)) || night::only_dubbed(&r.title) {
+            if (has_dub && !dubs.says_both(&r.title)) || night::only_dubbed(&r.title) {
                 return false;
             }
             if liking(&r.title, r.release_group.as_deref()) < file_liking {

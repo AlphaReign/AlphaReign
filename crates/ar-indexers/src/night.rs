@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use ar_parser::language::{Dubs, says_two_sounds};
+
 use super::*;
 use crate::codec::{Codec, asks_for_av1, liking, taken_although};
 use crate::dub_pack::DubSeason;
@@ -56,15 +58,9 @@ pub(super) struct Better {
 pub(super) const MOST_DOWNLOADS: i64 = 3;
 pub(super) const DOWNLOADS_WITHIN_SECS: i64 = 30 * 86_400;
 
-/// Whether a release says by its name that it has the original sound and another. One that only says it is
-/// dubbed does not: the original may be gone.
-pub fn says_both(name: &str) -> bool {
-    preferences::matches("Dual Audio | Multi Audio", name) || ar_parser::language::spoken(name, None).several
-}
-
 /// Whether a release says that it is dubbed, and not that it has the original sound too.
 pub fn only_dubbed(name: &str) -> bool {
-    preferences::matches("Dubbed | English Dub", name) && !says_both(name)
+    preferences::matches("Dubbed | English Dub", name) && !says_two_sounds(name)
 }
 
 /// Why nothing was taken, when a season pack was there that would bring more files than the night has left.
@@ -304,7 +300,9 @@ impl Indexers {
         let place = |quality: Option<&str>| quality.and_then(|q| qualities.iter().position(|known| known == q));
         let (preferred, required) = self.words_of(title_id)?;
         let wants_av1 = asks_for_av1(preferred.iter().chain(&required));
-        let liking = |name: &str| liking(&preferred, None, name, None, wants_av1);
+        let dubs = self.dubs_of(title_id)?;
+        let says_both = |name: &str| dubs.says_both(name);
+        let liking = |name: &str| liking(&preferred, None, name, None, wants_av1, &dubs);
         let now_liked = liking(name.as_deref().unwrap_or(""));
         let season = if wish == Wish::Dub { self.dub_season(item_id)? } else { None };
         let mut packs = HashSet::new();
@@ -393,6 +391,13 @@ impl Indexers {
         ))
     }
 
+    /// The languages that count as the dub of a title.
+    pub fn dubs_of(&self, title_id: i64) -> IndexerResult<Dubs> {
+        let sql = "SELECT original_language FROM title WHERE id = ?1";
+        let original: Option<String> = self.db.read()?.query_row(sql, [title_id], |r| r.get(0))?;
+        Ok(Dubs::of(&self.catalog.settings().get_text("releases.languages"), original.as_deref()))
+    }
+
     /// Whether a title or its library prefers or requires the dub.
     pub fn wants_dub(&self, title_id: i64) -> IndexerResult<bool> {
         let (preferred, required) = self.words_of(title_id)?;
@@ -439,6 +444,7 @@ mod tests {
 
     #[test]
     fn only_a_name_that_says_both_sounds_is_taken_for_a_dub() {
+        let says_both = |name: &str| Dubs::of("en", Some("ja")).says_both(name);
         for name in [
             "Made.Up.Show.S01E02.1080p.WEB-DL.Dual-Audio.H.264-ONE",
             "Made.Up.Show.S01E02.DUAL.1080p.WEB.H264-ONE",
@@ -457,9 +463,11 @@ mod tests {
         }
         assert!(only_dubbed("Made.Up.Show.S01E02.DUBBED.1080p.WEB.H264-ONE"));
         assert!(only_dubbed("[Group] Made Up Show - 02 (English Dub) [1080p]"));
-        for name in
-            ["Made.Up.Show.S01E02.Dual-Audio.Dubbed.1080p.WEB.H264-ONE", "Made.Up.Show.S01E02.1080p.WEB.H264-ONE"]
-        {
+        for name in [
+            "Made.Up.Show.S01E02.Dual-Audio.Dubbed.1080p.WEB.H264-ONE",
+            "Made.Up.Show.S01E02.1080p.WEB.H264-ONE",
+            "Made.Up.Show.S01E02.GERMAN.DUBBED.DL.1080p.WEB.H264-ONE",
+        ] {
             assert!(!only_dubbed(name), "{name}");
         }
     }
