@@ -1,7 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AppInTheWay, TakeoverGo } from './api.ts'
-import { cannotGoText, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, openText, progress, stateName } from './takeover-go.ts'
+import {
+  cannotGoText,
+  folderText,
+  goButton,
+  goText,
+  howToLetGo,
+  inTheWayText,
+  isAtWork,
+  mayStayText,
+  mustLetGo,
+  oneFirst,
+  openText,
+  progress,
+  stateName,
+} from './takeover-go.ts'
 
 const go = (more: Partial<TakeoverGo>): TakeoverGo => ({
   id: 1,
@@ -18,6 +32,19 @@ const go = (more: Partial<TakeoverGo>): TakeoverGo => ({
   ...more,
 })
 const app = (more: Partial<AppInTheWay>): AppInTheWay => ({ sourceId: 1, name: 'Radarr', kind: 'radarr', answers: true, titles: 1, some: ['One'], ...more })
+
+test('the button names no number before it is known', () => {
+  assert.equal(goButton({ failed: false }), 'Looking at what there is to do')
+  assert.equal(goButton({ failed: true }), 'Go')
+  assert.equal(goButton({ titles: 1, failed: false }), 'Go for 1 title')
+  assert.equal(goButton({ titles: 0, failed: false }), 'Go for 0 titles')
+})
+
+test('who lets files stay outside reads how many that are', () => {
+  assert.equal(mayStayText({ kind: 'unseen', many: 1234 }), `All ${(1234).toLocaleString()} may stay outside the media folder`)
+  assert.equal(mayStayText({ kind: 'files', many: 1 }), 'It may stay as it is')
+  assert.equal(mayStayText({ kind: 'people', many: 2 }), 'It may stay so')
+})
 
 test('progress counts what is through, also what was held back', () => {
   assert.deepEqual(progress(go({ titles: { free: 3, held: 1, moving: 1, waits: 5 } })), { through: 4, all: 10, percent: 40 })

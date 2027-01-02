@@ -8,7 +8,20 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { api, type AppInTheWay, type GoScope, type GoTitleState, type ListTitle, type TakeoverGo, type TakeoverList } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 import { pressing } from '@/lib/press-id'
-import { TITLE_STATES, cannotGoText, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, progress, stateName } from '@/lib/takeover-go'
+import {
+  TITLE_STATES,
+  cannotGoText,
+  folderText,
+  goButton,
+  goText,
+  howToLetGo,
+  inTheWayText,
+  isAtWork,
+  mustLetGo,
+  oneFirst,
+  progress,
+  stateName,
+} from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -193,7 +206,8 @@ function Press({ list, waiting, goes }: { list: TakeoverList; waiting: { id: num
         )}
         <div className="flex flex-wrap items-center gap-3">
           <Button disabled={blocked || press.isPending || !check.data || titles === 0} onClick={() => press.mutate(undefined)}>
-            {press.isPending ? <Loader2Icon className="animate-spin" /> : <PlayIcon />} Go for {titles.toLocaleString()} {titles === 1 ? 'title' : 'titles'}
+            {press.isPending || check.isPending ? <Loader2Icon className="animate-spin" /> : <PlayIcon />}{' '}
+            {goButton({ titles: check.data?.ahead.titles, failed: check.isError })}
           </Button>
           <span className="min-w-0 flex-1 basis-52 text-xs text-muted-foreground">
             It does what the list says, and nothing else. You can pause it, stop it, and undo the moves and names afterwards.

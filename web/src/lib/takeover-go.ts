@@ -37,6 +37,12 @@ export function oneFirst(goes: Pick<TakeoverGo, 'titles'>[], titles: number): st
   return 'It is best to try a single title first: open one in the list above and press Go there.'
 }
 
+/** What the button for the Go says. Nothing is said of a number before it is known. */
+export function goButton(check: { titles?: number; failed: boolean }): string {
+  if (check.titles === undefined) return check.failed ? 'Go' : 'Looking at what there is to do'
+  return `Go for ${count(check.titles, 'title')}`
+}
+
 /** Why the Go is not offered for a title of a list. Nothing when it is. */
 export function cannotGoText(title: Pick<ListTitle, 'now'>): string | null {
   if (title.now === 'undone') return 'It was undone since this list was made. Make the list again, look at it, and press Go.'
@@ -93,6 +99,14 @@ export function folderText(player: Pick<TakeoverPlayer, 'name'>, folder: Takeove
   if (folder.fits) return `${folder.theirs} reads ${folder.reads.join(' and ')}. That is right: the files stay in the folder ${folder.folder}.`
   if (folder.theirs === null) return `No library there has the folder ${folder.folder}. Who wants to play it in ${player.name} adds that folder to a library.`
   return `${folder.theirs} reads ${folder.reads.join(' and ') || 'no folder'}. Add the folder ${folder.folder} to it, as ${player.name} sees it. Else it does not find what moves there.`
+}
+
+/** What somebody says with the button at something that could not come in. It names how many, as they are then left to themselves. */
+export function mayStayText(left: Pick<TakeoverDone['left'][number], 'kind' | 'many'>): string {
+  if (left.kind === 'unseen')
+    return left.many === 1 ? 'It may stay outside the media folder' : `All ${left.many.toLocaleString()} may stay outside the media folder`
+  if (left.kind === 'files') return left.many === 1 ? 'It may stay as it is' : `All ${left.many.toLocaleString()} may stay as they are`
+  return 'It may stay so'
 }
 
 /** What the report says about the files, planned beside done. What is looked for can stay open for good. */

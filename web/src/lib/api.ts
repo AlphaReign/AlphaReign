@@ -1263,7 +1263,14 @@ export interface TakeoverReport {
 export interface TakeoverDone {
   state: 'none' | 'almost' | 'done'
   since: number | null
-  left: { kind: string; many: number; what: string; todo: string; some: string[]; mayStay: boolean }[]
+  left: {
+    kind: 'import' | 'going' | 'held' | 'waits' | 'unseen' | 'files' | 'people' | 'apps'
+    many: number
+    what: string
+    todo: string
+    some: string[]
+    mayStay: boolean
+  }[]
   /** Files that stay left alone, as it was chosen. */
   stays: number
   /** Files that just-in-time still deletes, as it was chosen, and when, in words. */
@@ -1829,7 +1836,7 @@ export const api = {
   takeoverGoTitles: (id: number, state: GoTitleState | null, after: number) =>
     request<{ titles: GoTitle[]; next: number | null }>('GET', `/takeover-go/${id}/titles?after=${after}${state ? `&state=${state}` : ''}`),
   takeoverDone: () => request<TakeoverDone>('GET', '/takeover-done'),
-  takeoverMayStay: () => request<TakeoverDone>('POST', '/takeover-done/may-stay'),
+  takeoverMayStay: (kind: TakeoverDone['left'][number]['kind']) => request<TakeoverDone>('POST', '/takeover-done/may-stay', { kinds: [kind] }),
   importRuns: () => request<{ apps: Record<string, ImportRun> }>('GET', '/import/runs'),
   testMediaServer: (body: MediaServerInput) => request<{ server: MediaServerInfo }>('POST', '/media-servers/test', body),
   createMediaServer: (body: MediaServerInput) => request<{ mediaServer: MediaServer }>('POST', '/media-servers', body),

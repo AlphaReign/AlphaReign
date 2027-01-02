@@ -31,6 +31,22 @@ const THEN: Record<keyof Shown, string[]> = {
   'import-sources': ['takeover', 'takeover-go-check', 'takeover-done'],
 }
 
+/** As long as this is so, the card with the button for the Go is not there. */
+const HIDES_GO: { [Key in keyof Shown]?: (data: Shown[Key]) => boolean } = {
+  'takeover-list': ({ newest }) => newest?.state === 'making',
+  'takeover-go': ({ goes }) => goes.some((go) => go.state === 'paused' || isAtWork(go)),
+}
+
+/**
+ * What a Go would do is worked out by asking the old apps, which takes seconds. So it is asked once: not when a Go or a
+ * list begins, as the card goes away then, but when it ends. The old numbers are forgotten at once, as they are wrong.
+ */
+function askAgain(client: QueryClient, hidden: boolean) {
+  const filters = { queryKey: ['takeover-go-check'] }
+  if (!hidden) void client.resetQueries(filters)
+  else for (const query of client.getQueryCache().findAll(filters)) query.reset()
+}
+
 /**
  * Each card of the page asks for its own part, and some are hidden while there is nothing. So when one part ends or
  * changes, by whoever it was, the others are asked again. Returns how to stop that.
@@ -44,7 +60,10 @@ export function followTakeover(client: QueryClient): () => void {
     const now = JSON.stringify(STANDS[key](data as never))
     stood.set(key, now)
     if (before === undefined || before === now) return
-    for (const other of THEN[key]) void client.invalidateQueries({ queryKey: [other] })
+    for (const other of THEN[key]) {
+      if (other === 'takeover-go-check') askAgain(client, HIDES_GO[key]?.(data as never) ?? false)
+      else void client.invalidateQueries({ queryKey: [other] })
+    }
   }
   const cache = client.getQueryCache()
   for (const query of cache.getAll()) look(query.queryKey, query.state.data)

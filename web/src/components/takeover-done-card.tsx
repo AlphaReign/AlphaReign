@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { api, type TakeoverReport } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
-import { REPORT_ROWS, openText } from '@/lib/takeover-go'
+import { REPORT_ROWS, mayStayText, openText } from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -85,16 +85,20 @@ export function TakeoverDoneCard() {
                   </ul>
                 )}
                 <p className="mt-1 text-xs break-words">{one.todo}</p>
+                {one.mayStay && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="mt-1 -ml-2 h-auto py-1 text-xs whitespace-normal"
+                    disabled={stay.isPending}
+                    onClick={() => stay.mutate(one.kind)}
+                  >
+                    {stay.isPending && stay.variables === one.kind && <Loader2Icon className="animate-spin" />} {mayStayText(one)}
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
-        )}
-        {left.some((one) => one.mayStay) && (
-          <div>
-            <Button variant="outline" size="sm" disabled={stay.isPending} onClick={() => stay.mutate()}>
-              {stay.isPending && <Loader2Icon className="animate-spin" />} What could not come in may stay as it is
-            </Button>
-          </div>
         )}
         {stays > 0 && (
           <p className="text-sm text-muted-foreground">
