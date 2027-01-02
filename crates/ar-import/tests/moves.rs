@@ -24,9 +24,11 @@ enum Work {
     Album,
     /// An album of a torrent, whose files stay where they are.
     Seeded,
+    /// A put-back where both files have one name in the library, one size and one date.
+    SameName,
 }
 
-const ALL: [Work; 5] = [Work::Rename, Work::PutBack, Work::NewLibrary, Work::Album, Work::Seeded];
+const ALL: [Work; 6] = [Work::Rename, Work::PutBack, Work::NewLibrary, Work::Album, Work::Seeded, Work::SameName];
 
 struct World {
     db: Db,
@@ -147,6 +149,24 @@ impl World {
             .unwrap();
     }
 
+    /// What is otherwise before this work.
+    fn made_for(self, work: Work) -> Self {
+        if work == Work::SameName {
+            let folder = self.data.join("libraries/Films/old folder");
+            for (name, words) in [("a.film.mkv", "other film"), ("a.film.en.srt", "other english")] {
+                std::fs::write(folder.join(name), format!("<<{words}>>")).unwrap();
+            }
+            self.db
+                .write()
+                .execute_batch(
+                    "UPDATE media_file SET path = 'old folder/a.film.mkv' WHERE id = 1;
+                     UPDATE media_file SET size_bytes = 14, release_name = 'other film' WHERE id = 2;",
+                )
+                .unwrap();
+        }
+        self
+    }
+
     /// Do it, as the server would.
     async fn work(&self, work: Work, turns: Option<Turns>) -> Result<(), String> {
         let importer = turns.map_or(self.importer.clone(), |turns| self.importer.clone().with_turns(turns));
@@ -161,10 +181,12 @@ impl World {
                 Ok(())
             }
             // It was put back already.
-            Work::PutBack if self.importer.kept_files(None).unwrap().iter().all(|file| file.media_file_id != 1) => {
+            Work::PutBack | Work::SameName
+                if self.importer.kept_files(None).unwrap().iter().all(|file| file.media_file_id != 1) =>
+            {
                 Ok(())
             }
-            Work::PutBack => importer.put_back_kept(1).map(drop).map_err(|e| e.to_string()),
+            Work::PutBack | Work::SameName => importer.put_back_kept(1).map(drop).map_err(|e| e.to_string()),
             Work::NewLibrary if self.text("SELECT library_id FROM title WHERE id = 1") == ["2"] => Ok(()),
             Work::NewLibrary => importer.move_title(1, 2, 1).map(drop).map_err(|e| e.to_string()),
             Work::Album | Work::Seeded => {
@@ -303,7 +325,7 @@ fn at(nth: usize, turn: Turn, always: &[At]) -> (Turns, Arc<AtomicUsize>) {
 /// by a disk that refuses it. Nothing is lost, and it is either as before or done; then it goes on to the same end.
 async fn stopped_everywhere(work: Work) {
     for (disk, always) in DISKS {
-        let whole = world();
+        let whole = world().made_for(work);
         let (before, records) = (whole.disk(), whole.records());
         let every_word = whole.all_words();
         let (turns, seen) = at(0, Turn::Go, always);
@@ -315,7 +337,7 @@ async fn stopped_everywhere(work: Work) {
         assert_ne!(before, after);
         assert!(whole.all_words().is_superset(&every_word), "{work:?} on {disk}");
 
-        let mut w = world();
+        let mut w = world().made_for(work);
         for nth in 1..=steps {
             for turn in [Turn::Kill, Turn::Fail] {
                 let when = format!("{work:?} on {disk}, {turn:?} at {nth} of {steps}");
@@ -324,7 +346,7 @@ async fn stopped_everywhere(work: Work) {
                 assert!(said.is_err() || turn == Turn::Fail, "{when}");
                 if turn == Turn::Kill {
                     // Killed again and again while it is settled, each time a step later.
-                    for again in 1..=3 {
+                    for again in 1..=6 {
                         let (turns, _) = at(again, Turn::Kill, &[]);
                         let _ = w.importer.clone().with_turns(turns).settle_switches().await;
                     }
@@ -346,7 +368,7 @@ async fn stopped_everywhere(work: Work) {
                     assert_eq!(w.disk(), after, "{when}");
                     assert_eq!(w.records(), known, "{when}");
                 }
-                w = world();
+                w = world().made_for(work);
             }
         }
     }
@@ -360,6 +382,11 @@ async fn a_rename_that_is_stopped_at_any_step_is_as_before_or_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_put_back_that_is_stopped_at_any_step_is_as_before_or_done() {
     stopped_everywhere(Work::PutBack).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_files_that_change_places_under_one_name_are_as_before_or_done_after_a_stop() {
+    stopped_everywhere(Work::SameName).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -714,7 +741,7 @@ async fn rounds_of_kills_on_real_disks() {
             w
         };
         for work in ALL {
-            let w = fresh(&format!("{work:?}"));
+            let w = fresh(&format!("{work:?}")).made_for(work);
             let (before, records, every_word) = (w.disk(), w.records(), w.all_words());
             let (turns, seen) = at(0, Turn::Go, &[]);
             w.work(work, Some(turns)).await.unwrap();
@@ -729,7 +756,7 @@ async fn rounds_of_kills_on_real_disks() {
                 }
                 let name = format!("{work:?}-{round}");
                 let db = data.join(format!("{name}.db"));
-                let w = fresh(&name);
+                let w = fresh(&name).made_for(work);
                 let killed = |what: &str, after: u64| {
                     let ready = PathBuf::from(format!("{}.ready", db.display()));
                     let _ = std::fs::remove_file(&ready);

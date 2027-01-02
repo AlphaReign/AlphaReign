@@ -66,7 +66,7 @@ pub enum At {
     Told,
     /// What was left of one under its old name is gone.
     Cleared,
-    /// One has its old name again.
+    /// One has its old name again, or its copy is gone.
     TakenBack,
 }
 

@@ -327,7 +327,7 @@ such work. From the moment the database knows them, the next start only clears a
 the file it was made of goes at the very end, so at no moment there is none. Nothing is written over in either direction, and what is not what was written down, by its
 size and date, stays. Files that are being moved are not moved by another work at the same time. A track of an album that has the name of a new one waits among the
 kept files until the new ones are known, and goes then; a file nobody knows that has such a name is kept for the 30 days.
-Tests: `a_rename_that_is_stopped_at_any_step_is_as_before_or_done`, `a_put_back_that_is_stopped_at_any_step_is_as_before_or_done`,
+Tests: `two_files_that_change_places_under_one_name_are_as_before_or_done_after_a_stop`, `a_rename_that_is_stopped_at_any_step_is_as_before_or_done`, `a_put_back_that_is_stopped_at_any_step_is_as_before_or_done`,
 `a_title_on_its_way_to_another_library_that_is_stopped_at_any_step_is_as_before_or_done`, `an_album_that_is_stopped_at_any_step_is_as_before_or_done`,
 `an_album_of_a_torrent_that_is_stopped_at_any_step_is_as_before_or_done`, `files_that_are_being_moved_are_not_moved_by_another`, `an_album_writes_over_nothing`, `a_subtitle_whose_name_is_taken_stays`.
 

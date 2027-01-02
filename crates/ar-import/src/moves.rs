@@ -627,6 +627,7 @@ impl Importer {
                 } else {
                     tracing::warn!(file = %step.says(), "both are there and are not the same; both stay");
                 }
+                self.turn(At::TakenBack)?;
                 self.say(step, State::Open)?;
             }
             // Something came into the old folder when it was gone.
