@@ -106,12 +106,23 @@ struct Shared<'a> {
     done: Mutex<Vec<(usize, usize)>>,
     cancelled: AtomicBool,
     server_errors: Mutex<Vec<String>>,
+    /// Articles that came empty or could not be decoded, by server and file. Told in one line for each.
+    useless: Mutex<BTreeMap<(String, usize), Useless>>,
     /// Bytes of needed files that no server has, and how many may be lost before repair is
     /// out of reach. `None` never stops a download early.
     lost: AtomicU64,
     allowance: Option<u64>,
     /// Why the download was stopped before its end, when it was.
     stopped: Mutex<Option<UsenetError>>,
+}
+
+/// Articles of a file that one server sent and that are of no use.
+struct Useless {
+    articles: usize,
+    empty: usize,
+    first_segment: usize,
+    /// Why the first of them is of no use.
+    error: String,
 }
 
 /// Looks at the beginnings of the files of a post, and says why the rest is not worth fetching.
@@ -154,6 +165,28 @@ fn write_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
 }
 
 impl Shared<'_> {
+    /// What a server sent for an article is of no use: another one is asked for it, as for one that is missing.
+    fn is_useless(&self, server: &Server, task: Task, error: &dyn std::fmt::Display, empty: bool) {
+        let mut useless = self.useless.lock().unwrap_or_else(|p| p.into_inner());
+        let of_file = useless.entry((server.name.clone(), task.file)).or_insert_with(|| Useless {
+            articles: 0,
+            empty: 0,
+            first_segment: task.segment + 1,
+            error: error.to_string(),
+        });
+        of_file.articles += 1;
+        of_file.empty += usize::from(empty);
+    }
+
+    /// One line in the log for each server and file with such articles.
+    fn tell_useless(&self) {
+        for ((server, file), useless) in std::mem::take(&mut *self.useless.lock().unwrap_or_else(|p| p.into_inner())) {
+            let Useless { articles, empty, first_segment, error } = useless;
+            let (file, of) = (&self.files[file].name, self.files[file].segments.len());
+            tracing::warn!(%server, %file, articles, of, empty, first_segment, %error, "a server sent articles that are of no use");
+        }
+    }
+
     /// Note that no server has an article. When more is lost than repair can make good, the
     /// download stops: fetching the rest would only waste time.
     fn lose(&self, task: &Task) {
@@ -382,13 +415,20 @@ async fn worker(shared: &Shared<'_>, server: &Server, last_tier: bool) {
                         shared.leftover.lock().unwrap_or_else(|p| p.into_inner()).push(task);
                     }
                     Err(error) => {
-                        tracing::warn!(server = %server.name, file = %shared.files[task.file].name, segment = task.segment + 1, bytes = body.len(), %error, "an article could not be decoded");
+                        shared.is_useless(server, task, &error, false);
+                        if last_tier {
+                            shared.lose(&task);
+                        }
                         shared.leftover.lock().unwrap_or_else(|p| p.into_inner()).push(task)
                     }
                 }
             }
-            Err(NntpError::Missing) => {
-                tracing::debug!(server = %server.name, file = %shared.files[task.file].name, segment = task.segment + 1, "the server does not have an article");
+            Err(error @ (NntpError::Missing | NntpError::Empty)) => {
+                if matches!(error, NntpError::Empty) {
+                    shared.is_useless(server, task, &error, true);
+                } else {
+                    tracing::debug!(server = %server.name, file = %shared.files[task.file].name, segment = task.segment + 1, "the server does not have an article");
+                }
                 failures_in_a_row = 0;
                 if last_tier {
                     shared.lose(&task);
@@ -593,6 +633,7 @@ async fn fetch_with(
         done: Mutex::new(already),
         cancelled: AtomicBool::new(false),
         server_errors: Mutex::new(Vec::new()),
+        useless: Mutex::new(BTreeMap::new()),
         lost: AtomicU64::new(0),
         allowance: checks.allowance,
         stopped: Mutex::new(None),
@@ -681,6 +722,7 @@ async fn fetch_with(
                 }
             }
         }
+        shared.tell_useless();
         if shared.cancelled.load(Ordering::Relaxed) {
             // Stopped because it cannot end well: that is a failed release, not a cancelled download.
             if let Some(reason) = shared.stopped.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -709,14 +751,23 @@ async fn fetch_with(
     let mut unfetched: Vec<Task> = shared.queue.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect();
     unfetched.extend(shared.held.lock().unwrap_or_else(|p| p.into_inner()).take().unwrap_or_default());
     let mut damaged_parts = std::mem::take(&mut *shared.damaged_parts.lock().unwrap_or_else(|p| p.into_inner()));
-    for task in unfetched {
+    // One line for each file, with the first of its articles.
+    let mut lacking: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for task in &unfetched {
+        let (count, first) = lacking.entry(task.file).or_insert((0, task.segment));
+        (*count, *first) = (*count + 1, task.segment.min(*first));
+    }
+    for (file, (articles, first)) in lacking {
         tracing::warn!(
-            file = %files[task.file].name,
-            segment = task.segment + 1,
-            of = files[task.file].segments.len(),
-            message_id = %files[task.file].segments[task.segment].message_id,
-            "no server gave a good copy of this article"
+            file = %files[file].name,
+            articles,
+            of = files[file].segments.len(),
+            first_segment = first + 1,
+            message_id = %files[file].segments[first].message_id,
+            "no server gave a good copy of these articles"
         );
+    }
+    for task in unfetched {
         match damaged_parts.remove(&(task.file, task.segment)) {
             // A damaged copy is better than a hole: repair needs fewer blocks for it.
             Some(part) => {

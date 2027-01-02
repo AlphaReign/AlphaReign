@@ -106,6 +106,55 @@ async fn missing_articles_are_counted_when_no_server_has_them() {
     assert_eq!(on_disk[50_000..], posted.data[50_000..]);
 }
 
+/// What was logged, as text.
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_empty_article_is_missing_there_and_all_of_a_file_are_one_line_in_the_log() {
+    let (mut primary, mut backup) = (FakeServer::default(), FakeServer::default());
+    let posted = primary.post("film.mkv", &data(600_000, 9), 10_000);
+    backup.post("film.mkv", &data(600_000, 9), 10_000);
+    // The first server says that it has each of these, and sends one blank line. One is not what it should be.
+    for id in &posted.message_ids[10..50] {
+        primary.articles.insert(id.clone(), b"\r\n".to_vec());
+    }
+    primary.articles.insert(posted.message_ids[50].clone(), b"This was taken down.\r\n".to_vec());
+    let ((_primary, one), (backup, two)) = (primary.start().await, backup.start().await);
+    let nzb = nzb::parse(&nzb_document(&[&posted.nzb_entry], None)).unwrap();
+    let dir = folder("empty");
+    let (_stop, cancel) = watch::channel(false);
+
+    let log = Log::default();
+    let to = log.clone();
+    let lines = tracing_subscriber::fmt().with_ansi(false).with_writer(move || to.clone()).finish();
+    let listening = tracing::subscriber::set_default(lines);
+    let report = fetch(&nzb.files, &[server(one, 0), server(two, 1)], &dir, &AtomicU64::new(0), cancel).await.unwrap();
+    drop(listening);
+
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), posted.data);
+    assert_eq!(backup.bodies_served.load(Ordering::SeqCst), 41, "the next server has them");
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let told: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
+    assert_eq!(told.len(), 1, "{log}");
+    for part in ["server=fake0", "file=film.mkv", "articles=41", "of=60", "empty=40"] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_in_is_checked() {
     let mut fake = FakeServer { login: Some(("ana".into(), "pw".into())), ..Default::default() };

@@ -159,6 +159,22 @@ async fn a_large_post_that_cannot_be_repaired_stops_at_the_first_lost_article() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_post_whose_articles_come_empty_stops_early_too() {
+    let mut fake = FakeServer::default();
+    let movie = fake.post("Made.Up.Film.mkv", &data(4_000_000, 1), 10_000);
+    for id in &movie.message_ids {
+        fake.articles.insert(id.clone(), b"\r\n".to_vec());
+    }
+    let (fake, news) = fake.start().await;
+    let (w, id) = world(nzb_document(&[&movie.nzb_entry], None), news).await;
+    let outcome = w.usenet.run(id).await.unwrap();
+    let Outcome::Failed { reason, .. } = outcome else { panic!("expected Failed, got {outcome:?}") };
+    assert!(reason.contains("nothing to repair it with"), "{reason}");
+    let asked = fake.bodies_served.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(asked < 100, "not one article after another: {asked}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_second_download_is_let_start_while_one_is_getting_its_nzb_or_fetching() {
     let mut fake = FakeServer::default();
     let movie = fake.post("Heat.1995.1080p.BluRay.x264-GRP.mkv", &data(200_000, 1), 25_000);

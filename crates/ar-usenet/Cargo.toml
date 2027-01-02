@@ -22,4 +22,5 @@ webpki-roots = "1.0.12"
 
 [dev-dependencies]
 axum = "0.8.9"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util"] }

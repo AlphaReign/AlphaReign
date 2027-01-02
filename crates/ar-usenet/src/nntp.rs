@@ -33,6 +33,10 @@ pub enum NntpError {
     /// The server does not have this article. Another server may.
     #[error("the server does not have the article")]
     Missing,
+    /// The server says that the article follows, and then nothing comes but a blank line: what was in it is gone there.
+    /// The same as missing.
+    #[error("the server sent an empty article")]
+    Empty,
     #[error("the server refused the user name or password")]
     BadLogin,
     #[error("the server answered: {0}")]
@@ -176,6 +180,9 @@ impl Connection {
                 return Err(NntpError::Io("the server closed the connection inside an article".into()));
             }
             if self.line == b".\r\n" || self.line == b".\n" {
+                if body.iter().all(u8::is_ascii_whitespace) {
+                    return Err(NntpError::Empty);
+                }
                 return Ok(body);
             }
             // A line that starts with a dot is sent with a second dot in front.
