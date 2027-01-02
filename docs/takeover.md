@@ -448,6 +448,8 @@ Said when it is true, once, in the app and by the notifications that exist. The 
 | Files that stay left alone because just-in-time was not chosen do not hold it up | `files_that_were_left_alone_on_purpose_do_not_hold_it_up` |
 | Files that just-in-time still deletes do not hold it up either, as nobody has to do anything for that. But it says how many there are, and when they go | `done_says_what_goes_later` |
 | For Sonarr, Radarr and Shoko each: not needed any more, or what only it still does | `each_old_app_gets_its_own_answer` |
+| An app is still needed while it has files that AlphaReign does not find in the media folder, or titles that could not come in, and it says how many. When somebody said that they may stay as they are it is not needed, and the sentence, as well as the message at the end, still says how many | `an_app_with_files_alphareign_does_not_see_is_still_needed` |
+| For files that are not in the media folder the first advice is what is most likely the cause: the folder the app keeps them in, by its name, is not in the media folder yet (see *One mount above both folders*). Each kind of what is left may stay for itself, so a word about one file does not wave through hundreds of others | `the_folder_that_is_missing_is_named_and_each_kind_may_stay_for_itself` |
 | Plex and Jellyfin may stay for good. Nothing tells people to remove them | `plex_may_stay` |
 | AlphaReign removes nothing. It says how to switch the app off so that it does not delete the files | `done_removes_nothing` |
 | The report stays readable: what was planned beside what was done | `the_report_stays` |
