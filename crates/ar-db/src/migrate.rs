@@ -286,6 +286,17 @@ mod copy_tests {
             conn.execute("INSERT INTO takeover_press (id, what, answer, at) VALUES ('made-up-1', '', '', 1)", [])
                 .is_err()
         );
+        // Files that change their names together: a step goes with its work.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             INSERT INTO file_move (id, at) VALUES (1, 1);
+             INSERT INTO library (id, name, kind, folder, retention, quality_profile_id, created_at)
+             SELECT 1, 'Films', 'movie', 'Films', 'keep', id, 1 FROM quality_profile LIMIT 1;
+             INSERT INTO file_move_step (move_id, from_library, path, library_id, becomes) VALUES (1, 1, 'a', 1, 'b'), (1, NULL, '/c', 1, 'd');
+             DELETE FROM file_move;",
+        )
+        .unwrap();
+        assert_eq!(conn.query_row::<i64, _, _>("SELECT count(*) FROM file_move_step", [], |r| r.get(0)).unwrap(), 0);
         drop(conn);
 
         // Back: the copy is the database of before, with the Go in it, and it can go up again.

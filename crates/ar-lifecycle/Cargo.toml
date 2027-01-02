@@ -16,4 +16,5 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 
 [dev-dependencies]
+ar-import = { path = "../ar-import" }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }

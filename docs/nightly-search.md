@@ -319,6 +319,17 @@ Tests: `a_new_film_survives_a_kill_at_every_step`, `a_pack_survives_a_kill_at_ev
 `a_better_film_with_another_name_survives_a_kill_at_every_step`, `a_better_film_with_the_same_name_survives_a_kill_also_when_nothing_is_kept`,
 `a_file_imported_by_hand_is_where_it_was_after_a_kill`, `a_download_waits_when_its_file_is_in_a_library_that_is_away`.
 
+**Several files at once** change their names together (`file_move`): a title that is renamed, a file that is put back by hand, a title that goes to another library,
+and the tracks of an album. All of it is written down before the first name changes, and there is one rule. Until the database knows the new names, an error or a
+kill takes everything back, from the last name to the first, and the work can be done again; a rename goes folder by folder and file by file, and each of those is one
+such work. From the moment the database knows them, the next start only clears away what is left. What goes to another disk is copied under a hidden name first, and
+the file it was made of goes at the very end, so at no moment there is none. Nothing is written over in either direction, and what is not what was written down, by its
+size and date, stays. Files that are being moved are not moved by another work at the same time. A track of an album that has the name of a new one waits among the
+kept files until the new ones are known, and goes then; a file nobody knows that has such a name is kept for the 30 days.
+Tests: `a_rename_that_is_stopped_at_any_step_is_as_before_or_done`, `a_put_back_that_is_stopped_at_any_step_is_as_before_or_done`,
+`a_title_on_its_way_to_another_library_that_is_stopped_at_any_step_is_as_before_or_done`, `an_album_that_is_stopped_at_any_step_is_as_before_or_done`,
+`an_album_of_a_torrent_that_is_stopped_at_any_step_is_as_before_or_done`, `files_that_are_being_moved_are_not_moved_by_another`, `an_album_writes_over_nothing`, `a_subtitle_whose_name_is_taken_stays`.
+
 ## What keeping the old files costs
 
 For 30 days a replaced file takes its room **beside** the new one. So the room it costs is the size of everything that was replaced in the last

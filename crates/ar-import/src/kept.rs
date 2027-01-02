@@ -11,7 +11,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::manual::{KEEP_REPLACED_DAYS, day_name};
-use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER, move_with_subtitles, put_back};
+use crate::moves::{Spot, Step};
+use crate::{ImportError, ImportResult, Importer, REPLACED_FOLDER};
 
 const DAY: i64 = 86_400;
 
@@ -67,13 +68,6 @@ pub(crate) fn note_kept(
 }
 
 impl Importer {
-    /// Note where the replaced file `path` of a library is kept, for each item whose last file it was.
-    pub(crate) fn note_kept(&self, library_id: i64, root: &Path, path: &str, aside: &Path) -> ImportResult<()> {
-        let Ok(kept) = aside.strip_prefix(root) else { return Ok(()) };
-        note_kept(&self.db.write(), library_id, path, &kept.to_string_lossy())?;
-        Ok(())
-    }
-
     /// The replaced files that are still kept, of each film and episode that has another file now the last one: the
     /// newest first. With `title_id` only those of a title.
     pub fn kept_files(&self, title_id: Option<i64>) -> ImportResult<Vec<KeptFile>> {
@@ -213,42 +207,25 @@ impl Importer {
             return Err(ImportError::Refused(format!("Another file is where it was: {path}.")));
         }
 
-        // First the files there now go aside, then the old one comes. What does not work is undone.
-        // Until the database has followed, no look at the disk takes a file for gone.
-        let names = self.lifecycle.hold_names();
-        let mut moved: Vec<(i64, &str, PathBuf, PathBuf)> = Vec::new();
-        let undo = |moved: &[(i64, &str, PathBuf, PathBuf)]| {
-            for (_, path, root, aside) in moved {
-                if let Err(error) = put_back(aside, &root.join(path)) {
-                    tracing::error!(file = %aside.display(), %error, "a file that was set aside could not be put back");
-                }
-            }
+        // First the files there now go aside, then the old one comes: all of it, or nothing.
+        let mut steps: Vec<Step> = Vec::new();
+        let mut add = |video: Step| {
+            let subtitles = video.subtitles();
+            steps.push(video);
+            steps.extend(subtitles);
         };
+        let mut asides: Vec<(i64, &str, String)> = Vec::new();
         for (library, root, path) in &moves {
             if !root.join(path).is_file() {
                 continue;
             }
-            let aside =
-                self.kept_name(root, path, &root.join(REPLACED_FOLDER).join(day_name(now()))).and_then(|aside| {
-                    move_with_subtitles(&root.join(path), &aside)?;
-                    Ok(aside)
-                });
-            match aside {
-                Ok(aside) => moved.push((*library, path, root.clone(), aside)),
-                Err(error) => {
-                    undo(&moved);
-                    return Err(error);
-                }
-            }
+            let aside = self.kept_name(root, path, &root.join(REPLACED_FOLDER).join(day_name(now())))?;
+            let aside = Spot::of(*library, root, &aside)?;
+            asides.push((*library, path, aside.path.clone()));
+            add(Step::new(Spot::inside(*library, root, path), aside));
         }
-        let came = target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| put_back(&file, &target));
-        if let Err(error) = came {
-            undo(&moved);
-            return Err(error.into());
-        }
-        {
-            let mut conn = self.db.write();
-            let tx = conn.transaction()?;
+        add(Step::new(Spot::inside(library_id, &root, &kept), Spot::inside(library_id, &root, &path)));
+        self.together(steps, false, &|_| Ok(()), |tx| {
             tx.execute(
                 "UPDATE media_file SET deleted_at = ?1 WHERE deleted_at IS NULL AND item_id IN (SELECT value FROM json_each(?2))",
                 params![now(), items_json],
@@ -259,12 +236,11 @@ impl Importer {
                     [id],
                 )?;
             }
-            tx.commit()?;
-        }
-        for (library, path, root, aside) in &moved {
-            self.note_kept(*library, root, path, aside)?;
-        }
-        drop(names);
+            for (library, path, aside) in &asides {
+                note_kept(tx, *library, path, aside)?;
+            }
+            Ok(())
+        })?;
         let name = named(None, &path);
         for item in &items {
             let title: i64 =

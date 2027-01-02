@@ -9,6 +9,7 @@
 //!
 //! Also a file of a download that gets a name nothing has, and what follows when the database knows it: its subtitles,
 //! and the old file with another name. Each is written down before, and nothing here writes over a file that is kept.
+//! Several files that change their names together are in [`crate::moves`].
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -49,6 +50,24 @@ pub enum At {
     Leaving,
     /// It is there.
     Left,
+    /// It is written down what several files get for names ([`crate::moves`]).
+    Meant,
+    /// Whether one of them goes to another disk is looked at. A step that fails says that it does.
+    Across,
+    /// One of them is about to be copied to another disk, or to get a second name.
+    Copying,
+    /// It lies there under a hidden name.
+    Copied,
+    /// One of them is about to get its name.
+    Renaming,
+    /// It has it.
+    Renamed,
+    /// The database knows all of them.
+    Told,
+    /// What was left of one under its old name is gone.
+    Cleared,
+    /// One has its old name again.
+    TakenBack,
 }
 
 /// What a test does at a step.
@@ -75,16 +94,16 @@ pub(crate) fn one() -> MutexGuard<'static, ()> {
 }
 
 /// Size and date, by which a file is known again.
-type Mark = (i64, i64);
+pub(crate) type Mark = (i64, i64);
 
-fn mark(path: &Path) -> Option<Mark> {
+pub(crate) fn mark(path: &Path) -> Option<Mark> {
     let meta = std::fs::metadata(path).ok()?;
     let at = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis());
     Some((meta.len() as i64, at as i64))
 }
 
 /// Some disks keep dates only to two seconds, and say so only when they are connected anew.
-fn is(there: Option<Mark>, meant: Mark) -> bool {
+pub(crate) fn is(there: Option<Mark>, meant: Mark) -> bool {
     there.is_some_and(|there| there.0 == meant.0 && (there.1 - meant.1).abs() <= 2000)
 }
 
@@ -150,7 +169,7 @@ enum Settled {
 /// The hidden names this process works at now. What is written down and is not here was left by a kill.
 static AT_WORK: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
-fn at_work<T>(what: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
+pub(crate) fn at_work<T>(what: impl FnOnce(&mut HashSet<PathBuf>) -> T) -> T {
     what(AT_WORK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_default())
 }
 
@@ -231,12 +250,12 @@ fn refused() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, "refused")
 }
 
-fn broken_off() -> ImportError {
+pub(crate) fn broken_off() -> ImportError {
     ImportError::Unusable("it was broken off".into())
 }
 
 /// A disk that is not connected says nothing about its files.
-fn is_there(root: &Path) -> bool {
+pub(crate) fn is_there(root: &Path) -> bool {
     std::fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some())
 }
 
@@ -245,7 +264,7 @@ fn is_link(path: &Path) -> bool {
 }
 
 /// The name a copy has until it is whole. Always the same for a file, so that what a kill leaves is found by it.
-fn part_of(to: &Path) -> PathBuf {
+pub(crate) fn part_of(to: &Path) -> PathBuf {
     to.with_file_name(format!(".{}.alphareign-kept.part", crate::hidden_stem(to)))
 }
 
@@ -261,7 +280,7 @@ pub(crate) fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The same under the name it is given.
-fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to)?;
     crate::readable_by_all(to);
     let file = std::fs::File::options().write(true).open(to)?;
@@ -308,7 +327,7 @@ impl Importer {
         self
     }
 
-    fn turn(&self, at: At) -> Result<(), Broken> {
+    pub(crate) fn turn(&self, at: At) -> Result<(), Broken> {
         match self.turns.as_ref().map_or(Turn::Go, |turns| turns(at)) {
             Turn::Go => Ok(()),
             Turn::Fail => Err(Broken::Error(refused().into())),
@@ -571,7 +590,8 @@ impl Importer {
         let open = |conn: &rusqlite::Connection| -> rusqlite::Result<bool> {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM file_part) OR EXISTS (SELECT 1 FROM file_switch)
-                     OR EXISTS (SELECT 1 FROM file_old) OR EXISTS (SELECT 1 FROM file_beside)",
+                     OR EXISTS (SELECT 1 FROM file_old) OR EXISTS (SELECT 1 FROM file_beside)
+                     OR EXISTS (SELECT 1 FROM file_move)",
                 [],
                 |r| r.get(0),
             )
@@ -583,7 +603,9 @@ impl Importer {
         let conn = self.db.read()?;
         let mut stmt = conn.prepare(
             "SELECT source FROM file_part WHERE becomes IS NOT NULL
-             UNION SELECT working FROM file_switch WHERE brought = 'itself'",
+             UNION SELECT working FROM file_switch WHERE brought = 'itself'
+             UNION SELECT s.path FROM file_move_step s JOIN file_move m ON m.id = s.move_id
+                    WHERE s.from_library IS NULL AND NOT m.known",
         )?;
         let files = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         // It is in a library that is not there now. Without it the import would take the download for a bad one.
@@ -987,6 +1009,9 @@ impl Importer {
         if let Err(error) = self.settle_old() {
             tracing::error!(%error, "the files that new ones have replaced could not be looked at");
         }
+        if let Err(error) = self.settle_moves() {
+            tracing::error!(%error, "files that were given new names when the server stopped could not be looked at");
+        }
         let mut placed = Vec::new();
         {
             let _one = one();
@@ -1057,12 +1082,12 @@ fn remove_old(source: &PathBuf, target: &PathBuf, meant: &Meant) -> ImportResult
     Ok(())
 }
 
-enum Broken {
+pub(crate) enum Broken {
     Error(ImportError),
     Killed,
 }
 
-fn ended(broken: Broken) -> ImportError {
+pub(crate) fn ended(broken: Broken) -> ImportError {
     match broken {
         Broken::Error(error) => error,
         Broken::Killed => broken_off(),

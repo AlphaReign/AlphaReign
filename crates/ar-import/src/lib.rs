@@ -5,6 +5,8 @@ pub mod facts;
 pub mod folders;
 pub mod kept;
 pub mod manual;
+mod moves;
+mod new_library;
 pub mod rename;
 pub mod switch;
 
@@ -717,8 +719,6 @@ impl Importer {
         let album_folder = folder_name(album_name.as_deref().unwrap_or("Album"), year);
         let base = format!("{artist_folder}/{album_folder}");
         let library_root = self.catalog.library_path(library);
-        let target_folder = library_root.join(&artist_folder).join(&album_folder);
-        std::fs::create_dir_all(&target_folder)?;
 
         let quality =
             Some(match tracks.iter().filter(|t| has_ending(t, &["flac", "alac", "wav", "ape", "wv"])).count() {
@@ -727,7 +727,8 @@ impl Importer {
             });
         let write_tags =
             library.type_settings.write_tags.unwrap_or_else(|| self.catalog.settings().get_bool("music.write_tags"));
-        let mut placed: Vec<(String, u64)> = Vec::new();
+        // Each file with its name in the library, and whether it is a track.
+        let mut wanted: Vec<(&PathBuf, String, bool)> = Vec::new();
         // An album of several discs has its tracks in a folder per disc, and the discs use the
         // same file names. Each disc keeps its folder, so no track replaces another.
         let disc_folders: std::collections::BTreeSet<&Path> = tracks.iter().filter_map(|t| t.parent()).collect();
@@ -762,65 +763,90 @@ impl Importer {
                 }
                 continue;
             }
-            let target = target_folder.join(&name);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let size = std::fs::metadata(source)?.len();
-            if keep_source {
-                link_or_copy(source, &target)?
-            } else {
-                move_file(source, &target)?
-            }
-            if is_track {
-                // A torrent's files are shared with the download that goes on seeding: they must not change.
-                if write_tags && !keep_source {
-                    let album = album_name.as_deref().unwrap_or("Album");
-                    if let Err(error) = write_album_tags(&target, &title.name, album, year) {
-                        tracing::warn!(file = %target.display(), %error, "the tags of a track could not be written");
-                    }
-                }
-                let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(size);
-                placed.push((format!("{base}/{name}"), size));
-            }
+            wanted.push((source, format!("{base}/{name}"), is_track));
         }
-        let total: u64 = placed.iter().map(|(_, size)| size).sum();
         let old_paths: Vec<String> = {
             let conn = self.db.read()?;
             let mut stmt = conn.prepare("SELECT path FROM media_file WHERE item_id = ?1 AND deleted_at IS NULL")?;
             stmt.query_map([item_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
         };
-        {
-            let mut conn = self.db.write();
-            let tx = conn.transaction()?;
+        // What has one of the names goes aside first. A track of this album is deleted once the new ones are on record;
+        // anything else is not ours to delete, and is kept as long as other replaced files.
+        let chosen = switch::one();
+        let mut steps = Vec::new();
+        let mut aside = HashSet::new();
+        for (_, path, _) in &wanted {
+            let target = library_root.join(path);
+            if std::fs::symlink_metadata(&target).is_err() {
+                continue;
+            }
+            let of_another: bool = self.db.read()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_file WHERE library_id = ?1 AND path = ?2 AND deleted_at IS NULL AND item_id != ?3)",
+                params![library.id, path, item_id],
+                |r| r.get(0),
+            )?;
+            if of_another || !target.is_file() {
+                return Err(ImportError::Refused(format!(
+                    "{path} is there already, and is not of this album; it stays."
+                )));
+            }
+            // A disk may find it under other letters.
+            let old = old_paths.iter().find(|old| *old == path || rename::same_entry(&library_root.join(old), &target));
+            let day = library_root.join(REPLACED_FOLDER).join(manual::day_name(now()));
+            let kept = moves::Spot::of(library.id, &library_root, &self.kept_name(&library_root, path, &day)?)?;
+            aside.extend(old);
+            let there = moves::Spot::inside(library.id, &library_root, old.unwrap_or(path));
+            let step = moves::Step::new(there, kept);
+            steps.push(if old.is_some() { step.drops() } else { step });
+        }
+        let album = album_name.as_deref().unwrap_or("Album");
+        for (source, path, is_track) in &wanted {
+            // A torrent's files are shared with the download that goes on seeding: they must not change.
+            let to = moves::Spot::inside(library.id, &library_root, path);
+            let step = moves::Step::new(moves::Spot::download(source), to).stays(keep_source);
+            steps.push(step.changes(*is_track && write_tags && !keep_source));
+        }
+        // The tracks this download replaces go last, once the new ones are on record. On a disk that
+        // does not tell case apart an old name can be the very file that was just put there.
+        let first = wanted.first().map_or("", |(_, path, _)| path);
+        let replaced: Vec<switch::Old> = old_paths
+            .iter()
+            .filter(|old| !aside.contains(old))
+            .filter_map(|old| switch::Old::of(library.id, &library_root, old, first, false))
+            .collect();
+        let tags = |file: &Path| write_album_tags(file, &title.name, album, year);
+        let placed = std::cell::RefCell::new(Vec::new());
+        self.together_chosen(steps, chosen, &tags, |tx| {
             tx.execute(
                 "UPDATE media_file SET deleted_at = ?1 WHERE item_id = ?2 AND deleted_at IS NULL",
                 params![now(), item_id],
             )?;
-            for (relative, size) in &placed {
+            for (_, relative, _) in wanted.iter().filter(|(_, _, is_track)| *is_track) {
+                let size = std::fs::metadata(library_root.join(relative)).map_or(0, |m| m.len());
+                placed.borrow_mut().push(size);
                 tx.execute(
                     "INSERT INTO media_file (item_id, library_id, path, size_bytes, quality, release_name, added_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![item_id, library.id, relative, *size as i64, quality, release_name, now()],
+                    params![item_id, library.id, relative, size as i64, quality, release_name, now()],
                 )?;
             }
+            for old in &replaced {
+                old.write_down(tx)?;
+            }
+            tx.execute(
+                "UPDATE item SET state = 'on_disk', state_changed_at = ?1, state_detail = NULL
+                  WHERE id = ?2 AND state NOT IN ('on_disk', 'watched')",
+                params![now(), item_id],
+            )?;
             tx.execute(
                 "UPDATE download SET state = 'imported', error = NULL, finished_at = ?1 WHERE id = ?2",
                 params![now(), download_id],
-            )?;
-            tx.commit()?;
-        }
-        // The tracks this download replaces go last, once the new ones are on record. On a disk that
-        // does not tell case apart an old name can be the very file that was just put there.
-        for old in &old_paths {
-            let old_file = library_root.join(old);
-            let is_new = placed
-                .iter()
-                .any(|(path, _)| path == old || crate::rename::same_entry(&library_root.join(path), &old_file));
-            if !is_new && !old.split(['/', '\\']).any(|part| part == "..") && !Path::new(old).is_absolute() {
-                let _ = std::fs::remove_file(old_file);
-            }
-        }
+            )
+            .map(drop)
+        })?;
+        self.settle_old()?;
+        let placed: Vec<u64> = placed.into_inner();
+        let total: u64 = placed.iter().sum();
         self.lifecycle.transition(item_id, ItemState::OnDisk, None)?;
         self.lifecycle.record(
             "imported",
@@ -1925,25 +1951,6 @@ fn temp_part_path(to: &Path) -> PathBuf {
     }
 }
 
-/// Put a file in the library and leave the original where it is. On the same filesystem this
-/// is a hard link: one file on disk under two names, with no second copy. Else it is a copy.
-fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    // Made under another name first: what is at `to` stays until the new file is whole.
-    let partial = temp_part_path(to);
-    if std::fs::hard_link(from, &partial).is_err()
-        && let Err(err) = std::fs::copy(from, &partial)
-    {
-        let _ = std::fs::remove_file(&partial);
-        return Err(err);
-    }
-    let renamed = std::fs::rename(&partial, to);
-    // When `to` is this very file already, renaming one link onto the other leaves both.
-    let _ = std::fs::remove_file(&partial);
-    renamed?;
-    readable_by_all(to);
-    Ok(())
-}
-
 /// Let every user read a file that came into a library, and its owner change it. A file keeps
 /// the mode its archive gave it, which is often for the owner and group alone, and a media
 /// server that runs as another user could then not play it. Failing to change it is no error.
@@ -2009,7 +2016,8 @@ impl Importer {
         Ok(self.db.read()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM media_file WHERE substr(kept_path, 1, length(?1)) = ?1 COLLATE NOCASE)
                  OR EXISTS (SELECT 1 FROM file_switch WHERE substr(kept, 1, length(?1)) = ?1 COLLATE NOCASE)
-                 OR EXISTS (SELECT 1 FROM file_old WHERE substr(kept, 1, length(?1)) = ?1 COLLATE NOCASE)",
+                 OR EXISTS (SELECT 1 FROM file_old WHERE substr(kept, 1, length(?1)) = ?1 COLLATE NOCASE)
+                 OR EXISTS (SELECT 1 FROM file_move_step WHERE substr(becomes, 1, length(?1)) = ?1 COLLATE NOCASE)",
             [format!("{}.", inside.to_string_lossy())],
             |r| r.get(0),
         )?)
@@ -2057,11 +2065,6 @@ fn remove_with_subtitles(file: &Path) {
     }
 }
 
-/// Put a file that was set aside back to where it was.
-fn put_back(aside: &Path, to: &Path) -> std::io::Result<()> {
-    move_with_subtitles(aside, to)
-}
-
 /// Move a file to a name that nothing has. What is there is never written over.
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::io::ErrorKind::{AlreadyExists, NotFound};
@@ -2076,34 +2079,6 @@ fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     readable_by_all(to);
     Ok(())
-}
-
-/// Move a file. On the same filesystem this is instant; across filesystems it copies, then removes.
-/// What is at `to` is replaced, and stays until the new file is whole.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if !rename_to(from, to)? {
-        let partial = temp_part_path(to);
-        if let Err(err) = std::fs::copy(from, &partial).and_then(|_| std::fs::rename(&partial, to)) {
-            let _ = std::fs::remove_file(&partial);
-            return Err(err);
-        }
-        std::fs::remove_file(from)?;
-        readable_by_all(to);
-    }
-    Ok(())
-}
-
-/// Move a file by its name alone. False: that does not go, as to another disk, and it is where it was.
-fn rename_to(from: &Path, to: &Path) -> std::io::Result<bool> {
-    if std::fs::rename(from, to).is_err() {
-        return Ok(false);
-    }
-    // Two names of one file: the rename changed nothing, and the old name is still there.
-    if from.exists() && !crate::rename::same_entry(from, to) {
-        std::fs::remove_file(from)?;
-    }
-    readable_by_all(to);
-    Ok(true)
 }
 
 // ----- files that were there before AlphaReign ------------------------------------------------
@@ -2877,29 +2852,8 @@ mod tests {
         for n in 1..200 {
             std::fs::hard_link(&from, dir.join(format!(".film.mkv.{}.{n}.part", std::process::id()))).unwrap();
         }
-        link_or_copy(&from, &to).unwrap();
-        assert_eq!((std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        assert!(!temp_part_path(&to).exists());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_replaced_file_is_there_until_the_new_one_is_whole() {
-        let dir = std::env::temp_dir().join(format!("ar-import-replace-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (from, to) = (dir.join("new.mkv"), dir.join("film.mkv"));
-        std::fs::write(&to, b"old").unwrap();
-        // The source is gone: the old file is not.
-        assert!(move_file(&from, &to).is_err());
-        assert!(link_or_copy(&from, &to).is_err());
-        assert_eq!(std::fs::read(&to).unwrap(), b"old");
-        std::fs::write(&from, b"new").unwrap();
-        link_or_copy(&from, &to).unwrap();
-        // Again, now that both names are one file.
-        link_or_copy(&from, &to).unwrap();
-        move_file(&from, &to).unwrap();
-        assert_eq!(std::fs::read(&to).unwrap(), b"new");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing half-made is left");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2921,15 +2875,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ar-import-mode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        for (name, moved) in [("moved", true), ("linked", false)] {
+        for (name, moved) in [("moved", true), ("copied", false)] {
             let from = dir.join(format!("{name}.src"));
             let to = dir.join(format!("{name}.mkv"));
             std::fs::write(&from, b"x").unwrap();
             std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
             if moved {
-                move_file(&from, &to).unwrap()
+                move_new(&from, &to).unwrap()
             } else {
-                link_or_copy(&from, &to).unwrap()
+                switch::copy(&from, &to).unwrap()
             }
             assert_eq!(mode(&to), 0o644, "{name}");
         }

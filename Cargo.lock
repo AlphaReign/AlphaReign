@@ -260,6 +260,7 @@ version = "0.2.0-pre.23"
 dependencies = [
  "ar-catalog",
  "ar-db",
+ "ar-import",
  "ar-jobs",
  "async-trait",
  "fs4",

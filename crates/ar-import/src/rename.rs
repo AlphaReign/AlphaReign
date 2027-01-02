@@ -15,7 +15,8 @@ use ar_lifecycle::JOB_LIBRARY_CHANGED;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{ImportError, ImportResult, Importer, folder_name, library_name, move_new};
+use crate::moves::{Spot, Step};
+use crate::{ImportError, ImportResult, Importer, folder_name, library_name};
 
 /// One move of a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -277,18 +278,17 @@ impl Importer {
         if new.exists() && !same_entry(&old, &new) {
             return Err("A folder with the new name is there already.".into());
         }
-        ar_db::names::rename_new(&old, &new).map_err(|e| format!("The folder could not be renamed: {e}"))?;
-        let prefix = format!("{from}/");
-        self.db
-            .write()
-            .execute(
+        let step = Step::new(Spot::inside(library_id, root, from), Spot::inside(library_id, root, to));
+        self.together(vec![step], false, &|_| Ok(()), |tx| {
+            tx.execute(
                 "UPDATE media_file SET path = ?1 || substr(path, length(?3) + 1)
                   WHERE library_id = ?2 AND deleted_at IS NULL AND substr(path, 1, length(?3)) = ?3
                     AND item_id IN (SELECT id FROM item WHERE title_id = ?4)",
-                params![format!("{to}/"), library_id, prefix, title_id],
+                params![format!("{to}/"), library_id, format!("{from}/"), title_id],
             )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(drop)
+        })
+        .map_err(|e| format!("The folder could not be renamed: {e}"))
     }
 
     fn rename_file(&self, root: &Path, library_id: i64, title_id: i64, from: &str, to: &str) -> Result<(), String> {
@@ -299,30 +299,21 @@ impl Importer {
         if new.exists() && !same_entry(&old, &new) {
             return Err("A file with the new name is there already.".into());
         }
-        if let Some(parent) = new.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("The folder could not be made: {e}"))?;
-        }
         // Subtitles beside the video keep their endings (".en.srt") under the new name.
-        let old_stem = old.with_extension("").to_string_lossy().into_owned();
-        let new_stem = new.with_extension("").to_string_lossy().into_owned();
-        let subtitles = ar_catalog::subtitle_siblings(&old);
-        move_new(&old, &new).map_err(|e| format!("The file could not be renamed: {e}"))?;
-        for subtitle in subtitles {
-            let name = subtitle.to_string_lossy().into_owned();
-            if let Some(ending) = name.strip_prefix(&old_stem) {
-                let target = std::path::PathBuf::from(format!("{new_stem}{ending}"));
-                let _ = move_new(&subtitle, &target);
-            }
-        }
-        self.db
-            .write()
-            .execute(
+        let video = Step::new(Spot::inside(library_id, root, from), Spot::inside(library_id, root, to));
+        let mut steps = video.subtitles();
+        steps.insert(0, video);
+        // Folders a person had made a short while ago, to put files in, stay.
+        let tidies = !self.lifecycle.keeps_empty_folders(title_id).map_err(|e| e.to_string())?;
+        self.together(steps, tidies, &|_| Ok(()), |tx| {
+            tx.execute(
                 "UPDATE media_file SET path = ?1 WHERE library_id = ?2 AND path = ?3 AND deleted_at IS NULL
                     AND item_id IN (SELECT id FROM item WHERE title_id = ?4)",
                 params![to, library_id, from, title_id],
             )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(drop)
+        })
+        .map_err(|e| format!("The file could not be renamed: {e}"))
     }
 }
 

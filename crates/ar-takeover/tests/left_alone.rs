@@ -14,7 +14,7 @@ async fn it_is_not_renamed_or_moved() {
     assert!(w.importer.rename_plan(title).unwrap().steps.is_empty());
     w.importer.rename_apply(title).unwrap();
     assert!(w.importer.rename_plans_of_library(w.title("Made Up Film").library_id.unwrap()).unwrap().is_empty());
-    assert!(w.lifecycle.move_title(title, library.id, w.sam).is_err());
+    assert!(w.importer.move_title(title, library.id, w.sam).is_err());
     assert!(w.importer.make_title_folders(w.find("Waiting Film").unwrap(), Some(w.sam)).is_err());
     assert_eq!(w.on_the_disk(), before);
 
@@ -22,7 +22,7 @@ async fn it_is_not_renamed_or_moved() {
     w.db.write().execute_batch("DELETE FROM hands_off_title; DELETE FROM hands_off_item").unwrap();
     assert!(!w.importer.rename_plan(title).unwrap().steps.is_empty());
     w.importer.make_title_folders(w.find("Waiting Film").unwrap(), Some(w.sam)).unwrap();
-    w.lifecycle.move_title(title, library.id, w.sam).unwrap();
+    w.importer.move_title(title, library.id, w.sam).unwrap();
     assert_ne!(w.on_the_disk(), before);
 }
 

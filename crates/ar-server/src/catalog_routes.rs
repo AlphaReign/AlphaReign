@@ -893,8 +893,8 @@ async fn move_title(
     Json(body): Json<MoveTitle>,
 ) -> ApiResult<Json<Value>> {
     // Renaming is quick, but a file on another disk is copied: that must not hold up the server.
-    let lifecycle = state.lifecycle.clone();
-    let moved = tokio::task::spawn_blocking(move || lifecycle.move_title(id, body.library_id, admin.id))
+    let importer = crate::file_import_routes::importer(&state);
+    let moved = tokio::task::spawn_blocking(move || importer.move_title(id, body.library_id, admin.id))
         .await
         .map_err(|e| ApiError::bad_request(format!("The move did not finish: {e}")))??;
     let title = state.catalog.title(id)?;

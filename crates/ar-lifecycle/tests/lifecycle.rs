@@ -32,6 +32,11 @@ fn world(jit: bool) -> World {
 }
 
 impl World {
+    /// What gives files their names.
+    fn importer(&self) -> ar_import::Importer {
+        ar_import::Importer::new(self.db.clone(), self.jobs.clone(), self.catalog.clone(), self.lifecycle.clone())
+    }
+
     fn user(&self, name: &str, role: &str) -> i64 {
         let conn = self.db.write();
         conn.execute("INSERT INTO user (username, role, created_at) VALUES (?1, ?2, ?3)", params![name, role, now()])
@@ -855,7 +860,7 @@ fn a_movie_moves_to_another_movie_library_with_its_whole_folder() {
     std::fs::write(old.with_file_name("Bluey (2024).en.srt"), "1").unwrap();
     std::fs::write(old.with_file_name("poster.jpg"), "1").unwrap();
 
-    assert_eq!(w.lifecycle.move_title(title, kids, admin).unwrap(), 1);
+    assert_eq!(w.importer().move_title(title, kids, admin).unwrap(), 1);
 
     let new_folder = w.data_dir.join("libraries").join("Kids Movies").join("Bluey (2024)");
     for name in ["Bluey (2024).mkv", "Bluey (2024).en.srt", "poster.jpg"] {
@@ -888,14 +893,14 @@ fn a_move_is_refused_for_another_kind_and_for_a_file_in_the_way() {
     w.lifecycle.transition(item, ItemState::Wanted, None).unwrap();
     let old = w.import(item, "Movies", movies, "Bluey (2024)/Bluey (2024).mkv");
 
-    assert!(matches!(w.lifecycle.move_title(title, series, admin), Err(LifecycleError::Invalid(_))));
-    assert!(matches!(w.lifecycle.move_title(title, movies, admin), Err(LifecycleError::Invalid(_))));
+    assert!(matches!(w.importer().move_title(title, series, admin), Err(LifecycleError::Invalid(_))));
+    assert!(matches!(w.importer().move_title(title, movies, admin), Err(LifecycleError::Invalid(_))));
 
     // The new library has the same file already: nothing moves and nothing changes.
     let taken = w.data_dir.join("libraries").join("Kids Movies").join("Bluey (2024)").join("Bluey (2024).mkv");
     std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
     std::fs::write(&taken, "other").unwrap();
-    let refused = w.lifecycle.move_title(title, kids, admin).unwrap_err();
+    let refused = w.importer().move_title(title, kids, admin).unwrap_err();
     assert!(refused.to_string().contains("already has a file"), "{refused}");
     assert!(old.is_file());
     assert_eq!(std::fs::read(&taken).unwrap(), b"other");
@@ -917,7 +922,7 @@ fn a_series_moves_to_an_anime_library_and_leaves_the_files_of_others() {
     w.lifecycle.transition(other_episodes[0], ItemState::Wanted, None).unwrap();
     let stays = w.import(other_episodes[0], "Series", series, "Severance/Season 01/Severance - S01E01.mkv");
 
-    assert_eq!(w.lifecycle.move_title(frieren, anime, admin).unwrap(), 1);
+    assert_eq!(w.importer().move_title(frieren, anime, admin).unwrap(), 1);
 
     let season = w.data_dir.join("libraries").join("Anime").join("Frieren").join("Season 01");
     assert!(season.join("Frieren - S01E01.mkv").is_file() && season.join("Frieren - S01E02.mkv").is_file());
@@ -938,7 +943,7 @@ fn moving_to_a_library_that_keeps_its_files_asks_for_the_rest() {
     let request = w.lifecycle.request_title(ana, false, title).unwrap();
     assert!(w.lifecycle.request(request.id).unwrap().item_ids.len() < 8);
 
-    w.lifecycle.move_title(title, keep, admin).unwrap();
+    w.importer().move_title(title, keep, admin).unwrap();
     assert_eq!(w.lifecycle.request(request.id).unwrap().item_ids, aired);
 }
 
@@ -1538,12 +1543,12 @@ fn a_kept_version_goes_with_its_title_to_another_library() {
     // It cannot go there: the film stays where it is too.
     std::fs::create_dir_all(new.parent().unwrap().parent().unwrap()).unwrap();
     std::fs::write(new.parent().unwrap(), "a file in the way").unwrap();
-    w.lifecycle.move_title(title, kids, admin).unwrap_err();
+    w.importer().move_title(title, kids, admin).unwrap_err();
     assert!(old.join("film.mp4").is_file() && library() == movies);
     assert!(w.data_dir.join("libraries/Movies/Bluey (2024)/Bluey (2024).mkv").is_file());
 
     std::fs::remove_file(new.parent().unwrap()).unwrap();
-    w.lifecycle.move_title(title, kids, admin).unwrap();
+    w.importer().move_title(title, kids, admin).unwrap();
     assert!(new.join("film.mp4").is_file() && !old.exists());
     assert_eq!(library(), kids);
 }
