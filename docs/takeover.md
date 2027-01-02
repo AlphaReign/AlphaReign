@@ -95,7 +95,8 @@ tracks of a file go on as for any title: they write to AlphaReign's own folders,
 | A file is tied to the wrong title | Ids go before names. Two files that fit one path equally are both left out and listed | `an_id_goes_before_a_name`, `two_files_of_one_name_are_not_guessed` |
 | A film or episode that has a file gets a second one | It keeps the one it has, and the other is listed | `an_item_with_a_file_keeps_it` |
 | A download for it is on its way | It is left out and listed | `an_item_that_is_being_fetched_is_left_out` |
-| The title is in another library than the folder of the file | It is left out and listed: AlphaReign looks for files in the library of their title | `a_file_of_a_title_in_another_library_is_left_out` |
+| The title is in another library than the folder of the file, and is idle: no file, no open request, no download | The title follows its files into the library of that folder, and the preview says so for each. Its place from before is remembered, and it goes back there when the library of the import is taken away. If it has files in two old folders, it goes where most are, and the others are listed | `an_idle_title_follows_its_files`, `a_title_that_followed_its_files_goes_back_when_their_library_is_taken_away`, `a_title_with_files_here_and_there_goes_where_most_are` |
+| The same, and it is not idle | The file is left out and listed: AlphaReign looks for files in the library of their title | `a_file_of_a_title_in_another_library_is_left_out` |
 | A file that could not be matched is written over by a later download | In a library the import took files from, a file AlphaReign does not know is never written over | `an_unknown_file_is_never_written_over` |
 | The disk is not there, and every title is seen as deleted | A folder that is missing or empty stops the import before the first line | `a_folder_that_is_not_there_stops_the_import` |
 | The old app replaced or renamed the file since | The next import takes the new one in its place. Nothing is deleted | `a_file_replaced_by_the_old_app_is_followed` |
@@ -136,7 +137,8 @@ more: a file of 2019 that was watched in 2020 would look like one that may go. S
 | What | What happens | Test |
 |---|---|---|
 | A library | Not changed: name, quality, just-in-time, preferences and the default stay | `what_is_there_already_is_not_changed` |
-| A title | Not changed, and stays in its library. Missing files may be added to it | The same |
+| A title with a file, an open request or a download | Not changed, and stays in its library. Missing files may be added to it | The same |
+| An idle title, such as one of a list that Sonarr or Radarr gave long ago | It follows its files, see *Files* above. From then on it is left alone | `an_idle_title_follows_its_files` |
 | A request | Not changed. None is made and none is closed | The same |
 | A setting | Not changed | The same |
 | A folder with files of an app that is no library yet | A new library, which keeps its files. It becomes the default only where there is none of its kind. It is tied to the library of Plex or Jellyfin that shows the folder, so that what is watched there later keeps coming in | `a_folder_without_a_library_gets_one` |
@@ -221,6 +223,18 @@ that are equally good there have an order here; the cut-off is then the lesser o
 | A copy that a stop of the server left is deleted at the next start, and the list is made then | `a_copy_that_a_stop_left_goes_at_the_next_start` |
 | Once the takeover is over the same page shows every title with the rules of today, without choices. It says that files which are there get another name only by hand | `later_the_list_is_only_for_looking` |
 
+## The old folders
+
+The import makes a library for each folder that was none. In the list there is one choice for each of them: its files **stay in a library of their own**, or **go into one of the libraries that are here**. A library that an import made cannot be the goal of another one.
+
+- Only a library of the same kind can be chosen (`only_a_library_of_the_same_kind_can_be_chosen`). One whose name fits too is chosen beforehand: `kids-movies` goes to *Kids Movies*. When none fits, or more than one does, the files stay (`an_old_folder_goes_into_the_library_of_its_kind_and_name`, `an_old_folder_can_stay_a_library_of_its_own`).
+- The files get AlphaReign's names there, and the rules of that library count. They are shown beside the old ones, as for every library. If it is just-in-time, that is not chosen beforehand, and nothing is deleted that the list did not say (`the_rules_of_the_new_library_count_and_nothing_is_deleted_by_them_unasked`).
+- A title whose place is taken there stays where it is, and the list says why (`a_title_whose_place_is_taken_stays_where_it_is`).
+- **Renamed or copied.** The list tries it: it makes an empty hidden file in the one folder, renames it into the other, and removes it. On one disk, under one mount, that works: the files are *renamed*, at once and without any room. Else each file is *copied*, compared, and only then removed from the old folder. That holds for another disk, and also for two mounts of one disk in a container.
+- **Room.** For copies the list says how much they need and what is free, without what is to stay free and what downloads still need. On one disk mounted twice that is the largest file, as each old one goes before the next is copied; files with a second name, such as seeding torrents, count in full, as they free nothing. When it does not fit, or AlphaReign may not write in one of the folders, Go is refused before it begins (`what_cannot_be_done_is_refused_before_anything_begins`).
+
+To have them renamed, mount one folder above both: see *One mount above both folders*.
+
 **The page** is the card *What AlphaReign will do with your files* in the settings, under *Import*. Another choice changes nothing by itself: the list is made again with it. The last list stays
 to look at, and a new import is named. Nothing happens by it: *Go* is the card below. An opened title says what lies beside its files, and can be taken over alone.
 
@@ -245,6 +259,9 @@ A title that has left *hands off* may be looked for while others still move: its
 A title that AlphaReign looked after before, and that got files by the import, keeps its folder and its rules. Only what came gets a name (`a_title_of_alphareign_gets_only_the_names_of_what_came`).
 
 A file that just-in-time deletes gets no new name. If nothing of its title stays, the folder keeps its name too. Else it goes along with the folder until it is deleted, and the list says where it is then (`what_is_deleted_later_is_where_the_list_says`). It is not deleted at once: the delay after watching begins when its title is taken over, and the page says so beside the button.
+
+**Files of an old folder that go into another library** go by the same steps, and the title changes its library in the same moment in which the database says that it is moved. The library of an old folder that is empty at the end goes by itself: when none of its titles and files is left, and no title of the Go is open. Its settings are remembered for *Undo*.
+Of the folder on the disk only what is empty is removed. With anything in it, the folder stays (`a_folder_with_anything_in_it_stays`). A Go for one library leaves the list as it is for the others (`one_library_goes_and_the_list_holds_for_the_others`).
 
 ## What is held back
 
@@ -291,6 +308,8 @@ A file is moved by renaming it, in one step that refuses a name that exists. So 
 | 11 | A title was asked for | Finished | A request, title still *free* | Sees the request, makes no second one. If what it asks for was not written down yet, that is added (`a_request_that_was_cut_short_is_made_whole`) |
 | 12 | The last title is through | Finished | The Go is *going*, all titles *done* | Asks the media servers to look again, and ends it |
 
+With files that go into another library the same points are tried once more, renamed and copied, forwards and back: `every_point_survives_a_kill_on_the_way_to_another_library`. The library is changed with 7, and an emptied one goes after 12.
+
 On another disk step 4 is:
 
 | # | After this | On the disk | In the database | The next start |
@@ -304,7 +323,9 @@ On another disk step 4 is:
 Taking back (an error in a title, or *Undo*) goes the same way from the last step to the first, and can be killed at the same points. A title that is being taken back is taken back to the end by the next start, never forwards again.
 
 Killed at random as well, with `kill -9`, and everything compared afterwards: `a_server_that_is_killed_loses_nothing` with some hundred files every time, `a_server_that_is_killed_at_any_moment_loses_nothing` with some thousand by hand. So are
-`a_library_goes_and_comes_back_as_it_was` and `thousands_of_files_go_and_come_back_as_they_were` (every byte, date, right and name), and `a_real_other_disk_and_a_full_one` (real small disks, on a Mac only). By hand:
+`a_library_goes_and_comes_back_as_it_was` and `thousands_of_files_go_and_come_back_as_they_were` (every byte, date, right and name), and `a_real_other_disk_and_a_full_one` (real small disks, on a Mac only).
+For other libraries: `a_library_goes_into_another_one_and_comes_back_as_it_was`, `a_server_that_is_killed_on_the_way_to_another_library_loses_nothing`, and by hand `thousands_of_files_go_into_other_libraries_and_come_back_as_they_were`,
+`a_server_that_is_killed_at_any_moment_on_the_way_to_another_library_loses_nothing` and `an_old_folder_on_a_real_other_disk`. By hand:
 `cargo test -p ar-takeover --test go_big -- --ignored`.
 
 ## Undo
@@ -314,6 +335,7 @@ Killed at random as well, with `kill -9`, and everything compared afterwards: `a
 - **It needs that new list.** The list from before is not pressed for it any more: a file may have been passed over, replaced or fetched since it looked. The page, its button and the server say the same: the title is left out of a Go with the old list, which goes on for the others (`undo_gives_every_name_back`, `one_that_was_undone_waits_for_a_new_list_and_the_others_do_not`).
 - A file that was replaced, renamed or deleted since is passed over, and it says so (`undo_passes_over_what_is_not_there`). What was fetched stays. A replaced one is undone with *Put back*.
 - If the old name is taken meanwhile, nothing of the title is undone.
+- A title that went into another library comes back into that of its old folder. If that library went by itself, it is made again first, with its settings. If its name is taken by then, it gets another one (`a_library_comes_back_when_its_name_or_its_number_is_taken`).
 - A title can be undone while others still move. It waits only for the title that is at work (`a_title_can_be_undone_while_the_others_move`).
 
 ## Nothing is deleted
@@ -344,7 +366,7 @@ What the app looked out for would be lost that way, so AlphaReign remembers it f
 
 ## Plex and Jellyfin
 
-They may stay for good. The files stay in the same library folder, so a server that reads that folder finds them again. The page says for each server and library which folder it must have, before the Go. After the moves each is asked to look again, once for a library.
+They may stay for good. Files that stay in their library folder are found again by a server that reads that folder. **For files that go into another library, the server must read the folder of that one too**: add it there before the Go. Both are asked to look again (`the_media_servers_look_at_both_libraries`). The page says for each server and library which folder it must have, before the Go. After the moves each is asked to look again, once for a library.
 Watch marks in AlphaReign stay: one is not taken back because the item is gone for a while (`marks_stay_while_plex_finds_the_files_again`), nor because the server has the file again and says that it was not played, when the mark is older than the move (`a_mark_is_not_taken_back_by_a_server_that_forgot_it_over_a_move`). So a mark from before the move can only be taken off in AlphaReign.
 Jellyfin 12 takes its own marks along to a new name. After an *Undo* it may say "not played" for a file it knew under that name before, until it is started again. Its database has the mark all the same.
 
@@ -375,7 +397,42 @@ It was tried with invented libraries on local disks, with kills at every step, a
 - **Joined disks** (mergerfs, Unraid, pools). A rename may cross a disk, and free room is a sum of several disks. Such a title is held back or copied, and no such system was tried.
 - **Access lists and extra attributes.** They stay with a rename, and are lost where a file is copied to another disk or converted. Who relies on them should look at the first title before going on.
 - **Plex.** It was tried only with an invented one.
+- **Two mounts of one disk in a container.** That a rename between them is refused, and everything is copied then, was tried with another disk only.
 
+---
+
+# One mount above both folders
+
+Often AlphaReign has a media folder of its own beside the folder of the old apps, and sees only its own:
+
+```
+/disk/share/alphareign    mounted as /media: movies, tv, downloads
+/disk/share/media         not mounted: movies, tvshows
+```
+
+The import needs to see both. Mounted each for itself, every file would be copied. So mount the folder above both, `/disk/share`, as `/media`. The libraries are then in `alphareign/movies` instead of `movies`. **AlphaReign finds that out at its next start**, before anything else looks at a file, and changes what it knows. No file is moved, and nothing has to be typed.
+
+**The steps**
+
+1. Look that no download is on its way, or let it be: what is there goes on afterwards. Make a backup, and stop AlphaReign.
+2. Change the mount: the folder above both, at the same place in the container as before. In a compose file `/disk/share/alphareign:/media` becomes `/disk/share:/media`. `AR_MEDIA_DIR` stays as it is. The user of the container needs to write in the old folders too, for the Go.
+3. Start. The log says *the media folder is another one, and the libraries were found in it*, and *Libraries* shows the folders `alphareign/movies` and so on.
+4. If the log says *Nothing was changed*, stop and mount it as before. Everything is as it was.
+5. Then *Settings, Import*: preview, import, list. The list says *renamed* for the old folders.
+
+Without a container it is the same: give the folder above both as the media folder, and start again.
+
+| Rule | Test |
+|---|---|
+| It looks only when none of the files it knows is where it was. So an everyday start changes nothing | `the_libraries_are_found_one_folder_lower_and_the_files_stay` |
+| Exactly one folder in the media folder must have all libraries and their files, by name and size. Of a hundred files five may be missing. Else nothing is written, and the log says why | `nothing_is_written_down_when_the_files_are_not_found` |
+| It is written down all at once: the folders of the libraries, of an import, of downloads and of those libraries that went by themselves. Names, rules, marks, requests and dates stay | `the_libraries_are_found_one_folder_lower_and_the_files_stay` |
+| Downloads stay where they were too, `alphareign/downloads`, so that a finished one is still renamed into its library. Torrents go on there | `files_of_downloads_are_found_in_their_new_place` |
+| No folder is made beside the old ones. A new library without a folder of its own choice goes into `alphareign/` | `the_media_folder_can_be_mounted_one_folder_higher` |
+| Mounted as before, it finds the way back in the same manner. Not when files of a library outside of `alphareign/` are known by then: take that library away first, or undo | `the_libraries_are_found_one_folder_lower_and_the_files_stay` |
+| A house with 1200 titles without files, and the old folders beside its own, moves over as a whole | `a_house_with_old_folders_beside_its_own_moves_over` |
+
+It is found one folder higher or lower, not two. Plex and Jellyfin have mounts of their own, and notice nothing of this.
 
 ---
 

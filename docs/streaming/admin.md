@@ -381,22 +381,26 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
   - `POST /takeover/{id}/import` (**asks first**) carries out the newest preview, or goes on with one that was stopped; `POST /takeover/{id}/stop` stops it after the line it is at. Both `{"run"}`.
 - **The list** of what AlphaReign will do with the files. It starts nothing. `GET /takeover-list`: `{"list", "newest", "waits", "outdated"}`: the one to look at, and the newest
   when that is being made or did not get ready; `waits`: something is left alone until its takeover; `outdated`: more was imported since. A list: `id`, `state` (`making`, `ready`,
-  `failed`), `choices`, `createdAt`, `finishedAt`, `step`, `error`, `summary` (null until it is ready).
+  `failed`), `choices`, `into`, `createdAt`, `finishedAt`, `step`, `error`, `summary` (null until it is ready).
   - `summary`: `onlyLooking` (nothing waits: no choices), `titles`, `files` (`files`, `bytes`), `counts` (the same for each kind), `fetchedBytes`, `betterBytes`, `search`, `warnings` (to show
     first, as they are) and `rules`: `key`, `about`, `name`, `theirs`, `ours`, `verdict` (`same`, `differs`, `absent`), `notes`, `titles`, `deletes` (files and bytes that go with ours, or null) and
     `chosen` (`theirs`, `ours`; null: nothing to choose).
-  - `POST /takeover-list` with `{"choices": {"<key>": "ours"}}` makes a new one: `{"newest"}`. 400 while one is made. `POST /takeover-list/{id}/stop` stops that. Ask again every 2 seconds while
+  - **The old folders** (from 0.2.0-pre.25 on): `summary.folders`: each folder the import made a library for: `libraryId`, `library`, `folder`, `kind`, `titles`, `files` (`files`, `bytes`), `into` (the id of the library its files go into in this list; null: they stay in one of their own),
+    `suggested` (taken when nothing was chosen; may be null), `choices` (`[{"id", "name", "kind"}]`), `how` (`renamed`, `copied`, `refused`; null when they stay), `why` (why it is refused) and `stay` (titles that stay all the same).
+    `summary.copies`: what is copied because it goes to another disk or mount, for each disk: `libraries` (names), `files`, `bytes`, `needs` (room at most at one time), `free` (null: not known) and `fits`. Show both before the button: with `refused`, or without `fits`, Go answers 400 with the reason.
+  - `POST /takeover-list` with `{"choices": {"<key>": "ours"}}` makes a new one: `{"newest"}`. 400 while one is made. `into` (from 0.2.0-pre.25 on, may be left out): `{"<libraryId>": <libraryId of the target> | null}`, null: they stay. A folder that is not named gets the suggestion, so send all that were changed each time, as with `choices`; 400 for a library of another kind. `POST /takeover-list/{id}/stop` stops that. Ask again every 2 seconds while
     `state` is `making`; the event `takeover` tells when one begins and ends, also one from elsewhere.
-  - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "counts", "place", "now"}], "next"}`; `next` goes into `after`, null at the end.
+  - `GET /takeover-list/{id}/titles?what=&after=&limit=`: `{"titles": [{"titleId", "title", "library", "into", "counts", "place", "now"}], "next"}`; `next` goes into `after`, null at the end.
     `now`: `waits` (the Go can be pressed for it with this list), `undone` (since this list was made: it needs a new one, and a Go with this list leaves it out) or `over` (it is taken over). `what`: one kind, of
     `stays`, `renamed`, `moved`, `converted`, `better`, `fetched`, `deleted`. `GET /takeover-list/{id}/titles/{title}?what=`: `{"files": [{"id", "mediaFileId", "label", "what", "rule", "why", "path",
     "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
+    `into` (from 0.2.0-pre.25 on): the name of the library the title goes into, else null. `becomes` is then a path in that one, and the `rule` of its lines is `into`.
   - `GET /takeover-list/{id}/titles/{title}/beside`: `{"beside": [{"path", "becomes", "bytes"}]}`: subtitles and pictures beside the files. `becomes`: where one goes along to, null when it stays.
 - **Go** carries out the list (from 0.2.0-pre.22 on). It is the one question of the takeover; nothing asks after it. So show before the button what it answers:
   - `GET /takeover-go/check?listId=&libraryId=&titleId=`: `{"ahead", "apps"}`, for a library, a title, or without both for everything. The old apps are asked now: see *How long it takes*. `ahead`:
     `titles`, `deleted` and `deletedBytes` (files that go because just-in-time was chosen: **say it beside the button**), `deletedWhen` (from 0.2.0-pre.24 on: sentences that say when they go, which is never at once; null when none goes), `held` (held back before with this list: better make a new one). `apps`: those
     in the way, each `sourceId`, `name`, `kind`, `answers`, `titles`, `some` (names of a few). One that `answers` still looks after them, and must be told to stop there first. One that does not can be said to be switched off.
-  - `GET /takeover-go/players`: `{"players": [{"id", "kind", "name", "error", "folders": [{"library", "folder", "theirs", "reads", "fits"}]}]}`: which folder Plex and Jellyfin must have. They may stay for good.
+  - `GET /takeover-go/players`: `{"players": [{"id", "kind", "name", "error", "folders": [{"library", "folder", "theirs", "reads", "fits"}]}]}`: which folder Plex and Jellyfin must have. They may stay for good. Libraries that files go into are among them (from 0.2.0-pre.25 on).
   - `POST /takeover-go` with `{"listId", "libraryId", "titleId", "off": [<sourceId>], "pressId"}`; `listId` is the `id` of `list`, and `off` the apps the person says are switched off.
     `{"outcome": "begun", "id"}`, or `{"outcome": "refused", "apps"}`. 400 with the reason: the list is old, a rule was changed since, or another Go, list or import is going on.
   - `GET /takeover-go`: `{"goes", "waiting": [{"id", "name", "titles"}]}`, the newest first, and the titles that wait by library. A Go: `id`, `listId`, `onlyFor` (null: everything), `state` (`going`, `paused`,
