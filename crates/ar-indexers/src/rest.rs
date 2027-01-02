@@ -1,6 +1,8 @@
 //! Releases that failed and rest for a while (docs/nightly-search.md, *What failed is not taken again at once*). It is looked at
 //! each time releases are read, so that every search, by day and by night, goes by the same.
 
+use std::collections::HashSet;
+
 use super::*;
 
 /// How long a torrent rests that no peer answered for. A swarm that is gone rarely comes back within days, and each try holds a
@@ -95,7 +97,38 @@ impl Resting {
     }
 }
 
+/// How many episodes of a season have to fail as incomplete before the other posts of that group come last, and for how long.
+const INCOMPLETE_FROM: usize = 2;
+const INCOMPLETE_SECS: i64 = 86_400;
+
 impl Indexers {
+    /// The groups whose posts of this item's season were incomplete for several episodes within a day. Posts of one family are
+    /// made at one time and go at one time, so the others are likely not whole either. Names as in `preferences::same_group`.
+    pub(super) fn incomplete_groups(&self, item_id: i64) -> IndexerResult<Vec<String>> {
+        let conn = self.db.read()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT b.item_id, b.release_title FROM blocklist b JOIN item i ON i.id = b.item_id
+               JOIN item this ON this.title_id = i.title_id AND this.season_number IS i.season_number
+              WHERE this.id = ?1 AND i.kind = 'episode' AND b.rule_key IS NULL AND b.at > ?2
+                AND b.reason LIKE 'the release is incomplete%'",
+        )?;
+        let failed = stmt
+            .query_map(params![item_id, now() - INCOMPLETE_SECS], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut groups: Vec<(String, HashSet<i64>)> = Vec::new();
+        for (episode, name) in failed {
+            let Some(group) = preferences::group_of(&name, None) else { continue };
+            match groups.iter_mut().find(|(known, _)| preferences::same_group(known, &group)) {
+                Some((_, episodes)) => _ = episodes.insert(episode),
+                None => groups.push((group, HashSet::from([episode]))),
+            }
+        }
+        groups.retain(|(_, episodes)| episodes.len() >= INCOMPLETE_FROM);
+        Ok(groups.into_iter().map(|(group, _)| group).collect())
+    }
+
     /// What rests for the releases of an item.
     pub(super) fn resting(&self, item_id: i64) -> IndexerResult<Resting> {
         let conn = self.db.read()?;

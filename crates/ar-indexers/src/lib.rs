@@ -1369,7 +1369,13 @@ impl Indexers {
             }
         }
         let mut releases: Vec<Release> = releases.into_iter().map(|(release, ..)| release).collect();
-        releases.sort_by_key(|r| (r.rejected_reason.is_some(), std::cmp::Reverse(r.score)));
+        let incomplete = self.incomplete_groups(item_id)?;
+        let likely_incomplete = |r: &Release| {
+            r.protocol == "usenet"
+                && !incomplete.is_empty()
+                && preferences::group_of(&r.title, r.release_group.as_deref())
+                    .is_some_and(|group| incomplete.iter().any(|known| preferences::same_group(known, &group)))
+        };
         let beside = self.beside(item_id)?;
         let is_whole = |r: &Release| r.preferred.iter().any(|p| p == preferences::WHOLE_SEASON);
         let episodes = match releases.iter().any(is_whole) {
@@ -1377,6 +1383,7 @@ impl Indexers {
             false => None,
         };
         for r in releases.iter_mut().filter(|r| r.rejected_reason.is_none()) {
+            let fails = likely_incomplete(r);
             let bytes = match r.pack {
                 true if is_whole(r) => episodes.map(|episodes| r.size_bytes / episodes.max(1)),
                 true => None,
@@ -1387,7 +1394,14 @@ impl Indexers {
             if !behind.small && r.behind.is_none() && r.protocol == "torrent" && has_few_seeders(r.seeders) {
                 r.behind = Some(codec::likely_to_fail("the indexer knows of one seeder at most, who is often gone"));
             }
+            // One that is much smaller stands behind the others of its quality as it is.
+            if fails && !behind.small {
+                r.score -= preferences::LIKELY_TO_FAIL;
+                let why = "other episodes of this season from the same group were incomplete a short while ago";
+                r.behind.get_or_insert_with(|| codec::likely_to_fail(why));
+            }
         }
+        releases.sort_by_key(|r| (r.rejected_reason.is_some(), std::cmp::Reverse(r.score)));
         Ok(releases)
     }
 

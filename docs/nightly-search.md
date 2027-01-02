@@ -252,11 +252,19 @@ one of the two is not known, such as behind a link to a torrent file, by its nam
 - One that was **published less than two days ago** rests for 12 hours, as its first peers may still come. That is longer than a night.
 - After the third failure it is blocked for good, as before. Who takes it by hand, or takes it off the blocklist, can have it at once.
 
+**A family of posts that is not whole.** Episodes of one group and season are often posted together and go together. When the posts of a group were incomplete
+for **two episodes of a season** within a day, its other Usenet releases of that season come after the others **of the same quality**, for that day.
+
+- None is refused and none gives way to a lower quality: where the group has the only release of a quality, it is taken as before.
+- Downloads that were begun side by side before the second failure go on.
+- A torrent of the group is not meant: its parts do not come from a Usenet server.
+
 What else failed by the moment, such as a file the indexer did not give, rests for 12 hours as before, and the night goes by that now too. The list of a title says
 until when a release rests.
 
 Tests: `a_torrent_no_peer_answered_for_is_not_taken_again_from_any_indexer`, `a_missing_film_does_not_take_a_dead_torrent_from_another_indexer`,
-`two_torrents_of_one_name_are_told_apart_by_their_hashes`, `a_torrent_with_one_seeder_comes_after_the_others_of_its_quality`.
+`two_torrents_of_one_name_are_told_apart_by_their_hashes`, `a_torrent_with_one_seeder_comes_after_the_others_of_its_quality`,
+`after_two_incomplete_posts_of_a_group_the_others_of_its_season_come_last_in_their_quality`.
 
 ### What a name says of the dub
 

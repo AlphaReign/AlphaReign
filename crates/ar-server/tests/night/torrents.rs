@@ -86,11 +86,11 @@ async fn a_torrent_no_peer_answered_for_is_not_taken_again_from_any_indexer() {
     *one.lock().unwrap() = vec![(dead.clone(), Some('a'), Some(90))];
     *two.lock().unwrap() = vec![(dead.clone(), None, Some(80)), (other.clone(), Some('b'), Some(3))];
     w.night().await;
-    assert_eq!(w.open(), [dead.clone()]);
+    assert_eq!(w.open(), std::slice::from_ref(&dead));
 
     w.fails_as(NO_PEER, Blame::NoPeers);
     w.goes_on().await;
-    assert_eq!(w.open(), [other.clone()], "the next best one comes, and not the same again");
+    assert_eq!(w.open(), std::slice::from_ref(&other), "the next best one comes, and not the same again");
     for indexer in ["One", "Two"] {
         let why = w.why_not(11, indexer, &dead);
         assert!(why.as_deref().is_some_and(|why| why.ends_with("tried again in 7 days")), "{indexer}: {why:?}");
@@ -106,7 +106,7 @@ async fn a_torrent_no_peer_answered_for_is_not_taken_again_from_any_indexer() {
     // After its rest it may be taken again, and at once when a person takes it off the blocklist.
     let entry = w.state.indexers.blocklist(10).unwrap().into_iter().find(|b| b.release_title == other).unwrap();
     w.state.indexers.unblock(entry.id).unwrap();
-    assert_eq!(w.may_be_taken(11), [other.clone()]);
+    assert_eq!(w.may_be_taken(11), std::slice::from_ref(&other));
     w.run("UPDATE blocklist SET until = unixepoch() - 1");
     assert_eq!(w.may_be_taken(11), [dead.clone(), dead, other]);
 }
@@ -156,4 +156,46 @@ async fn a_torrent_with_one_seeder_comes_after_the_others_of_its_quality() {
     assert!(lone.behind.as_deref().unwrap().starts_with("Comes after the others of its quality: "));
     let nobody = releases.iter().find(|r| r.title.ends_with("NOBODY")).unwrap();
     assert_eq!(nobody.rejected_reason.as_deref(), Some("It has no seeders"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_two_incomplete_posts_of_a_group_the_others_of_its_season_come_last_in_their_quality() {
+    if !have_tools() {
+        return;
+    }
+    let w = World::new().await;
+    w.japanese_show(3).await;
+    let name = |episode: i64, quality: &str, group: &str| {
+        format!("Made.Up.Show.S01E0{episode}.{quality}.PROPER.Dual-Audio.H.265-{group}")
+    };
+    let other = |episode: i64| single(episode).replace("TWO", "OTHER");
+    let all: Vec<String> =
+        (1..=3).flat_map(|n| [name(n, "1080p.WEB-DL", "GONE"), other(n), name(n, "1080p.BluRay", "GONE")]).collect();
+    w.has(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    for episode in 1..=3 {
+        w.state.indexers.search_only(10 + episode).await.unwrap();
+    }
+    let before = vec![name(3, "1080p.BluRay", "GONE"), name(3, "1080p.WEB-DL", "GONE"), other(3)];
+    let after = vec![name(3, "1080p.BluRay", "GONE"), other(3), name(3, "1080p.WEB-DL", "GONE")];
+    assert_eq!(w.may_be_taken(13), before, "a proper comes first");
+    let fails = |episode: i64, group: &str, quality: &str, why: &str| {
+        let sql =
+            "INSERT INTO blocklist (item_id, guid, release_title, reason, at) VALUES (?1, ?2, ?2, ?3, unixepoch())";
+        w.db().write().execute(sql, params![10 + episode, name(episode, quality, group), why]).unwrap();
+    };
+    let incomplete = "the release is incomplete: 40 of 900 articles are missing";
+    fails(1, "GONE", "1080p.WEB-DL", incomplete);
+    // A second post of the same episode, another group and another reason do not make a family.
+    fails(1, "GONE", "1080p.BluRay", incomplete);
+    fails(2, "ELSE", "1080p.WEB-DL", incomplete);
+    fails(2, "GONE", "1080p.BluRay", "the archive has a password");
+    assert_eq!(w.may_be_taken(13), before, "one episode says nothing of the others");
+
+    fails(2, "gone", "1080p.WEB-DL", incomplete);
+    assert_eq!(w.may_be_taken(13), after, "behind the other of its quality, and a better quality stays first");
+    let releases = w.state.indexers.releases(13).unwrap();
+    let last = releases.iter().find(|r| r.title == after[2]).unwrap();
+    assert!(last.behind.as_deref().unwrap().contains("were incomplete"), "{:?}", last.behind);
+    w.run("UPDATE blocklist SET at = at - 90000");
+    assert_eq!(w.may_be_taken(13), before, "the next day it is as it was");
 }
