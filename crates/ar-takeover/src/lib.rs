@@ -184,6 +184,18 @@ pub(crate) enum Data {
     Title(TitleData),
     File(FileData),
     Mark(MarkData),
+    Unseen(UnseenData),
+}
+
+/// A title of an old app that did not come in, with what the app has of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UnseenData {
+    /// The app. None: Plex or Jellyfin.
+    pub source: Option<i64>,
+    /// Files of it that are not in the media folder.
+    pub files: usize,
+    /// The folder the app keeps it in.
+    pub root: Option<String>,
 }
 
 /// A line of the plan before it is written down.

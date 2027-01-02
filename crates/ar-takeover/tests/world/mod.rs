@@ -87,7 +87,14 @@ const SHOWS: &[(i64, &str, i64, &[i64])] = &[
     (202, "Long Show", 9002, &[6]),
 ];
 
+/// Films from this id on are there without a name of their own, for a house with many.
+pub const MANY: std::ops::Range<i64> = 1000..2000;
+
 fn movie_json(id: i64) -> Option<Value> {
+    if MANY.contains(&id) {
+        return Some(json!({"id": id, "title": format!("Film No {id}"), "original_title": format!("Film No {id}"),
+                           "release_date": "2011-03-01", "runtime": 90, "status": "Released"}));
+    }
     let (id, title, date) = MOVIES.iter().find(|m| m.0 == id)?;
     Some(json!({"id": id, "title": title, "original_title": title, "release_date": date, "runtime": 90,
                 "status": "Released", "imdb_id": format!("tt{id}")}))

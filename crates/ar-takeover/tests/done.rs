@@ -141,7 +141,7 @@ async fn unmatched_files_are_named_before_done() {
     assert!(files.may_stay && !done(&s).say().unwrap());
     // Somebody has seen them.
     let before = s.disk();
-    done(&s).may_stay().unwrap();
+    done(&s).may_stay(None).unwrap();
     assert_eq!(status(&s).state, State::Done, "{:#?}", status(&s).left);
     assert!(done(&s).say().unwrap());
     assert!(s.disk() == before, "nothing of them is touched");
@@ -182,6 +182,104 @@ async fn each_old_app_gets_its_own_answer() {
     assert!(left(&is, "apps").unwrap().what.contains("Second"));
 }
 
+/// One film is in the media folder, and its takeover is over. Radarr has forty more in a folder that is not in it.
+async fn one_of_many() -> World {
+    let w = not_imported().await;
+    for folder in [FILM2, "Named.Film.2010.1080p.WEB.x264-GRP.mkv"] {
+        std::fs::remove_file(w.root.join("Films").join(folder)).unwrap();
+    }
+    std::fs::remove_dir_all(w.root.join("Shows")).unwrap();
+    {
+        let mut apps = w.fake.apps.lock().unwrap();
+        apps.sonarr.clear();
+        apps.radarr.truncate(1);
+        for id in MANY.take(40) {
+            apps.radarr.push(radarr_movie(
+                id,
+                &format!("Film No {id}"),
+                Some(&format!("Film No {id} (2011)/film.mkv")),
+            ));
+        }
+    }
+    w.import().await;
+    list_of(&w, &[]).await;
+    let_go(&w);
+    w
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_with_files_alphareign_does_not_see_is_still_needed() {
+    let w = one_of_many().await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let radarr = || status(&s).apps.into_iter().find(|app| app.kind == "radarr").unwrap();
+    let is = radarr();
+    assert!(is.needed && is.off.is_none(), "{is:?}");
+    assert!(is.says[0].contains("40 files that AlphaReign does not find in the media folder"), "{is:?}");
+    // An import from before this was written down says it with its words only.
+    s.db().write().execute("UPDATE takeover_line SET data = '\"none\"' WHERE plan = 'skip'", []).unwrap();
+    assert_eq!(radarr(), is);
+
+    // What is most likely the cause comes first, and not that they may stay.
+    let now = status(&s);
+    let unseen = left(&now, "unseen").unwrap();
+    // Two more are only known to Plex. They are not the app's.
+    assert_eq!((unseen.many, unseen.may_stay), (42, true));
+    assert!(unseen.todo.starts_with("Most likely the folder they are in is not in the media folder yet"), "{unseen:?}");
+    assert!(left(&now, "files").is_none(), "{now:#?}");
+
+    // Somebody says so, and it still says how many.
+    done(&s).may_stay(None).unwrap();
+    let is = radarr();
+    assert!(!is.needed && is.off.is_some(), "{is:?}");
+    assert!(is.says[0].contains("40 files") && is.says[0].contains("as you said"), "{is:?}");
+    assert!(!is.says.iter().any(|says| says.contains("everything")), "{is:?}");
+    assert!(done(&s).say().unwrap());
+    let told = s.rows("SELECT message FROM notice WHERE kind = 'takeover_done'").join("");
+    assert!(told.contains("40 files"), "{told}");
+
+    // One more that it does not see: it is needed again.
+    s.db()
+        .write()
+        .execute(
+            "INSERT INTO takeover_line (run_id, part, plan, label, why, shown, data)
+             SELECT run_id, part, plan, 'Another Film (2012)', why, shown, data FROM takeover_line
+              WHERE label = 'Film No 1000' AND part = 'file'",
+            [],
+        )
+        .unwrap();
+    let is = radarr();
+    assert!(is.needed && is.says[0].contains("It has 1 file that"), "{is:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_that_is_missing_is_named_and_each_kind_may_stay_for_itself() {
+    let w = one_of_many().await;
+    w.file("Films/What Is This.mkv", 60);
+    w.import().await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let now = status(&s);
+    assert!(left(&now, "unseen").unwrap().todo.contains("Radarr keeps them in /movies."), "{now:#?}");
+    assert_eq!(left(&now, "files").unwrap().many, 1);
+    // That one may stay. The others are not waved through with it.
+    done(&s).may_stay(Some(&["files".to_string()])).unwrap();
+    let now = status(&s);
+    assert!(left(&now, "files").is_none() && left(&now, "unseen").unwrap().many == 42, "{now:#?}");
+    assert!(now.apps.iter().any(|app| app.kind == "radarr" && app.needed));
+    // The folder is there now: they come in, and nothing of them is left.
+    for id in MANY.take(40) {
+        w.file(&format!("Films/Film No {id} (2011)/film.mkv"), 60);
+    }
+    w.import().await;
+    list_of(&w, &[]).await;
+    let s = Stand::of(&w);
+    s.through(Only::Everything).await;
+    let now = status(&s);
+    assert_eq!(left(&now, "unseen").unwrap().many, 2, "those of Plex: {now:#?}");
+    assert!(now.apps.iter().any(|app| app.kind == "radarr" && !app.needed));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn plex_may_stay() {
     let w = ready().await;
@@ -217,7 +315,7 @@ async fn done_removes_nothing() {
     let before = what(&s);
     let asked = w.fake.seen.lock().unwrap().len();
     assert!(done(&s).say().unwrap());
-    done(&s).may_stay().unwrap();
+    done(&s).may_stay(None).unwrap();
     assert!(what(&s) == before);
     assert_eq!(w.fake.seen.lock().unwrap().len(), asked, "no app is asked or told");
 }

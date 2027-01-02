@@ -13,7 +13,8 @@ use crate::disk::{Disk, MIN_EPISODE_BYTES, MIN_MOVIE_BYTES, Tie, folder_of, part
 use crate::marks::{Mark, Resume, change};
 use crate::titles::{Episode, Shape, TitleRef, Titles, code, label};
 use crate::{
-    Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData, counted,
+    Choice, Data, FileData, LibraryData, Line, MarkData, Part, Plan, Takeover, TakeoverError, TitleData, UnseenData,
+    counted,
 };
 
 /// The group of the files that an app has and that are not in the media folder.
@@ -55,6 +56,7 @@ struct ServerLibraryItems {
 }
 
 struct AppTitles {
+    source: i64,
     label: String,
     titles: Vec<(AppTitle, Vec<AppFile>)>,
 }
@@ -159,7 +161,7 @@ impl<'a> Planner<'a> {
                 .await
                 .map_err(|e| TakeoverError::Stopped(format!("{} could not be read: {e}", source.name)))?;
             let kind = AppKind::parse(&source.kind).map(AppKind::label).unwrap_or("The app");
-            read.push(AppTitles { label: kind.to_string(), titles });
+            read.push(AppTitles { source: *id, label: kind.to_string(), titles });
         }
         Ok(read)
     }
@@ -313,14 +315,22 @@ impl<'a> Planner<'a> {
                 let name = label(&title.name, title.year);
                 let ids = Ids { series: title.series, tmdb: title.tmdb, tvdb: title.tvdb, imdb: title.imdb.clone() };
                 let mut seen = Vec::new();
-                let mut unseen = 0;
+                let (mut unseen, mut example) = (0, None);
                 for file in files {
                     match self.disk.tie(&file.path, file.size) {
                         Tie::One(at) => seen.push((at, file)),
                         Tie::Several(all) => self.several(&all, &file.path),
-                        Tie::Nothing => unseen += 1,
+                        Tie::Nothing => {
+                            unseen += 1;
+                            example.get_or_insert(file.path.as_str());
+                        }
                     }
                 }
+                let data = Data::Unseen(UnseenData {
+                    source: Some(app.source),
+                    files: unseen,
+                    root: title.root_folder.clone(),
+                });
                 let found = if ids.known().is_empty() {
                     Err(format!("{} has no TMDB, TVDB or IMDb id for it", app.label))
                 } else {
@@ -335,12 +345,12 @@ impl<'a> Planner<'a> {
                         for (at, _) in &seen {
                             self.left_out.entry(*at).or_insert_with(|| why.clone());
                         }
-                        self.line(Part::Title, Plan::Skip, name, Some(why), app.label.clone(), Data::None);
+                        self.line(Part::Title, Plan::Skip, name, Some(why), app.label.clone(), data);
                         continue;
                     }
                 };
                 if unseen > 0 {
-                    self.unseen(&name, unseen, &app.label, files.first().map(|f| f.path.as_str()));
+                    self.unseen(&name, unseen, &app.label, example, data);
                 }
                 if !seen.is_empty() || files.is_empty() {
                     known.push((found, title.clone()));
@@ -380,8 +390,14 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn unseen(&mut self, title: &str, files: usize, app: &str, example: Option<&str>) {
-        if self.lines.iter().any(|l| l.part == Part::File && l.label == title && l.data == Data::None) {
+    fn unseen(&mut self, title: &str, files: usize, app: &str, example: Option<&str>, data: Data) {
+        // Once for each app. A media server only says it of what no app said it of.
+        let of = |data: &Data| match data {
+            Data::Unseen(data) => Some(data.source),
+            _ => None,
+        };
+        let same = |known: Option<Option<i64>>| known.is_some() && (of(&data) == Some(None) || of(&data) == known);
+        if self.lines.iter().any(|l| l.part == Part::File && l.label == title && same(of(&l.data))) {
             return;
         }
         let mut why = format!(
@@ -391,7 +407,7 @@ impl<'a> Planner<'a> {
         if let Some(example) = example {
             why.push_str(&format!(", such as {example}"));
         }
-        self.line(Part::File, Plan::Skip, title.to_string(), Some(why), NOT_ON_THE_DISK.into(), Data::None);
+        self.line(Part::File, Plan::Skip, title.to_string(), Some(why), NOT_ON_THE_DISK.into(), data);
     }
 
     async fn claim_from_servers(&mut self, servers: &[ServerLibraryItems]) -> Result<(), TakeoverError> {
@@ -468,7 +484,8 @@ impl<'a> Planner<'a> {
                 }
             }
             for (name, (files, example)) in unseen {
-                self.unseen(&name, files, &library.server, Some(&example));
+                let data = Data::Unseen(UnseenData { source: None, files, root: None });
+                self.unseen(&name, files, &library.server, Some(&example), data);
             }
         }
         Ok(())

@@ -53,7 +53,7 @@ impl Takeover {
                 (_, Data::Title(title)) => self.carry_title(&title).await?,
                 (_, Data::File(file)) => self.carry_file(&file, &mut titles)?,
                 (_, Data::Mark(mark)) => self.carry_marks(&mark, &mut titles)?,
-                (_, Data::None) => Err("the line cannot be read".into()),
+                (_, Data::None | Data::Unseen(_)) => Err("the line cannot be read".into()),
             };
             let (result, note) = match outcome {
                 Ok(note) => ("done", note),

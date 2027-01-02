@@ -287,8 +287,19 @@ async fn done(State(state): State<AppState>, _admin: Admin) -> ApiResult<Json<Va
 }
 
 /// What could not come in may stay as it is. Then it may be done.
-async fn may_stay(State(state): State<AppState>, Admin(admin): Admin) -> ApiResult<Json<Value>> {
-    Done::new(services(&state)).may_stay()?;
+#[derive(Default, Deserialize)]
+struct MayStay {
+    /// Only these kinds of `left`. All of them when it is left out.
+    kinds: Option<Vec<String>>,
+}
+
+async fn may_stay(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    body: Option<Json<MayStay>>,
+) -> ApiResult<Json<Value>> {
+    let Json(MayStay { kinds }) = body.unwrap_or_default();
+    Done::new(services(&state)).may_stay(kinds.as_deref())?;
     work(&state)?;
     tracing::info!(by = %admin.username, "what the import could not bring in may stay as it is");
     done(State(state), Admin(admin)).await

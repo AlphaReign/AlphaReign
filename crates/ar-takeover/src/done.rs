@@ -1,7 +1,7 @@
 //! Moving over, part 4: done (docs/takeover.md). Says whether the old apps are still needed, and what is left. It is
 //! worked out from what is there, every time it is asked. Nothing here removes or switches off anything.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ar_db::rusqlite::{self, OptionalExtension, params};
 use ar_db::{Db, now, thousands};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::go::{Only, ids_of, titles_for};
 use crate::list::{Lists, Services};
-use crate::{Choice, TakeoverResult, apps, counted};
+use crate::{Choice, Data, TakeoverResult, UnseenData, apps, counted};
 
 /// The event that notifications can be sent for, and the kind of the message in the app.
 pub const DONE: &str = "takeover_done";
@@ -32,7 +32,7 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Left {
-    /// `import`, `going`, `held`, `waits`, `files`, `people` or `apps`.
+    /// `import`, `going`, `held`, `waits`, `unseen`, `files`, `people` or `apps`.
     pub kind: String,
     pub many: usize,
     pub what: String,
@@ -55,6 +55,9 @@ pub struct AppAnswer {
     pub says: Vec<String>,
     /// How to switch it off so that it deletes nothing.
     pub off: Option<String>,
+    /// It is not needed, and these stay where only it knows them, as somebody said: for the message.
+    #[serde(skip)]
+    pub stay: Option<String>,
 }
 
 /// Files that were chosen to go and are still there.
@@ -130,6 +133,11 @@ struct Out {
     key: String,
     shown: String,
     kind: &'static str,
+    /// Each app it is from, with the files it has of it that are not in the media folder.
+    of: Vec<(i64, usize)>,
+    files: usize,
+    /// Where an app keeps it: the app and the folder.
+    root: Option<(i64, String)>,
 }
 
 struct Run {
@@ -378,9 +386,33 @@ impl Done {
         Ok(all.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// What was written down for a line, or what its words say: an older AlphaReign wrote only these.
+    fn unseen(part: &str, data: &str, why: &str, shown: &str, apps: &[(i64, &str)]) -> Option<(Vec<i64>, UnseenData)> {
+        if let Ok(Data::Unseen(data)) = serde_json::from_str(data) {
+            return Some((data.source.into_iter().collect(), data));
+        }
+        let (who, files) = match part {
+            "title" => (shown, 0),
+            _ if shown == crate::plan::NOT_ON_THE_DISK => {
+                let (who, rest) = why.split_once(" has ")?;
+                (who, rest.split(' ').next().and_then(|many| many.parse().ok()).unwrap_or(1))
+            }
+            _ => return None,
+        };
+        let of = apps.iter().filter(|(_, label)| *label == who).map(|(id, _)| *id).collect();
+        Some((of, UnseenData { source: None, files, root: None }))
+    }
+
+    /// What somebody said may stay as it is.
+    fn may(&self) -> TakeoverResult<HashSet<String>> {
+        let conn = self.db().read()?;
+        let mut stmt = conn.prepare("SELECT what FROM takeover_may_stay")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Everything the import did not bring in, also what may stay so.
     fn out(&self) -> TakeoverResult<Vec<Out>> {
-        let mut out = Vec::new();
+        let mut out: Vec<Out> = Vec::new();
         let runs = self.runs()?;
         let root = self.services.catalog.libraries_root();
         let conn = self.db().read()?;
@@ -392,15 +424,28 @@ impl Done {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut read: HashSet<i64> = HashSet::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let sources: Vec<(i64, String, AppKind)> = conn
+            .prepare("SELECT id, name, kind FROM import_source ORDER BY name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String, String)>>>()?
+            .into_iter()
+            .filter_map(|(id, name, kind)| AppKind::parse(&kind).map(|kind| (id, name, kind)))
+            .collect();
         for (at, run) in runs.iter().enumerate() {
             // An older one only says something about an app that no newer one read.
             if at > 0 && run.sources.apps.iter().all(|app| read.contains(app)) {
                 continue;
             }
+            let before = read.clone();
             read.extend(&run.sources.apps);
+            let apps: Vec<(i64, &str)> = sources
+                .iter()
+                .filter(|(id, ..)| run.sources.apps.contains(id))
+                .map(|(id, _, kind)| (*id, kind.label()))
+                .collect();
             let mut stmt = conn.prepare(
-                "SELECT part, label, coalesce(note, why), shown FROM takeover_line
+                "SELECT part, label, coalesce(note, why), shown, data FROM takeover_line
                   WHERE run_id = ?1 AND part IN ('file', 'title') AND (plan = 'skip' OR result = 'skipped') ORDER BY id",
             )?;
             let mut rows = stmt.query([run.id])?;
@@ -408,23 +453,45 @@ impl Done {
                 let (part, label, why, shown): (String, String, Option<String>, String) =
                     (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
                 let on_the_disk = part == "file" && shown != crate::plan::NOT_ON_THE_DISK;
+                let (of, unseen) =
+                    match Self::unseen(&part, &r.get::<_, String>(4)?, why.as_deref().unwrap_or(""), &shown, &apps) {
+                        // A newer import has read this app again, and says it better.
+                        Some((of, _)) if !of.is_empty() && of.iter().all(|app| before.contains(app)) => continue,
+                        Some((of, unseen)) => (of, Some(unseen)),
+                        None => (Vec::new(), None),
+                    };
                 // It is known by now, or it is not there any more.
                 if on_the_disk && (known.contains(&label) || std::fs::symlink_metadata(root.join(&label)).is_err()) {
                     continue;
                 }
                 let key = format!("{part}:{label}");
-                if seen.insert(key.clone()) {
-                    let shown = why.map_or_else(|| label.clone(), |why| format!("{label}: {why}"));
-                    out.push(Out { key, shown, kind: "files" });
+                let files = unseen.as_ref().map_or(0, |unseen| unseen.files);
+                let of = of.into_iter().map(|app| (app, files));
+                if let Some(at) = seen.get(&key) {
+                    // Two apps have the same title.
+                    for (app, files) in of {
+                        if !out[*at].of.iter().any(|(known, _)| *known == app) {
+                            out[*at].of.push((app, files));
+                            out[*at].files += files;
+                        }
+                    }
+                    continue;
                 }
+                seen.insert(key.clone(), out.len());
+                out.push(Out {
+                    key,
+                    shown: why.map_or_else(|| label.clone(), |why| format!("{label}: {why}")),
+                    kind: if part == "file" && !on_the_disk { "unseen" } else { "files" },
+                    of: of.collect(),
+                    files,
+                    root: unseen.and_then(|unseen| Some((unseen.source?, unseen.root?))),
+                });
             }
         }
-        let mut stmt = conn.prepare("SELECT id, name, kind FROM import_source ORDER BY name")?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let (id, name, kind): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            if matches!(AppKind::parse(&kind), Some(AppKind::Sonarr | AppKind::Radarr)) && !read.contains(&id) {
-                out.push(Out { key: format!("app:{id}"), shown: name, kind: "apps" });
+        let other = |key: String, shown: String, kind| Out { key, shown, kind, of: Vec::new(), files: 0, root: None };
+        for (id, name, kind) in &sources {
+            if matches!(kind, AppKind::Sonarr | AppKind::Radarr) && !read.contains(id) {
+                out.push(other(format!("app:{id}"), name.clone(), "apps"));
             }
         }
         let mut stmt = conn.prepare(
@@ -440,19 +507,35 @@ impl Done {
             });
             if !came {
                 let shown = format!("{} from {}", r.get::<_, String>(3)?, r.get::<_, String>(2)?);
-                out.push(Out { key: format!("person:{server}:{user}"), shown, kind: "people" });
+                out.push(other(format!("person:{server}:{user}"), shown, "people"));
             }
         }
         Ok(out)
     }
 
     fn not_come_in(&self, left: &mut Vec<Left>) -> TakeoverResult<()> {
-        let may: HashSet<String> = {
-            let conn = self.db().read()?;
-            let mut stmt = conn.prepare("SELECT what FROM takeover_may_stay")?;
-            stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
+        let may = self.may()?;
         let out: Vec<Out> = self.out()?.into_iter().filter(|out| !may.contains(&out.key)).collect();
+        let not_seen: Vec<&Out> = out.iter().filter(|out| out.kind == "unseen").collect();
+        if !not_seen.is_empty() {
+            let has: usize = not_seen.iter().map(|out| out.files).sum();
+            left.push(Left {
+                kind: "unseen".into(),
+                many: not_seen.len(),
+                what: format!(
+                    "{} of {} {} not in the media folder.",
+                    files(has),
+                    titles(not_seen.len()),
+                    if has == 1 { "is" } else { "are" }
+                ),
+                todo: format!(
+                    "Most likely the folder they are in is not in the media folder yet.{} Put it there, or choose the folder above both as the media folder, and import again. Only if they are to stay outside, or are gone from the disk, say that they may stay as they are: then nobody looks after them when the old app is off.",
+                    self.where_they_are(&not_seen)?
+                ),
+                some: not_seen.iter().take(SOME).map(|out| out.shown.clone()).collect(),
+                may_stay: true,
+            });
+        }
         for kind in ["files", "people", "apps"] {
             let of: Vec<String> = out.iter().filter(|out| out.kind == kind).map(|out| out.shown.clone()).collect();
             if of.is_empty() {
@@ -489,9 +572,32 @@ impl Done {
         Ok(())
     }
 
-    /// Somebody has seen what did not come in, and it may stay as it is. What does not come in later is named again.
-    pub fn may_stay(&self) -> TakeoverResult<()> {
-        let out = self.out()?;
+    /// Where the apps keep what is not in the media folder, as a sentence. Empty when it was not written down.
+    fn where_they_are(&self, out: &[&Out]) -> TakeoverResult<String> {
+        let mut roots: BTreeMap<i64, BTreeMap<&str, usize>> = BTreeMap::new();
+        for (app, root) in out.iter().filter_map(|out| out.root.as_ref()) {
+            *roots.entry(*app).or_default().entry(root.as_str()).or_default() += 1;
+        }
+        let conn = self.db().read()?;
+        let mut says = String::new();
+        for (app, roots) in roots {
+            let name: Option<String> =
+                conn.query_row("SELECT name FROM import_source WHERE id = ?1", [app], |r| r.get(0)).optional()?;
+            let Some(name) = name else { continue };
+            // Those with the most first.
+            let mut roots: Vec<(&str, usize)> = roots.into_iter().collect();
+            roots.sort_by_key(|(_, many)| std::cmp::Reverse(*many));
+            let roots: Vec<&str> = roots.into_iter().take(SOME).map(|(root, _)| root).collect();
+            says.push_str(&format!(" {name} keeps them in {}.", roots.join(" and ")));
+        }
+        Ok(says)
+    }
+
+    /// Somebody has seen what did not come in, and it may stay as it is: all of it, or these kinds of [`Left`]. What
+    /// does not come in later is named again.
+    pub fn may_stay(&self, kinds: Option<&[String]>) -> TakeoverResult<()> {
+        let mut out = self.out()?;
+        out.retain(|out| kinds.is_none_or(|kinds| kinds.iter().any(|kind| kind == out.kind)));
         let mut conn = self.db().write();
         let tx = conn.transaction()?;
         for out in out {
@@ -525,12 +631,12 @@ impl Done {
         let waits = |title: &AppTitle| {
             ids_of(title).known().into_iter().any(|(source, value)| ids.contains(&(source.to_string(), value)))
         };
-        let out = self.out()?;
+        let (out, may) = (self.out()?, self.may()?);
         let mut answers = Vec::new();
         for (source_id, name, kind) in sources {
             let Some(app) = AppKind::parse(&kind) else { continue };
             let mut says = Vec::new();
-            let mut needed = false;
+            let (mut needed, mut stay) = (false, None);
             if app == AppKind::Shoko {
                 if self.services.settings.get_bool("anidb.enabled") {
                     says.push("AlphaReign knows your anime files by AniDB itself.".to_string());
@@ -553,6 +659,7 @@ impl Done {
                     kind,
                     needed,
                     says,
+                    stay: None,
                     off: Some(
                         "Switch the program off. Do not let it delete files when you remove a folder from it.".into(),
                     ),
@@ -562,6 +669,30 @@ impl Done {
             if out.iter().any(|out| out.key == format!("app:{source_id}")) {
                 needed = true;
                 says.push("AlphaReign never imported from it, so it does not know what is in it.".into());
+            }
+            // What it has and AlphaReign does not: nobody else looks after that, unless somebody said that it may stay so.
+            let has = |stays: bool| {
+                let of = out.iter().filter(|out| may.contains(&out.key) == stays);
+                let of: Vec<(bool, usize)> = of
+                    .flat_map(|out| {
+                        out.of.iter().filter(|(app, _)| *app == source_id).map(|(_, n)| (out.kind == "unseen", *n))
+                    })
+                    .collect();
+                let many: usize = of.iter().filter(|(unseen, _)| *unseen).map(|(_, files)| files).sum();
+                (many, of.iter().filter(|(unseen, _)| !unseen).count())
+            };
+            let (unseen, unknown) = has(false);
+            if unseen > 0 {
+                needed = true;
+                let them = if unseen == 1 { "it" } else { "them" };
+                says.push(format!(
+                    "It has {} that AlphaReign does not find in the media folder, so only {name} looks after {them}.",
+                    files(unseen)
+                ));
+            }
+            if unknown > 0 {
+                needed = true;
+                says.push(format!("{} of it could not come in. Only {name} knows more about that.", titles(unknown)));
             }
             if let Some((_, read)) = apps::remembered(self.db(), source_id)? {
                 let many = read.titles.iter().filter(|title| waits(title)).count();
@@ -575,10 +706,20 @@ impl Done {
                 says.push("What it looks after waits for the takeover.".into());
             }
             if !needed {
+                let (unseen, unknown) = has(true);
+                stay = match (unseen, unknown) {
+                    (0, 0) => None,
+                    (many, 0) => Some(files(many)),
+                    (0, many) => Some(titles(many)),
+                    (some, others) => Some(format!("{} and {}", files(some), titles(others))),
+                };
                 let of_all = left.iter().any(|left| left.kind == "files");
-                says.push(match of_all {
-                    true => "AlphaReign looks after every title it brought in from here. What could not come in is named above.".into(),
-                    false => "AlphaReign looks after everything that came from it.".to_string(),
+                says.push(match &stay {
+                    Some(many) => format!(
+                        "AlphaReign looks after every title it brought in from here. {many} of {name} may stay where they are, as you said: nobody looks after them when it is off."
+                    ),
+                    None if of_all => "AlphaReign looks after every title it brought in from here. What could not come in is named above.".into(),
+                    None => "AlphaReign looks after everything that came from it.".to_string(),
                 });
                 says.push(
                     "AlphaReign did not look at what else you set up in it, such as its own import lists and messages."
@@ -588,7 +729,7 @@ impl Done {
             let off = (!needed).then(|| {
                 format!("Switch the program off. That is enough, and it deletes nothing. Do not delete titles in {name}: it offers to delete their files too.")
             });
-            answers.push(AppAnswer { source_id, name, kind, needed, says, off });
+            answers.push(AppAnswer { source_id, name, kind, needed, says, off, stay });
         }
         Ok(answers)
     }
@@ -728,6 +869,9 @@ impl Done {
         if !over.is_empty() {
             let verb = if over.len() == 1 { "is" } else { "are" };
             message.push_str(&format!(" {} {verb} not needed any more.", over.join(" and ")));
+        }
+        for (name, many) in status.apps.iter().filter_map(|app| Some((&app.name, app.stay.as_ref()?))) {
+            message.push_str(&format!(" {many} of {name} stay where they are, as you said."));
         }
         if let Some(later) = &status.goes_later {
             message.push_str(&format!(" {}", later.says));
