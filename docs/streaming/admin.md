@@ -163,8 +163,16 @@ The outcome comes with `titles`, `history` and `downloads`.
 slowest of them: show that it works, and give the call more time than others. 502 when no indexer answered.
 
 A release: `id`, `title`, `indexerName`, `protocol`, `sizeBytes`, `publishedAt`, `quality`, `releaseGroup`, `score`, `formatScore`, `formats`,
-`preferred` (the library's wishes it meets), `pack` (more than one episode), `seeders`, `freeleech`, `infoUrl`, `grabbedAt`, `behind` (from 0.2.0-pre.23 on: why it stands behind others that may be taken too, a sentence, or null), `rejectedReason` (why it
+`preferred` (the library's wishes it meets), `pack` (more than one episode), `seeders`, `freeleech`, `infoUrl`, `grabbedAt`, `behind` (from 0.2.0-pre.23 on: why it stands behind others that may be taken too, a sentence, or null), `codec`, `languages`, `dub` (below), `rejectedReason` (why it
 would not be taken by itself; null: it would) and `otherEpisode` (it is for another episode: leave it out, or show it last).
+
+From 0.2.0-pre.24 on a release also has what its **name** says, so an app need not read it. Nobody looked into the file, and a name that says nothing is no proof:
+
+- `codec`: `h264`, `h265`, `av1`, `older` (such as MPEG-2 or Xvid), or null when the name does not say it.
+- `languages`: the languages of the sound it names, as codes of two letters (`["it", "en"]`). Empty when it names none. Those of subtitles are not in it.
+- `dub`: `both` (the original sound and another), `only` (it says that it is dubbed; the original may be gone), or null. `both` may come with empty `languages`.
+
+For an album they are null and empty.
 
 `POST /releases/{id}/grab` takes one, also against `rejectedReason`: `{"outcome": {"outcome": "grabbed", "downloadId", "releaseTitle"}}`. **Asks first** when there
 is a file already: it is replaced when the new one is here. 400, with the reason to show: one is downloading already (stop it first),
@@ -198,7 +206,7 @@ the file was watched and is about to go, or the title came with an import and is
   `nothing`, `skipped`, `not_reached`, `coming`, `here`, `refused`), `detail` (why; from 0.2.0-pre.23 on also why a release was taken that is `coming` or `here`), `release`, `goodEnough`, `failed` (from 0.2.0-pre.21 on: `[{"release", "why"}]`, what was taken for it before in this night and
   failed; `release` is what came instead).
 - A kept file, the old one of something that was replaced: `mediaFileId`, `itemId`, `titleId`, `titleName`, `kind`, `season`, `episode`, `name`, `release` (the old
-  one), `present` (the one there now), `sizeBytes`, `replacedAt`, `until` (deleted after this), `goodEnough`, `newer` (the old one was put back and this is the new one).
+  one), `present` (the one there now), `sizeBytes`, `replacedAt`, `until` (deleted after this; **null** while the takeover of its library is not done: then it stays, and 30 days more), `goodEnough`, `newer` (the old one was put back and this is the new one).
 
 | Call | What |
 |---|---|
@@ -222,6 +230,7 @@ their order. A section without groups has only things with routes of their own (
 | `kind` | `bool`, `int`, `text`, `secret` |
 | `value`, `default` | Of that kind. A secret is `********` when it is set and empty when not |
 | `min`, `max` | For `int`, or null |
+| `section` | The `id` of the section it is shown in: the one that has its `group` (from 0.2.0-pre.24 on) |
 | `format` | How it is written, or null: `hour` (0 to 23), `port`, `path` (a folder or file on the server), `address`, `list` (words with commas between), `lines` (one on each line) |
 | `choices` | `[{"value", "label"}]` or null. One of them; with `format` `list` any number of them, joined with commas |
 | `advanced` | Only behind "Show advanced" |
@@ -258,13 +267,28 @@ file. It holds every key and password hash: an app does not fetch it. **What the
 | `PUT /libraries/{id}/by-season` | `bySeason` |
 | `PUT /libraries/{id}/season-folders` | `seasonFolders` |
 | `PUT /libraries/{id}/subtitle-languages` | `languages`, null for the setting |
-| `PUT /libraries/{id}/type-settings` | `dualAudio`, `anidb`, `absoluteNumbers`, `searchAfterDays`, `maxGb`, `albumKinds`, `checkComplete`, `writeTags`; null: as the setting |
+| `PUT /libraries/{id}/type-settings` | All of the library's `typeSettings`, with what changes. One that is left out goes back to its `default`. Which a kind has and what they may be: below |
 | `PUT /libraries/{id}/convert` | Only `{"convert": null}`, to end the old way of converting. Use chapter 10 |
 | `PUT /libraries/order` | `ids`: `{"libraries"}` |
 | `DELETE /libraries/{id}?withTitles=false` | **Asks first.** `{"ok"}`. 400 while it holds titles, except with `withTitles=true`: they go out of the catalogue, and their files stay on disk |
 | `POST /libraries/{id}/scan` | Look for files that are new or gone: `{"jobId"}` |
 | `GET /libraries/{id}/scan` | `{"scan"}`, null before the first: `state`, `report` (`files`, `known`, `added`, `unmatched`), `error`, `finishedAt` |
 | `POST /libraries/{id}/assign` | `path`, `itemId`: say what an `unmatched` file is |
+
+**Type settings.** `GET /libraries/type-settings` (from 0.2.0-pre.24 on) says what an app may offer: `{"typeSettings": {"movie": [...], "series": [...], "anime": [...], "music": [...]}}`, in the order to show.
+Each is written like a setting (chapter 6): `key`, `label`, `help`, `kind`, `min`, `max`, `format`, `choices`, `default`; and `setting`: the `key` of the setting for the whole app that counts while this is null. Where `setting` is null, null is not
+allowed. What is outside of `min`, `max` and `choices` is a 400 with the reason.
+
+| Kind | `key` | May be |
+|---|---|---|
+| `anime` | `dualAudio` | `any`, `prefer`, `require` |
+| `anime` | `anidb`, `absoluteNumbers` | true or false |
+| `movie` | `searchAfterDays` | 0 to 365, or null |
+| `movie`, `series`, `anime` | `maxGb` | 0 (no limit) to 1000, or null |
+| `music` | `albumKinds` | Some of `choices`, joined with commas, or null |
+| `music` | `checkComplete`, `writeTags` | true, false or null |
+
+**From `keep` to `jit`** (`retention`) **asks first**: how many titles it has (`titleCount`), and that a file is then deleted from the disk after everyone who asked for it has watched it, which can also count for files watched before.
 
 **Quality profiles.** `GET /quality-profiles` (anyone): `{"qualityProfiles", "qualities"}` (all there are). `POST /quality-profiles`, `PUT /quality-profiles/{id}`: `name`, `qualities`,
 `cutoff`, `upgradesAllowed`, `minFormatScore`, `formatScores`. `DELETE /quality-profiles/{id}`: 400 while a library or a title uses it.
@@ -296,7 +320,7 @@ file. It holds every key and password hash: an app does not fetch it. **What the
 | `POST /users` | `username`, `password` (10 characters or more), `role` |
 | `PUT /users/{id}` | Only what changes: `role`, `disabled`, `password`, `titleLimit` (0: the setting), `allLibraries`, `libraries`, `hiddenLibraries`, `remoteMaxMbps` (0: no limit, -1: the setting). `disabled` and a new `password` sign the person out everywhere. 409 for the only admin |
 | `DELETE /users/{id}` | **Asks first.** Also ends what they asked for. 409 for oneself and for the only admin |
-| `GET /auth/devices` (anyone) | `{"devices": [...]}`, for an admin everybody's: `id`, `name`, `username`, `mine`, `createdAt`, `lastUsedAt` |
+| `GET /auth/devices` (anyone) | `{"devices": [...]}`, for an admin everybody's: `id`, `name`, `username`, `mine`, `createdAt`, `lastUsedAt`, `current` (from 0.2.0-pre.24 on: it is the one that asks. In a browser none is) |
 | `DELETE /auth/devices/{id}` (anyone) | Sign one out at once. **Asks first**, above all for the device in hand |
 
 A child's profiles belong to the account they are under: only that person changes them (api.md, Profiles), not another admin.
@@ -345,7 +369,16 @@ its saved secret is used when that field is empty. A change with an empty secret
 
 Still changing: an app builds this last. [takeover.md](../takeover.md) says what it does.
 
-- `GET /takeover`, `POST /takeover/preview`, `GET /takeover/{id}`, `GET /takeover/{id}/lines`, `POST /takeover/{id}/import` (**asks first**), `POST /takeover/{id}/stop`.
+- **The import** of what the old apps and the media servers know. It touches no file.
+  - `GET /takeover`: `{"apps": [{"id", "kind", "name"}], "servers": [{"id", "kind", "name", "people"}], "mediaFolder", "run", "runs"}`. `apps`: each Sonarr and Radarr that is connected; `servers`: each Plex and Jellyfin that is
+    switched on, `people` the names of those who are linked there, whose marks come along. `run`: the newest, null before the first. `runs`: the last ten, newest first, without `counts`.
+  - A run: `id`, `state`, `sources` (`{"apps": [<id>], "servers": [<id>]}`), `createdAt`, `previewedAt`, `finishedAt`, `step` (what it is at, in words), `error`, `counts`. `state`: `previewing`; `previewed` (look at it, and import); `importing`; `stopped` (it can go on); `done`; `failed` (see `error`).
+  - `counts`: `[{"part", "plan", "result", "shown", "lines", "bytes"}]`, how many lines there are of each sort. `part`: `library`, `title`, `file`, `mark` (something watched). `plan`: `take`, `here` (it is in AlphaReign already), `skip`. `result`: null until
+    it was imported, then `done` or `skipped`. `shown`: the library, or for a mark the person; may be null. Add up the rows for a sum.
+  - `POST /takeover/preview` with `{"apps": [<id>], "servers": [<id>]}`, at least one of them: `{"run"}`. It only looks, and changes nothing. 400 while another import or a Go is going on, 404 for an id there is not. Ask `GET /takeover/{id}` (`{"run"}`) every 3 seconds until `state` is another one.
+  - `GET /takeover/{id}/lines?part=&plan=&failed=&after=&limit=`: `{"lines": [{"id", "part", "plan", "label", "why", "shown", "result", "note", "size", "addedAt"}], "next"}`. All of them may be left out. `failed=true`: only what was planned and did not come in, with `note` why.
+    `why`: why it is not taken. `limit`: 100 when left out, 500 at most. **Paging:** `next` goes into `after`; null at the end.
+  - `POST /takeover/{id}/import` (**asks first**) carries out the newest preview, or goes on with one that was stopped; `POST /takeover/{id}/stop` stops it after the line it is at. Both `{"run"}`.
 - **The list** of what AlphaReign will do with the files. It starts nothing. `GET /takeover-list`: `{"list", "newest", "waits", "outdated"}`: the one to look at, and the newest
   when that is being made or did not get ready; `waits`: something is left alone until its takeover; `outdated`: more was imported since. A list: `id`, `state` (`making`, `ready`,
   `failed`), `choices`, `createdAt`, `finishedAt`, `step`, `error`, `summary` (null until it is ready).
@@ -360,20 +393,25 @@ Still changing: an app builds this last. [takeover.md](../takeover.md) says what
     "becomes", "bytes"}]}`. One file can be there twice: renamed, and looked for better.
   - `GET /takeover-list/{id}/titles/{title}/beside`: `{"beside": [{"path", "becomes", "bytes"}]}`: subtitles and pictures beside the files. `becomes`: where one goes along to, null when it stays.
 - **Go** carries out the list (from 0.2.0-pre.22 on). It is the one question of the takeover; nothing asks after it. So show before the button what it answers:
-  - `GET /takeover-go/check?listId=&libraryId=&titleId=`: `{"ahead", "apps"}`, for a library, a title, or without both for everything. The old apps are asked now, so it can take seconds. `ahead`:
-    `titles`, `deleted` and `deletedBytes` (files that go because just-in-time was chosen: **say it beside the button**), `held` (held back before with this list: better make a new one). `apps`: those
+  - `GET /takeover-go/check?listId=&libraryId=&titleId=`: `{"ahead", "apps"}`, for a library, a title, or without both for everything. The old apps are asked now: see *How long it takes*. `ahead`:
+    `titles`, `deleted` and `deletedBytes` (files that go because just-in-time was chosen: **say it beside the button**), `deletedWhen` (from 0.2.0-pre.24 on: sentences that say when they go, which is never at once; null when none goes), `held` (held back before with this list: better make a new one). `apps`: those
     in the way, each `sourceId`, `name`, `kind`, `answers`, `titles`, `some` (names of a few). One that `answers` still looks after them, and must be told to stop there first. One that does not can be said to be switched off.
   - `GET /takeover-go/players`: `{"players": [{"id", "kind", "name", "error", "folders": [{"library", "folder", "theirs", "reads", "fits"}]}]}`: which folder Plex and Jellyfin must have. They may stay for good.
-  - `POST /takeover-go` with `{"listId", "libraryId", "titleId", "off": [<sourceId>]}`; `listId` is the `id` of `list`, and `off` the apps the person says are switched off.
+  - `POST /takeover-go` with `{"listId", "libraryId", "titleId", "off": [<sourceId>], "pressId"}`; `listId` is the `id` of `list`, and `off` the apps the person says are switched off.
     `{"outcome": "begun", "id"}`, or `{"outcome": "refused", "apps"}`. 400 with the reason: the list is old, a rule was changed since, or another Go, list or import is going on.
   - `GET /takeover-go`: `{"goes", "waiting": [{"id", "name", "titles"}]}`, the newest first, and the titles that wait by library. A Go: `id`, `listId`, `onlyFor` (null: everything), `state` (`going`, `paused`,
-    `stopped`, `done`), `step` (the title it is at), `why` (a sentence, when it waits for something), `createdAt`, `finishedAt`, `renamed` and `titles`: how many are in each state. Those are `waits`; `moving`, `moved`;
+    `stopped`, `done`), `step` (the title it is at), `why` (a sentence, when it waits for something), `waitsForApps` (from 0.2.0-pre.24 on: the old apps it waits for because they do not answer, as in `apps` of the check; empty when it waits for none), `createdAt`, `finishedAt`, `renamed` and `titles`: how many are in each state. Those are `waits`; `moving`, `moved`;
     `free` (its files are in place, what is missing is asked for last), `done`; `held` (held back); `backing`, `undoing`, `undone`; `left` (stopped before it). How far it is: all but `waits`, `moving`, `moved`, `backing` and `undoing`, of all.
   - `GET /takeover-go/{id}/titles?state=&after=&limit=`: `{"titles": [{"id", "titleId", "title", "state", "why", "canUndo"}], "next"}`. Show `held` first, with its `why`.
-  - `POST /takeover-go/{id}/pause` and `POST /takeover-go/{id}/stop`: after the title it is at. `{"go"}`. `POST /takeover-go/{id}/resume` with `{"off"}`: answers as Go does, as the apps are asked again.
+  - `POST /takeover-go/{id}/pause` and `POST /takeover-go/{id}/stop`: after the title it is at. `{"go"}`. `POST /takeover-go/{id}/resume` with `{"off", "pressId"}`: answers as Go does, as the apps are asked again.
+    A Go that waits for an app goes on by itself when the app answers. When the person says that it is off: `resume` with its `sourceId` in `off`.
+  - **`pressId`** (from 0.2.0-pre.24 on, may be left out): an id the app makes for each press on Go or on going on, 8 to 100 letters, digits or signs without spaces, such as a UUID. The same id again gives the **answer of the first press** and begins nothing, also after the server was
+    started again. So when the answer is lost, send the same once more. A `refused` is an answer too: after the person let an app go or said that it is off, the next press has a new id. After a 400 nothing was kept. The same id for something else is a 400.
+  - **How long it takes:** the check, Go and going on ask each Sonarr and Radarr one after the other, some requests each. That is seconds when they answer, and up to 60 seconds for each request to one that does not. Show that it works, and wait for five minutes before giving up;
+    then ask `GET /takeover-go`, or press again with the same `pressId`.
   - `POST /takeover-go/{id}/undo` with `{"titleId"}`, or `{}` for all of it (**asks first**): the old names and folders come back. `{"titles"}`: how many.
-- **Done** (from 0.2.0-pre.22 on): `GET /takeover-done`: `{"state", "since", "left", "stays", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
-  - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so. `waitsForRoom`: a sentence, or null: why files are not converted now.
+- **Done** (from 0.2.0-pre.22 on): `GET /takeover-done`: `{"state", "since", "left", "stays", "goesLater", "waitsForRoom", "apps", "players", "report", "told"}`. `state`: `none` (nothing came in: show no page), `almost`, `done`.
+  - `left`: what is left, each `kind`, `many`, `what` and `todo` (sentences), `some`, `mayStay`. `stays`: files left alone because it was chosen so. `goesLater` (from 0.2.0-pre.24 on): `{"files", "bytes", "says"}`, files of the takeover that just-in-time still deletes as it was chosen, and when, or null. It is `done` all the same, as nobody has to do anything: show `says` beside it. `waitsForRoom`: a sentence, or null: why files are not converted now.
   - `apps`: `sourceId`, `name`, `kind`, `needed`, `says` (sentences), `off` (how to switch it off, or null). `players`: `name`, `kind`, `says`.
   - `report` (null before the first Go): `begun`, `pressed`, `finished`, `titles`, `states`, `files`: `[{"what", "planned", "done", "bytes"}]`. `told`: the reports as they were when it was said, `[{"id", "at", "report"}]`.
   - `POST /takeover-done/may-stay`, where a `mayStay` is true: what could not come in may stay as it is. Answers as the `GET`.

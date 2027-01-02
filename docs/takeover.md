@@ -244,7 +244,7 @@ A title that has left *hands off* may be looked for while others still move: its
 
 A title that AlphaReign looked after before, and that got files by the import, keeps its folder and its rules. Only what came gets a name (`a_title_of_alphareign_gets_only_the_names_of_what_came`).
 
-A file that just-in-time deletes gets no new name. If nothing of its title stays, the folder keeps its name too. Else it goes along with the folder until it is deleted, and the list says where it is then (`what_is_deleted_later_is_where_the_list_says`).
+A file that just-in-time deletes gets no new name. If nothing of its title stays, the folder keeps its name too. Else it goes along with the folder until it is deleted, and the list says where it is then (`what_is_deleted_later_is_where_the_list_says`). It is not deleted at once: the delay after watching begins when its title is taken over, and the page says so beside the button.
 
 ## What is held back
 
@@ -338,7 +338,7 @@ There is no Go for a title that Sonarr or Radarr still looks after: both would c
 
 - It answers, and the titles are not monitored: fine.
 - It answers, and some are: no Go for these folders, and the page says how to unmonitor them without deleting a file (`no_go_while_the_old_app_is_at_work`).
-- It does not answer: it may be off, or the network is down. AlphaReign cannot tell, so the person says that it is off.
+- It does not answer: it may be off, or the network is down. AlphaReign cannot tell, so the person says that it is off. A Go that is under way waits for it, and names it (`a_go_says_which_app_it_waits_for`).
 
 What the app looked out for would be lost that way, so AlphaReign remembers it from the first list on. A later list still has it (`what_was_monitored_is_remembered`). Nothing is ever written to the apps.
 
@@ -352,6 +352,7 @@ Jellyfin 12 takes its own marks along to a new name. After an *Undo* it may say 
 
 It runs in the background and says at which title it is. *Pause* and *Stop* let the title it is at be finished. After a pause or a restart it goes on with the next one. After *Stop* the rest waits, and can be begun later with the same list. One Go at a time; no list is made and no import runs meanwhile
 (`pause_stop_and_going_on`, `one_go_at_a_time`). Two jobs never work at it together (`two_jobs_at_once_are_one`).
+A press on Go or on going on may carry an id. The same id again gets the first answer and begins nothing, also after a restart (`the_same_press_twice_is_one_go`); that holds for a refusal too (`a_press_that_was_refused_stays_refused`).
 
 It pauses by itself, and says why, when the folder of a library is not there or a disk has no room for a copy (`a_full_disk_pauses_the_go`).
 
@@ -388,6 +389,7 @@ Said when it is true, once, in the app and by the notifications that exist. The 
 | Else it says *almost done*, with what is left and what to do about it. An import that was only previewed, or stopped, is among it | `almost_done_says_what_is_left` |
 | Files that could not be matched count as left, until somebody says that they may stay as they are. So do people without an account here, and apps that were never imported from. It is remembered for each of them | `unmatched_files_are_named_before_done` |
 | Files that stay left alone because just-in-time was not chosen do not hold it up | `files_that_were_left_alone_on_purpose_do_not_hold_it_up` |
+| Files that just-in-time still deletes do not hold it up either, as nobody has to do anything for that. But it says how many there are, and when they go | `done_says_what_goes_later` |
 | For Sonarr, Radarr and Shoko each: not needed any more, or what only it still does | `each_old_app_gets_its_own_answer` |
 | Plex and Jellyfin may stay for good. Nothing tells people to remove them | `plex_may_stay` |
 | AlphaReign removes nothing. It says how to switch the app off so that it does not delete the files | `done_removes_nothing` |

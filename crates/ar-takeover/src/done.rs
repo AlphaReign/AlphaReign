@@ -57,6 +57,15 @@ pub struct AppAnswer {
     pub off: Option<String>,
 }
 
+/// Files that were chosen to go and are still there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GoesLater {
+    pub files: usize,
+    pub bytes: i64,
+    /// Why, and when they go: sentences.
+    pub says: String,
+}
+
 /// Plex or Jellyfin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +107,7 @@ pub struct Told {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     pub state: State,
     /// Since when it was said to be done.
@@ -105,6 +115,8 @@ pub struct Status {
     pub left: Vec<Left>,
     /// Files that stay left alone as it was chosen: they would be deleted otherwise.
     pub stays: usize,
+    /// What just-in-time still deletes of it, as it was chosen. It is done all the same: nobody has to do anything.
+    pub goes_later: Option<GoesLater>,
     pub apps: Vec<AppAnswer>,
     pub players: Vec<Player>,
     /// As it is now. None before the first Go.
@@ -170,6 +182,7 @@ impl Done {
                 since: None,
                 left,
                 stays: 0,
+                goes_later: None,
                 apps: Vec::new(),
                 players: Vec::new(),
                 report: None,
@@ -193,12 +206,54 @@ impl Done {
             since: told.first().map(|told| told.at).filter(|_| state == State::Done),
             state,
             stays,
+            goes_later: self.goes_later()?,
             apps: self.apps(&alone, &left)?,
             players: self.players()?,
             left,
             report: self.report()?,
             told,
         })
+    }
+
+    /// The files of titles that were taken over that a list said are deleted, and that still wait for it.
+    fn goes_later(&self) -> TakeoverResult<Option<GoesLater>> {
+        // Asked first, as it takes connections of its own.
+        let waiting: HashSet<i64> = self.lifecycle().goes_when_watched()?.into_iter().map(|(item, _)| item).collect();
+        if waiting.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.db().read()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.item_id, m.library_id, m.path, m.size_bytes, coalesce(l.by_season, 0)
+               FROM takeover_go_title t JOIN takeover_go g ON g.id = t.go_id
+               JOIN takeover_list_file f ON f.list_id = g.list_id AND f.title_id = t.title_id AND f.what = 'deleted'
+               JOIN media_file m ON m.item_id = f.item_id AND m.deleted_at IS NULL
+               LEFT JOIN library l ON l.id = m.library_id
+              WHERE t.id = (SELECT max(id) FROM takeover_go_title n WHERE n.title_id = t.title_id)
+                AND t.state IN ('free', 'done')",
+        )?;
+        let mut rows = stmt.query([])?;
+        // A file with two episodes is one file.
+        let (mut files, mut by_season) = (BTreeMap::new(), false);
+        while let Some(r) = rows.next()? {
+            if waiting.contains(&r.get(0)?) {
+                files.insert((r.get::<_, i64>(1)?, r.get::<_, String>(2)?), r.get::<_, i64>(3)?);
+                by_season |= r.get::<_, bool>(4)?;
+            }
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let (many, one) = (files.len(), files.len() == 1);
+        let says = format!(
+            "{} of the takeover {} still there and {} deleted later, as just-in-time was chosen: {} when the delay after watching is over{}. Nobody has to do anything for that.",
+            counted(many, "file"),
+            if one { "is" } else { "are" },
+            if one { "is" } else { "are" },
+            if one { "it goes" } else { "each goes" },
+            if by_season { ", or when its whole season was watched" } else { "" },
+        );
+        Ok(Some(GoesLater { files: many, bytes: files.values().sum(), says }))
     }
 
     /// What is still left alone, and a Go that is open. Returns how many files stay so as it was chosen, and the titles
@@ -673,6 +728,9 @@ impl Done {
         if !over.is_empty() {
             let verb = if over.len() == 1 { "is" } else { "are" };
             message.push_str(&format!(" {} {verb} not needed any more.", over.join(" and ")));
+        }
+        if let Some(later) = &status.goes_later {
+            message.push_str(&format!(" {}", later.says));
         }
         message.push_str(" The report is in the settings, under Import.");
         let user: Option<i64> = self.db().read()?.query_row(

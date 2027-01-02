@@ -3,7 +3,14 @@ import { formatBytes } from './format.ts'
 
 /** What can become of a file, what it is called, and what that means. What loses something stands first. */
 export const WHATS: { what: ListWhat; name: string; one: string; many: string; means: string }[] = [
-  { what: 'deleted', name: 'Deleted', one: 'is deleted', many: 'are deleted', means: 'Because just-in-time was chosen for a library, or the disk is full.' },
+  {
+    what: 'deleted',
+    name: 'Deleted',
+    one: 'is deleted later',
+    many: 'are deleted later',
+    means:
+      'Because just-in-time was chosen for a library, or the disk is full. Not at once, but after its title was taken over and the delay after watching is over.',
+  },
   {
     what: 'moved',
     name: 'Moved',
@@ -110,6 +117,9 @@ export function changedRules(rules: ListSummary['rules'], picked: Record<string,
 /** What choosing just-in-time deletes, said before it is chosen. */
 export function deletesText(deletes: [number, number]): string {
   const [files, bytes] = deletes
-  const now = files > 0 ? `With ours ${count(files, 'file')} (${formatBytes(bytes)}) would be deleted at once` : 'With ours nothing would be deleted at once'
-  return `${now}, and later each one that everybody who asked for it has watched.`
+  const now =
+    files > 0
+      ? `With ours ${count(files, 'file')} (${formatBytes(bytes)}) would be deleted, as everybody who asked for ${files === 1 ? 'it' : 'them'} has watched ${files === 1 ? 'it' : 'them'}: not at once, but when the delay after watching is over. Later`
+      : 'With ours nothing would be deleted now. Later'
+  return `${now} each other one goes that everybody who asked for it has watched.`
 }

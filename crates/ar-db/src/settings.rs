@@ -118,7 +118,7 @@ const FORMATS: &[(&str, &str)] = &[
     ("streaming.night_to_hour", "hour"),
 ];
 
-type Choices = &'static [(&'static str, &'static str)];
+pub type Choices = &'static [(&'static str, &'static str)];
 
 /// The values a setting may have, with a name for each. With the format `list` it may have several of them.
 const CHOICES: &[(&str, Choices)] = &[
@@ -163,6 +163,11 @@ const CHOICES: &[(&str, Choices)] = &[
 
 fn of<T: Copy>(list: &[(&str, T)], key: &str) -> Option<T> {
     list.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// The values this setting may have, with a name for each.
+pub fn choices(key: &str) -> Option<Choices> {
+    of(CHOICES, key)
 }
 
 /// Settings shown together under one name.
@@ -1342,6 +1347,8 @@ impl Settings {
 
     /// All settings with their current values. Secrets are masked, also the password in an address.
     pub fn list(&self) -> Vec<Value> {
+        let sections = sections();
+        let section = |group| sections.iter().find(|s| s.groups.iter().any(|g| g.name == group)).map(|s| s.id);
         definitions()
             .iter()
             .map(|def| {
@@ -1360,6 +1367,7 @@ impl Settings {
                     "key": def.key,
                     "kind": def.kind,
                     "group": def.group,
+                    "section": section(def.group),
                     "label": def.label,
                     "advanced": ADVANCED.contains(&def.key),
                     "fixedBy": self.fixed_by(def.key),

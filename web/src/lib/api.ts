@@ -959,6 +959,10 @@ export interface Release {
   infoUrl: string | null
   /** A torrent its site does not count against the download ratio. */
   freeleech: boolean
+  /** What its name says: the codec of the picture, the languages of its sound (codes), and whether it has the dub. */
+  codec: 'h264' | 'h265' | 'av1' | 'older' | null
+  languages: string[]
+  dub: 'both' | 'only' | null
 }
 
 export type MediaServerKind = 'plex' | 'jellyfin'
@@ -1141,6 +1145,8 @@ export interface TakeoverGo {
   /** The title it is at. */
   step: string | null
   why: string | null
+  /** The old apps it waits for, because they do not answer. Empty when it waits for none. */
+  waitsForApps: AppInTheWay[]
   createdAt: number
   finishedAt: number | null
   titles: Partial<Record<GoTitleState, number>>
@@ -1164,6 +1170,16 @@ export interface AppInTheWay {
   answers: boolean
   titles: number
   some: string[]
+}
+
+/** What a Go has ahead of it. */
+export interface GoAhead {
+  titles: number
+  deleted: number
+  deletedBytes: number
+  /** When those files go: not at once. Null when none is deleted. */
+  deletedWhen: string | null
+  held: number
 }
 
 export type GoPressed = { outcome: 'begun'; id: number } | { outcome: 'refused'; apps: AppInTheWay[] }
@@ -1213,6 +1229,8 @@ export interface TakeoverDone {
   left: { kind: string; many: number; what: string; todo: string; some: string[]; mayStay: boolean }[]
   /** Files that stay left alone, as it was chosen. */
   stays: number
+  /** Files that just-in-time still deletes, as it was chosen, and when, in words. */
+  goesLater: { files: number; bytes: number; says: string } | null
   /** Why files are not converted now, in words: their originals are kept, and there is too little room. */
   waitsForRoom: string | null
   apps: { sourceId: number; name: string; kind: string; needed: boolean; says: string[]; off: string | null }[]
@@ -1399,6 +1417,8 @@ export interface Device {
   lastUsedAt: number | null
   username: string
   mine: boolean
+  /** The device that asks. In a browser none is. */
+  current: boolean
 }
 
 /** Something a phone or tablet of this person keeps, or waits for, to watch without the server. */
@@ -1722,17 +1742,12 @@ export const api = {
   /** What the server says about itself; here only its version is used. */
   serverVersion: () => request<{ version: string }>('GET', '/system/status').then((status) => status.version),
   missing: () => request<{ items: MissingItem[] }>('GET', '/missing'),
-  nightSearch: (run?: number) =>
-    request<NightReport>(
-      'GET',
-      run === undefined ? '/night-search' : `/night-search?run=${run}`,
-    ),
+  nightSearch: (run?: number) => request<NightReport>('GET', run === undefined ? '/night-search' : `/night-search?run=${run}`),
   /** Put the kept old files of a title back, or only that of one item. Nothing better is looked for then. */
   putBack: (titleId: number, itemId?: number) =>
     request<{ putBack: number; failed: { itemId: number; why: string }[]; undone: boolean }>('POST', '/night-search/put-back', { titleId, itemId }),
   beginNightSearch: () => request<{ started: boolean }>('POST', '/night-search'),
-  setGoodEnough: (itemId: number, enough: boolean) =>
-    request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),
+  setGoodEnough: (itemId: number, enough: boolean) => request<{ goodEnough: boolean }>(enough ? 'PUT' : 'DELETE', `/items/${itemId}/good-enough`),
   calendarFeed: () => request<{ path: string }>('GET', '/calendar/feed'),
   calendar: () => request<{ from: string; to: string; today: string; entries: CalendarEntry[] }>('GET', '/calendar'),
   home: (library?: number | null) => request<HomeSummary>('GET', `/home${library ? `?library=${library}` : ''}`),
@@ -1761,13 +1776,15 @@ export const api = {
   takeoverListBeside: (id: number, title: number) => request<{ beside: ListBeside[] }>('GET', `/takeover-list/${id}/titles/${title}/beside`),
   takeoverGo: () => request<TakeoverGoPage>('GET', '/takeover-go'),
   checkTakeoverGo: (listId: number, scope: GoScope) =>
-    request<{ apps: AppInTheWay[]; ahead: { titles: number; deleted: number; deletedBytes: number; held: number } }>(
+    request<{ apps: AppInTheWay[]; ahead: GoAhead }>(
       'GET',
       `/takeover-go/check?listId=${listId}${scope.libraryId ? `&libraryId=${scope.libraryId}` : ''}${scope.titleId ? `&titleId=${scope.titleId}` : ''}`,
     ),
   takeoverPlayers: () => request<{ players: TakeoverPlayer[] }>('GET', '/takeover-go/players'),
-  pressTakeoverGo: (listId: number, scope: GoScope, off: number[]) => request<GoPressed>('POST', '/takeover-go', { listId, ...scope, off }),
-  resumeTakeoverGo: (id: number, off: number[]) => request<GoPressed>('POST', `/takeover-go/${id}/resume`, { off }),
+  /** `pressId`: the same one again gives the first answer and begins nothing (see lib/press-id.ts). */
+  pressTakeoverGo: (listId: number, scope: GoScope, off: number[], pressId: string) =>
+    request<GoPressed>('POST', '/takeover-go', { listId, ...scope, off, pressId }),
+  resumeTakeoverGo: (id: number, off: number[], pressId: string) => request<GoPressed>('POST', `/takeover-go/${id}/resume`, { off, pressId }),
   pauseTakeoverGo: (id: number) => request<{ go: TakeoverGo }>('POST', `/takeover-go/${id}/pause`),
   stopTakeoverGo: (id: number) => request<{ go: TakeoverGo }>('POST', `/takeover-go/${id}/stop`),
   undoTakeoverGo: (id: number, titleId?: number) => request<{ titles: number }>('POST', `/takeover-go/${id}/undo`, { titleId }),
@@ -2092,8 +2109,7 @@ export const versionsApi = {
   test: (of: VersionOwner, profileId: number) => request<{ ok: boolean }>('POST', `/${of.kind}/${of.id}/versions/estimate?profileId=${profileId}`),
   estimateOf: (profileId: number, files: 'older' | 'waiting') =>
     request<{ estimate: VersionEstimate }>('GET', `/conversion-profiles/${profileId}/estimate?files=${files}`),
-  testOf: (profileId: number, files: 'older' | 'waiting') =>
-    request<{ ok: boolean }>('POST', `/conversion-profiles/${profileId}/estimate?files=${files}`),
+  testOf: (profileId: number, files: 'older' | 'waiting') => request<{ ok: boolean }>('POST', `/conversion-profiles/${profileId}/estimate?files=${files}`),
   makeAgain: (profileId: number) => request<{ files: number }>('POST', `/conversion-profiles/${profileId}/again`),
   convertExisting: (of: VersionOwner, profileId: number) => request<{ files: number }>('POST', `/${of.kind}/${of.id}/versions`, { profileId }),
   activity: () => request<VersionActivity>('GET', '/versions'),

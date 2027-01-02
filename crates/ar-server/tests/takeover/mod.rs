@@ -209,7 +209,7 @@ async fn the_go_is_pressed_paused_stopped_and_undone_from_the_page() {
     assert_eq!(page["waiting"], json!([{"id": 71, "name": "Films", "titles": 2}]));
     assert_eq!(
         server.get(&admin, "/takeover-go/check?listId=5").await,
-        json!({"apps": [], "ahead": {"titles": 2, "deleted": 0, "deletedBytes": 0, "held": 0}})
+        json!({"apps": [], "ahead": {"titles": 2, "deleted": 0, "deletedBytes": 0, "deletedWhen": null, "held": 0}})
     );
     assert_eq!(server.get(&admin, "/takeover-go/players").await, json!({"players": []}));
     let beside = server.get(&admin, "/takeover-list/5/titles/81/beside").await;
@@ -218,10 +218,16 @@ async fn the_go_is_pressed_paused_stopped_and_undone_from_the_page() {
 
     // An older list cannot be carried out.
     assert_eq!(server.call(&admin, "POST", "/takeover-go", json!({"listId": 4})).await.0, 400);
-    let (status, begun) = server.call(&admin, "POST", "/takeover-go", json!({"listId": 5, "titleId": 82})).await;
+    let press = json!({"listId": 5, "titleId": 82, "pressId": "made-up-press-1"});
+    let (status, begun) = server.call(&admin, "POST", "/takeover-go", press.clone()).await;
     assert_eq!((status, &begun["outcome"]), (200, &json!("begun")), "{begun}");
+    // The same press once more, because the answer was lost: the same answer, and no second Go.
+    assert_eq!(server.call(&admin, "POST", "/takeover-go", press).await, (200, begun.clone()));
+    assert_eq!(server.get(&admin, "/takeover-go").await["goes"].as_array().unwrap().len(), 1);
     let id = begun["id"].as_i64().unwrap();
     let go = &server.get(&admin, "/takeover-go").await["goes"][0];
+    assert_eq!(go["waitsForApps"], json!([]));
+    assert_eq!(server.get(&admin, "/takeover-done").await["goesLater"], Value::Null);
     assert_eq!(
         (&go["state"], &go["onlyFor"], &go["titles"]),
         (&json!("going"), &json!("Other Film"), &json!({"waits": 1}))
@@ -234,7 +240,8 @@ async fn the_go_is_pressed_paused_stopped_and_undone_from_the_page() {
     assert_eq!(jobs(), 1);
     let (_, paused) = server.call(&admin, "POST", &format!("/takeover-go/{id}/pause"), json!({})).await;
     assert_eq!(paused["go"]["state"], "paused");
-    let (_, resumed) = server.call(&admin, "POST", &format!("/takeover-go/{id}/resume"), json!({})).await;
+    let (_, resumed) =
+        server.call(&admin, "POST", &format!("/takeover-go/{id}/resume"), json!({"pressId": "made-up-press-2"})).await;
     assert_eq!(resumed["outcome"], "begun");
     assert_eq!(server.call(&admin, "POST", &format!("/takeover-go/{id}/undo"), json!({})).await.0, 400);
     let (_, stopped) = server.call(&admin, "POST", &format!("/takeover-go/{id}/stop"), json!({})).await;

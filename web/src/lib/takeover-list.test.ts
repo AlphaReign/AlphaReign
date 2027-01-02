@@ -12,7 +12,7 @@ test('the summary says first what is deleted, also when it is nothing', () => {
     none.map((line) => line.text),
     ['Nothing is deleted', '1 file goes to another folder', '3 files stay as they are'],
   )
-  assert.equal(inShort({ onlyLooking: false, counts: { deleted: { files: 2, bytes: GB } } })[0].text, '2 files are deleted')
+  assert.equal(inShort({ onlyLooking: false, counts: { deleted: { files: 2, bytes: GB } } })[0].text, '2 files are deleted later')
 })
 
 test('when it is only for looking, renaming is said to happen by hand', () => {
@@ -62,6 +62,6 @@ test('only a choice that is another one than before asks for a new list', () => 
 })
 
 test('what just-in-time deletes is said before it is chosen', () => {
-  assert.match(deletesText([2, GB]), /^With ours 2 files \(1(\.0)? GB\) would be deleted at once/)
-  assert.match(deletesText([0, 0]), /^With ours nothing would be deleted at once, and later each one/)
+  assert.match(deletesText([2, GB]), /^With ours 2 files \(1(\.0)? GB\) would be deleted, as everybody who asked for them has watched them: not at once/)
+  assert.match(deletesText([0, 0]), /^With ours nothing would be deleted now\. Later each other one goes/)
 })

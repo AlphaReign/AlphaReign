@@ -328,6 +328,49 @@ async fn files_that_were_left_alone_on_purpose_do_not_hold_it_up() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn done_says_what_goes_later() {
+    let w = household().await;
+    w.settings.set("jit.delete_delay_hours", json!(72)).unwrap();
+    // Sam asked for the show and has watched all of it, and just-in-time is chosen for it.
+    w.db.write()
+        .execute_batch(&format!(
+            "UPDATE library SET retention = 'jit' WHERE folder = 'Shows';
+             DELETE FROM hands_off_title WHERE title_id = {show};
+             INSERT INTO request (user_id, title_id, state, created_at) VALUES ({sam}, {show}, 'active', {ADDED});
+             INSERT INTO request_item (request_id, item_id)
+                 SELECT (SELECT max(id) FROM request), i.id FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};
+             INSERT INTO hands_off_item (item_id, at)
+                 SELECT i.id, {ADDED} FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};
+             INSERT OR REPLACE INTO watch_state (user_id, item_id, played_at)
+                 SELECT {sam}, i.id, {SEEN} FROM item i JOIN media_file f ON f.item_id = i.id WHERE i.title_id = {show};",
+            sam = w.sam,
+            show = w.find("Invented Show").unwrap()
+        ))
+        .unwrap();
+    let library = w.count("SELECT id FROM library WHERE folder = 'Shows'");
+    list_of(&w, &[(&format!("jit:{library}"), Side::Ours)]).await;
+    let_go(&w);
+    let s = Stand::of(&w);
+    let ahead = s.go().ahead(s.list, Only::Everything).unwrap();
+    assert!(ahead.deleted > 0 && status(&s).goes_later.is_none(), "nothing is taken over yet");
+    s.through(Only::Everything).await;
+    // It is done: nobody has to do anything. But it does not keep quiet about the files.
+    let is = status(&s);
+    let later = is.goes_later.clone().unwrap();
+    assert_eq!((is.state, is.left.len()), (State::Done, 0));
+    assert_eq!((later.files as i64, later.bytes), (ahead.deleted, ahead.deleted_bytes));
+    assert!(later.says.contains("still there") && later.says.contains("when the delay after watching is over"));
+    assert!(done(&s).say().unwrap());
+    let message = s.rows(&format!("SELECT message FROM history WHERE kind = '{DONE}'")).remove(0);
+    assert!(message.contains(&later.says), "{message}");
+    // The delay is over, they go, and nothing is said of them any more.
+    s.services.settings.set("jit.delete_delay_hours", json!(0)).unwrap();
+    s.services.lifecycle.sweep().unwrap();
+    assert_eq!(status(&s).goes_later, None);
+    assert_eq!(status(&s).state, State::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_question_needs_one_connection_at_a_time() {
     let w = ready().await;
     let s = Stand::of(&w);

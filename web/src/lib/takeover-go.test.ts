@@ -10,6 +10,7 @@ const go = (more: Partial<TakeoverGo>): TakeoverGo => ({
   state: 'going',
   step: null,
   why: null,
+  waitsForApps: [],
   createdAt: 1,
   finishedAt: null,
   titles: {},

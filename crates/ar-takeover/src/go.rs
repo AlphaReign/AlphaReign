@@ -45,7 +45,7 @@ impl Only {
 }
 
 /// An old app that is in the way of a Go.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InTheWay {
     pub source_id: i64,
@@ -58,7 +58,7 @@ pub struct InTheWay {
     pub some: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "outcome")]
 pub enum Pressed {
     Begun {
@@ -82,6 +82,8 @@ pub struct GoView {
     /// The title it is at.
     pub step: Option<String>,
     pub why: Option<String>,
+    /// The old apps it waits for, because they do not answer. Empty when it waits for none.
+    pub waits_for_apps: Vec<InTheWay>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
     /// How many titles are in which state.
@@ -122,7 +124,8 @@ impl Goes {
         let mut stmt = conn.prepare(
             "SELECT id, list_id, only_for, state, step, why, created_at, finished_at,
                     (SELECT count(*) FROM takeover_go_step s JOIN takeover_go_title t ON t.id = s.go_title_id
-                      WHERE t.go_id = g.id AND s.kind = 'file' AND s.state = 'done')
+                      WHERE t.go_id = g.id AND s.kind = 'file' AND s.state = 'done'),
+                    iif(state = 'going' AND why IS NOT NULL, waits_for, NULL)
                FROM takeover_go g ORDER BY id DESC",
         )?;
         let mut all = stmt
@@ -138,6 +141,10 @@ impl Goes {
                     finished_at: r.get(7)?,
                     titles: BTreeMap::new(),
                     renamed: r.get(8)?,
+                    waits_for_apps: r
+                        .get::<_, Option<String>>(9)?
+                        .and_then(|apps| serde_json::from_str(&apps).ok())
+                        .unwrap_or_default(),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -396,14 +403,60 @@ pub(crate) fn ids_of(title: &AppTitle) -> Ids {
     Ids { series: title.series, tmdb: title.tmdb, tvdb: title.tvdb, imdb: title.imdb.clone() }
 }
 
+fn sorted(off: &[i64]) -> BTreeSet<i64> {
+    off.iter().copied().collect()
+}
+
+/// A press on a button, by the id the app gave it.
+struct Press {
+    id: String,
+    what: String,
+}
+
+impl Press {
+    fn new(id: Option<&str>, what: &serde_json::Value) -> TakeoverResult<Option<Self>> {
+        let Some(id) = id else { return Ok(None) };
+        if !(8..=100).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(TakeoverError::Invalid("The id of a press has 8 to 100 letters, digits or signs.".into()));
+        }
+        Ok(Some(Self { id: id.into(), what: what.to_string() }))
+    }
+
+    /// What it was answered before.
+    fn answer(&self, conn: &Connection) -> TakeoverResult<Option<Pressed>> {
+        let known: Option<(String, String)> = conn
+            .query_row("SELECT what, answer FROM takeover_press WHERE id = ?1", [&self.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        match known {
+            Some((what, _)) if what != self.what => {
+                Err(TakeoverError::Invalid("This id was used for another press. Each press has its own.".into()))
+            }
+            Some((_, answer)) => Ok(serde_json::from_str(&answer).ok()),
+            None => Ok(None),
+        }
+    }
+
+    fn note(&self, conn: &Connection, answer: &Pressed) -> TakeoverResult<()> {
+        conn.execute(
+            "INSERT INTO takeover_press (id, what, answer, at) VALUES (?1, ?2, ?3, ?4)",
+            params![self.id, self.what, json!(answer).to_string(), now()],
+        )?;
+        Ok(())
+    }
+}
+
 /// What is ahead when Go is pressed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ahead {
     pub titles: i64,
-    /// Files that are deleted by it, as it was chosen in the list.
+    /// Files that are deleted because of it, as it was chosen in the list. Not at once: see `deleted_when`.
     pub deleted: i64,
     pub deleted_bytes: i64,
+    /// When they go, in words. None when none does.
+    pub deleted_when: Option<String>,
     /// Titles that were held back with this same list.
     pub held: i64,
 }
@@ -509,6 +562,47 @@ impl Go {
 
     /// Begin to carry out a list. `off`: apps that do not answer, and of which the person says that they are off.
     pub async fn begin(&self, user: i64, list_id: i64, only: Only, off: &[i64]) -> TakeoverResult<Pressed> {
+        self.begin_once(None, user, list_id, only, off).await
+    }
+
+    /// The same. With an id the press counts once, however often it comes: also after a start of the server.
+    pub async fn begin_once(
+        &self,
+        press: Option<&str>,
+        user: i64,
+        list_id: i64,
+        only: Only,
+        off: &[i64],
+    ) -> TakeoverResult<Pressed> {
+        let press = Press::new(press, &json!(["go", list_id, only, sorted(off)]))?;
+        self.once(&press, self.press_go(&press, user, list_id, only, off)).await
+    }
+
+    /// The answer a press had before, else what `press` comes to.
+    async fn once(
+        &self,
+        press: &Option<Press>,
+        what: impl Future<Output = TakeoverResult<Pressed>>,
+    ) -> TakeoverResult<Pressed> {
+        let Some(press) = press else { return what.await };
+        if let Some(answer) = press.answer(&*self.db().read()?)? {
+            return Ok(answer);
+        }
+        match what.await {
+            // The same press came twice at the same time, and the other one was first.
+            Err(error) => press.answer(&*self.db().read()?)?.ok_or(error),
+            answer => answer,
+        }
+    }
+
+    async fn press_go(
+        &self,
+        press: &Option<Press>,
+        user: i64,
+        list_id: i64,
+        only: Only,
+        off: &[i64],
+    ) -> TakeoverResult<Pressed> {
         let list = crate::list::Lists::new(self.db().clone()).all()?.into_iter().find(|list| list.state == "ready");
         let list = list.filter(|list| list.id == list_id).ok_or_else(|| {
             TakeoverError::Invalid("There is a newer list, or this one is not ready. Look at the newest first.".into())
@@ -539,7 +633,7 @@ impl Go {
         }
         let apps = self.in_the_way(&titles.iter().map(|title| title.0).collect(), &made, off).await?;
         if !apps.is_empty() {
-            return Ok(Pressed::Refused { apps });
+            return self.refuse(press, apps);
         }
         let only_for: Option<String> = match only {
             Only::Everything => None,
@@ -548,6 +642,9 @@ impl Go {
         };
         let mut conn = self.db().write();
         let tx = conn.transaction()?;
+        if let Some(answer) = press.as_ref().map(|press| press.answer(&tx)).transpose()?.flatten() {
+            return Ok(answer);
+        }
         let begun = tx.execute(
             &format!(
                 "INSERT INTO takeover_go (list_id, user_id, only_for, off, state, created_at)
@@ -573,25 +670,64 @@ impl Go {
                 params![id, title_id, library_id, title, now()],
             )?;
         }
+        let pressed = Pressed::Begun { id };
+        if let Some(press) = press {
+            press.note(&tx, &pressed)?;
+        }
         tx.commit()?;
-        Ok(Pressed::Begun { id })
+        tracing::info!(go = id, ?only, by = user, "a takeover begins");
+        Ok(pressed)
+    }
+
+    /// An old app is in the way: nothing was begun.
+    fn refuse(&self, press: &Option<Press>, apps: Vec<InTheWay>) -> TakeoverResult<Pressed> {
+        let refused = Pressed::Refused { apps };
+        let Some(press) = press else { return Ok(refused) };
+        let mut conn = self.db().write();
+        let tx = conn.transaction()?;
+        if let Some(answer) = press.answer(&tx)? {
+            return Ok(answer);
+        }
+        press.note(&tx, &refused)?;
+        tx.commit()?;
+        Ok(refused)
     }
 
     /// Go on after a pause, or after somebody said that an app it waits for is off. Asks the old apps again.
     pub async fn resume(&self, id: i64, off: &[i64]) -> TakeoverResult<Pressed> {
+        self.resume_once(None, id, off).await
+    }
+
+    /// The same. With an id the press counts once, as with [`Self::begin_once`].
+    pub async fn resume_once(&self, press: Option<&str>, id: i64, off: &[i64]) -> TakeoverResult<Pressed> {
+        let press = Press::new(press, &json!(["on", id, sorted(off)]))?;
+        self.once(&press, self.press_on(&press, id, off)).await
+    }
+
+    async fn press_on(&self, press: &Option<Press>, id: i64, off: &[i64]) -> TakeoverResult<Pressed> {
         let waits = |go: &Current| go.state == "paused" || (go.state == "going" && !off.is_empty());
         let go = self.current()?.filter(|go| go.id == id && waits(go));
         let go = go.ok_or_else(|| TakeoverError::Invalid("It does not wait to go on.".into()))?;
         let off: Vec<i64> = go.off.iter().chain(off).copied().collect::<BTreeSet<_>>().into_iter().collect();
         let apps = self.in_the_way(&self.waiting(id)?, &self.made(go.list_id)?, &off).await?;
         if !apps.is_empty() {
-            return Ok(Pressed::Refused { apps });
+            return self.refuse(press, apps);
         }
-        self.db().write().execute(
+        let mut conn = self.db().write();
+        let tx = conn.transaction()?;
+        if let Some(answer) = press.as_ref().map(|press| press.answer(&tx)).transpose()?.flatten() {
+            return Ok(answer);
+        }
+        tx.execute(
             "UPDATE takeover_go SET state = 'going', why = NULL, off = ?2 WHERE id = ?1 AND state IN ('paused', 'going')",
             params![id, json!(off).to_string()],
         )?;
-        Ok(Pressed::Begun { id })
+        let pressed = Pressed::Begun { id };
+        if let Some(press) = press {
+            press.note(&tx, &pressed)?;
+        }
+        tx.commit()?;
+        Ok(pressed)
     }
 
     fn titles_for(&self, list_id: i64, only: Only) -> TakeoverResult<Vec<(i64, Option<i64>, String)>> {
@@ -637,7 +773,39 @@ impl Go {
             ahead.deleted_bytes += bytes;
             ahead.held += i64::from(last.as_deref() == Some("held"));
         }
+        drop(conn);
+        if ahead.deleted > 0 {
+            ahead.deleted_when = Some(self.deleted_when(list_id, only)?);
+        }
         Ok(ahead)
+    }
+
+    /// When the files go that a Go for these titles deletes.
+    fn deleted_when(&self, list_id: i64, only: Only) -> TakeoverResult<String> {
+        let (watched, by_season): (i64, bool) = self.db().read()?.query_row(
+            "SELECT coalesce(sum(f.rule = 'jit'), 0), coalesce(max(l.by_season), 0)
+               FROM takeover_list_file f JOIN title t ON t.id = f.title_id LEFT JOIN library l ON l.id = t.library_id
+              WHERE f.list_id = ?1 AND f.what = 'deleted'
+                AND (?2 IS NULL OR t.library_id = ?2) AND (?3 IS NULL OR t.id = ?3)",
+            params![list_id, only.library(), only.title()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if watched == 0 {
+            return Ok("They go a few minutes after their title is taken over, to make room.".into());
+        }
+        let after = match self.services.settings.get_int("jit.delete_delay_hours").max(0) {
+            0 => "a few minutes".to_string(),
+            hours if hours >= 48 && hours % 24 == 0 => format!("{} days", hours / 24),
+            hours => crate::counted(hours as usize, "hour"),
+        };
+        let season = if by_season {
+            " Where a library works a season at a time, a file stays until the whole season was watched."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Not at once: everybody who asked for them has watched them, and each goes {after} after its title is taken over.{season}"
+        ))
     }
 
     async fn in_the_way(&self, titles: &HashSet<i64>, made: &Made, off: &[i64]) -> TakeoverResult<Vec<InTheWay>> {
@@ -776,6 +944,10 @@ impl Go {
                 let why =
                     format!("{} does not answer. It goes on when {0} does, or when you say that it is off.", app.name);
                 self.say(current.id, None, Some(&why))?;
+                self.db().write().execute(
+                    "UPDATE takeover_go SET waits_for = ?2 WHERE id = ?1",
+                    params![current.id, json!(in_the_way).to_string()],
+                )?;
                 return Ok(why);
             }
         }
@@ -877,9 +1049,10 @@ impl Go {
     }
 
     fn say(&self, go_id: i64, step: Option<&str>, why: Option<&str>) -> TakeoverResult<()> {
-        self.db()
-            .write()
-            .execute("UPDATE takeover_go SET step = ?2, why = ?3 WHERE id = ?1", params![go_id, step, why])?;
+        self.db().write().execute(
+            "UPDATE takeover_go SET step = ?2, why = ?3, waits_for = NULL WHERE id = ?1",
+            params![go_id, step, why],
+        )?;
         Ok(())
     }
 

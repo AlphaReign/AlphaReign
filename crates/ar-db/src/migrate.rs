@@ -92,6 +92,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (80, include_str!("../migrations/0080_takeover_list.sql")),
     (81, include_str!("../migrations/0081_night_places.sql")),
     (82, include_str!("../migrations/0082_takeover_go.sql")),
+    (83, include_str!("../migrations/0083_takeover_press.sql")),
 ];
 
 pub fn latest_version() -> i64 {
@@ -250,6 +251,51 @@ mod copy_tests {
         run(&mut fresh, &new).unwrap();
         assert_eq!(shape(&conn), shape(&fresh));
         drop((conn, fresh));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_go_of_version_82_goes_on_in_83_and_the_way_back_is_the_copy() {
+        let dir = std::env::temp_dir().join(format!("ar-migrate-82-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alphareign.db");
+        let mut conn = Connection::open(&path).unwrap();
+        for (_, sql) in MIGRATIONS.iter().filter(|m| m.0 <= 82) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 82).unwrap();
+        conn.execute_batch(
+            "INSERT INTO takeover_list (id, state, created_at, finished_at, summary) VALUES (1, 'ready', 3, 4, '{}');
+             INSERT INTO takeover_go (id, list_id, state, why, created_at) VALUES (1, 1, 'going', 'Radarr does not answer.', 5);",
+        )
+        .unwrap();
+        let go = "SELECT state || ' ' || why || ' ' || created_at FROM takeover_go";
+        let was: String = conn.query_row(go, [], |r| r.get(0)).unwrap();
+        run(&mut conn, &path).unwrap();
+        assert_eq!(conn.query_row::<String, _, _>(go, [], |r| r.get(0)).unwrap(), was);
+        let (waits, presses): (Option<String>, i64) = conn
+            .query_row("SELECT waits_for, (SELECT count(*) FROM takeover_press) FROM takeover_go", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((waits, presses), (None, 0));
+        conn.execute("INSERT INTO takeover_press (id, what, answer, at) VALUES ('made-up-1', '[]', '{}', 1)", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO takeover_press (id, what, answer, at) VALUES ('made-up-1', '', '', 1)", [])
+                .is_err()
+        );
+        drop(conn);
+
+        // Back: the copy is the database of before, with the Go in it, and it can go up again.
+        std::fs::rename(dir.join("alphareign.v82.bak"), &path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0)).unwrap(), 82);
+        assert_eq!(conn.query_row::<String, _, _>(go, [], |r| r.get(0)).unwrap(), was);
+        run(&mut conn, &path).unwrap();
+        assert_eq!(conn.query_row::<String, _, _>(go, [], |r| r.get(0)).unwrap(), was);
+        drop(conn);
         let _ = std::fs::remove_dir_all(dir);
     }
 

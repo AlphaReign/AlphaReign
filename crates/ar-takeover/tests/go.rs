@@ -667,7 +667,14 @@ async fn nothing_goes_after_the_go_unless_it_was_chosen() {
     let ahead = |only| ours.go().ahead(ours.list, only).unwrap();
     assert_eq!(ahead(Only::Everything).deleted as usize, rule.deletes.unwrap().0);
     assert_eq!((ahead(Only::Everything).titles, ahead(Only::Library(library)).titles), (5, 1));
-    assert_eq!(ahead(Only::Library(w.count("SELECT id FROM library WHERE folder = 'Films'"))).deleted, 0);
+    let films = ahead(Only::Library(w.count("SELECT id FROM library WHERE folder = 'Films'")));
+    assert_eq!((films.deleted, films.deleted_when), (0, None));
+    // It says when: with no delay soon, and not at once.
+    let when = || ahead(Only::Everything).deleted_when.unwrap();
+    assert!(
+        when().starts_with("Not at once:")
+            && when().ends_with("each goes a few minutes after its title is taken over.")
+    );
     assert_eq!(ours.through(Only::Everything).await.titles["done"], 5);
     assert_eq!(ahead(Only::Everything), Default::default());
     let before = ours.disk();
@@ -717,6 +724,14 @@ async fn what_is_deleted_later_is_where_the_list_says() {
         );
         let_go(&w);
         let s = Stand::of(&w);
+        let when = || s.go().ahead(s.list, Only::Title(show)).unwrap().deleted_when.unwrap();
+        assert!(when().ends_with("each goes 3 days after its title is taken over."), "{}", when());
+        s.services.settings.set("jit.delete_delay_hours", json!(1)).unwrap();
+        assert!(when().ends_with("each goes 1 hour after its title is taken over."), "{}", when());
+        s.services.settings.set("jit.delete_delay_hours", json!(72)).unwrap();
+        s.db().write().execute("UPDATE library SET by_season = 1", []).unwrap();
+        assert!(when().ends_with("a file stays until the whole season was watched."), "{}", when());
+        s.db().write().execute("UPDATE library SET by_season = 0", []).unwrap();
         assert_eq!(s.through(Only::Title(show)).await.titles["done"], 1);
         for line in &lines {
             let Some(path) = line.becomes.as_ref().or(line.path.as_ref()) else { continue };
@@ -794,6 +809,91 @@ async fn no_go_while_the_old_app_is_at_work() {
     assert_eq!(s.goes().get(go.id).unwrap().titles["done"], 5);
     // Nothing was ever written to them.
     assert!(w.fake.seen.lock().unwrap().iter().all(|request| request.starts_with("GET ")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_go_says_which_app_it_waits_for() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    let id = s.press(Only::Everything).await;
+    let waits = || {
+        let go = s.goes().get(id).unwrap();
+        (
+            go.state,
+            go.waits_for_apps.iter().map(|app| (app.source_id, app.name.clone(), app.answers)).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(waits(), ("going".into(), vec![]));
+    w.fake.apps.lock().unwrap().down.insert("radarr");
+    s.go().work().await.unwrap();
+    assert_eq!(waits(), ("going".into(), vec![(w.radarr, "Radarr".into(), false)]));
+    assert_eq!(s.goes().get(id).unwrap().waits_for_apps[0].titles, 4);
+    // Paused meanwhile it waits for a person, not for the app.
+    s.goes().pause(id).unwrap();
+    assert_eq!(waits(), ("paused".into(), vec![]));
+    assert_eq!(s.go().resume(id, &[w.radarr]).await.unwrap(), Pressed::Begun { id });
+    assert_eq!(waits(), ("going".into(), vec![]));
+    s.go().work().await.unwrap();
+    assert_eq!(waits(), ("done".into(), vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_press_twice_is_one_go() {
+    let w = ready().await;
+    let mut s = Stand::of(&w);
+    let film = Only::Title(w.find("Invented Film").unwrap());
+    let (one, two) = ("made-up-press-1", "made-up-press-2");
+    let (sam, list) = (s.sam, s.list);
+    let goes = |s: &Stand| s.count("SELECT count(*) FROM takeover_go");
+    // Twice at the same moment, as when a connection breaks and the app asks again at once.
+    let (a, b) = (s.go(), s.go());
+    let (a, b) =
+        tokio::join!(a.begin_once(Some(one), sam, list, film, &[]), b.begin_once(Some(one), sam, list, film, &[]));
+    let first = a.unwrap();
+    assert_eq!((b.unwrap(), goes(&s)), (first.clone(), 1));
+    // And after the server started again, also when that Go is long over and another one could begin.
+    s = start_again(s).await;
+    let Pressed::Begun { id } = first else { panic!("{first:?}") };
+    assert_eq!(s.goes().get(id).unwrap().state, "done");
+    assert_eq!(s.go().begin_once(Some(one), sam, list, film, &[]).await.unwrap(), first);
+    assert_eq!(goes(&s), 1);
+    // The same id for something else is a mistake of the app, and begins nothing.
+    let other = s.go().begin_once(Some(one), sam, list, Only::Everything, &[]).await;
+    assert!(matches!(other, Err(TakeoverError::Invalid(why)) if why.contains("another press")));
+    assert!(s.go().begin_once(Some("short"), sam, list, film, &[]).await.is_err());
+    assert_eq!(goes(&s), 1);
+    // Another press is another Go.
+    let Pressed::Begun { id } = s.go().begin_once(Some(two), sam, list, Only::Everything, &[]).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(goes(&s), 2);
+
+    // Going on counts once too: a late second one does not take back a pause that came after it.
+    let go_on = "made-up-press-3";
+    s.goes().pause(id).unwrap();
+    assert_eq!(s.go().resume_once(Some(go_on), id, &[]).await.unwrap(), Pressed::Begun { id });
+    s.goes().pause(id).unwrap();
+    assert_eq!(s.go().resume_once(Some(go_on), id, &[]).await.unwrap(), Pressed::Begun { id });
+    assert_eq!(s.goes().get(id).unwrap().state, "paused");
+    assert_eq!(s.go().resume_once(Some("made-up-press-4"), id, &[]).await.unwrap(), Pressed::Begun { id });
+    assert_eq!(s.goes().get(id).unwrap().state, "going");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_that_was_refused_stays_refused() {
+    let w = ready().await;
+    let s = Stand::of(&w);
+    w.fake.apps.lock().unwrap().down.insert("radarr");
+    let press = async |id: &str, off: &[i64]| s.go().begin_once(Some(id), s.sam, s.list, Only::Everything, off).await;
+    let refused = press("made-up-press-1", &[]).await.unwrap();
+    assert!(matches!(&refused, Pressed::Refused { apps } if apps[0].source_id == w.radarr));
+    w.fake.apps.lock().unwrap().down.clear();
+    assert_eq!(press("made-up-press-1", &[]).await.unwrap(), refused);
+    assert_eq!(s.count("SELECT count(*) FROM takeover_go"), 0);
+    // A reason that is no answer is not kept: with a newer list the same id begins.
+    let old = s.go().begin_once(Some("made-up-press-2"), s.sam, s.list - 1, Only::Everything, &[]).await;
+    assert!(old.is_err());
+    assert!(matches!(press("made-up-press-2", &[]).await.unwrap(), Pressed::Begun { .. }));
 }
 
 #[tokio::test(flavor = "multi_thread")]

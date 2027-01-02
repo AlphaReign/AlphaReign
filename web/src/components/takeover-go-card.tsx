@@ -7,6 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Skeleton } from '@/components/ui/skeleton'
 import { api, type AppInTheWay, type GoScope, type GoTitleState, type ListTitle, type TakeoverGo, type TakeoverList } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
+import { pressing } from '@/lib/press-id'
 import { TITLE_STATES, cannotGoText, folderText, goText, howToLetGo, inTheWayText, isAtWork, mustLetGo, oneFirst, progress, stateName } from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -113,12 +114,14 @@ function Press({ list, waiting, goes }: { list: TakeoverList; waiting: { id: num
   const [off, setOff] = useState<number[]>([])
   const scope: GoScope = library === null ? {} : { libraryId: library }
   const check = useQuery({ queryKey: ['takeover-go-check', list.id, library], queryFn: () => api.checkTakeoverGo(list.id, scope) })
+  const [ids] = useState(() => pressing())
   const press = usePress(async () => {
-    const pressed = await api.pressTakeoverGo(list.id, scope, off)
+    const pressed = await api.pressTakeoverGo(list.id, scope, off, ids.idFor([list.id, scope, off]))
+    ids.answered()
     if (pressed.outcome === 'refused') await check.refetch()
   })
   const all = waiting.reduce((sum, one) => sum + one.titles, 0)
-  const { titles, deleted, deletedBytes, held } = check.data?.ahead ?? { titles: 0, deleted: 0, deletedBytes: 0, held: 0 }
+  const { titles, deleted, deletedBytes, deletedWhen, held } = check.data?.ahead ?? { titles: 0, deleted: 0, deletedBytes: 0, deletedWhen: null, held: 0 }
   const notListed = (library === null ? all : (waiting.find((one) => one.id === library)?.titles ?? 0)) - titles
   const first = oneFirst(goes, titles)
   const apps = check.data?.apps ?? []
@@ -184,8 +187,8 @@ function Press({ list, waiting, goes }: { list: TakeoverList; waiting: { id: num
         )}
         {deleted > 0 && (
           <p className="text-sm font-medium break-words text-destructive">
-            {deleted.toLocaleString()} {deleted === 1 ? 'file is' : 'files are'} deleted by it ({formatBytes(deletedBytes)}), because you chose just-in-time in
-            the list.
+            {deleted.toLocaleString()} {deleted === 1 ? 'file is' : 'files are'} deleted because of it ({formatBytes(deletedBytes)}), as you chose in the list.{' '}
+            {deletedWhen}
           </p>
         )}
         <div className="flex flex-wrap items-center gap-3">
@@ -206,8 +209,10 @@ export function TryTitle({ list, title }: { list: number; title: ListTitle }) {
   const { page, atWork } = useGo()
   const [refused, setRefused] = useState<AppInTheWay[]>([])
   const [off, setOff] = useState<number[]>([])
+  const [ids] = useState(() => pressing())
   const press = usePress(async () => {
-    const pressed = await api.pressTakeoverGo(list, { titleId: title.titleId }, off)
+    const pressed = await api.pressTakeoverGo(list, { titleId: title.titleId }, off, ids.idFor([list, title.titleId, off]))
+    ids.answered()
     setRefused(pressed.outcome === 'refused' ? pressed.apps : [])
     if (pressed.outcome === 'begun') toast.success(`${title.title} is taken over. See below the list.`)
   })
@@ -302,8 +307,10 @@ function GoRow({ go, newest }: { go: TakeoverGo; newest: boolean }) {
   const [off, setOff] = useState<number[]>([])
   const pause = usePress(() => api.pauseTakeoverGo(go.id))
   const stop = usePress(() => api.stopTakeoverGo(go.id))
+  const [ids] = useState(() => pressing())
   const resume = usePress(async () => {
-    const pressed = await api.resumeTakeoverGo(go.id, off)
+    const pressed = await api.resumeTakeoverGo(go.id, off, ids.idFor([go.id, off]))
+    ids.answered()
     setRefused(pressed.outcome === 'refused' ? pressed.apps : [])
   })
   const undo = usePress(() => api.undoTakeoverGo(go.id))
@@ -312,7 +319,7 @@ function GoRow({ go, newest }: { go: TakeoverGo; newest: boolean }) {
   const busy = pause.isPending || stop.isPending || resume.isPending || undo.isPending
   const overTitles = (go.titles.done ?? 0) + (go.titles.free ?? 0)
   // It goes on by itself as soon as the app answers; or somebody says that it is off.
-  const waitsForApp = go.state === 'going' && !!go.why?.includes('does not answer')
+  const waitsForApp = go.waitsForApps.length > 0
   return (
     <li className="grid min-w-0 gap-3 rounded-lg border border-border/60 px-3 py-3">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">

@@ -86,6 +86,8 @@ struct Begin {
     /// Apps that do not answer, and that are switched off as the person says.
     #[serde(default)]
     off: Vec<i64>,
+    /// Made by the app. The same id again gives the first answer and begins nothing.
+    press_id: Option<String>,
 }
 
 fn only(library: Option<i64>, title: Option<i64>) -> Only {
@@ -98,10 +100,10 @@ fn only(library: Option<i64>, title: Option<i64>) -> Only {
 
 async fn begin(State(state): State<AppState>, Admin(admin): Admin, Json(body): Json<Begin>) -> ApiResult<Json<Value>> {
     let only = only(body.library_id, body.title_id);
-    let pressed = Go::new(services(&state)).begin(admin.id, body.list_id, only, &body.off).await?;
-    if let Pressed::Begun { id } = pressed {
+    let pressed =
+        Go::new(services(&state)).begin_once(body.press_id.as_deref(), admin.id, body.list_id, only, &body.off).await?;
+    if let Pressed::Begun { .. } = pressed {
         work(&state)?;
-        tracing::info!(go = id, ?only, by = %admin.username, "a takeover begins");
     }
     Ok(Json(json!(pressed)))
 }
@@ -217,9 +219,11 @@ async fn pause(State(state): State<AppState>, Admin(admin): Admin, Path(id): Pat
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Resume {
     #[serde(default)]
     off: Vec<i64>,
+    press_id: Option<String>,
 }
 
 async fn resume(
@@ -228,7 +232,7 @@ async fn resume(
     Path(id): Path<i64>,
     Json(body): Json<Resume>,
 ) -> ApiResult<Json<Value>> {
-    let pressed = Go::new(services(&state)).resume(id, &body.off).await?;
+    let pressed = Go::new(services(&state)).resume_once(body.press_id.as_deref(), id, &body.off).await?;
     if let Pressed::Begun { .. } = pressed {
         work(&state)?;
         tracing::info!(go = id, by = %admin.username, "the takeover goes on");

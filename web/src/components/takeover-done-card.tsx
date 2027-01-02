@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { api, type TakeoverReport } from '@/lib/api'
+import { formatBytes } from '@/lib/format'
 import { REPORT_ROWS, openText } from '@/lib/takeover-go'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -54,7 +55,7 @@ export function TakeoverDoneCard() {
     onError: (error: Error) => toast.error(error.message),
   })
   if (!status.data || status.data.state === 'none') return null
-  const { state, since, left, stays, waitsForRoom, apps, players, report, told } = status.data
+  const { state, since, left, stays, goesLater, waitsForRoom, apps, players, report, told } = status.data
   const done = state === 'done'
   return (
     <Card>
@@ -99,6 +100,11 @@ export function TakeoverDoneCard() {
           <p className="text-sm text-muted-foreground">
             {stays.toLocaleString()} {stays === 1 ? 'file stays' : 'files stay'} left alone, as you chose: just-in-time would delete{' '}
             {stays === 1 ? 'it' : 'them'}.
+          </p>
+        )}
+        {goesLater && (
+          <p className="text-sm break-words text-muted-foreground">
+            {goesLater.says} ({formatBytes(goesLater.bytes)})
           </p>
         )}
         {waitsForRoom && <p className="text-sm text-muted-foreground">{waitsForRoom}</p>}
@@ -150,7 +156,11 @@ export function TakeoverDoneCard() {
         {told.length > 0 && (
           <div>
             <Button variant="ghost" size="sm" aria-expanded={earlier} onClick={() => setEarlier(!earlier)}>
-              {earlier ? 'Hide the kept reports' : told.length === 1 ? 'The report as it was when it was done' : `The ${told.length.toLocaleString()} reports as they were`}
+              {earlier
+                ? 'Hide the kept reports'
+                : told.length === 1
+                  ? 'The report as it was when it was done'
+                  : `The ${told.length.toLocaleString()} reports as they were`}
             </Button>
             {earlier && (
               <ul className="mt-2 grid gap-4">
