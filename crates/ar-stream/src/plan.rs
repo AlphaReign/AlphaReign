@@ -53,6 +53,8 @@ pub struct SubtitleSupport {
     pub styled: Vec<String>,
     /// Picture formats it draws itself (pgs, vobsub).
     pub image: Vec<String>,
+    /// Plain text it reads out of the original file and draws itself (subrip, mov_text, webvtt).
+    pub embedded: Vec<String>,
 }
 
 /// What the person picked, beyond the profile.
@@ -278,6 +280,20 @@ pub fn bitrate_for(height: u32) -> u64 {
 
 /// Decide how to play `facts` on a client with `profile`, with what the person picked.
 pub fn decide(facts: &MediaFacts, profile: &Profile, choice: &Choice) -> Decision {
+    // Plain text the client reads out of the original itself is no reason to do anything to the file. It is
+    // not in what is repackaged, so that goes on below as for every other client.
+    let in_file = |s: &&Stream| {
+        s.filename.is_none()
+            && TEXT_SUBTITLES.contains(&s.codec.as_str())
+            && profile.subtitles.embedded.contains(&s.codec)
+    };
+    let wanted = choice.subtitle.and_then(|i| facts.subtitles().find(|s| s.index == i));
+    if let Some(s) = wanted.filter(in_file) {
+        let plain = decide(facts, profile, &Choice { subtitle: None, ..choice.clone() });
+        if plain.method == Method::Direct {
+            return Decision { subtitle: Some(StreamPlan::new("client", s.index, &s.codec)), ..plain };
+        }
+    }
     let mut reasons = Vec::new();
     let video = facts.video();
     let audio_index = choice.audio.or_else(|| pick_audio(facts, profile));
@@ -813,6 +829,7 @@ pub mod devices {
                 text: vec!["webvtt".into()],
                 styled: vec!["ass".into()],
                 image: vec!["pgs".into()],
+                ..Default::default()
             },
             max_bitrate: 0,
             display_height: None,
@@ -844,7 +861,7 @@ mod tests {
             containers: vec!["mp4".into(), "webm".into()],
             video: vec![VideoSupport { codec: "h264".into(), ..Default::default() }],
             audio: vec![AudioSupport { codec: "aac".into(), max_channels: Some(6), atmos: false }],
-            subtitles: SubtitleSupport { text: vec!["webvtt".into()], styled: vec![], image: vec![] },
+            subtitles: SubtitleSupport { text: vec!["webvtt".into()], ..Default::default() },
             ..Default::default()
         }
     }
@@ -858,6 +875,38 @@ mod tests {
         let d = decide(&facts("mov,mp4,m4a,3gp,3g2,mj2", "h264", "aac"), &browser(), &none());
         assert_eq!(d.method, Method::Direct);
         assert!(d.reasons.is_empty());
+    }
+
+    #[test]
+    fn plain_text_a_client_reads_out_of_the_original_never_changes_the_method() {
+        let with = |container: &str, sound: &str, codec: &str| {
+            let mut f = facts(container, "h264", sound);
+            f.streams.push(Stream { index: 2, ..stream("subtitle", codec) });
+            f
+        };
+        let mut app = browser();
+        app.containers.push("mkv".into());
+        let chosen = Choice { subtitle: Some(2), ..none() };
+        let way = |f: &MediaFacts, p: &Profile| {
+            let d = decide(f, p, &chosen);
+            let s = d.subtitle.unwrap();
+            (d.method, s.action, s.codec)
+        };
+        let (mkv, mp4) = ("matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2");
+        // Who does not say it gets what it got.
+        assert_eq!(way(&with(mkv, "aac", "subrip"), &app), (Method::Remux, "convert", "webvtt".into()));
+        app.subtitles.embedded = vec!["subrip".into(), "mov_text".into(), "ass".into()];
+        assert_eq!(way(&with(mkv, "aac", "subrip"), &app), (Method::Direct, "client", "subrip".into()));
+        assert_eq!(way(&with(mp4, "aac", "mov_text"), &app), (Method::Direct, "client", "mov_text".into()));
+        // Not named, or no plain text.
+        assert_eq!(way(&with(mkv, "aac", "webvtt"), &app), (Method::Remux, "convert", "webvtt".into()));
+        assert_eq!(way(&with(mkv, "aac", "ass"), &app), (Method::Remux, "convert", "webvtt".into()));
+        // What is repackaged for another reason does not have it: as text, as always.
+        assert_eq!(way(&with(mkv, "dts", "subrip"), &app), (Method::Remux, "convert", "webvtt".into()));
+        // Beside a version, not in it.
+        let mut beside = with(mkv, "aac", "subrip");
+        beside.streams[2].filename = Some("2.srt".into());
+        assert_eq!(way(&beside, &app), (Method::Remux, "convert", "webvtt".into()));
     }
 
     #[test]

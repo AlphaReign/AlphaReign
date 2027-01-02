@@ -866,9 +866,26 @@ pub struct Session {
     pub meter: Arc<crate::line::Meter>,
     /// Bits a second of what is sent, as the file or the conversion says it; 0 when that is not known.
     pub bits: u64,
+    /// Since when a larger picture takes its place: it gives what is made until that one has arrived.
+    pub leaving: Mutex<Option<Instant>>,
+    /// The session whose place this one takes, until its own picture has arrived.
+    pub replaces: Mutex<Option<String>>,
 }
 
 impl Session {
+    pub fn leaving_for(&self) -> Option<Duration> {
+        self.leaving.lock().unwrap_or_else(|p| p.into_inner()).map(|since| since.elapsed())
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.leaving_for().is_some()
+    }
+
+    /// The player has a piece of its picture, or says that it plays.
+    pub fn has_arrived(&self) -> bool {
+        self.meter.has_picture() || *self.position.lock().unwrap_or_else(|p| p.into_inner()) > self.start + 1.0
+    }
+
     /// What held it up, when it stalled at `at` or where it was last.
     pub fn limit(&self, at: Option<f64>) -> crate::line::Limit {
         let at = at.unwrap_or_else(|| *self.position.lock().unwrap_or_else(|p| p.into_inner()));
@@ -902,9 +919,10 @@ impl Session {
     }
 
     /// Paused for long enough that nothing is made for it and it holds no room: someone who went
-    /// to answer the door keeps their place, someone who went to bed does not keep others out.
+    /// to answer the door keeps their place, someone who went to bed does not keep others out. The same for one
+    /// whose place a larger picture takes.
     pub fn is_resting(&self) -> bool {
-        self.paused_for().is_some_and(|time| time > REST_AFTER)
+        self.is_leaving() || self.paused_for().is_some_and(|time| time > REST_AFTER)
     }
 
     pub fn idle_for(&self) -> Duration {

@@ -1047,7 +1047,19 @@ async fn a_smaller_picture_comes_only_for_a_reason_and_becomes_larger_again() {
     let up = stalls(&server, Some((&small, "larger"))).await;
     assert_eq!((up.decision.method, reasons(&up)), (Method::Direct, vec!["larger_again"]));
     assert_eq!(up.retry.as_ref().unwrap().message, "The picture is larger again.");
+    // The old one gives what it has until the new picture has arrived, holds no room, and is not listed.
+    let listed = || server.streaming.sessions().into_iter().map(|s| s.session_id).collect::<Vec<_>>();
+    assert!(session(&small).is_leaving() && session(&small).is_resting());
+    assert_eq!(listed(), std::slice::from_ref(&up.session_id));
+    server.streaming.housekeeping();
+    assert!(server.streaming.by_id(&small.session_id).is_some(), "nothing of the new one was fetched");
+    session(&up).meter.piece(false, (0.0, 6.0), 1000);
+    server.streaming.housekeeping();
+    assert!(server.streaming.by_id(&small.session_id).is_some(), "sound is no picture");
+    session(&up).meter.piece(true, (0.0, 6.0), 1000);
+    server.streaming.housekeeping();
     assert!(server.streaming.by_id(&small.session_id).is_none());
+    assert!(server.streaming.by_id(&up.session_id).is_some());
 
     // It falls back soon: the next try takes a quarter of an hour, and after that one it stays.
     minutes(&up, 2);
@@ -1061,7 +1073,10 @@ async fn a_smaller_picture_comes_only_for_a_reason_and_becomes_larger_again() {
     assert_eq!(larger(&small), Some(1080));
     let up = stalls(&server, Some((&small, "larger"))).await;
     line(&up, 7);
+    let before = small.session_id.clone();
+    assert!(server.streaming.by_id(&before).is_some());
     small = stalls(&server, Some((&up, "stalled"))).await;
+    assert!(server.streaming.by_id(&before).is_none(), "the one before goes with the one that took its place");
     minutes(&small, 600);
     room(&small, 100);
     assert_eq!(larger(&small), None);
@@ -1069,6 +1084,21 @@ async fn a_smaller_picture_comes_only_for_a_reason_and_becomes_larger_again() {
     // Asked for all the same, or by an app that is late: what plays goes on, as it was.
     let same = stalls(&server, Some((&small, "larger"))).await;
     assert_eq!(now(&same), (Method::Transcode, Some(720)));
+
+    // The player says that it plays; that is as good as a piece of the picture.
+    server.streaming.progress(&session(&same), 1.5, false, false).unwrap();
+    server.streaming.housekeeping();
+    assert!(server.streaming.by_id(&small.session_id).is_some());
+    server.streaming.progress(&session(&same), 2.5, false, false).unwrap();
+    server.streaming.housekeeping();
+    assert!(server.streaming.by_id(&small.session_id).is_none());
+
+    // When nothing can begin in its place, it goes on.
+    std::fs::rename(server.root.join("1.mkv"), server.root.join("away.mkv")).unwrap();
+    let previous = Previous { session_id: same.session_id.clone(), failed: "larger".into(), detail: None };
+    let request = StartRequest { item_id: 1, previous: Some(previous), start: Some(1.0), ..Default::default() };
+    assert!(server.streaming.start(1, request, 0).await.is_err());
+    assert!(!session(&same).is_leaving() && listed() == std::slice::from_ref(&same.session_id));
 }
 
 #[tokio::test(flavor = "multi_thread")]

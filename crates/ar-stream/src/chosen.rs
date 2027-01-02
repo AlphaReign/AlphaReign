@@ -534,6 +534,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remembered_text_subtitle_the_app_reads_itself_leaves_the_file_as_it_is() {
+        let s = show(vec![file(vec![
+            Stream { default: true, ..track(1, "audio", "aac", "jpn", "") },
+            track(2, "subtitle", "subrip", "eng", "Full"),
+        ])]);
+        s.choose_tracks(1, 7, pick(json!({"language": "eng"}))).unwrap();
+        let plays_mkv = |r: &mut StartRequest| r.profile.containers.push("mkv".into());
+        let p = play(&s, 1, plays_mkv).await;
+        assert_eq!((p.decision.method, p.decision.subtitle.unwrap().action), (plan::Method::Remux, "convert"));
+        let p = play(&s, 1, |r| {
+            plays_mkv(r);
+            r.profile.subtitles.embedded = vec!["subrip".into()];
+        })
+        .await;
+        let drawn = p.decision.subtitle.unwrap();
+        assert_eq!((p.decision.method, drawn.action, drawn.codec.as_str()), (plan::Method::Direct, "client", "subrip"));
+        assert_eq!(p.choice.unwrap().subtitle.unwrap().track, Some(2));
+        // The file, and the same text by itself for who would rather load that.
+        assert!(p.urls.file.is_some() && p.urls.hls.is_none() && p.urls.subtitle.unwrap().ends_with("/s/2.vtt"));
+    }
+
+    #[tokio::test]
     async fn what_was_picked_in_one_episode_holds_in_the_next_and_off_is_a_choice() {
         let first = file(vec![
             Stream { default: true, ..track(1, "audio", "aac", "jpn", "") },

@@ -72,6 +72,8 @@ const CACHE_FORMAT: u32 = 3;
 const IDLE: Duration = Duration::from_secs(90);
 /// The same for a paused one, whose page reports less often and may be asleep.
 const PAUSED_IDLE: Duration = Duration::from_secs(30 * 60);
+/// So long a session goes on when a larger picture was asked for in its place and has not arrived.
+const LEAVING: Duration = Duration::from_secs(60);
 /// A paused session is ended after this long even when its page goes on reporting. It holds no
 /// room by then (see `Session::is_resting`), only its file, which is not deleted meanwhile.
 const LONGEST_PAUSE: Duration = Duration::from_secs(12 * 60 * 60);
@@ -1270,6 +1272,8 @@ impl Streaming {
                     facts.bit_rate.unwrap_or_else(|| (stamp.0.max(0) as f64 * 8.0 / facts.duration.max(1.0)) as u64)
                 }
             },
+            leaving: Mutex::default(),
+            replaces: Mutex::default(),
         });
         self.log_start(&session);
         {
@@ -1660,8 +1664,31 @@ impl Streaming {
             for r in session.renditions() {
                 self.release(r, Some(&session.id));
             }
+            // Its own picture had not arrived yet: nobody watches the one before it any more either.
+            let before = session.replaces.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(before) = before {
+                self.end_because(&before, plays::Stop::Larger);
+            }
         }
         true
+    }
+
+    /// End what a larger picture took the place of, once that one has arrived.
+    fn end_what_was_replaced(&self) {
+        let sessions: Vec<Arc<Session>> =
+            self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        for s in &sessions {
+            if s.leaving_for().is_some_and(|time| time > LEAVING) {
+                self.end_because(&s.id, plays::Stop::Larger);
+            }
+            if !s.has_arrived() {
+                continue;
+            }
+            let before = s.replaces.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(before) = before {
+                self.end_because(&before, plays::Stop::Larger);
+            }
+        }
     }
 
     /// What plays on devices that are signed in with their own token: the session and the device.
@@ -1697,6 +1724,7 @@ impl Streaming {
         for id in idle {
             self.end_because(&id, plays::Stop::Silent);
         }
+        self.end_what_was_replaced();
         self.rest_paused();
         self.end_what_does_not_keep_up();
         let cap = (self.inner.settings.get_int("streaming.cache_gb").max(1) as u64) * 1_000_000_000;
@@ -1710,7 +1738,7 @@ impl Streaming {
     fn end_what_does_not_keep_up(&self) {
         let sessions: Vec<Arc<Session>> =
             self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
-        for s in sessions.iter().filter(|s| !s.is_paused()) {
+        for s in sessions.iter().filter(|s| !s.is_paused() && !s.is_leaving()) {
             let Some(video) = &s.video else { continue };
             if !matches!(video.spec().map, Map::Video { op: VideoOp::Encode(_), .. }) {
                 continue;
@@ -1871,6 +1899,7 @@ impl Streaming {
         let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions
             .values()
+            .filter(|s| !s.is_leaving())
             .map(|s| SessionInfo {
                 session_id: s.id.clone(),
                 user_id: s.user_id,

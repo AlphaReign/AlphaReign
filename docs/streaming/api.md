@@ -25,7 +25,7 @@ the person to update the app.
     `{"code"}`, signed in). The TV asks every `interval` seconds with
     `POST /api/v1/auth/devices/code/poll` and `{"pollToken"}`: 202 `{"waiting": true}`, then once 200
     `{"token", "deviceId", "user"}`, or 404 when the code expired.
-  - `GET /api/v1/auth/devices`: the person's devices (an admin sees all);
+  - `GET /api/v1/auth/devices`: the person's devices (an admin sees all), `current` true for the one that asks (from 0.2.0-pre.24 on);
     `DELETE /api/v1/auth/devices/{id}`: sign one out; its token stops at once, and so do what plays on
     it and its event stream.
   - A token stops working when its user is disabled. A 401 means: sign in again.
@@ -79,6 +79,10 @@ language the file before began with count, if there are any: play the track in `
 limits allow), `original`, or a height: `2160p`, `1440p`, `1080p`, `720p`, `480p`. Outside the home the server applies the
 user's own limit, else the setting (8 Mb/s by default). Track numbers are the file's stream indexes, as listed in
 `tracks`.
+
+`subtitles.embedded`, optional (from 0.2.0-pre.24 on, with `embedded_subtitles` in `capabilities`): the plain text formats the client reads **out of the original file** and draws itself, as the tracks name them in `codec`: `subrip`,
+`mov_text`, `webvtt`, `text`. A track of these, chosen by the person or by `remembered`, then never changes the method: when picture, sound and container can play as they are, the answer is `direct`, and `subtitle` is `{"action": "client", "index", "codec": "subrip"}`
+with the format in the file. `urls.subtitle` still has it as WebVTT, for a client that would rather load it. When the file is repackaged or converted for another reason, the track is not in what is sent, and comes as WebVTT as always (`convert`). So name `webvtt` in `text` as well. Left out, nothing changes.
 
 `versionId`, optional: which file of the film is played. A film can have **versions**: files the server
 made from the original and keeps beside it (file-rules.md). **Built.**
@@ -182,7 +186,7 @@ smaller picture until its next start without `previous`.
 - The answer to a progress report may have `"larger": {"height": 2160}`: the picture was made smaller after a stall, and a larger one fits now.
   `height` is 0 when it is not known.
 - To take it: a start as after a failure, with `previous` and `"failed": "larger"`, the same choices, and `start` where the viewer is. Keep the last
-  picture meanwhile. It may be done at once, or at a better moment such as a pause; the offer comes with every report while it holds. Not taking it is
+  picture meanwhile. From 0.2.0-pre.24 on the old session goes on giving what it has until the new one has sent a whole piece of its picture or reports that it plays, 60 seconds at most, and then ends by itself: a client can play on from it until then. It makes nothing new, so it costs no room. When the start fails, it stays as it was. It may be done at once, or at a better moment such as a pause; the offer comes with every report while it holds. Not taking it is
   fine. The answer has the reason `larger_again` and a `retry`. When the larger one cannot start, the answer is the same way as before.
 - **When it is offered:** five minutes of playing without a stall, and the line has shown 1.5 times the bits of the larger picture. Against a
   picture that jumps back and forth: when the larger one stalls within 15 minutes, the next offer takes 15 good minutes; when that one stalls
@@ -538,7 +542,7 @@ person signed in, and always only for the libraries they may see: another librar
 
 | Call | Who | What |
 |---|---|---|
-| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices`, from 0.2.0-pre.19 on `play_larger` (the offer of a larger picture after a stall). From 0.2.0-pre.20 on, only for an admin and not in a child's profile: the names that begin with `admin_`, see [admin.md](admin.md) |
+| `GET /api/v1/auth/me` | anyone | `user` (with `role`: `admin` or `user`), `streaming`, `capabilities`: names of what this server can do beyond the first version. `request_items`: `itemIds` works for a series; `offline_downloads`: device downloads and offline sync; from 0.2.0-pre.14 on `play_retry` (the server gives the next way after a failure) and `skip_marks` (`to`, `source` and `skip`), from 0.2.0-pre.15 on `previews` and `library_views`, from 0.2.0-pre.17 on `discover` (see Search and Discover), from 0.2.0-pre.18 on `track_choices`, from 0.2.0-pre.19 on `play_larger` (the offer of a larger picture after a stall), from 0.2.0-pre.24 on `embedded_subtitles` (`subtitles.embedded` in the profile). From 0.2.0-pre.20 on, only for an admin and not in a child's profile: the names that begin with `admin_`, see [admin.md](admin.md) |
 | `GET /api/v1/libraries` | anyone | The libraries to choose from, in the person's order: `id`, `name`, `kind` (`movie`, `series`, `anime`, `music`), `shownInAll` (false: the person hides it) |
 | `GET /api/v1/search?kind=&q=&page=` | anyone | `kind`: `movie`, `series`, `anime`, `music`. A result: `tmdbId`, `kind`, `name`, `year`, `overview`, `posterPath`, `rating`, and `titleId` with `state` when it is in the catalogue |
 | `GET /api/v1/discover` | anyone, not a child's profile | Lists and search beyond the library, with filters: see Search and Discover. An app that knows `discover` uses this and no longer `GET /search`, which stays as it is |

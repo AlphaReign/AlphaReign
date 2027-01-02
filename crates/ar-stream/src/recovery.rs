@@ -497,7 +497,7 @@ const PLAYED: Duration = Duration::from_secs(60);
 
 impl Streaming {
     /// The session that failed, when it was this person's and this item's; the session itself is ended, so
-    /// its room is free. None when it is not known, as after a new start of the server.
+    /// its room is free. One that only makes room for a larger picture goes on for a moment. None when it is not known, as after a new start of the server.
     fn tried_before(
         &self,
         user_id: i64,
@@ -523,8 +523,15 @@ impl Streaming {
                 tried.failed.iter_mut().filter(|g| g.stalled).for_each(|g| g.past = true);
             }
         }
-        let why = if previous.failed == "larger" { plays::Stop::Larger } else { plays::Stop::Failed };
-        self.end_because(&previous.session_id, why);
+        if previous.failed == "larger" {
+            // It gives what is made until the larger one has arrived, and holds no room meanwhile.
+            if let Some(s) = &session {
+                *s.leaving.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                self.rest_paused();
+            }
+        } else {
+            self.end_because(&previous.session_id, plays::Stop::Failed);
+        }
         if matches!(previous.failed.as_str(), "stalled" | "network" | "larger") {
             return Ok(Some((tried, limit, larger)));
         }
@@ -582,6 +589,23 @@ impl Streaming {
     /// Start watching. `limit` is the most bits per second this person may get now (0: none). After a
     /// failure the next way is taken; one that cannot even begin counts as failed too.
     pub async fn start(&self, user_id: i64, request: StartRequest, limit: u64) -> Result<Started> {
+        let before = request.previous.as_ref().filter(|p| p.failed == "larger").map(|p| p.session_id.clone());
+        let started = self.start_after(user_id, request, limit).await;
+        if let Some(old) = before.and_then(|id| self.by_id(&id)).filter(|s| s.user_id == user_id && s.is_leaving()) {
+            match &started {
+                Ok(new) => {
+                    if let Some(new) = self.by_id(&new.session_id) {
+                        *new.replaces.lock().unwrap_or_else(|p| p.into_inner()) = Some(old.id.clone());
+                    }
+                }
+                // Nothing came in its place: it goes on.
+                Err(_) => *old.leaving.lock().unwrap_or_else(|p| p.into_inner()) = None,
+            }
+        }
+        started
+    }
+
+    async fn start_after(&self, user_id: i64, request: StartRequest, limit: u64) -> Result<Started> {
         let (item, device) = (request.item_id, request.viewer.device.clone());
         let app = request.viewer.app_version.clone();
         let not_started = |e: &Error| {

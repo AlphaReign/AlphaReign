@@ -169,6 +169,7 @@ const CAPABILITIES: &[&str] = &[
     "discover",
     "track_choices",
     "play_larger",
+    "embedded_subtitles",
 ];
 
 /// What an app can do for an admin, one name for each part of docs/streaming/admin.md. Nobody else gets them, and

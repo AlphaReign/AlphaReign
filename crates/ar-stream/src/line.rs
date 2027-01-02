@@ -259,6 +259,11 @@ impl Meter {
         }
     }
 
+    /// Whether the player has a whole piece of the picture.
+    pub fn has_picture(&self) -> bool {
+        !self.0.lock().unwrap_or_else(|p| p.into_inner()).pieces[0].is_empty()
+    }
+
     /// The player says how many bits a second it gets when it loads.
     pub fn said(&self, bits: u64, now: Instant) {
         self.at(now).said = Some((now, bits));
