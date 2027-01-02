@@ -72,7 +72,8 @@ pub fn modified(meta: &std::fs::Metadata) -> i64 {
 
 /// Files a system makes for itself. They go along with a folder, and nobody looks at them.
 fn of_the_system(name: &str) -> bool {
-    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini" | "@eaDir" | ".AppleDouble") || name.starts_with("._")
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini" | "@eaDir" | ".AppleDouble")
+        || ar_db::names::is_of_a_mac(name)
 }
 
 /// Which disk something is on.

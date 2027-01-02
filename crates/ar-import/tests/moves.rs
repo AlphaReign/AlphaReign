@@ -542,6 +542,51 @@ async fn a_subtitle_whose_name_is_taken_stays() {
     }
 }
 
+/// What a Mac lays beside each file on some disks (`._film.mkv`) is no video, no subtitle and no track: not in a download,
+/// not in a library that is looked through, and not in the folder of a title.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_mac_lays_beside_files_is_none_of_them() {
+    let mut w = world();
+    w.importer = w
+        .importer
+        .with_video_check(Arc::new(|_| Box::pin(async { ar_import::facts::VideoCheck::Readable })))
+        .with_facts_reader(Arc::new(|_| Box::pin(async { None })));
+    let big = |path: PathBuf, mib: u64| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(mib << 20).unwrap();
+    };
+    let download = w.data.join("downloads/usenet/2");
+    big(download.join("film.mkv"), 60);
+    big(download.join("._film.mkv"), 70);
+    for name in ["film.en.srt", "._film.en.srt", "._English.srt"] {
+        std::fs::write(download.join(name), "<<words>>").unwrap();
+    }
+    assert_eq!(ar_import::video_files(&download, 50 << 20), [download.join("film.mkv")]);
+    assert_eq!(ar_import::find_video_file(&download, 50 << 20).unwrap(), download.join("film.mkv"));
+    assert!(!ar_import::is_video_name("._film.mkv"));
+    // Also where the download has one video, and every subtitle is taken for its.
+    let subtitles = ar_catalog::downloaded_subtitles(&download.join("film.mkv"), true);
+    assert_eq!(subtitles, [(download.join("film.en.srt"), ".en.srt".to_string())]);
+    assert!(ar_catalog::subtitle_siblings(&download.join("._film.mkv")).is_empty());
+
+    let films = w.data.join("libraries/Films");
+    big(films.join("old folder/._new.mkv"), 60);
+    assert!(w.importer.manual_scan(1).await.unwrap().files.iter().all(|file| !file.name.contains("._")));
+    let scan = w.importer.scan_library(1).await.unwrap();
+    assert!(scan.unmatched.iter().all(|(path, _)| !path.contains("._")), "{scan:?}");
+    assert_eq!(scan.files, 0, "the others are too small");
+
+    for name in ["._01 - One.wav", "._cover.jpg"] {
+        std::fs::write(w.data.join("downloads/usenet/1").join(name), sound("of a Mac")).unwrap();
+    }
+    w.work(Work::Album, None).await.unwrap();
+    let album = std::fs::read_dir(w.data.join("libraries/Music/The Made Up/Of Two (2001)")).unwrap();
+    let mut names: Vec<String> = album.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["01 - One.wav", "02 - Two.wav", "cover.jpg"]);
+    assert_eq!(w.text("SELECT count(*) FROM media_file WHERE item_id = 4 AND deleted_at IS NULL"), ["2"]);
+}
+
 // ----- real kills, on real disks --------------------------------------------------------------
 
 /// A small disk of its own, as a file. It goes when the test is over.

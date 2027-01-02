@@ -105,7 +105,17 @@ pub struct FirstLook {
 /// Whether a file name is a video, by its extension.
 pub fn is_video_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm", ".mpg"].iter().any(|ext| lower.ends_with(ext))
+    !ar_db::names::is_of_a_mac(name)
+        && [".mkv", ".mp4", ".avi", ".m4v", ".ts", ".wmv", ".mov", ".webm", ".mpg"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_mac_lays_beside_a_video_is_none() {
+    assert!(is_video_name("Made.Up.2001.mkv"));
+    assert!(!is_video_name("._Made.Up.2001.mkv"));
 }
 
 #[derive(Clone)]

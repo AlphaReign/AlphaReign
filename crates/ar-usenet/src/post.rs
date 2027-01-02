@@ -74,6 +74,10 @@ async fn run(mut command: Command) -> Result<(), String> {
     Err(tail.into_iter().rev().collect::<Vec<_>>().join(" / "))
 }
 
+fn is_of_a_mac(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| ar_db::names::is_of_a_mac(&name.to_string_lossy()))
+}
+
 fn files_in(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
         .map(|entries| {
@@ -81,6 +85,7 @@ fn files_in(folder: &Path) -> Vec<PathBuf> {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+                .filter(|p| !is_of_a_mac(p))
                 .collect()
         })
         .unwrap_or_default();
@@ -99,7 +104,7 @@ fn all_files_in(folder: &Path) -> Vec<PathBuf> {
             if ft.is_symlink() {
                 continue;
             }
-            if ft.is_file() {
+            if ft.is_file() && !is_of_a_mac(&path) {
                 out.push(path);
             } else if ft.is_dir() && depth < 4 {
                 walk(&path, depth + 1, out);
@@ -658,7 +663,10 @@ mod tests {
         let inner = std::fs::read(work.join("same.zip")).unwrap();
         zip(&dir.join("same.zip"), &[("same.zip", &inner)], None);
         assert_eq!(unpack(&dir, None).await, Ok(2));
+        // What a Mac lays beside a file is no archive and no video.
+        std::fs::write(dir.join("._film.mkv"), b"x").unwrap();
         assert_eq!(names(all_files_in(&dir)), ["film.mkv"]);
+        assert_eq!(names(files_in(&dir)), ["film.mkv"]);
         // Two discs with the same file names in archives of the same name.
         for disc in ["CD1", "CD2"] {
             std::fs::create_dir_all(dir.join(disc)).unwrap();

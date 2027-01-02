@@ -93,7 +93,7 @@ fn ending(name: &str) -> Option<String> {
 }
 
 fn is_video(name: &str) -> bool {
-    ending(name).is_some_and(|end| VIDEO.contains(&end.as_str()))
+    !ar_db::names::is_of_a_mac(name) && ending(name).is_some_and(|end| VIDEO.contains(&end.as_str()))
 }
 
 /// Whether the ending of a name says what the file is. "x.part01" and "x.001" do not.

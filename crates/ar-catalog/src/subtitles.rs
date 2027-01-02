@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "smi"];
 
 fn is_subtitle(path: &Path) -> bool {
-    path.extension().is_some_and(|e| SUBTITLE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
+    !path.file_name().is_some_and(|name| ar_db::names::is_of_a_mac(&name.to_string_lossy()))
+        && path.extension().is_some_and(|e| SUBTITLE_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
 /// The subtitle files that belong to a video file: those beside it whose name is the

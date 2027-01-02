@@ -3,6 +3,12 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
+/// What a Mac lays beside a file (`._film.mkv`) on a disk that has no other place for what it knows of it. It has the
+/// ending of that file, and is neither a video nor a subtitle nor a track.
+pub fn is_of_a_mac(name: &str) -> bool {
+    name.starts_with("._")
+}
+
 /// How a file or folder stands between its old and its new name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stands {
