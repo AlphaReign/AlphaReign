@@ -180,6 +180,9 @@ async fn an_old_folder_can_stay_a_library_of_its_own() {
     let made = list(&h.w, &[], &[(h.old_films, None)], ONE).await;
     let films = folder(&made, h.old_films);
     assert_eq!((films.into, films.suggested, films.how), (None, Some(h.movies), None));
+    // A choice about a library that is not there any more says nothing.
+    let made = list(&h.w, &[], &[(h.old_films, None), (98, Some(99)), (h.old_shows, Some(99))], ONE).await;
+    assert_eq!((folder(&made, h.old_films).into, folder(&made, h.old_shows).into), (None, Some(h.shows)));
     let s = Stand::of(&h.w);
     s.through(Only::Everything).await;
     assert!(s.disk().contains_key("Films/Invented Film (1999)/Invented Film (1999) Bluray-1080p.mkv"));

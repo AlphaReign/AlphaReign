@@ -1,4 +1,4 @@
-import type { ListSum, ListSummary, ListWhat, RuleSide } from './api.ts'
+import type { ListCopies, ListSum, ListSummary, ListWhat, OldFolder, RuleSide } from './api.ts'
 import { formatBytes } from './format.ts'
 
 /** What can become of a file, what it is called, and what that means. What loses something stands first. */
@@ -16,7 +16,7 @@ export const WHATS: { what: ListWhat; name: string; one: string; many: string; m
     name: 'Moved',
     one: 'goes to another folder',
     many: 'go to another folder',
-    means: 'The folder of its title gets another name. It stays on the same disk and takes no more room.',
+    means: 'The folder of its title gets another name, or goes into another library. Nothing is written over.',
   },
   {
     what: 'renamed',
@@ -112,6 +112,33 @@ export function choicesToSend(before: Record<string, RuleSide>, changed: Record<
 /** The rules whose choice is another one than the list was made with. */
 export function changedRules(rules: ListSummary['rules'], picked: Record<string, RuleSide>): string[] {
   return rules.filter((rule) => rule.chosen !== null && picked[rule.key] !== undefined && picked[rule.key] !== rule.chosen).map((rule) => rule.key)
+}
+
+/** The old folders for which another library is picked than the list was made with. */
+export function changedFolders(folders: OldFolder[], picked: Record<string, number | null>): OldFolder[] {
+  return folders.filter((folder) => picked[folder.libraryId] !== undefined && picked[folder.libraryId] !== folder.into)
+}
+
+/** How the files of an old folder get into their library, in a sentence. */
+export function howText(folder: OldFolder): string {
+  if (folder.into === null) return 'Its files stay where they are, in a library of their own.'
+  const into = folder.choices.find((library) => library.id === folder.into)?.name ?? 'the other library'
+  const stay =
+    folder.stay > 0 ? ` ${count(folder.stay, 'title')} ${folder.stay === 1 ? 'stays' : 'stay'} in the old folder all the same. The list below says why.` : ''
+  if (folder.how === 'refused') return `Its files cannot go into ${into}. ${folder.why ?? ''} Make that possible, or let them stay, and make the list again.`
+  const how =
+    folder.how === 'copied'
+      ? 'copied: each is written once more and compared, and then the old one goes'
+      : 'only renamed, as they are on the same disk. That is done at once and takes no room'
+  return `Its files go into ${into}. They are ${how}.${stay}${folder.stay === 0 ? ' When nothing is left in the old folder, it goes, and its library too.' : ''}`
+}
+
+/** What the copies need on one disk, and whether it is there. */
+export function copiesText(copies: ListCopies): string {
+  const needs = `${count(copies.files, 'file')} (${formatBytes(copies.bytes)}) ${copies.files === 1 ? 'is' : 'are'} copied for ${copies.libraries.join(', ')}. That needs ${formatBytes(copies.needs)} at most at one time`
+  if (copies.free === null) return `${needs}. How much is free cannot be measured.`
+  const free = `${formatBytes(copies.free)} ${copies.free === 1 ? 'is' : 'are'} free beside what is to stay free`
+  return copies.fits ? `${needs}, and ${free}.` : `${needs}, and only ${free}. Go is refused as long as that is so.`
 }
 
 /** What choosing just-in-time deletes, said before it is chosen. */

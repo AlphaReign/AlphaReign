@@ -1089,6 +1089,39 @@ export interface ListSummary {
   search: { files: number; atNight: boolean; mostFiles: number; mostCalls: number; nights: number | null }
   warnings: string[]
   rules: TakeoverRule[]
+  /** The old folders the import made libraries for. */
+  folders: OldFolder[]
+  /** Files that are written once more, for each disk. */
+  copies: ListCopies[]
+}
+
+/** An old folder, and the library its files go into. */
+export interface OldFolder {
+  libraryId: number
+  library: string
+  folder: string
+  kind: string
+  titles: number
+  files: ListSum
+  /** None: they stay in a library of their own. */
+  into: number | null
+  suggested: number | null
+  choices: { id: number; name: string; kind: string }[]
+  how: 'renamed' | 'copied' | 'refused' | null
+  /** Why it is refused. */
+  why: string | null
+  /** Titles that stay in the old folder all the same. */
+  stay: number
+}
+
+export interface ListCopies {
+  libraries: string[]
+  files: number
+  bytes: number
+  /** At most at one time. */
+  needs: number
+  free: number | null
+  fits: boolean
 }
 
 /** The list of what AlphaReign will do with the files (docs/takeover.md, part 2). */
@@ -1096,6 +1129,8 @@ export interface TakeoverList {
   id: number
   state: 'making' | 'ready' | 'failed'
   choices: Record<string, RuleSide>
+  /** What was chosen for the old folders, by the id of their library. */
+  into: Record<string, number | null>
   createdAt: number
   finishedAt: number | null
   step: string | null
@@ -1107,6 +1142,8 @@ export interface ListTitle {
   titleId: number
   title: string
   library: string
+  /** The library its files go into, when that is another one. */
+  into: string | null
   counts: Partial<Record<ListWhat, ListSum>>
   place: number
   /** waits: the Go can be pressed for it with this list; undone: it needs a new list; over: it is taken over. */
@@ -1767,7 +1804,8 @@ export const api = {
   startTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/import`),
   stopTakeover: (id: number) => request<{ run: TakeoverRun }>('POST', `/takeover/${id}/stop`),
   takeoverList: () => request<TakeoverListPage>('GET', '/takeover-list'),
-  makeTakeoverList: (choices: Record<string, RuleSide>) => request<{ newest: TakeoverList }>('POST', '/takeover-list', { choices }),
+  makeTakeoverList: (choices: Record<string, RuleSide>, into: Record<string, number | null>) =>
+    request<{ newest: TakeoverList }>('POST', '/takeover-list', { choices, into }),
   stopTakeoverList: (id: number) => request<{ newest: TakeoverList }>('POST', `/takeover-list/${id}/stop`),
   takeoverListTitles: (id: number, what: ListWhat | null, after: number) =>
     request<{ titles: ListTitle[]; next: number | null }>('GET', `/takeover-list/${id}/titles?after=${after}${what ? `&what=${what}` : ''}`),

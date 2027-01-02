@@ -1618,7 +1618,9 @@ impl ListMaker {
             crossings = if scope.everything {
                 Crossings::default()
             } else {
-                into::check(&services.db, &services.catalog.libraries()?, into)?;
+                let libraries = services.catalog.libraries()?;
+                let into = &into::still(&libraries, into);
+                into::check(&services.db, &libraries, into)?;
                 step("Looking where the files of the old folders go")?;
                 let names = choices.get("names") != Some(&Side::Theirs);
                 let whose = whose.insert(Whose::read(&services.db)?);

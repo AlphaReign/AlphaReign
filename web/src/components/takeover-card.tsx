@@ -87,7 +87,13 @@ function PartReport({ run, part, name }: { run: TakeoverRun; part: TakeoverPart;
         {choices
           .filter(({ number }) => number > 0)
           .map(({ key, text }) => (
-            <Button key={key} variant={open === key ? 'secondary' : 'outline'} size="sm" aria-expanded={open === key} onClick={() => setOpen(open === key ? null : key)}>
+            <Button
+              key={key}
+              variant={open === key ? 'secondary' : 'outline'}
+              size="sm"
+              aria-expanded={open === key}
+              onClick={() => setOpen(open === key ? null : key)}
+            >
               {text}
             </Button>
           ))}
@@ -194,7 +200,8 @@ export function TakeoverCard() {
               <Link to="/settings?tab=connections" className="underline underline-offset-2">
                 Connections
               </Link>
-              . The files must be in the media folder, <span className="font-mono break-all">{page.data.mediaFolder}</span>.
+              . The files must be in the media folder, <span className="font-mono break-all">{page.data.mediaFolder}</span>. When the old apps use a folder
+              beside it, mount the folder above both as the media folder: AlphaReign finds its libraries there at the next start.
             </p>
             <Button
               variant={canStart ? 'outline' : 'default'}

@@ -6,10 +6,23 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { api, type ListSummary, type ListTitle, type ListWhat, type RuleSide, type TakeoverList, type TakeoverRule } from '@/lib/api'
+import { api, type ListSummary, type ListTitle, type ListWhat, type OldFolder, type RuleSide, type TakeoverList, type TakeoverRule } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
+import { selectClass } from '@/lib/styles'
 import { TryTitle } from '@/components/takeover-go-card'
-import { WHATS, changedRules, choicesToSend, deletesText, inShort, nameOf, roomText, searchText } from '@/lib/takeover-list'
+import {
+  WHATS,
+  changedFolders,
+  changedRules,
+  choicesToSend,
+  copiesText,
+  deletesText,
+  howText,
+  inShort,
+  nameOf,
+  roomText,
+  searchText,
+} from '@/lib/takeover-list'
 
 const when = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
@@ -43,6 +56,11 @@ function InShort({ summary }: { summary: ListSummary }) {
         <div>
           <dt className="font-medium">Room on the disk</dt>
           <dd className="text-muted-foreground">{roomText(summary)}</dd>
+          {summary.copies.map((copies) => (
+            <dd key={copies.libraries.join()} className={copies.fits ? 'text-muted-foreground' : 'text-destructive'}>
+              {copiesText(copies)}
+            </dd>
+          ))}
         </div>
         {search && (
           <div>
@@ -113,6 +131,67 @@ function RuleRow({ rule, picked, disabled, onPick }: { rule: TakeoverRule; picke
         </ul>
       )}
     </fieldset>
+  )
+}
+
+/** One choice for each old folder: a library of its own, or one that is here. */
+function Folders({
+  folders,
+  picked,
+  disabled,
+  onPick,
+}: {
+  folders: OldFolder[]
+  picked: Record<string, number | null>
+  disabled: boolean
+  onPick: (folder: number, into: number | null) => void
+}) {
+  return (
+    <section aria-labelledby="list-folders" className="border-t border-border/60 pt-4">
+      <h3 id="list-folders" className="text-sm font-medium">
+        The old folders
+      </h3>
+      <p className="mt-1 text-sm text-muted-foreground">
+        The files of each can go into a library you have, and get its rules, or stay in a library of their own. Undo brings them back.
+      </p>
+      <ul className="divide-y divide-border/60">
+        {folders.map((folder) => {
+          const into = picked[folder.libraryId] === undefined ? folder.into : picked[folder.libraryId]
+          return (
+            <li key={folder.libraryId} className="grid gap-2 py-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <label htmlFor={`folder-${folder.libraryId}`} className="text-sm font-medium break-all">
+                    {folder.folder}
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    {folder.titles.toLocaleString()} {folder.titles === 1 ? 'title' : 'titles'}, {formatBytes(folder.files.bytes)}
+                  </p>
+                </div>
+                <select
+                  id={`folder-${folder.libraryId}`}
+                  className={`${selectClass} max-w-full`}
+                  disabled={disabled}
+                  value={into ?? ''}
+                  onChange={(event) => onPick(folder.libraryId, event.target.value === '' ? null : Number(event.target.value))}
+                >
+                  <option value="">Stays a library of its own</option>
+                  {folder.choices.map((library) => (
+                    <option key={library.id} value={library.id}>
+                      Goes into {library.name}
+                      {library.id === folder.suggested ? ' (suggested)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {into === folder.into && (
+                <p className={`text-xs break-words ${folder.how === 'refused' ? 'text-destructive' : 'text-muted-foreground'}`}>{howText(folder)}</p>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </section>
   )
 }
 
@@ -195,7 +274,10 @@ function TitleRow({ list, title, what, canGo }: { list: number; title: ListTitle
         {open ? <ChevronDownIcon className="mt-0.5 size-4 shrink-0" /> : <ChevronRightIcon className="mt-0.5 size-4 shrink-0" />}
         <span className="min-w-0">
           <span className="block font-medium break-words">{title.title}</span>
-          <span className="block text-xs text-muted-foreground">{words.join(', ')}</span>
+          <span className="block text-xs text-muted-foreground">
+            {title.into && `Into ${title.into}: `}
+            {words.join(', ')}
+          </span>
         </span>
       </button>
       {open && (
@@ -272,10 +354,11 @@ function Ready({
   list: TakeoverList
   summary: ListSummary
   busy: boolean
-  onAgain: (choices: Record<string, RuleSide>) => void
+  onAgain: (choices: Record<string, RuleSide>, into: Record<string, number | null>) => void
 }) {
   const [picked, setPicked] = useState<Record<string, RuleSide>>({})
-  const changed = changedRules(summary.rules, picked)
+  const [into, setInto] = useState<Record<string, number | null>>({})
+  const changed = changedRules(summary.rules, picked).length + changedFolders(summary.folders, into).length
   const both = summary.rules.filter((rule) => rule.theirs !== null)
   const alone = summary.rules.filter((rule) => rule.theirs === null)
   return (
@@ -291,6 +374,9 @@ function Ready({
         </ul>
       )}
       <InShort summary={summary} />
+      {summary.folders.length > 0 && (
+        <Folders folders={summary.folders} picked={into} disabled={busy} onPick={(folder, library) => setInto({ ...into, [folder]: library })} />
+      )}
       <section aria-labelledby="list-rules" className="border-t border-border/60 pt-4">
         <h3 id="list-rules" className="text-sm font-medium">
           {summary.onlyLooking ? 'The rules' : 'Their rules and ours'}
@@ -312,12 +398,12 @@ function Ready({
             />
           ))}
         </div>
-        {changed.length > 0 && (
+        {changed > 0 && (
           <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary/60 bg-primary/5 px-3 py-2">
             <p className="min-w-0 text-sm">
-              You changed {changed.length === 1 ? 'a rule' : `${changed.length.toLocaleString()} rules`}. The list still shows the choice before.
+              You changed {changed === 1 ? 'one choice' : `${changed.toLocaleString()} choices`}. The list still shows what was chosen before.
             </p>
-            <Button size="sm" disabled={busy} onClick={() => onAgain(choicesToSend(list.choices, picked))}>
+            <Button size="sm" disabled={busy} onClick={() => onAgain(choicesToSend(list.choices, picked), { ...list.into, ...into })}>
               <ListChecksIcon /> Make the list with it
             </Button>
           </div>
@@ -353,7 +439,10 @@ export function TakeoverListCard() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['takeover-list'] }),
     onError: (error: Error) => toast.error(error.message),
   }
-  const begin = useMutation({ mutationFn: (choices: Record<string, RuleSide>) => api.makeTakeoverList(choices), ...options })
+  const begin = useMutation({
+    mutationFn: ({ choices, into }: Pick<TakeoverList, 'choices' | 'into'>) => api.makeTakeoverList(choices, into),
+    ...options,
+  })
   const stop = useMutation({ mutationFn: (id: number) => api.stopTakeoverList(id), ...options })
   const { list, newest, waits, outdated } = page.data ?? { list: null, newest: null, waits: false, outdated: false }
   const making = newest?.state === 'making'
@@ -374,7 +463,11 @@ export function TakeoverListCard() {
         {page.data && (
           <div className="grid gap-2">
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant={list ? 'outline' : 'default'} disabled={busy} onClick={() => begin.mutate(list?.choices ?? {})}>
+              <Button
+                variant={list ? 'outline' : 'default'}
+                disabled={busy}
+                onClick={() => begin.mutate({ choices: list?.choices ?? {}, into: list?.into ?? {} })}
+              >
                 {busy ? <Loader2Icon className="animate-spin" /> : <ListChecksIcon />} {list ? 'Make the list again' : 'Make the list'}
               </Button>
               {making && (
@@ -395,7 +488,7 @@ export function TakeoverListCard() {
             {outdated && !making && <p className="text-sm text-muted-foreground">More was imported since this list was made. Make it again to see that too.</p>}
           </div>
         )}
-        {list?.summary && <Ready key={list.id} list={list} summary={list.summary} busy={busy} onAgain={(choices) => begin.mutate(choices)} />}
+        {list?.summary && <Ready key={list.id} list={list} summary={list.summary} busy={busy} onAgain={(choices, into) => begin.mutate({ choices, into })} />}
       </CardContent>
     </Card>
   )

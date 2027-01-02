@@ -153,6 +153,15 @@ fn old_and_new(db: &Db, libraries: &[Library]) -> TakeoverResult<Vec<(Library, V
     Ok(old.into_iter().map(|from| (from.clone(), choices(from))).collect())
 }
 
+/// What was chosen, without libraries that are not there any more: a list is often made again with the same choice.
+pub fn still(libraries: &[Library], into: &Into) -> Into {
+    let there = |id: &i64| libraries.iter().any(|library| library.id == *id);
+    into.iter()
+        .filter(|(from, to)| there(from) && to.as_ref().is_none_or(there))
+        .map(|(from, to)| (*from, *to))
+        .collect()
+}
+
 /// Whether what was chosen is possible.
 pub fn check(db: &Db, libraries: &[Library], into: &Into) -> TakeoverResult<()> {
     let old = old_and_new(db, libraries)?;
