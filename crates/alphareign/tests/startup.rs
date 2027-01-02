@@ -352,6 +352,59 @@ fn the_file_makes_libraries_indexers_and_servers_once() {
     assert!(said.contains("Films"), "{said}");
 }
 
+/// A container gets the folder above its media folder mounted in the same place, to see what lies beside it.
+#[test]
+fn the_media_folder_can_be_mounted_one_folder_higher() {
+    let install = Install::new("higher");
+    let port = free_port();
+    let yaml = format!("host: 127.0.0.1\nport: {port}\nlibraries:\n  - name: Movies\n    kind: movie\n");
+    install.write("alphareign.yaml", &yaml);
+    let media = install.path("media");
+    let higher = [("AR_MEDIA_DIR", media.to_str().unwrap())];
+    install.start(port, &[], &higher).stop();
+    let open = || ar_db::Db::open(&install.path("data/alphareign.db")).unwrap();
+    let folder =
+        || -> String { open().read().unwrap().query_row("SELECT folder FROM library", [], |r| r.get(0)).unwrap() };
+    let film = "Movies/Invented (1999)/Invented (1999).mkv";
+    std::fs::create_dir_all(media.join(film).parent().unwrap()).unwrap();
+    std::fs::write(media.join(film), "a film").unwrap();
+    open()
+        .write()
+        .execute_batch(
+            "INSERT INTO title (id, kind, library_id, name, sort_name, added_at) VALUES (1, 'movie', 1, 'Invented', 'invented', 1);
+             INSERT INTO item (id, title_id, kind, state, state_changed_at) VALUES (1, 1, 'movie', 'on_disk', 1);
+             INSERT INTO media_file (item_id, library_id, path, size_bytes, added_at)
+             VALUES (1, 1, 'Invented (1999)/Invented (1999).mkv', 6, 1);",
+        )
+        .unwrap();
+    let mount = |inside: &std::path::Path| {
+        let other = install.path("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::rename(&media, other.join(inside)).unwrap();
+        std::fs::rename(&other, &media).unwrap();
+    };
+    mount("house".as_ref());
+    std::fs::create_dir_all(media.join("old/films")).unwrap();
+    install.start(port, &[], &higher).stop();
+    assert_eq!(folder(), "house/Movies");
+    assert!(media.join("house").join(film).is_file());
+    // Nothing was made beside the folder, and the downloads are where they were.
+    let names = |folder: &std::path::Path| {
+        let all = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        all.collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&media), ["house", "old"]);
+    assert_eq!(names(&media.join("house")), ["Movies", "downloads"]);
+    // So it stays.
+    install.start(port, &[], &higher).stop();
+    assert_eq!((folder().as_str(), names(&media)), ("house/Movies", vec!["house".to_string(), "old".to_string()]));
+    // Mounted as before, it is as before.
+    let house = media.join("house");
+    install.start(port, &[], &[("AR_MEDIA_DIR", house.to_str().unwrap())]).stop();
+    assert_eq!(folder(), "Movies");
+    assert_eq!(names(&house), ["Movies", "downloads"]);
+}
+
 #[test]
 fn another_file_can_be_named() {
     let install = Install::new("named");
