@@ -335,6 +335,8 @@ Tests: `a_rename_that_is_stopped_at_any_step_is_as_before_or_done`, `a_put_back_
 download, when a library or the folder of a title is looked through, and when a file takes its subtitles along. Tests: `what_a_mac_lays_beside_files_is_none_of_them`,
 `what_a_mac_lays_beside_a_video_is_none`.
 
+**A library entry that is only a symbolic link to the download** stays as it is: the import is refused before anything changes, so the file is not lost (`a_link_to_the_file_that_comes_in_is_left_alone`).
+
 **The kept files of a title that goes to another library go along**, with their subtitles, into the folder of the same day there. So *Put back* works where the title
 is now, they are deleted on the day they would have been, and the library the title left can be removed. Those of a takeover stay until that is *Done*, and 30 days
 more, in the new library too. To another disk they are copied, which takes their room there. Test: `kept_files_go_along_to_another_library`.

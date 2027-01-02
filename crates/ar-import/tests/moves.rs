@@ -587,6 +587,30 @@ async fn what_a_mac_lays_beside_files_is_none_of_them() {
     assert_eq!(w.text("SELECT count(*) FROM media_file WHERE item_id = 4 AND deleted_at IS NULL"), ["2"]);
 }
 
+/// The entry of the library is a link to the very file that comes in: nothing is done, and the file is not lost.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_to_the_file_that_comes_in_is_left_alone() {
+    let mut w = world();
+    w.importer = w
+        .importer
+        .with_video_check(Arc::new(|_| Box::pin(async { ar_import::facts::VideoCheck::Readable })))
+        .with_facts_reader(Arc::new(|_| Box::pin(async { None })));
+    w.importer.rename_apply(1).unwrap();
+    let folder = w.data.join("libraries/Films/Made Up (2001)");
+    let (link, file) = (folder.join("Made Up (2001) WEB-1080p.mkv"), folder.join("Made.Up.2001.1080p.WEB-DL.mkv"));
+    std::fs::rename(&link, &file).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let before = (w.disk(), w.records());
+    let path = "Made Up (2001)/Made.Up.2001.1080p.WEB-DL.mkv".to_string();
+    let choice = ManualChoice { path, item_ids: vec![1], replace: true };
+    let said = w.importer.manual_import(1, &[choice], false, None).await.unwrap();
+    assert!(!said[0].imported, "{said:?}");
+    w.importer.settle_switches().await.unwrap();
+    assert_eq!((w.disk(), w.records()), before);
+    assert_eq!((words(&file), words(&link)), ("film".to_string(), "film".to_string()));
+}
+
 // ----- real kills, on real disks --------------------------------------------------------------
 
 /// A small disk of its own, as a file. It goes when the test is over.
